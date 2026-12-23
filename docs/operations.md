@@ -91,7 +91,7 @@ s0 rebalance pause | resume | --limit 30%
 
 **Raising the promise can cost space.** At 6 and at 12 machines, fewer shards may share a machine. With equal machines that costs nothing, but with mixed sizes usable space can fall, to 44% and 33% in the worst mixes tried (derived). So s0 raises it by itself only if usable space doesn't shrink. Otherwise it keeps the old promise and shows the choice.
 
-**From 1 machine to 3:** both new machines must be in before anything moves. Then voters go from 1 to 3, one at a time, and data spreads. Until that ends, the promise is still "disk failures only", and `status` says so. Changing the voters is being modelled in the core design.
+**From 1 machine to 3:** both new machines must be in before anything moves. Then voters go from 1 to 3, one at a time, and data spreads. Until that ends, the promise is still "disk failures only", and `status` says so. Changing voters one at a time holds in a model ([spike 11](spikes/11-core-gaps.md)).
 
 ## Remove a machine
 
@@ -204,7 +204,7 @@ For the owner to approve, and to test when s0 has a server.
 ## Not decided or not known
 
 - **For the owner:** whether to leave out S3 access lists (ACLs), and whether to test against AWS. This page depends on neither. If ACLs stay out, `migrate check` must list buckets that use them.
-- **Changing voters** is being modelled in the core design. Joining, replacing and growing from 1 to 3 all depend on it.
+- **Changing voters** is modelled within small bounds only ([spike 11](spikes/11-core-gaps.md)). Joining, replacing and growing from 1 to 3 all depend on it.
 - **Mixed versions** have no model or test.
 - WireGuard's processor cost was not measured.
 - Not studied: a Kubernetes operator, moving from Ceph or SeaweedFS, several sites, encryption keys during a restore.

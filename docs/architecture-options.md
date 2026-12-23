@@ -1,7 +1,13 @@
 # s0: architecture options and spike plan
 
 **Date:** 2026-12-23
-**Status:** recommendation, waiting for the owner. Nothing here has been built. The README is unchanged.
+**Status:** history. This page chose the direction. **[architecture.md](architecture.md) is the current design, and wins where the two differ.** Its section 12 lists the open decisions. The spike list in section 6 is still in use.
+
+**Changed since:**
+- Metadata holds no location hints, because 55% were stale. Each disk keeps a memory index.
+- The leader judges conditions and logs the verdict.
+- More than one Raft group means about 8 per machine, not at most one.
+- The rules in section 4 have grown. The full list is in architecture.md, sections 4, 6 and 7.
 
 Six researchers studied the README's design separately. The lead combined their findings into one candidate, and two red teams attacked it. This page is the result. The evidence is in [research/](research/).
 
@@ -69,11 +75,11 @@ S3 clients ── TLS proxy ── Gateway process (signing, checksums, coding)
 
 ### Blob store
 - Blob IDs are never reused. Every shard's checksum covers its blob ID and shard number.
-- Metadata stores the placement group and blob ID, plus a location hint that may be out of date.
+- Metadata stores the placement group and blob ID, ~~plus a location hint that may be out of date~~.
 - Shards of 64 KB and up get their own space on disk, which is freed directly. Smaller shards go into a log that each disk compacts itself. **Only one layer ever cleans a given byte.** Cleaning a log on top of a log could write about 16× instead of 2.2×.
 
 ### Raft logs
-- Start with one group holding cluster state, keys and small object bodies. If its leader becomes the limit, add groups, at most one per machine.
+- Start with one group holding cluster state, keys and small object bodies. If its leader becomes the limit, add groups, ~~at most one per machine~~.
 - Leaders write sorted tables and packs of small objects to the blob store. Followers keep only recent writes in memory, so nobody copies tables.
 - Cleaning up packs is part of normal table compaction. It needs no separate commit per object.
 

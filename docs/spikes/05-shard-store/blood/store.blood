@@ -10,7 +10,7 @@ pub struct Broken { what: str }
 
 /// Planted bugs. `None` is the real protocol.
 @derive(Copy, Eq)
-pub enum Bug { None, FreeBeforeMovedSync, FreeBeforeOverwriteSync, CleanPastCheckpoint, TrustHint, FooterBeforeSync, ReuseSegmentNumber, CleanSealedAtCheckpoint }
+pub enum Bug { None, FreeBeforeMovedSync, FreeBeforeOverwriteSync, CleanPastCheckpoint, TrustHint, FooterBeforeSync, ReuseSegmentNumber, CleanSealedAtCheckpoint, RecoveryOpensMover, TrustUnsealedSqueeze }
 
 @derive(Copy)
 pub struct Config { rec: u64, slots: u64, segs: u64, buckets: u64, ckpt_every: u64, batch: u64, bug: Bug = Bug.None }
@@ -24,6 +24,8 @@ priv const CKPT: u64 = 0x53304c4f47434b50
 priv const PUT: u32 = 1
 priv const MOVE: u32 = 2
 priv const DEL: u32 = 3
+/// A copy made while recovering. It counts only once its segment has a footer.
+priv const SQUEEZE: u32 = 4
 priv const FREE: u8 = 0
 priv const OPEN: u8 = 1
 priv const SEALED: u8 = 2
@@ -196,7 +198,7 @@ priv fn holds(mut s: Store, fd: std.os.Fd, id: u64, loc: u64) -> bool needs { st
     let o = fetch(mut s, fd, loc)?
     let r = s.scratch.view_of()[o..o + s.cfg.rec]
     let kind = std.bytes.load_u32_le(r, 44)
-    std.bytes.load_u64_le(r, 8) == id && (kind == PUT || kind == MOVE) && intact(r)
+    std.bytes.load_u64_le(r, 8) == id && (kind == PUT || kind == MOVE || kind == SQUEEZE) && intact(r)
 }
 
 /// Reads a committed blob, by hint first if there is one. The payload is left in `out`. Returns disk reads used.
@@ -286,7 +288,7 @@ priv fn append(mut s: Store, mut t: Stream, id: u64, prev: u64, kind: u32, body:
     let f = t.foot.items.slice_mut(BLOCK + t.fill * ENTRY, BLOCK + (t.fill + 1) * ENTRY)
     std.bytes.store_u64_le_slice(mut f, 0, id)
     std.bytes.store_u64_le_slice(mut f, 8, prev)
-    std.bytes.store_u64_le_slice(mut f, 16, (s.seq << 2) | kind.to_u64())
+    std.bytes.store_u64_le_slice(mut f, 16, (s.seq << 2) | (if kind == SQUEEZE { MOVE } else { kind }).to_u64())
     let loc = t.seg * s.cfg.slots + t.fill
     t.fill += 1
     t.used += rec
@@ -411,6 +413,59 @@ pub fn Store.clean(mut s: Store, fd: std.os.Fd) needs { std.sys.Fs } fails { std
     s.state[v] = FREE
     s.free.push(v)
     s.n.cleans += 1
+}
+
+// ---- making room while recovering ----
+
+/// Recovery may find very few free segments, because each crash leaves two part-filled ones behind.
+/// So it cleans all or nothing: one spare segment is filled with the live records of the emptiest segments, and
+/// counts only once it has a footer. A crash before that leaves everything as it was and the spare free again.
+/// The first victim is never full, so each round frees at least the one segment it used and leaves less garbage.
+/// It needs one free segment, which normal work never uses up.
+priv fn squeeze(mut s: Store, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let c = s.cfg
+    let t = take(mut s.moved)
+    start(mut s, mut t)?
+    let victims: Vec<u64> = []
+    let b = std.bytes.Bytes.with_capacity(IO)
+    while t.fill < c.slots {
+        let pick: Option<u64> = .None
+        let best = c.slots.to_u32()
+        for g in 0..c.segs {
+            if s.state[g] == SEALED && s.live[g] < best && s.sealed_at[g] < s.gen && !victims.contains(g) { best = s.live[g]; pick = .Some(g) }
+        }
+        let .Some(v) = pick else { break }
+        let done: u64 = 0
+        let total = c.slots * c.rec
+        while done < total && s.live[v] > 0 && t.fill < c.slots {
+            let n = std.num.min(IO, total - done)
+            read_all(fd, c.seg_at(v) + done, n, mut b)?
+            s.n.clean_read += n
+            for i in 0..n / c.rec {
+                if t.fill == c.slots { break }
+                let r = b.view_of()[i * c.rec..(i + 1) * c.rec]
+                let id = std.bytes.load_u64_le(r, 8)
+                let old = v * c.slots + done / c.rec + i
+                if id == 0 { continue }
+                let .Some(at) = slot_of(s, id, old) else { continue }
+                if !intact(r) { fail Broken { what: "damaged record in cleaning" } }
+                let loc = append(mut s, mut t, id, old, SQUEEZE, r[HEAD..c.rec])
+                s.idx[at] = (s.idx[at] >> 36 << 36) | (loc + 1)
+                s.live[v] -= 1
+                s.live[t.seg] += 1
+                s.n.moves += 1
+                if t.used == c.batch { flush(mut s, fd, mut t, true)? }
+            }
+            done += n
+        }
+        if s.live[v] == 0 { victims.push(v) } else if t.fill < c.slots { fail Broken { what: "live count" } }
+    }
+    if victims.len() == 0 { fail Broken { what: "disk full" } }
+    seal(mut s, fd, mut t, true)?
+    t.open = false
+    s.moved = move t
+    sync(mut s, fd)?
+    for v in victims { s.state[v] = FREE; s.free.push(v); s.n.cleans += 1 }
 }
 
 // ---- checkpoint and recovery ----
@@ -569,6 +624,7 @@ pub fn Store.recover(fd: std.os.Fd, c: Config) -> Store needs { std.sys.Fs } fai
             let sq: u64 = 0
             let have: u64 = 0
             let end: u64 = 0
+            let undone = false
             while i < c.slots {
                 if i >= end { have = i; let n = std.num.min(IO / c.rec, c.slots - i); read_all(fd, c.seg_at(g) + i * c.rec, n * c.rec, mut b)?; end = i + n }
                 let r = b.view_of()[(i - have) * c.rec..(i - have + 1) * c.rec]
@@ -576,6 +632,8 @@ pub fn Store.recover(fd: std.os.Fd, c: Config) -> Store needs { std.sys.Fs } fai
                 if intact(r) && (if sq == 0 { q > known || (was_open && q == known) } else { q == sq }) {
                     sq = q
                     let kind = std.bytes.load_u32_le(r, 44)
+                    if kind == SQUEEZE && c.bug != Bug.TrustUnsealedSqueeze { undone = true; break }
+                    if kind == SQUEEZE { kind = MOVE }
                     let op = Op { id: std.bytes.load_u64_le(r, 8), prev: std.bytes.load_u64_le(r, 16), seq: std.bytes.load_u64_le(r, 24), kind, loc: g * c.slots + i }
                     let e = foot.items.slice_mut(BLOCK + i * ENTRY, BLOCK + (i + 1) * ENTRY)
                     std.bytes.store_u64_le_slice(mut e, 0, op.id)
@@ -585,7 +643,8 @@ pub fn Store.recover(fd: std.os.Fd, c: Config) -> Store needs { std.sys.Fs } fai
                     i += 1
                 } else if i % per == 0 { break } else { i = up(i, per) }
             }
-            if sq != 0 { used = .Some(sq); s.segseq[g] = sq; write_footer(mut s, fd, g, std.num.min(i, c.slots), mut foot)? }
+            if undone { s.next_segseq = std.num.max(s.next_segseq, sq + 1) }
+            else if sq != 0 { used = .Some(sq); s.segseq[g] = sq; write_footer(mut s, fd, g, std.num.min(i, c.slots), mut foot)? }
             else if was_open { used = .Some(known); write_footer(mut s, fd, g, 0, mut foot)? }
         }
         if used is .Some(q) {
@@ -611,7 +670,11 @@ pub fn Store.recover(fd: std.os.Fd, c: Config) -> Store needs { std.sys.Fs } fai
     sync(mut s, fd)?
     // Recovered segments become cleanable, and nothing is opened under the old generation.
     s.checkpoint(fd)?
-    while s.free.len() < 3 { open_mover(mut s)?; s.clean(fd)? }
+    if c.bug == Bug.RecoveryOpensMover { while s.free.len() < 3 { open_mover(mut s)?; s.clean(fd)? } }
+    else {
+        for g in 0..c.segs { if s.state[g] == SEALED && s.live[g] == 0 && s.sealed_at[g] < s.gen { s.state[g] = FREE; s.free.push(g) } }
+        while s.free.len() < 3 { squeeze(mut s, fd)?; s.checkpoint(fd)? }
+    }
     begin(mut s)?
     s
 }
