@@ -33,7 +33,7 @@ cd blood && blood build -o /tmp/shardlog
 
 - The kernel's own counters agree: 500,000 reads for 500,000 indexed GETs, and written bytes within 0.4%.
 - The test's own 256-byte records cost 3.7x their payload in total, because about 140 bytes of footer and checkpoint per write weigh heavily on them. Don't store tiny shards this way.
-- Restart after a killed process took 13 s, with all 100 million entries back. The disk was not under load.
+- Recovery took 13 s with all 100 million entries back. The test dropped the store without a last checkpoint and reopened the file. The disk was not under load.
 - These are reads per **shard**. An object split 8 ways needs at least 8, one on each of 8 disks.
 
 ### How far the writes result stretches [model]
@@ -61,7 +61,7 @@ After a full refresh, 6% are out of date once 5% of the data has been overwritte
 
 ### Crash safety [measured in Blood's simulator]
 
-- 350 seeds and about 7,800 power cuts inside operations or recovery lost **no confirmed record**.
+- 350 seeds and about 8,000 power cuts inside operations or recovery lost **no confirmed record**. The saved output covers seeds 0-99. Seeds 100-349 were a separate, longer run of the same test.
 - All four planned bugs were caught. Two of them were easy. "Reusing a segment while the overwrite is still in memory" was caught by only 1 seed in 25.
 - The simulator also found **two real bugs in my first version**, now fixed and kept as planted bugs:
   1. The segment footer could land before the records it lists, so recovery trusted records that weren't there. Sync first.
