@@ -1,0 +1,112 @@
+/// Random calls against a plain model of who may read, and random parameters for every call.
+namespace iam
+
+priv struct Known { user: u64, access: str, secret: str, active: bool, gone: bool }
+
+/// `mistake` forgets that a key can be switched off.
+priv fn rights_agree(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "rights", seed: 81, trials: 60 }) { mut t =>
+        let b = cluster()
+        by_root(mut b, [("Action", "CreateGroup"), ("GroupName", "team")], "g")
+        by_root(mut b, [("Action", "PutGroupPolicy"), ("GroupName", "team"), ("PolicyName", "read"), ("PolicyDocument", READ_ALL)], "gp")
+        let names = ["ann", "bob"]
+        let exists: Vec<bool> = [false, false]
+        let own: Vec<bool> = [false, false]
+        let member: Vec<bool> = [false, false]
+        let keys: Vec<Known> = []
+        for i in 0..t.uint_span(5, 30) {
+            let u = t.pick(2)
+            let name = names[u].clone()
+            let token = "t$i"
+            let live: u64 = 0
+            for k in keys { if k.user == u && !k.gone { live += 1 } }
+            let works = exists[u]
+            let r: (u32, str) = (0, "")
+            match t.pick(9) {
+                0 | 1 => {
+                    works = !exists[u]
+                    r = by_root(mut b, [("Action", "CreateUser"), ("UserName", name)], token)
+                    exists[u] = true
+                }
+                2 => {
+                    // A user with keys, policies or groups can't be deleted.
+                    works = exists[u] && live == 0 && !own[u] && !member[u]
+                    r = by_root(mut b, [("Action", "DeleteUser"), ("UserName", name)], token)
+                    if works { exists[u] = false }
+                }
+                3 | 4 => {
+                    works = exists[u]
+                    r = by_root(mut b, [("Action", "CreateAccessKey"), ("UserName", name)], token)
+                    if works { keys.push(Known { user: u, access: between(r.1, "AccessKeyId"), secret: between(r.1, "SecretAccessKey"), active: true, gone: false }) }
+                }
+                5 => {
+                    if keys.is_empty() { continue }
+                    let k = t.pick(keys.len())
+                    works = !keys[k].gone
+                    r = by_root(mut b, [("Action", "DeleteAccessKey"), ("UserName", names[keys[k].user].clone()), ("AccessKeyId", keys[k].access.clone())], token)
+                    keys[k].gone = true
+                }
+                6 => {
+                    if keys.is_empty() { continue }
+                    let k = t.pick(keys.len())
+                    let on = t.bool()
+                    works = !keys[k].gone
+                    r = by_root(mut b, [("Action", "UpdateAccessKey"), ("UserName", names[keys[k].user].clone()), ("AccessKeyId", keys[k].access.clone()), ("Status", if on { "Active" } else { "Inactive" })], token)
+                    keys[k].active = on
+                }
+                7 => {
+                    if own[u] {
+                        r = by_root(mut b, [("Action", "DeleteUserPolicy"), ("UserName", name), ("PolicyName", "p")], token)
+                        own[u] = false
+                    } else {
+                        r = by_root(mut b, [("Action", "PutUserPolicy"), ("UserName", name), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], token)
+                        own[u] = works
+                    }
+                }
+                _ => {
+                    r = by_root(mut b, [("Action", if member[u] { "RemoveUserFromGroup" } else { "AddUserToGroup" }), ("GroupName", "team"), ("UserName", name)], token)
+                    member[u] = works && !member[u]
+                }
+            }
+            if (r.0 == 200) != works { return false }
+        }
+        for k in keys {
+            let want = !k.gone && (k.active || mistake) && (own[k.user] || member[k.user])
+            if may_get(mut b, k.access, k.secret, "") != want { return false }
+        }
+        true
+    }
+}
+test "who may read agrees with a plain model, after any calls" {
+    rights_agree(false).assert_ok()
+    verify.breaks("inactive keys still work", rights_agree(true), .{}).assert_caught()
+}
+
+test "any parameters get a proper answer, and nobody but root gains root" {
+    let odd: [str; 16] = ["", "root", "ann", "team", "read", "/", "/a/", "a b", "<x>&\"", "..", "-1", "99999999999999999999", "Active", "arn:aws:iam::000000000000:policy/read", "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}", "S0AKAAAAAAAAAAAAAAAA"]
+    verify.property(seed: 82, trials: 60) { mut t =>
+        let b = cluster()
+        let (access, secret) = user_with_key(mut b, "ann")
+        by_root(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", IAM_ALL)], "p")
+        by_root(mut b, [("Action", "CreateGroup"), ("GroupName", "team")], "g")
+        for i in 0..20u64 {
+            let call_of = KNOWN[t.pick(KNOWN.len())]
+            let args: Vec<(str, str)> = [("Action", call_of.0.clone())]
+            for name in call_of.1.split(" ") {
+                if !name.is_empty() && t.pick(6) > 0 { args.push((name.clone(), odd[t.pick(odd.len())].clone())) }
+            }
+            if t.pick(10) == 0 { args.push(("Surprise", "x")) }
+            let op: base.S3Op = if call_of.0 == "GetCallerIdentity" || call_of.0 == "GetSessionToken" || call_of.0 == "AssumeRole" { .Sts } else { .Iam }
+            let r = call(mut b, access, secret, "", op, args, "z$i")
+            if r.0 != 200 && (r.0 < 400 || r.0 >= 500) { return false }
+            if r.1.contains("<x>") { return false }
+        }
+        // Root's own documents are as they were.
+        let dir = directory(mut b)
+        let head = base.Head { method: "GET", path: "/", query: "", headers: [("host", "s0")], length: .Some(0), peer: "192.0.2.1", tls: true }
+        let mine = head.clone()
+        auth.sign(mut head, auth.Keys { access: "rootkey", secret: "rootsecret", token: "", aws_region: "x" }, "UNSIGNED-PAYLOAD", b.now)
+        auth.sign(mut mine, auth.Keys { access, secret, token: "", aws_region: "x" }, "UNSIGNED-PAYLOAD", b.now)
+        (auth.authenticate(dir, head, b.now) is .Ok(who) && who.root) && !(auth.authenticate(dir, mine, b.now) is .Ok(me) && me.root)
+    }
+}
