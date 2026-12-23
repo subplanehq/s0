@@ -1,0 +1,286 @@
+/// Which operation is this? Pure: from method, path, query and headers to a `base.S3Req`.
+/// Whatever isn't known here is refused, never ignored, so nobody believes in a protection that isn't there.
+namespace s3
+
+/// Path prefixes of s0 itself. No bucket can be called `s0`: names have at least 3 letters.
+priv const ADMIN: str = "/s0/admin/v1/"
+priv const CONSOLE: str = "/s0/console"
+
+priv const SETTINGS: str = " versioning lifecycle cors policy tagging notification replication encryption object-lock publicAccessBlock policyStatus ownershipControls "
+/// Query names that choose an operation. At most one may come.
+priv const CHOICES: str = " location versions uploads uploadId delete retention legal-hold attributes list-type "
+
+priv fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
+
+priv fn listed(all: str, name: str) -> bool { !name.is_empty() && !name.contains(" ") && all.contains(" $name ") }
+
+priv fn refuse(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
+
+/// The parts of a presigned URL. `auth` reads them.
+priv fn signing(name: str) -> bool {
+    listed(" x-amz-algorithm x-amz-credential x-amz-date x-amz-expires x-amz-signedheaders x-amz-signature x-amz-security-token x-amz-content-sha256 ", std.text.ascii_lower_str(name))
+}
+
+priv fn split_query(q: str) -> Vec<(str, str)> fails { std.Malformed } {
+    let out: Vec<(str, str)> = []
+    for piece in q.split("&") {
+        if piece.is_empty() { continue }
+        let at = std.text.find(piece, "=") ?? piece.len()
+        let name = ""
+        std.enc.push_percent_decode_form(mut name, piece[..at])?
+        let value = ""
+        if at < piece.len() { std.enc.push_percent_decode_form(mut value, piece[at + 1..])? }
+        out.push((name, value))
+    }
+    out
+}
+
+/// Bucket and encoded rest of the path. With a domain, `bucket.domain` in `Host` names the bucket.
+priv fn split_path(h: base.Head, domain: str) -> (str, str) {
+    let path: str = if h.path.starts_with("/") { cut(h.path, 1, h.path.len()) } else { h.path.clone() }
+    if !domain.is_empty() {
+        let host = std.text.ascii_lower_str(h.header("host") ?? "")
+        let end = std.text.rfind(host, ":") ?? host.len()
+        let name = cut(host, 0, end)
+        if name.ends_with(".$domain") { return (cut(name, 0, name.len() - domain.len() - 1), path) }
+    }
+    let at = std.text.find(path, "/") ?? path.len()
+    (cut(path, 0, at), if at < path.len() { cut(path, at + 1, path.len()) } else { "" })
+}
+
+/// The operation, if there is one.
+priv fn choose(method: str, bucket: bool, key: bool, sub: str, h: base.Head) -> Option<base.S3Op> {
+    if !bucket {
+        if !sub.is_empty() { return .None }
+        return match method { "GET" => .Some(.ListBuckets), "POST" => .Some(.Iam), _ => .None }
+    }
+    let setting = listed(SETTINGS, sub)
+    let copy = h.header("x-amz-copy-source").is_some()
+    if !key {
+        return match method {
+            "GET" => match sub {
+                "" => .Some(.ListObjects),
+                "list-type" => .Some(.ListObjectsV2),
+                "location" => .Some(.GetBucketLocation),
+                "versions" => .Some(.ListObjectVersions),
+                "uploads" => .Some(.ListMultipartUploads),
+                _ => if setting { .Some(.GetBucketSetting) } else { .None },
+            },
+            "HEAD" => if sub.is_empty() { .Some(.HeadBucket) } else { .None },
+            "PUT" => if sub.is_empty() { .Some(.CreateBucket) } else if setting { .Some(.PutBucketSetting) } else { .None },
+            "DELETE" => if sub.is_empty() { .Some(.DeleteBucket) } else if setting { .Some(.DeleteBucketSetting) } else { .None },
+            "POST" => if sub == "delete" { .Some(.DeleteObjects) } else if sub.is_empty() { .Some(.PostObject) } else { .None },
+            _ => .None,
+        }
+    }
+    match method {
+        "GET" => match sub {
+            "" => .Some(.GetObject),
+            "uploadId" => .Some(.ListParts),
+            "tagging" => .Some(.GetObjectTagging),
+            "retention" => .Some(.GetObjectRetention),
+            "legal-hold" => .Some(.GetObjectLegalHold),
+            "attributes" => .Some(.GetObjectAttributes),
+            _ => .None,
+        },
+        "HEAD" => if sub.is_empty() { .Some(.HeadObject) } else { .None },
+        "PUT" => match sub {
+            "" => if copy { .Some(.CopyObject) } else { .Some(.PutObject) },
+            "uploadId" => if copy { .Some(.UploadPartCopy) } else { .Some(.UploadPart) },
+            "tagging" => .Some(.PutObjectTagging),
+            "retention" => .Some(.PutObjectRetention),
+            "legal-hold" => .Some(.PutObjectLegalHold),
+            _ => .None,
+        },
+        "POST" => match sub { "uploads" => .Some(.CreateMultipartUpload), "uploadId" => .Some(.CompleteMultipartUpload), _ => .None },
+        "DELETE" => match sub {
+            "" => .Some(.DeleteObject),
+            "uploadId" => .Some(.AbortMultipartUpload),
+            "tagging" => .Some(.DeleteObjectTagging),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Query names an operation understands, besides the one that chose it.
+priv fn known_args(op: base.S3Op) -> str {
+    match op {
+        .ListBuckets => " max-buckets continuation-token prefix bucket-region ",
+        .ListObjects => " prefix delimiter marker max-keys encoding-type ",
+        .ListObjectsV2 => " prefix delimiter max-keys encoding-type continuation-token start-after fetch-owner ",
+        .ListObjectVersions => " prefix delimiter key-marker version-id-marker max-keys encoding-type ",
+        .ListMultipartUploads => " prefix delimiter key-marker upload-id-marker max-uploads encoding-type ",
+        .ListParts => " max-parts part-number-marker encoding-type ",
+        .GetObject | .HeadObject => " versionId partNumber response-content-type response-content-language response-expires response-cache-control response-content-disposition response-content-encoding ",
+        .UploadPart | .UploadPartCopy => " partNumber ",
+        .DeleteObject | .GetObjectAttributes | .GetObjectTagging | .PutObjectTagging | .DeleteObjectTagging
+            | .GetObjectRetention | .PutObjectRetention | .GetObjectLegalHold | .PutObjectLegalHold => " versionId ",
+        _ => "",
+    }
+}
+
+/// `x-amz-` headers an operation understands, without that prefix. Those of every operation are in `known_header`.
+priv fn known_headers(op: base.S3Op) -> str {
+    match op {
+        .PutObject => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold ",
+        .CreateMultipartUpload => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold checksum-algorithm checksum-type ",
+        .CopyObject => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold checksum-algorithm copy-source metadata-directive tagging-directive copy-source-if-match copy-source-if-none-match copy-source-if-modified-since copy-source-if-unmodified-since source-expected-bucket-owner ",
+        .UploadPartCopy => " copy-source copy-source-range copy-source-if-match copy-source-if-none-match copy-source-if-modified-since copy-source-if-unmodified-since source-expected-bucket-owner ",
+        .CompleteMultipartUpload => " checksum-type mp-object-size ",
+        .GetObject | .HeadObject => " checksum-mode ",
+        .DeleteObject => " bypass-governance-retention if-match-last-modified-time if-match-size ",
+        .DeleteObjects | .PutObjectRetention => " bypass-governance-retention ",
+        .GetObjectAttributes => " object-attributes max-parts part-number-marker ",
+        .ListObjectsV2 | .ListObjects | .ListObjectVersions => " optional-object-attributes ",
+        .CreateBucket => " acl bucket-object-lock-enabled object-ownership ",
+        .PutBucketSetting => " confirm-remove-self-bucket-access transition-default-minimum-object-size ",
+        _ => "",
+    }
+}
+
+/// Operations whose body is checked against `x-amz-checksum-*`.
+priv fn has_body(op: base.S3Op) -> bool {
+    match op {
+        .PutObject | .UploadPart | .CompleteMultipartUpload | .DeleteObjects | .PutBucketSetting | .PutObjectTagging | .PutObjectRetention
+            | .PutObjectLegalHold | .CreateBucket | .Iam | .Sts | .Admin => true,
+        _ => false,
+    }
+}
+
+priv fn stores(op: base.S3Op) -> bool { op is .PutObject | .CopyObject | .CreateMultipartUpload }
+
+/// Operations that read or write object bytes, which may be encrypted.
+priv fn touches_data(op: base.S3Op) -> bool {
+    op is .PutObject | .CopyObject | .CreateMultipartUpload | .UploadPart | .UploadPartCopy | .CompleteMultipartUpload | .GetObject | .HeadObject | .GetObjectAttributes
+}
+
+priv fn known_header(op: base.S3Op, name: str) -> bool {
+    let n = cut(name, 6, name.len())
+    if listed(" date content-sha256 security-token user-agent expected-bucket-owner request-payer sdk-checksum-algorithm ", n) { return true }
+    if n.starts_with("meta-") { return stores(op) }
+    if n.starts_with("copy-source-server-side-encryption-customer-") { return op is .CopyObject | .UploadPartCopy }
+    if n.starts_with("server-side-encryption") { return touches_data(op) }
+    if has_body(op) && listed(" trailer decoded-content-length checksum-crc32 checksum-crc32c checksum-crc64nvme checksum-sha1 checksum-sha256 checksum-algorithm ", n) { return true }
+    listed(known_headers(op), n)
+}
+
+/// Headers outside `x-amz-` that would change what a write means, and that s0 doesn't do.
+priv fn unsafe_header(op: base.S3Op, name: str) -> bool {
+    match name {
+        "content-range" => true,
+        "if-match" | "if-none-match" => op is .UploadPart | .UploadPartCopy | .DeleteObjects | .DeleteBucket | .CreateBucket | .PutBucketSetting
+            | .AbortMultipartUpload | .PutObjectTagging | .PutObjectRetention | .PutObjectLegalHold | .CreateMultipartUpload,
+        "if-modified-since" | "if-unmodified-since" => op is .PutObject | .CopyObject | .UploadPart | .UploadPartCopy | .DeleteObject | .CompleteMultipartUpload,
+        _ => false,
+    }
+}
+
+priv fn check_headers(op: base.S3Op, h: base.Head) -> Option<base.Fault> {
+    if bucket.no_acl(h) is .Some(f) { return .Some(f.clone()) }
+    for i in 0..h.headers.len() {
+        let name = h.headers[i].0.clone()
+        if unsafe_header(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
+        if !name.starts_with("x-amz-") { continue }
+        if !known_header(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
+        for j in 0..i { if h.headers[j].0 == name { return .Some(refuse("InvalidRequest", "The header $name came twice.")) } }
+        if name == "x-amz-storage-class" && h.headers[i].1 != "STANDARD" { return .Some(refuse("InvalidStorageClass", "The only storage class is STANDARD.")) }
+    }
+    .None
+}
+
+/// Metadata that comes in several headers of one name is one value with commas, as signatures see it.
+priv fn join_meta(h: base.Head) -> base.Head {
+    let out: Vec<(str, str)> = []
+    for x in h.headers {
+        let at: Option<u64> = .None
+        if x.0.starts_with("x-amz-meta-") { for i in 0..out.len() { if out[i].0 == x.0 { at = .Some(i) } } }
+        if at is .Some(i) { out[i].1 = "${out[i].1},${x.1}" } else { out.push(x.clone()) }
+    }
+    base.Head { method: h.method.clone(), path: h.path.clone(), query: h.query.clone(), headers: move out, length: h.length, peer: h.peer.clone(), tls: h.tls }
+}
+
+priv fn plain_bucket(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `GetObject` and so on.
+priv fn op_name(op: base.S3Op) -> str {
+    let s = "$op"
+    cut(s, "S3Op.".len(), s.len())
+}
+
+/// Finds the operation. `domain` is empty unless buckets may be named in `Host`. Nobody is authenticated yet:
+/// `who` is nobody and `token` is empty. `head` of the result carries `x-amz-*` arguments of a presigned
+/// URL as headers, so `auth.authenticate` must get the original one.
+pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
+    let head = join_meta(h)
+    let nobody = base.Identity.nobody()
+    if h.path.starts_with(CONSOLE) && (h.path.len() == CONSOLE.len() || h.path.byte(CONSOLE.len()) == '/') {
+        if h.method != "GET" && h.method != "HEAD" { return .Err(refuse("MethodNotAllowed", "")) }
+        return .Ok(base.S3Req { op: .Console, bucket: "", key: std.bytes.of_str(h.path[CONSOLE.len()..]), vid: .None, args: [], head: move head, who: move nobody, token: "" })
+    }
+    if h.path.starts_with(ADMIN) {
+        if h.method != "POST" { return .Err(refuse("MethodNotAllowed", "")) }
+        if !h.query.is_empty() { return .Err(refuse("InvalidArgument", "Arguments go into the body.")) }
+        if check_headers(.Admin, head) is .Some(f) { return .Err(f.clone()) }
+        return .Ok(base.S3Req { op: .Admin, bucket: "", key: std.bytes.of_str(h.path[ADMIN.len()..]), vid: .None, args: [], head: move head, who: move nobody, token: "" })
+    }
+    let uri = refuse("InvalidURI", "Couldn't parse the specified URI.")
+    let args = try { split_query(h.query)? } catch { std.Malformed { .. } => return .Err(move uri) }
+    let (raw, rest) = split_path(h, domain)
+    let bucket = ""
+    try { std.enc.push_percent_decode(mut bucket, raw)? } catch { std.Malformed { .. } => return .Err(move uri) }
+    let key = try { std.enc.percent_decode_bytes(rest)? } catch { std.Malformed { .. } => return .Err(move uri) }
+    if (!bucket.is_empty() || !key.is_empty()) && !plain_bucket(bucket) { return .Err(refuse("InvalidBucketName", "The specified bucket is not valid.")) }
+    if key.len() > base.KEY_MAX { return .Err(refuse("KeyTooLongError", "Your key is too long.")) }
+    if h.method == "OPTIONS" {
+        return .Ok(base.S3Req { op: .Options, bucket, key, vid: .None, args, head: move head, who: move nobody, token: "" })
+    }
+
+    let sub = ""
+    let kept: Vec<(str, str)> = []
+    let vid: Option<str> = .None
+    for i in 0..args.len() {
+        let name = args[i].0.clone()
+        for j in 0..i { if args[j].0 == name { return .Err(refuse("InvalidArgument", "The argument $name came twice.")) } }
+        if signing(name) || name == "x-id" { continue }
+        let low = std.text.ascii_lower_str(name)
+        if low.starts_with("x-amz-") {
+            // `auth` reads claimed checksums from headers only, so here one would go unchecked.
+            if low.starts_with("x-amz-checksum-") && low != "x-amz-checksum-mode" && low != "x-amz-checksum-algorithm" && low != "x-amz-checksum-type" {
+                return .Err(refuse("NotImplemented", "Send $low as a header."))
+            }
+            if head.header(low).is_some() { return .Err(refuse("InvalidArgument", "$low came as a header and in the query.")) }
+            head.headers.push((low, args[i].1.clone()))
+            continue
+        }
+        if listed(SETTINGS, name) || listed(CHOICES, name) {
+            if !sub.is_empty() { return .Err(refuse("InvalidArgument", "The arguments $sub and $name don't go together.")) }
+            sub = name.clone()
+        }
+        if name == "versionId" {
+            if args[i].1.is_empty() { return .Err(refuse("InvalidArgument", "Version id cannot be the empty string")) }
+            vid = .Some(args[i].1.clone())
+        }
+        kept.push(args[i].clone())
+    }
+    let .Some(op) = choose(h.method, !bucket.is_empty(), !key.is_empty(), sub, head) else {
+        let known = h.method is "GET" | "HEAD" | "PUT" | "POST" | "DELETE"
+        return .Err(if sub.is_empty() && known { refuse("MethodNotAllowed", "The specified method is not allowed against this resource.") } else { refuse("NotImplemented", "") })
+    }
+    if sub == "list-type" {
+        for a in kept { if a.0 == sub && a.1 != "2" { return .Err(refuse("InvalidArgument", "Invalid List Type specified in Request")) } }
+    }
+    for a in kept {
+        if a.0 != sub && !listed(known_args(op), a.0) { return .Err(refuse("NotImplemented", "The argument ${a.0} isn't supported here.")) }
+    }
+    if check_headers(op, head) is .Some(f) { return .Err(f.clone()) }
+    .Ok(base.S3Req { op, bucket, key, vid, args: move kept, head: move head, who: move nobody, token: "" })
+}
