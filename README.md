@@ -5,6 +5,7 @@
 s0 is a distributed, S3-compatible object store. It ships as one binary, is written in pure Blood and is licensed under Apache 2.0.
 
 > **Status, 2026-12-23:** design only. Nothing is built.
+> The design is in [docs/architecture.md](docs/architecture.md). The first spikes are in [docs/spikes/](docs/spikes/).
 > Text marked *target* is a goal. Text marked *hypothesis* is a proposed design that the spikes must test.
 
 ---
@@ -23,7 +24,7 @@ You are not building the product yet. Spike code is disposable and must not grow
 | | Examples | Rule |
 |---|---|---|
 | **Fixed** | Section 3 | Don't change. If evidence shows one is wrong, stop and ask the owner |
-| **Hypothesis** | Everything in section 5 except the promises in section 4 | Attack it. Replace it when evidence supports something better |
+| **Hypothesis** | Everything in section 5 and docs/architecture.md except the promises in section 4 | Attack it. Replace it when evidence supports something better |
 | **Open** | Section 9 | Decide from spike results, and record the decision |
 
 ### Ask the owner before you
@@ -118,92 +119,29 @@ These hold at all times, including during failures, upgrades and repairs. Every 
 
 ---
 
-## 5. Architecture (hypothesis)
+## 5. Architecture
 
-### 5.1 Overview
+**The design is now [docs/architecture.md](docs/architecture.md).** It replaces the first draft that stood in 5.1 to 5.7, which the spikes and reviews found unsafe in places. In short:
 
-Every machine runs the same binary. It can take any of these roles, and by default takes all of them:
+- One Raft log holds cluster state, keys and small bodies. Larger bodies are immutable coded blobs spread over the disks.
+- It starts with one Raft group. The formats let more groups be added without rewriting data.
+- There are no reservations and no expiry times. The log alone decides whether an object exists.
 
-```text
-S3 clients
-    │
-TLS proxy (until Blood's TLS is audited)
-    │
-Gateway ─────── signing, policies, checksums, erasure coding
-    │      │
-    │      └── Storage ── append-only segments on SSD and hard disk
-    │
-Metadata ────── ordered key ranges, each a Raft group, on SSD
-    │
-Control ─────── one Raft group: members, disks, placement, range map
-```
-
-### 5.2 Metadata
-
-- Keys are `(bucket, object key, version)` in order, split into ranges. Each range is a Raft group.
-- All versions of one key stay in the same range, so changing a key is a commit in one group.
-- Conditions are checked when the commit is applied, not before.
-- Raft order decides which competing write wins. Machine clocks never do.
-- Reads confirm leadership with a quorum by default. Time-based leases are allowed only if a spike proves them safe with bad clocks.
-- Very small objects may be stored inside the metadata record. Spike 2 sets the limit.
-- Objects with many parts keep their part list in separate records.
-
-**Rough size check:** 100 billion objects at an assumed 400 bytes each is 40 TB of metadata. With 256 MB ranges, that is about 156,000 ranges. At 7 copies each on 1,000 machines, every machine holds about 1,100 range replicas and 280 GB. This makes idle Raft groups, heartbeats and batching important.
-
-### 5.3 Data
-
-- Data lives in append-only **segments**. Segments belong to **placement groups**, and the control group maps each placement group to disks.
-- Object metadata points to a placement group, segment and offset. Repair changes the placement map, so it does not rewrite object metadata.
-- **Large objects** are split into stripes and erasure coded as they arrive.
-- **Small objects** are first copied to an SSD log on several machines. Later they are packed together and erasure coded. The first proposed limit is 128 KB.
-- Compaction rewrites segments with too much deleted data. It updates each object's location only if that location hasn't changed.
-- Data is checksummed in fixed blocks, so a range read can be verified without reading the whole object.
-- Segment headers include the object key and version. If metadata is ever destroyed, much of it can be rebuilt from the data.
+The numbering below is kept, because other pages refer to it.
 
 ### 5.4 Protection
 
 | Machines | Data | Metadata copies | Machine losses survived | Storage used |
 |---|---|---|---|---|
-| 1 | Parity across disks | One per disk, up to 3 | None, disk failures only | Varies |
+| 1 | Coded across disks, or one plain copy on a single disk | 1 voter | None, disk failures only | 1–2× |
 | 2 | Not supported | | | |
-| 3–6 | 3 copies | 3 | 1 | 3× |
-| 7–11 | 4 data + 2 parity | 5 | 2 | 1.5× |
-| 12+ | 8 data + 3 parity | 7 | 3 | 1.38× |
+| 3–5 | 4 data + 4 parity (8+4 optional from 4 machines) | 3 | 1 | 2.0× (1.5×) |
+| 6–11 | 8 data + 4 parity | 5 | 2 | 1.5× |
+| 12+ | 8 data + 4 parity | 7 | 3 | 1.5× |
 
-- These are losses that never cost confirmed data when it is fully protected. The guarantee is the weaker of data and metadata.
+- Status: proposed, waiting for the owner (architecture.md, section 12). The first draft kept 3 copies on 3 to 6 machines, 4+2 on 7 to 11 and 8+3 from 12.
+- A write is confirmed with this full protection or refused. There are no weaker writes.
 - **Keeping data and staying online are different.** Metadata needs a majority of its copies to accept requests.
-- Each erasure-coded tier starts with one machine more than its stripe width, so data can be rebuilt after one failure.
-- If too few machines are healthy for full protection, a write is accepted only if it can still survive one more loss. It is flagged and repaired first. Otherwise it is refused.
-- Placement spreads copies across disks, machines, racks and zones. It also limits how many different machine combinations hold data together, because more combinations raise the chance that several failures lose something.
-- When a cluster grows into a new tier, new writes use the new scheme. Old data converts in the background.
-
-### 5.5 Write path
-
-1. The gateway checks the signature and policy.
-2. It reserves space, with an expiry and a fencing number.
-3. It streams the body, computing checksums and parity as data arrives.
-4. Storage machines sync their pieces and confirm.
-5. The gateway commits the metadata. **This is the moment the object exists.**
-6. The client gets its confirmation.
-
-A crash before step 5 leaves unused data for cleanup. A crash after step 5 leaves a complete object, even if the client never heard back.
-
-**The race to get right:** cleanup must not reclaim a slow write's data just before it commits. The commit must fail if its reservation has expired or been fenced.
-
-### 5.6 Read path
-
-- Find the object's location, then read from the closest healthy copies.
-- Verify checksums. If a block is bad, read another copy or rebuild it, then schedule a repair.
-- If a disk is slow, start a second read elsewhere. Remove disks that stay slow.
-- Compaction waits for running reads before it deletes old segments.
-
-### 5.7 Background work
-
-Repair, scrubbing, compaction, rebalancing, lifecycle and replication share one scheduler, with limits on disk and network use.
-
-- Repair handles the data closest to being lost first.
-- A reserved amount of free space keeps deletes and repairs working on a full cluster.
-- Lifecycle uses an index of expiry times, rather than scanning every object.
 
 ### 5.8 Several sites
 
@@ -302,6 +240,8 @@ The Blood and C versions produced the same parity checksum. The planned 8+3 layo
 | 8 | [Several sites](#spike-8-several-sites) | 2, 4 | No |
 
 Run 1, 2 and 6 first, in parallel if possible.
+
+> **Replaced.** The list actually being run is in [architecture-options.md](docs/architecture-options.md), section 6. Results are in [docs/spikes/](docs/spikes/).
 
 ### Spike 1: upload and download path
 
@@ -456,15 +396,12 @@ Run 1, 2 and 6 first, in parallel if possible.
 
 | Question | Decided by |
 |---|---|
-| Limit for storing small objects in metadata, and for the SSD log | 2, 3, 4 |
-| Segment, stripe, block and range sizes | 1, 3, 4 |
-| Whether time-based read leases are safe | 4 |
-| Final erasure codes and tier boundaries | 5 |
-| Whether a small kernel package for file I/O is worth it | 1, 3 |
 | Whether MD5 ETags can be made optional per bucket without breaking clients | 6 |
 | Protocol between machines: custom, HTTP/2 or gRPC | 1, 7 |
 | How keys for encryption at rest are stored and rotated | 7 |
 | Two-way replication, and how conflicts resolve | 8 |
+
+**Answered since** (see [architecture.md](docs/architecture.md)): small object limit (16 KB, in the log), blob and block sizes, no time-based leases, 8+4 and 4+4 codes. No kernel package is needed for disk reads and writes so far, but thread priority needs a small one.
 
 **Only the owner can answer**
 - Where the repository is hosted

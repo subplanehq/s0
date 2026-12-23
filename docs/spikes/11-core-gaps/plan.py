@@ -1,5 +1,6 @@
 """What each run checks and what it must do. Written before the runs."""
 RUNS = []
+LONG = ["holds", "cut off"]
 
 
 def add(kind, model, name, what, consts, want, inv, timeout=600, **kw):
@@ -35,7 +36,7 @@ for name, what, kw in [
 ]:
     add("holds", "Voter", name, "Real design: " + what, voter(**kw), "holds", VI)
 for lie in ["lost_write", "old_disk"]:
-    add("holds", "Voter", "three_leaders_" + lie, "Real design: three leaders, one lie", voter(terms=3, lie=lie), ["holds", "cut off"], VI, timeout=300)
+    add("holds", "Voter", "three_leaders_" + lie, "Real design: three leaders, one lie", voter(terms=3, lie=lie), LONG, VI, timeout=300)
 
 RI = ["LiveBytes", "RightObject", "CheckpointWhole"]
 
@@ -48,8 +49,33 @@ for bug, want, what, prop in [
     ("sweep_before_confirmed", "LiveBytes", "the old blob is given up before the entry that replaces it is confirmed", []),
     ("ignore_checkpoints", "CheckpointWhole", "a dead blob is deleted while a kept checkpoint still needs it", []),
     ("compaction_forgets", "liveness", "only the background job reports old blobs, so a leader change leaks them", ["AllFreed"]),
+    ("drop_any_checkpoint", "liveness", "checkpoints need not expire oldest first, so one can hold garbage for ever", ["AllFreed"]),
 ]:
-    add("bug", "Reclaim", bug, what, reclaim(bug, log=3, ckpt=1), want, [] if prop else RI, prop=prop)
+    add("bug", "Reclaim", bug, what, reclaim(bug, log=3, ckpt=2 if bug == "drop_any_checkpoint" else 1), want, [] if prop else RI, prop=prop)
 add("reach", "Reclaim", "Never_SweptThenLeaderLost", "a blob is freed and the leader changes", reclaim(), "Never_SweptThenLeaderLost", ["Never_SweptThenLeaderLost"])
 add("holds", "Reclaim", "safe", "Real design: 5 writes, 2 leader changes, 2 checkpoints, 1 restore", reclaim(log=5, leads=2), "holds", RI)
 add("holds", "Reclaim", "all_freed", "Real design: every replaced blob is freed in the end", reclaim(log=3), "holds", [], prop=["AllFreed"])
+
+EARLY = dict(first="{1, 2, 3, 4}", n=5, leads="{1, 2}", moves="{{1, 2, 3, 4, 5}, {2, 3, 4}}", terms=3, changes=2)
+TWICE = dict(n=5, leads="{1, 2}", moves="{{1, 2, 3, 4}, {1, 2, 3, 4, 5}}", changes=2)
+MI = ["NoLostEntry", "LeaderHasAll", "OneLeader"]
+
+
+def members(bug="none", n=4, first="{1, 2, 3}", leads="M", moves="SUBSET (1..{n})", terms=2, log=3, changes=1, wipes=0):
+    return {"N": str(n), "First": first, "Leads": f"1..{n}" if leads == "M" else leads, "Moves": moves.replace("{n}", str(n)), "Whole": str(n == 5).upper(), "MaxTerm": str(terms), "MaxLog": str(log), "MaxChanges": str(changes), "MaxWipes": str(wipes), "Bug": f'"{bug}"'}
+
+
+for bug, what, kw in [
+    ("change_before_own_entry", "a new leader changes the voters before its own first entry is confirmed", EARLY),
+    ("two_changes_at_once", "a second change starts before the first is confirmed", TWICE),
+    ("swap_in_one_step", "two voters are swapped in one entry", dict()),
+    ("blank_disk_keeps_number", "a blank disk rejoins under the old voter's number", dict(n=3, wipes=1, changes=0)),
+]:
+    add("bug", "Members", bug, what, members(bug, **kw), MI, MI)
+add("reach", "Members", "Never_Replaced", "a voter is replaced by another in two steps", members(log=3, changes=2), "Never_Replaced", ["Never_Replaced"])
+add("reach", "Members", "Never_NewLeader", "the machine that joined becomes leader", members(), "Never_NewLeader", ["Never_NewLeader"])
+add("holds", "Members", "one_change", "Real design: one voter added or removed, two leaders", members(), "holds", MI)
+add("holds", "Members", "small_groups", "Real design: 1 voter grows, up to two changes, three leaders", members(first="{1}", n=3, terms=3, log=4, changes=2), LONG, MI, timeout=200)
+add("holds", "Members", "replace", "Real design: replace a voter in two steps, two leaders", members(log=4, changes=2), LONG, MI, timeout=200)
+add("holds", "Members", "early_change", "Real design in the setting of change_before_own_entry", members(**EARLY), LONG, MI, timeout=200)
+add("holds", "Members", "two_in_a_row", "Real design in the setting of two_changes_at_once", members(**TWICE), LONG, MI, timeout=200)

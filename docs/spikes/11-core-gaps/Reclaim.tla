@@ -39,7 +39,7 @@ Compact == /\ Cardinality(recs) > 1
 Checkpoint == /\ Cardinality(ckpts) < MaxCkpt /\ conf > 0
               /\ ckpts' = ckpts \cup {[at |-> conf, recs |-> recs, dead |-> dead]}
               /\ UNCHANGED <<log, conf, recs, dead, gone, list, leads, restores, lost>>
-DropCkpt == /\ \E c \in ckpts : ckpts' = ckpts \ {c}
+DropCkpt == /\ \E c \in ckpts : ckpts' = ckpts \ {c} /\ (Bug = "drop_any_checkpoint" \/ \A d \in ckpts : c.at <= d.at)   \* oldest first
             /\ UNCHANGED <<log, conf, recs, dead, gone, list, leads, restores, lost>>
 Held(b) == Bug # "ignore_checkpoints" /\ \E c \in ckpts : b \in Live(c.recs)
 Delete == /\ \E b \in dead \ gone : ~Held(b) /\ gone' = gone \cup {b}

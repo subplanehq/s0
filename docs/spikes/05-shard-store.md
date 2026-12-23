@@ -66,7 +66,7 @@ After a full refresh, 6% are out of date once 5% of the data has been overwritte
 - The simulator also found **two real bugs in my first version**, now fixed and kept as planted bugs:
   1. The segment footer could land before the records it lists, so recovery trusted records that weren't there. Sync first.
   2. A segment that filled up exactly at a checkpoint could be cleaned and reused, and recovery then believed its old footer. Compare checkpoint numbers, not record numbers.
-- **Open flaw:** in 1 seed of 350, repeated crashes used up the spare segments and the store refused to start with "disk full". Each restart abandons two part-filled segments. The test disk had only 14.
+- **Open flaw:** in 1 seed of 350, repeated crashes used up the spare segments and the store refused to start with "disk full". Each restart abandons two part-filled segments. The test disk had only 14. **Fixed on 2026-12-23** in [spike 11](11-core-gaps.md). `store.blood` and `crash_tests.txt` here hold the fixed version and its tests.
 - **Not shown:** I also forbade reusing segment numbers. Removing that rule was never caught in 275 seeds, so it is untested.
 
 ## Decision
