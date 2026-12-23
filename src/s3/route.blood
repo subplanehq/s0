@@ -177,15 +177,13 @@ priv fn unsafe_header(op: base.S3Op, name: str) -> bool {
 }
 
 priv fn check_headers(op: base.S3Op, h: base.Head) -> Option<base.Fault> {
+    if bucket.no_acl(h) is .Some(f) { return .Some(f.clone()) }
     for i in 0..h.headers.len() {
         let name = h.headers[i].0.clone()
         if unsafe_header(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
         if !name.starts_with("x-amz-") { continue }
         if !known_header(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
         for j in 0..i { if h.headers[j].0 == name { return .Some(refuse("InvalidRequest", "The header $name came twice.")) } }
-        if name == "x-amz-acl" && h.headers[i].1 != "private" && h.headers[i].1 != "bucket-owner-full-control" {
-            return .Some(refuse("AccessControlListNotSupported", "s0 has no access lists. Use a bucket policy."))
-        }
         if name == "x-amz-storage-class" && h.headers[i].1 != "STANDARD" { return .Some(refuse("InvalidStorageClass", "The only storage class is STANDARD.")) }
     }
     .None
@@ -210,6 +208,12 @@ priv fn plain_bucket(name: str) -> bool {
         if !ok { return false }
     }
     true
+}
+
+/// `GetObject` and so on.
+priv fn op_name(op: base.S3Op) -> str {
+    let s = "$op"
+    cut(s, "S3Op.".len(), s.len())
 }
 
 /// Finds the operation. `domain` is empty unless buckets may be named in `Host`. Nobody is authenticated yet:
@@ -249,6 +253,10 @@ pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
         if signing(name) || name == "x-id" { continue }
         let low = std.text.ascii_lower_str(name)
         if low.starts_with("x-amz-") {
+            // `auth` reads claimed checksums from headers only, so here one would go unchecked.
+            if low.starts_with("x-amz-checksum-") && low != "x-amz-checksum-mode" && low != "x-amz-checksum-algorithm" && low != "x-amz-checksum-type" {
+                return .Err(refuse("NotImplemented", "Send $low as a header."))
+            }
             if head.header(low).is_some() { return .Err(refuse("InvalidArgument", "$low came as a header and in the query.")) }
             head.headers.push((low, args[i].1.clone()))
             continue

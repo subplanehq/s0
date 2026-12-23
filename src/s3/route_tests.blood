@@ -1,0 +1,76 @@
+namespace s3
+
+priv fn at(method: str, path: str, query: str, headers: Vec<(str, str)>) -> base.Head {
+    base.Head { method: method.clone(), path: path.clone(), query: query.clone(), headers: headers.clone(), length: .Some(0), peer: "", tls: false }
+}
+priv fn op_of(method: str, path: str, query: str) -> str {
+    match route(at(method, path, query, []), "") { .Ok(r) => op_name(r.op), .Err(f) => f.code() }
+}
+
+test "every operation is found" {
+    for x in [
+        ("GET", "/", "", "ListBuckets"), ("GET", "/b", "", "ListObjects"), ("GET", "/b/", "list-type=2&prefix=a", "ListObjectsV2"), ("PUT", "/b", "", "CreateBucket"),
+        ("DELETE", "/b", "", "DeleteBucket"), ("HEAD", "/b", "", "HeadBucket"), ("GET", "/b", "location", "GetBucketLocation"), ("GET", "/b", "versioning", "GetBucketSetting"),
+        ("PUT", "/b", "policy=", "PutBucketSetting"), ("DELETE", "/b", "cors", "DeleteBucketSetting"), ("GET", "/b", "versions", "ListObjectVersions"), ("GET", "/b", "uploads", "ListMultipartUploads"),
+        ("POST", "/b", "delete", "DeleteObjects"), ("POST", "/b", "", "PostObject"), ("GET", "/b/k", "", "GetObject"), ("HEAD", "/b/k", "partNumber=1", "HeadObject"),
+        ("PUT", "/b/k", "x-id=PutObject", "PutObject"), ("DELETE", "/b/k", "versionId=1", "DeleteObject"), ("GET", "/b/k", "uploadId=1", "ListParts"), ("PUT", "/b/k", "partNumber=1&uploadId=1", "UploadPart"),
+        ("POST", "/b/k", "uploads", "CreateMultipartUpload"), ("POST", "/b/k", "uploadId=1", "CompleteMultipartUpload"), ("DELETE", "/b/k", "uploadId=1", "AbortMultipartUpload"),
+        ("GET", "/b/k", "tagging", "GetObjectTagging"), ("PUT", "/b/k", "tagging", "PutObjectTagging"), ("DELETE", "/b/k", "tagging", "DeleteObjectTagging"), ("GET", "/b/k", "attributes", "GetObjectAttributes"),
+        ("GET", "/b/k", "retention", "GetObjectRetention"), ("PUT", "/b/k", "retention", "PutObjectRetention"), ("GET", "/b/k", "legal-hold", "GetObjectLegalHold"), ("PUT", "/b/k", "legal-hold", "PutObjectLegalHold"),
+        ("OPTIONS", "/b/k", "", "Options"), ("POST", "/", "", "Iam"), ("POST", "/s0/admin/v1/machine.list", "", "Admin"), ("GET", "/s0/console/", "", "Console"),
+    ] { assert op_of(x.0, x.1, x.2) == x.3 }
+    let c: Vec<(str, str)> = [("x-amz-copy-source", "b/k")]
+    assert route(at("PUT", "/b/k", "", c), "") is .Ok(r) && r.op == base.S3Op.CopyObject
+    assert route(at("PUT", "/b/k", "partNumber=1&uploadId=1", c), "") is .Ok(r) && r.op == base.S3Op.UploadPartCopy
+}
+
+test "what isn't known is refused" {
+    for x in [
+        ("GET", "/b/k", "acl", "NotImplemented"), ("PUT", "/b/k", "append&position=0", "NotImplemented"), ("PUT", "/b/k", "versionId=1", "NotImplemented"), ("GET", "/b/k", "torrent", "NotImplemented"),
+        ("POST", "/b/k", "select&select-type=2", "MethodNotAllowed"), ("PUT", "/b", "tagging&policy", "InvalidArgument"), ("GET", "/b", "prefix=a&prefix=b", "InvalidArgument"),
+        ("GET", "/b", "list-type=3", "InvalidArgument"), ("GET", "/b/k", "versionId=", "InvalidArgument"), ("PATCH", "/b/k", "", "NotImplemented"), ("GET", "/b/%zz", "", "InvalidURI"),
+        ("GET", "/a%2Fb/k", "", "InvalidBucketName"), ("GET", "//k", "", "InvalidBucketName"),
+    ] { assert op_of(x.0, x.1, x.2) == x.3 }
+    for x in [("x-amz-rdma-token", "a"), ("x-amz-write-offset-bytes", "3"), ("x-amz-acl", "public-read"), ("x-amz-grant-read", "id=1"), ("content-range", "bytes 0-1/2"),
+        ("if-unmodified-since", "x"), ("x-amz-storage-class", "GLACIER"), ("x-amz-website-redirect-location", "/x"), ("x-amz-mfa", "1")] {
+        assert route(at("PUT", "/b/k", "", [(x.0.clone(), x.1.clone())]), "") is .Err(_)
+    }
+    assert route(at("PUT", "/b/k", "", [("x-amz-tagging", "a=1"), ("x-amz-tagging", "a=2")]), "") is .Err(_)
+}
+
+test "keys are plain bytes, not paths" {
+    for x in [("/b/../c/k", "../c/k"), ("/b//k", "/k"), ("/b/a%2Fb", "a/b"), ("/b/a+b", "a+b"), ("/b/./x/", "./x/")] {
+        let r = route(at("GET", x.0, "", []), "")
+        assert r is .Ok(q) && q.bucket == "b" && q.key == std.bytes.of_str(x.1)
+    }
+    assert route(at("GET", "/b/%ff%00", "", []), "") is .Ok(q) && q.key == [255, 0]
+}
+
+test "buckets named in Host" {
+    let h: Vec<(str, str)> = [("host", "Box.S3.example.com:9000")]
+    assert route(at("GET", "/k/l", "", h), "s3.example.com") is .Ok(q) && q.bucket == "box" && q.key == std.bytes.of_str("k/l")
+    assert route(at("GET", "/k/l", "", h), "") is .Ok(q) && q.bucket == "k"
+    assert route(at("GET", "/k/l", "", [("host", "s3.example.com")]), "s3.example.com") is .Ok(q) && q.bucket == "k"
+}
+
+test "headers of a presigned URL count as headers" {
+    let q = "X-Amz-Signature=1&X-Amz-Security-Token=t&x-amz-meta-a=b%20c&x-amz-tagging=k%3Dv"
+    let r = route(at("PUT", "/b/k", q, []), "")
+    assert r is .Ok(x) && x.head.header("x-amz-meta-a") == .Some("b c") && x.head.header("x-amz-tagging") == .Some("k=v") && x.head.header("x-amz-security-token").is_none()
+    assert route(at("PUT", "/b/k", "x-amz-rdma-token=1", []), "") is .Err(_)
+    assert route(at("PUT", "/b/k", "x-amz-checksum-crc32=AAAAAA%3D%3D", []), "") is .Err(_)
+    assert route(at("PUT", "/b/k", "x-amz-tagging=a", [("x-amz-tagging", "b")]), "") is .Err(_)
+}
+
+test "routing survives anything" {
+    let bits = ["/", "b", "%", "%2", "%ff", "?", "&", "=", "uploads", "uploadId", "versionId", "x-amz-", "X-Amz-Date", "..", "é", "+", "policy", "list-type=2", "/s0/admin/v1/", "/s0/console"]
+    verify.property(seed: 3, trials: 2000) { mut t =>
+        let path = "/"
+        for _ in 0..t.uint_span(0, 6) { path.push(bits[t.pick(bits.len())]) }
+        let query = ""
+        for _ in 0..t.uint_span(0, 8) { query.push(bits[t.pick(bits.len())]) }
+        let method = ["GET", "PUT", "POST", "DELETE", "HEAD", "OPTIONS", ""][t.pick(7)]
+        let h = at(method, path, query, [("x-amz-copy-source", ""), ("host", "x.y")])
+        match route(h, "y") { .Ok(r) => r.key.len() <= base.KEY_MAX, .Err(_) => true }
+    }
+}
