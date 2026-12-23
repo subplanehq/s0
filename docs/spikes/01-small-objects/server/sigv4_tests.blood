@@ -1,0 +1,40 @@
+namespace smallobj
+
+/// The PUT example from the S3 API reference, "Signature Calculations for the Authorization Header".
+priv fn example(sig: str, storage_class_line: str) -> Auth {
+    let rx = "PUT /test%24file.text HTTP/1.1\r\nHost: examplebucket.s3.amazonaws.com\r\nDate: Fri, 24 May 2013 00:00:00 GMT\r\nx-amz-date: 20130524T000000Z\r\n${storage_class_line}x-amz-content-sha256: 44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class,Signature=$sig\r\nContent-Length: 0\r\n\r\n"
+    let creds = Creds { access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let scan: u64 = 0
+    let key = SignKey.new()
+    let scratch = SigScratch.new()
+    match http.next_head(rx, mut scan) {
+        .Whole { head, .. } => check_signature(rx, head, b"PUT", creds, 1369353600, mut key, mut scratch),
+        _ => .Malformed,
+    }
+}
+
+const GOOD: str = "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+const CLASS: str = "x-amz-storage-class: REDUCED_REDUNDANCY\r\n"
+
+test "the published S3 PUT example is accepted" { assert example(GOOD, CLASS) == Auth.Ok }
+
+test "a changed signature, a changed header and an unsigned x-amz header are refused" {
+    assert example("08ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd", CLASS) == Auth.Denied
+    assert example(GOOD, "x-amz-storage-class: STANDARD\r\n") == Auth.Denied
+    assert example(GOOD, "${CLASS}x-amz-acl: public-read\r\n") == Auth.Denied
+}
+
+test "timestamps" {
+    assert stamp_seconds(b"20130524T000000Z") == 1369353600
+    assert stamp_seconds(b"20240229T235959Z") == 1709251199
+    assert stamp_seconds(b"20241301T000000Z") == -1
+}
+
+test "a record survives a round trip and a flipped bit is caught" {
+    let b = std.bytes.Bytes.new()
+    push_record(mut b, b"k", b"hello", std.crypto.md5(b"hello"))
+    assert record_ok(b)
+    assert std.bytes.eq(record_key(b), b"k")
+    b.set(REC + 3, b.byte(REC + 3) ^ 1)
+    assert !record_ok(b)
+}
