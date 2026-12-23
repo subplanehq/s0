@@ -1,0 +1,28 @@
+/// s0 runtime research: N tasks block in a system call that never returns (a socket nobody writes to,
+/// standing in for reads on a hung disk), then one healthy task is asked to run. Disposable.
+namespace stall
+
+priv fn hang(i: u64) needs { std.sys.Net, std.sys.Stdio } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(17877), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut b, 16)?
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("connect $i failed") }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let n = std.num.parse_u64(std.os.args()[0])?
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(17877), std.sys.ListenOptions { backlog: 4096 })?
+    defer std.sys.Net.close_quiet(move l)
+    provide { std.tasks.PoolTasks } {
+        std.sys.Stdio.eprintln("width ${std.tasks.Tasks.width()}")
+        scope {
+            let ts = Vec.new_linear()
+            for i in 0..n { ts.push_linear(fork { hang(i) }) }
+            ts.push_linear(fork { std.sys.Stdio.eprintln("healthy task ran") })
+            ts.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+    0
+}

@@ -1,0 +1,147 @@
+/// s0 runtime research: the smallest useful kernel package. One io_uring per thread for files:
+/// O_DIRECT writes from page-aligned buffers and `write -> fdatasync` as one linked submission.
+/// Behind a service, so `std.sim` drives the same callers. Disposable.
+namespace kio
+
+@target(os = "linux")
+pub extern service Sys {
+    fn setup(nr: i64, ...entries: u32, params: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn enter(nr: i64, ...fd: u32, submit: u32, want: u32, flags: u32, sig: u64, sz: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    // `.Unsafe` cannot be granted outside std, so raw memory is reached through memcpy.
+    fn peek(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn poke(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
+}
+
+pub const O_DIRECT: i32 = 16384
+priv const OP_FSYNC: u8 = 3
+priv const OP_WRITE: u8 = 23
+priv const LINK: u8 = 4
+
+/// Owned page-aligned memory (anonymous mmap), and the ring that writes it.
+pub linear struct Ring {
+    priv fd: i32, priv sq: u64, priv sqes: u64, priv mem: u64, priv mem_len: u64,
+    priv sq_tail: u64, priv sq_mask: u32, priv sq_array: u64, priv cq_head: u64, priv cq_tail: u64, priv cq_mask: u32, priv cqes: u64,
+    priv queued: u32, priv entries: u32,
+}
+
+@inline priv fn r32(a: u64) -> u32 needs { Sys } { let b: [u8; 4] = [0; 4]; let _ = Sys.peek(mut b, a, 4); std.bytes.load_u32_le(b, 0) }
+@inline priv fn r64(a: u64) -> u64 needs { Sys } { let b: [u8; 8] = [0; 8]; let _ = Sys.peek(mut b, a, 8); std.bytes.load_u64_le(b, 0) }
+@inline priv fn w32(a: u64, v: u32) needs { Sys } { let b: [u8; 4] = [0; 4]; std.bytes.store_u32_le_slice(mut b, 0, v); let _ = Sys.poke(a, b, 4); }
+@inline priv fn w64(a: u64, v: u64) needs { Sys } { let b: [u8; 8] = [0; 8]; std.bytes.store_u64_le_slice(mut b, 0, v); let _ = Sys.poke(a, b, 8); }
+
+/// SINGLE_ISSUER | DEFER_TASKRUN: completions appear only inside our own `enter`, so ring words
+/// need no atomics. `mem` bytes of page-aligned buffer come with the ring.
+pub fn Ring.open(entries: u32, mem: u64) -> Ring needs { Sys } fails { std.os.Errno } {
+    {
+        let p = Sys.mmap(0, 4096, 3, 0x22, -1, 0)
+        w32(p + 8, 0x3000)
+        let fd = Sys.setup(425, entries, p)?.to_i32()
+        let n = r32(p)
+        let cq = r32(p + 4)
+        // params: sq_off at 40, cq_off at 80. One mapping holds both rings (FEAT_SINGLE_MMAP).
+        let bytes = r32(p + 80 + 20).to_u64() + cq.to_u64() * 16
+        let sq = Sys.mmap(0, bytes + n.to_u64() * 4 + 4096, 3, 0x8001, fd, 0)
+        let sqes = Sys.mmap(0, n.to_u64() * 64, 3, 0x8001, fd, 0x10000000)
+        let buf = Sys.mmap(0, mem, 3, 0x8022, -1, 0)
+        assert sq < 0xffffffffffff0000 && sqes < 0xffffffffffff0000 && buf < 0xffffffffffff0000
+        let r = Ring { fd, sq, sqes, mem: buf, mem_len: mem,
+            sq_tail: sq + r32(p + 44).to_u64(), sq_mask: r32(sq + r32(p + 48).to_u64()), sq_array: sq + r32(p + 64).to_u64(),
+            cq_head: sq + r32(p + 80).to_u64(), cq_tail: sq + r32(p + 84).to_u64(), cq_mask: r32(sq + r32(p + 88).to_u64()), cqes: sq + r32(p + 100).to_u64(),
+            queued: 0, entries: n }
+        let _ = Sys.munmap(p, 4096)
+        r
+    }
+}
+
+@overflow(wrap) priv fn push(mut r: Ring, op: u8, flags: u8, fd: i32, off: u64, addr: u64, len: u32, fsync: u32, tag: u64) needs { Sys } {
+    assert r.queued < r.entries
+    let tail = r32(r.sq_tail)
+    let i = (tail & r.sq_mask).to_u64()
+    let e = r.sqes + i * 64
+    w64(e, op.to_u64() | (flags.to_u64() << 8) | (fd.to_u64() << 32))
+    w64(e + 8, off)
+    w64(e + 16, addr)
+    w64(e + 24, len.to_u64() | (fsync.to_u64() << 32))
+    w64(e + 32, tag)
+    w64(e + 40, 0)
+    w64(e + 48, 0)
+    w64(e + 56, 0)
+    w32(r.sq_array + i * 4, i.to_u32())
+    w32(r.sq_tail, tail + 1)
+    r.queued += 1
+}
+
+/// Copies `bytes` into the aligned buffer at `at`.
+pub fn Ring.fill(mut r: Ring, at: u64, bytes: [u8]) needs { Sys } {
+    assert at <= r.mem_len && bytes.len <= r.mem_len - at
+    if bytes.len > 0 { let _ = Sys.poke(r.mem + at, bytes, bytes.len) }
+}
+
+/// Queues a write of buffer bytes `[from, from + len)` to file offset `off`. With `sync`, a linked
+/// fdatasync follows it and only its completion carries `tag`; a short or failed write cancels it.
+pub fn Ring.write(mut r: Ring, fd: std.os.Fd, off: u64, from: u64, len: u64, sync: bool, tag: u64) needs { Sys } {
+    assert from <= r.mem_len && len <= r.mem_len - from
+    let raw = fd.borrow().raw_fd()
+    {
+        push(mut r, OP_WRITE, if sync { LINK } else { 0 }, raw, off, r.mem + from, len.to_u32(), 0, if sync { 0xffffffff } else { tag })
+        if sync { push(mut r, OP_FSYNC, 0, raw, 0, 0, 0, 1, tag) }
+    }
+}
+
+/// Submits what is queued and waits for the next completion: its tag and result.
+@overflow(wrap) pub fn Ring.next(mut r: Ring) -> (u64, i32) needs { Sys } fails { std.os.Errno } {
+    {
+        loop {
+            let head = r32(r.cq_head)
+            if r32(r.cq_tail) != head {
+                let e = r.cqes + (head & r.cq_mask).to_u64() * 16
+                let tag = r64(e)
+                let res = r32(e + 8).to_i32()
+                w32(r.cq_head, head + 1)
+                break (tag, res)
+            }
+            let n = Sys.enter(426, r.fd.to_u32(), r.queued, 1, 1, 0, 0)?
+            r.queued -= n.to_u32()
+        }
+    }
+}
+
+pub fn Ring.close(move r: Ring) {
+    let Ring { fd, .. } = move r
+    // The process exits right after in this spike; a real package drains and unmaps here.
+    let _ = fd
+}
+
+/// What the storage engine is written against.
+pub service Blk {
+    /// Returns only once `bytes` at `off` are on stable storage.
+    fn commit(fd: std.os.Fd, off: u64, bytes: [u8]) fails { std.sys.IoError }
+}
+
+/// Portable and simulated: whatever `std.sys.Fs` is in scope (`SystemFs` or `SimFs`).
+pub layer Blk.OverFs: Blk needs { std.sys.Fs } {
+    fn commit(fd: std.os.Fd, off: u64, bytes: [u8]) fails { std.sys.IoError } {
+        let done: u64 = 0
+        while done < bytes.len { done += std.sys.Fs.write_at(fd, off + done, bytes[done..bytes.len])? }
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+}
+
+pub fn ring_commit(mut r: Ring, fd: std.os.Fd, off: u64, bytes: [u8]) needs { Sys } fails { std.sys.IoError } {
+    r.fill(0, bytes)
+    r.write(fd, off, 0, bytes.len, true, 7)
+    let (w, f) = try { (r.next()?, r.next()?) } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    if w.1.to_i64() != bytes.len.to_i64() || f.1 != 0 { fail std.sys.io_of(std.os.EIO, "") }
+}
+
+/// The code under test: a two-record log whose second record names the first.
+pub fn append_two(fd: std.os.Fd) needs { Blk } fails { std.sys.IoError } {
+    let a: Vec<u8> = []
+    for i in 0..512 { a.push(1) }
+    Blk.commit(fd, 0, a)?
+    let b: Vec<u8> = []
+    for i in 0..512 { b.push(2) }
+    Blk.commit(fd, 512, b)?
+}

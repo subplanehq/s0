@@ -1,0 +1,166 @@
+/// A placement change while an upload is between "pieces synced" and "metadata committed".
+///
+/// One object in 2+1 coding: pieces 0, 1, 2 live on machines 0, 1, 2 in placement epoch 1. Machine 0
+/// dies or is drained, so epoch 2 puts piece 0 on machine 3. Repair then finds what machine 3
+/// lacks, rebuilds it, and calls the placement group healthy ("settled").
+///
+/// The rule under test: a committed object in a settled group has all three pieces where the
+/// placement map says they are. Break it and the object is silently one loss short, and stays so.
+namespace models.placement_change
+
+@derive(Eq, Copy, Show)
+pub enum Mode {
+    /// Repair asks the metadata which objects belong to the group.
+    ListFromMetadata,
+    /// Repair asks the storage machines what they hold, but does not stop old-epoch writes first.
+    InventoryUnsealed,
+    /// Machines refuse epoch 1 before they are asked, but a writer may mix pieces of both epochs.
+    MixedEpochAcks,
+    /// Sealed first, and a writer that meets a new epoch confirms every piece again under it.
+    Fixed,
+}
+
+@derive(Copy)
+pub struct Spec { pub mode: Mode }
+
+@derive(Eq, Hash, Copy, Show)
+pub struct State {
+    pub epoch: u8 = 1,
+    pub dead0: bool = false,
+    /// Bit `n`: machine `n` holds its piece, synced.
+    pub has: u8 = 0,
+    /// Bit `n`: machine `n` refuses epoch 1.
+    pub sealed: u8 = 0,
+    pub writer_epoch: u8 = 1,
+    /// The epoch each piece was confirmed under, 0 for not yet.
+    pub a0: u8 = 0,
+    pub a1: u8 = 0,
+    pub a2: u8 = 0,
+    pub sent: bool = false,
+    pub committed: bool = false,
+    pub scanned: bool = false,
+    pub listed: bool = false,
+    pub settled: bool = false,
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum Act {
+    PutPiece { piece: u8 }, WriterLearnsEpoch, SendCommit, ApplyCommit,
+    MachineDies, DrainMachine, Seal { machine: u8 }, RepairScan, RepairCopy, RepairDone,
+}
+
+priv fn bit(set: u8, n: u8) -> bool { (set >> n) & 1 == 1 }
+priv fn home(piece: u8, epoch: u8) -> u8 { if piece == 0 && epoch == 2 { 3 } else { piece } }
+
+impl verify.Model<State, Act> for Spec {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State {}) }
+
+    fn actions(_m: Self, _s: State, mut out: Vec<Act>) {
+        for piece in 0u8..3u8 { out.push(Act.PutPiece { piece }) }
+        for machine in 0u8..4u8 { out.push(Act.Seal { machine }) }
+        out.push(Act.WriterLearnsEpoch)
+        out.push(Act.SendCommit)
+        out.push(Act.ApplyCommit)
+        out.push(Act.MachineDies)
+        out.push(Act.DrainMachine)
+        out.push(Act.RepairScan)
+        out.push(Act.RepairCopy)
+        out.push(Act.RepairDone)
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            Act.PutPiece { piece } => {
+                let n: u8 = home(piece, s.writer_epoch)
+                let had: u8 = if piece == 0 { s.a0 } else if piece == 1 { s.a1 } else { s.a2 }
+                if had != 0 || (n == 0 && s.dead0) { return .None }
+                // A machine takes a piece only under the epoch it is in.
+                if bit(s.sealed, n) != (s.writer_epoch == 2) { return .None }
+                let t = State { has: s.has | (1u8 << n), ..s }
+                .Some(if piece == 0 { State { a0: s.writer_epoch, ..t } }
+                    else if piece == 1 { State { a1: s.writer_epoch, ..t } }
+                    else { State { a2: s.writer_epoch, ..t } })
+            },
+            Act.WriterLearnsEpoch => {
+                if s.sent || s.writer_epoch == s.epoch { return .None }
+                if m.mode is Mode.Fixed { .Some(State { writer_epoch: s.epoch, a0: 0, a1: 0, a2: 0, ..s }) }
+                else { .Some(State { writer_epoch: s.epoch, ..s }) }
+            },
+            Act.SendCommit => {
+                if s.sent || s.a0 == 0 || s.a1 == 0 || s.a2 == 0 { return .None }
+                .Some(State { sent: true, ..s })
+            },
+            Act.ApplyCommit => {
+                if !s.sent || s.committed { return .None }
+                .Some(State { committed: true, ..s })
+            },
+            Act.MachineDies => {
+                if s.epoch != 1 { return .None }
+                .Some(State { epoch: 2, dead0: true, has: s.has & 14, ..s })
+            },
+            Act.DrainMachine => {
+                if s.epoch != 1 { return .None }
+                .Some(State { epoch: 2, ..s })
+            },
+            Act.Seal { machine } => {
+                if s.epoch != 2 || bit(s.sealed, machine) || (machine == 0 && s.dead0) { return .None }
+                .Some(State { sealed: s.sealed | (1u8 << machine), ..s })
+            },
+            Act.RepairScan => {
+                if s.epoch != 2 || s.scanned { return .None }
+                if m.mode is Mode.MixedEpochAcks | Mode.Fixed {
+                    let need: u8 = if s.dead0 { 14 } else { 15 }
+                    if s.sealed != need { return .None }
+                }
+                // Piece 0 can be copied from machine 0, or rebuilt from pieces 1 and 2.
+                let held: bool = bit(s.has, 0) || (bit(s.has, 1) && bit(s.has, 2))
+                let listed: bool = if m.mode is Mode.ListFromMetadata { s.committed } else { held }
+                .Some(State { scanned: true, listed, ..s })
+            },
+            Act.RepairCopy => {
+                if !s.listed || bit(s.has, 3) { return .None }
+                .Some(State { has: s.has | 8, ..s })
+            },
+            Act.RepairDone => {
+                if !s.scanned || s.settled || (s.listed && !bit(s.has, 3)) { return .None }
+                .Some(State { settled: true, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.committed && s.settled && (s.has & 14) != 14 {
+            broken.push(verify.FailureId.invariant("p1", verify.FailureKind.Custom("silently_under_protected")))
+        }
+    }
+}
+
+priv fn verdict(name: str, mode: Mode) -> verify.Proof<Act> {
+    let v = verify.spec<Spec, State, Act>(Spec { mode }).try_explore(.{ name: name.clone() }).verdict
+    if v is verify.Proof.Violated { witness: verify.Witness.Trace { steps }, .. } {
+        let t: str = "VIOLATED $name in ${steps.len()} steps\n"
+        for i in 0..steps.len() { t.push("  ${i + 1}. ${std.text.show(steps[i])}\n") }
+        let _ = dbg(t)
+    }
+    if v is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        let _ = dbg("PROVED   $name: $states states, $edges edges, depth $depth\n")
+    }
+    v
+}
+
+priv fn refuted(name: str, mode: Mode) needs { std.test.Asserts } {
+    verify.breaks(name, verdict(name, mode), op: .Some("p1"), kind: .Some(verify.FailureKind.Custom("silently_under_protected"))).assert_caught()
+}
+
+test "README: repair lists objects from metadata and misses an upload that commits later" {
+    refuted("list_from_metadata", Mode.ListFromMetadata)
+}
+test "mutant: repair takes inventory while machines still accept the old epoch" {
+    refuted("inventory_unsealed", Mode.InventoryUnsealed)
+}
+test "mutant: a writer counts confirmations from two epochs" {
+    refuted("mixed_epoch_acks", Mode.MixedEpochAcks)
+}
+test "fixed: seal, then inventory, and confirmations from one epoch only" {
+    verdict("placement_fixed", Mode.Fixed).assert_proved()
+}

@@ -1,0 +1,627 @@
+/// s0 runtime research: single-core kernels on 256 MiB of input (L3 is 12 MiB). Disposable.
+/// Buffers are consumed in 1 MiB steps, the way a streaming upload would feed them.
+namespace cpub;
+
+const MB: u64 = 1048576;
+const TOTAL: u64 = 268435456;
+/// Shard block handled per pass, so K data blocks and M parity blocks stay in L1/L2.
+const BLK: u64 = 4096;
+
+@overflow(wrap) fn fill(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let s: u64 = 88172645463325252
+    for i in 0..n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        v.push((s & 255).to_u8())
+    }
+    v
+}
+
+@overflow(wrap) fn gmul(a: u64, b: u64) -> u64 {
+    let r: u64 = 0
+    let x = a
+    let y = b
+    while y > 0 {
+        if (y & 1) == 1 { r = r ^ x }
+        x = x << 1
+        if (x & 256) != 0 { x = x ^ 285 }
+        y = y >> 1
+    }
+    r
+}
+
+@overflow(wrap) fn ginv(a: u64) -> u64 {
+    let r: u64 = 1
+    for i in 0..254 { r = gmul(r, a) }
+    r
+}
+
+@overflow(wrap) fn tables(k: u64, m: u64) -> Vec<u8> {
+    let t = Vec.with_capacity<u8>(m * k * 64)
+    for p in 0..m {
+        for d in 0..k {
+            let c = ginv((p + k) ^ d)
+            for i in 0..32 { t.push(gmul(c, i & 15).to_u8()) }
+            for i in 0..32 { t.push(gmul(c, (i & 15) << 4).to_u8()) }
+        }
+    }
+    t
+}
+
+/// One stripe: data is k shards of `sh` bytes back to back, par is m shards.
+@overflow(wrap) fn encode(t: [u8], data: [u8], mut par: [u8], k: u64, m: u64, sh: u64) {
+    let mask = std.simd.u8x32.splat(15)
+    let b: u64 = 0
+    while b < sh {
+        for p in 0..m {
+            let i: u64 = b
+            while i < b + BLK {
+                let a0 = std.simd.u8x32.splat(0)
+                let a1 = std.simd.u8x32.splat(0)
+                for d in 0..k {
+                    let at = (p * k + d) * 64
+                    let lo = std.simd.u8x32.load_slice(t, at)
+                    let hi = std.simd.u8x32.load_slice(t, at + 32)
+                    let x0 = std.simd.u8x32.load_slice(data, d * sh + i)
+                    let x1 = std.simd.u8x32.load_slice(data, d * sh + i + 32)
+                    a0 = a0 ^ std.simd.u8x32.swizzle(lo, x0 & mask) ^ std.simd.u8x32.swizzle(hi, (x0 >> 4) & mask)
+                    a1 = a1 ^ std.simd.u8x32.swizzle(lo, x1 & mask) ^ std.simd.u8x32.swizzle(hi, (x1 >> 4) & mask)
+                }
+                std.simd.u8x32.store_slice(a0, mut par, p * sh + i)
+                std.simd.u8x32.store_slice(a1, mut par, p * sh + i + 32)
+                i += 64
+            }
+        }
+        b += BLK
+    }
+}
+
+// --- CRC-64/NVME, reflected polynomial 0x9a6c9329ac4bc9b5 ---
+const CRC_T: [u64; 256] = crc_table()
+@overflow(wrap) fn crc_table() -> [u64; 256] {
+    let t: [u64; 256] = [0; 256]
+    for n in 0..256 {
+        let c: u64 = n
+        for _ in 0..8 { c = if (c & 1) != 0 { (c >> 1) ^ 0x9a6c9329ac4bc9b5 } else { c >> 1 } }
+        t[n] = c
+    }
+    t
+}
+
+@derive(Copy) struct W2 { lo: u64, hi: u64 }
+
+/// 64x64 -> 127-bit carry-less product. std has only the low 64 bits of `clmul`, so Karatsuba on
+/// 32-bit halves: three products per 64-bit word instead of one PCLMULQDQ.
+@inline(always) @overflow(wrap) fn wide(a: u64, b: u64) -> W2 {
+    let m: u64 = 0xffffffff
+    let p0 = (a & m).clmul(b & m)
+    let p1 = (a >> 32).clmul(b >> 32)
+    let pm = ((a ^ (a >> 32)) & m).clmul((b ^ (b >> 32)) & m) ^ p0 ^ p1
+    W2 { lo: p0 ^ (pm << 32), hi: p1 ^ (pm >> 32) }
+}
+
+@inline(always) @overflow(wrap) fn fold(x: W2, klo: u64, khi: u64) -> W2 {
+    let a = wide(x.lo, klo)
+    let b = wide(x.hi, khi)
+    W2 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+@inline(always) fn ld(d: [u8], i: u64) -> W2 { W2 { lo: std.bytes.load_u64_le(d, i), hi: std.bytes.load_u64_le(d, i + 8) } }
+@inline(always) fn x2(a: W2, b: W2) -> W2 { W2 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi } }
+
+@inline(always) @overflow(wrap) fn crc_word(c: u64, w: u64) -> u64 {
+    let x = c ^ w
+    for _ in 0..8 { x = CRC_T[x & 255] ^ (x >> 8) }
+    x
+}
+
+@overflow(wrap) fn crc64nvme(crc: u64, d: [u8]) -> u64 {
+    let c = ~crc
+    let n = d.len
+    let i: u64 = 0
+    if n >= 128 {
+        let a = ld(d, 0)
+        a.lo = a.lo ^ c
+        let b = ld(d, 16)
+        let e = ld(d, 32)
+        let f = ld(d, 48)
+        i = 64
+        while n - i >= 64 {
+            a = x2(fold(a, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i))
+            b = x2(fold(b, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 16))
+            e = x2(fold(e, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 32))
+            f = x2(fold(f, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 48))
+            i += 64
+        }
+        b = x2(fold(a, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), b)
+        e = x2(fold(b, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), e)
+        f = x2(fold(e, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), f)
+        c = crc_word(crc_word(0, f.lo), f.hi)
+    }
+    while i < n { c = CRC_T[(c ^ d[i].to_u64()) & 255] ^ (c >> 8); i += 1 }
+    ~c
+}
+
+/// Slicing-by-8 over four interleaved lanes is the pure-table rival.
+const CRC_S: [[u64; 256]; 8] = crc_slices()
+@overflow(wrap) fn crc_slices() -> [[u64; 256]; 8] {
+    let a: [[u64; 256]; 8] = [[0; 256]; 8]
+    a[0] = CRC_T
+    for k in 1..8 {
+        let p: [u64; 256] = a[k - 1]
+        let r: [u64; 256] = [0; 256]
+        for n in 0..256 { r[n] = (p[n] >> 8) ^ CRC_T[p[n] & 255] }
+        a[k] = r
+    }
+    a
+}
+@overflow(wrap) fn crc64_slice8(crc: u64, d: [u8]) -> u64 {
+    let c = ~crc
+    let i: u64 = 0
+    while d.len - i >= 8 {
+        let x = c ^ std.bytes.load_u64_le(d, i)
+        c = CRC_S[7][x & 255] ^ CRC_S[6][(x >> 8) & 255] ^ CRC_S[5][(x >> 16) & 255] ^ CRC_S[4][(x >> 24) & 255]
+            ^ CRC_S[3][(x >> 32) & 255] ^ CRC_S[2][(x >> 40) & 255] ^ CRC_S[1][(x >> 48) & 255] ^ CRC_S[0][x >> 56]
+        i += 8
+    }
+    while i < d.len { c = CRC_T[(c ^ d[i].to_u64()) & 255] ^ (c >> 8); i += 1 }
+    ~c
+}
+
+// --- eight independent streams in AVX2 lanes ---
+@inline(always) fn zip32(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]),
+     std.simd.u32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]])]
+}
+@inline(always) fn zip64(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]),
+     std.simd.u32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]])]
+}
+@inline(always) fn perm128(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]),
+     std.simd.u32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])]
+}
+/// 32 bytes at `o` of each of eight streams spaced `st` apart, transposed to one word per vector.
+@inline(always) @overflow(wrap) fn gather(d: [u8], o: u64, st: u64) -> [simd<u32, 8>; 8] {
+    let a = zip32(std.simd.u32x8.load(d, o), std.simd.u32x8.load(d, o + st))
+    let b = zip32(std.simd.u32x8.load(d, o + 2 * st), std.simd.u32x8.load(d, o + 3 * st))
+    let c = zip32(std.simd.u32x8.load(d, o + 4 * st), std.simd.u32x8.load(d, o + 5 * st))
+    let e = zip32(std.simd.u32x8.load(d, o + 6 * st), std.simd.u32x8.load(d, o + 7 * st))
+    let u0 = zip64(a[0], b[0])
+    let u1 = zip64(a[1], b[1])
+    let u2 = zip64(c[0], e[0])
+    let u3 = zip64(c[1], e[1])
+    let p0 = perm128(u0[0], u2[0])
+    let p1 = perm128(u0[1], u2[1])
+    let p2 = perm128(u1[0], u3[0])
+    let p3 = perm128(u1[1], u3[1]);
+    [p0[0], p1[0], p2[0], p3[0], p0[1], p1[1], p2[1], p3[1]]
+}
+@inline(always) fn sixteen(x: [simd<u32, 8>; 8], y: [simd<u32, 8>; 8]) -> [simd<u32, 8>; 16] {
+    [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]
+}
+@inline(always) @overflow(wrap) fn s0(x: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.rotate_right(x, 7) ^ std.simd.u32x8.rotate_right(x, 18) ^ (x >> 3) }
+@inline(always) @overflow(wrap) fn s1(x: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.rotate_right(x, 17) ^ std.simd.u32x8.rotate_right(x, 19) ^ (x >> 10) }
+@inline(always) @overflow(wrap) fn b0(x: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.rotate_right(x, 2) ^ std.simd.u32x8.rotate_right(x, 13) ^ std.simd.u32x8.rotate_right(x, 22) }
+@inline(always) @overflow(wrap) fn b1(x: simd<u32, 8>) -> simd<u32, 8> { std.simd.u32x8.rotate_right(x, 6) ^ std.simd.u32x8.rotate_right(x, 11) ^ std.simd.u32x8.rotate_right(x, 25) }
+@inline(always) @overflow(wrap) fn bswap(x: simd<u32, 8>) -> simd<u32, 8> {
+    (std.simd.u32x8.rotate_left(x, 8) & std.simd.u32x8.splat(0x00ff00ff)) | (std.simd.u32x8.rotate_left(x, 24) & std.simd.u32x8.splat(0xff00ff00))
+}
+@inline(always) fn sp(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+/// Raw compression of eight equal streams (no padding): returns the state words.
+@overflow(wrap) fn md5x8(data: [u8], st: u64) -> [simd<u32, 8>; 4] {
+    let ones = sp(0xffffffff)
+    let h: [simd<u32, 8>; 4] = [sp(0x67452301), sp(0xefcdab89), sp(0x98badcfe), sp(0x10325476)]
+    let at: u64 = 0
+    while at < st {
+        let m = sixteen(gather(data, at, st), gather(data, at + 32, st))
+        let a = h[0]
+        let b = h[1]
+        let c = h[2]
+        let d = h[3]
+        a = b + std.simd.u32x8.rotate_left(a + (d ^ (b & (c ^ d))) + m[0] + std.simd.u32x8.splat(0xd76aa478), 7)
+        d = a + std.simd.u32x8.rotate_left(d + (c ^ (a & (b ^ c))) + m[1] + std.simd.u32x8.splat(0xe8c7b756), 12)
+        c = d + std.simd.u32x8.rotate_left(c + (b ^ (d & (a ^ b))) + m[2] + std.simd.u32x8.splat(0x242070db), 17)
+        b = c + std.simd.u32x8.rotate_left(b + (a ^ (c & (d ^ a))) + m[3] + std.simd.u32x8.splat(0xc1bdceee), 22)
+        a = b + std.simd.u32x8.rotate_left(a + (d ^ (b & (c ^ d))) + m[4] + std.simd.u32x8.splat(0xf57c0faf), 7)
+        d = a + std.simd.u32x8.rotate_left(d + (c ^ (a & (b ^ c))) + m[5] + std.simd.u32x8.splat(0x4787c62a), 12)
+        c = d + std.simd.u32x8.rotate_left(c + (b ^ (d & (a ^ b))) + m[6] + std.simd.u32x8.splat(0xa8304613), 17)
+        b = c + std.simd.u32x8.rotate_left(b + (a ^ (c & (d ^ a))) + m[7] + std.simd.u32x8.splat(0xfd469501), 22)
+        a = b + std.simd.u32x8.rotate_left(a + (d ^ (b & (c ^ d))) + m[8] + std.simd.u32x8.splat(0x698098d8), 7)
+        d = a + std.simd.u32x8.rotate_left(d + (c ^ (a & (b ^ c))) + m[9] + std.simd.u32x8.splat(0x8b44f7af), 12)
+        c = d + std.simd.u32x8.rotate_left(c + (b ^ (d & (a ^ b))) + m[10] + std.simd.u32x8.splat(0xffff5bb1), 17)
+        b = c + std.simd.u32x8.rotate_left(b + (a ^ (c & (d ^ a))) + m[11] + std.simd.u32x8.splat(0x895cd7be), 22)
+        a = b + std.simd.u32x8.rotate_left(a + (d ^ (b & (c ^ d))) + m[12] + std.simd.u32x8.splat(0x6b901122), 7)
+        d = a + std.simd.u32x8.rotate_left(d + (c ^ (a & (b ^ c))) + m[13] + std.simd.u32x8.splat(0xfd987193), 12)
+        c = d + std.simd.u32x8.rotate_left(c + (b ^ (d & (a ^ b))) + m[14] + std.simd.u32x8.splat(0xa679438e), 17)
+        b = c + std.simd.u32x8.rotate_left(b + (a ^ (c & (d ^ a))) + m[15] + std.simd.u32x8.splat(0x49b40821), 22)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (d & (b ^ c))) + m[1] + std.simd.u32x8.splat(0xf61e2562), 5)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (c & (a ^ b))) + m[6] + std.simd.u32x8.splat(0xc040b340), 9)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (b & (d ^ a))) + m[11] + std.simd.u32x8.splat(0x265e5a51), 14)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (a & (c ^ d))) + m[0] + std.simd.u32x8.splat(0xe9b6c7aa), 20)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (d & (b ^ c))) + m[5] + std.simd.u32x8.splat(0xd62f105d), 5)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (c & (a ^ b))) + m[10] + std.simd.u32x8.splat(0x2441453), 9)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (b & (d ^ a))) + m[15] + std.simd.u32x8.splat(0xd8a1e681), 14)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (a & (c ^ d))) + m[4] + std.simd.u32x8.splat(0xe7d3fbc8), 20)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (d & (b ^ c))) + m[9] + std.simd.u32x8.splat(0x21e1cde6), 5)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (c & (a ^ b))) + m[14] + std.simd.u32x8.splat(0xc33707d6), 9)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (b & (d ^ a))) + m[3] + std.simd.u32x8.splat(0xf4d50d87), 14)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (a & (c ^ d))) + m[8] + std.simd.u32x8.splat(0x455a14ed), 20)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (d & (b ^ c))) + m[13] + std.simd.u32x8.splat(0xa9e3e905), 5)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (c & (a ^ b))) + m[2] + std.simd.u32x8.splat(0xfcefa3f8), 9)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (b & (d ^ a))) + m[7] + std.simd.u32x8.splat(0x676f02d9), 14)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (a & (c ^ d))) + m[12] + std.simd.u32x8.splat(0x8d2a4c8a), 20)
+        a = b + std.simd.u32x8.rotate_left(a + (b ^ c ^ d) + m[5] + std.simd.u32x8.splat(0xfffa3942), 4)
+        d = a + std.simd.u32x8.rotate_left(d + (a ^ b ^ c) + m[8] + std.simd.u32x8.splat(0x8771f681), 11)
+        c = d + std.simd.u32x8.rotate_left(c + (d ^ a ^ b) + m[11] + std.simd.u32x8.splat(0x6d9d6122), 16)
+        b = c + std.simd.u32x8.rotate_left(b + (c ^ d ^ a) + m[14] + std.simd.u32x8.splat(0xfde5380c), 23)
+        a = b + std.simd.u32x8.rotate_left(a + (b ^ c ^ d) + m[1] + std.simd.u32x8.splat(0xa4beea44), 4)
+        d = a + std.simd.u32x8.rotate_left(d + (a ^ b ^ c) + m[4] + std.simd.u32x8.splat(0x4bdecfa9), 11)
+        c = d + std.simd.u32x8.rotate_left(c + (d ^ a ^ b) + m[7] + std.simd.u32x8.splat(0xf6bb4b60), 16)
+        b = c + std.simd.u32x8.rotate_left(b + (c ^ d ^ a) + m[10] + std.simd.u32x8.splat(0xbebfbc70), 23)
+        a = b + std.simd.u32x8.rotate_left(a + (b ^ c ^ d) + m[13] + std.simd.u32x8.splat(0x289b7ec6), 4)
+        d = a + std.simd.u32x8.rotate_left(d + (a ^ b ^ c) + m[0] + std.simd.u32x8.splat(0xeaa127fa), 11)
+        c = d + std.simd.u32x8.rotate_left(c + (d ^ a ^ b) + m[3] + std.simd.u32x8.splat(0xd4ef3085), 16)
+        b = c + std.simd.u32x8.rotate_left(b + (c ^ d ^ a) + m[6] + std.simd.u32x8.splat(0x4881d05), 23)
+        a = b + std.simd.u32x8.rotate_left(a + (b ^ c ^ d) + m[9] + std.simd.u32x8.splat(0xd9d4d039), 4)
+        d = a + std.simd.u32x8.rotate_left(d + (a ^ b ^ c) + m[12] + std.simd.u32x8.splat(0xe6db99e5), 11)
+        c = d + std.simd.u32x8.rotate_left(c + (d ^ a ^ b) + m[15] + std.simd.u32x8.splat(0x1fa27cf8), 16)
+        b = c + std.simd.u32x8.rotate_left(b + (c ^ d ^ a) + m[2] + std.simd.u32x8.splat(0xc4ac5665), 23)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (b | (d ^ ones))) + m[0] + std.simd.u32x8.splat(0xf4292244), 6)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (a | (c ^ ones))) + m[7] + std.simd.u32x8.splat(0x432aff97), 10)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (d | (b ^ ones))) + m[14] + std.simd.u32x8.splat(0xab9423a7), 15)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (c | (a ^ ones))) + m[5] + std.simd.u32x8.splat(0xfc93a039), 21)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (b | (d ^ ones))) + m[12] + std.simd.u32x8.splat(0x655b59c3), 6)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (a | (c ^ ones))) + m[3] + std.simd.u32x8.splat(0x8f0ccc92), 10)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (d | (b ^ ones))) + m[10] + std.simd.u32x8.splat(0xffeff47d), 15)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (c | (a ^ ones))) + m[1] + std.simd.u32x8.splat(0x85845dd1), 21)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (b | (d ^ ones))) + m[8] + std.simd.u32x8.splat(0x6fa87e4f), 6)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (a | (c ^ ones))) + m[15] + std.simd.u32x8.splat(0xfe2ce6e0), 10)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (d | (b ^ ones))) + m[6] + std.simd.u32x8.splat(0xa3014314), 15)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (c | (a ^ ones))) + m[13] + std.simd.u32x8.splat(0x4e0811a1), 21)
+        a = b + std.simd.u32x8.rotate_left(a + (c ^ (b | (d ^ ones))) + m[4] + std.simd.u32x8.splat(0xf7537e82), 6)
+        d = a + std.simd.u32x8.rotate_left(d + (b ^ (a | (c ^ ones))) + m[11] + std.simd.u32x8.splat(0xbd3af235), 10)
+        c = d + std.simd.u32x8.rotate_left(c + (a ^ (d | (b ^ ones))) + m[2] + std.simd.u32x8.splat(0x2ad7d2bb), 15)
+        b = c + std.simd.u32x8.rotate_left(b + (d ^ (c | (a ^ ones))) + m[9] + std.simd.u32x8.splat(0xeb86d391), 21)
+        h = [h[0] + a, h[1] + b, h[2] + c, h[3] + d]
+        at += 64
+    }
+    h
+}
+
+@overflow(wrap) fn sha256x8(data: [u8], st: u64) -> [simd<u32, 8>; 8] {
+    let v: [simd<u32, 8>; 8] = [sp(0x6a09e667), sp(0xbb67ae85), sp(0x3c6ef372), sp(0xa54ff53a), sp(0x510e527f), sp(0x9b05688c), sp(0x1f83d9ab), sp(0x5be0cd19)]
+    let at: u64 = 0
+    while at < st {
+        let x = gather(data, at, st)
+        let y = gather(data, at + 32, st)
+        let m: [simd<u32, 8>; 16] = [bswap(x[0]), bswap(x[1]), bswap(x[2]), bswap(x[3]), bswap(x[4]), bswap(x[5]), bswap(x[6]), bswap(x[7]),
+            bswap(y[0]), bswap(y[1]), bswap(y[2]), bswap(y[3]), bswap(y[4]), bswap(y[5]), bswap(y[6]), bswap(y[7])]
+        let a = v[0]
+        let b = v[1]
+        let c = v[2]
+        let d = v[3]
+        let e = v[4]
+        let f = v[5]
+        let g = v[6]
+        let h = v[7]
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0x428a2f98) + m[0]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0x71374491) + m[1]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0xb5c0fbcf) + m[2]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0xe9b5dba5) + m[3]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0x3956c25b) + m[4]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0x59f111f1) + m[5]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0x923f82a4) + m[6]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0xab1c5ed5) + m[7]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0xd807aa98) + m[8]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0x12835b01) + m[9]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0x243185be) + m[10]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0x550c7dc3) + m[11]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0x72be5d74) + m[12]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0x80deb1fe) + m[13]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0x9bdc06a7) + m[14]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0xc19bf174) + m[15]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        m[0] = m[0] + s0(m[1]) + m[9] + s1(m[14])
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0xe49b69c1) + m[0]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        m[1] = m[1] + s0(m[2]) + m[10] + s1(m[15])
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0xefbe4786) + m[1]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        m[2] = m[2] + s0(m[3]) + m[11] + s1(m[0])
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0xfc19dc6) + m[2]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        m[3] = m[3] + s0(m[4]) + m[12] + s1(m[1])
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0x240ca1cc) + m[3]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        m[4] = m[4] + s0(m[5]) + m[13] + s1(m[2])
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0x2de92c6f) + m[4]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        m[5] = m[5] + s0(m[6]) + m[14] + s1(m[3])
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0x4a7484aa) + m[5]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        m[6] = m[6] + s0(m[7]) + m[15] + s1(m[4])
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0x5cb0a9dc) + m[6]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        m[7] = m[7] + s0(m[8]) + m[0] + s1(m[5])
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0x76f988da) + m[7]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        m[8] = m[8] + s0(m[9]) + m[1] + s1(m[6])
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0x983e5152) + m[8]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        m[9] = m[9] + s0(m[10]) + m[2] + s1(m[7])
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0xa831c66d) + m[9]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        m[10] = m[10] + s0(m[11]) + m[3] + s1(m[8])
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0xb00327c8) + m[10]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        m[11] = m[11] + s0(m[12]) + m[4] + s1(m[9])
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0xbf597fc7) + m[11]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        m[12] = m[12] + s0(m[13]) + m[5] + s1(m[10])
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0xc6e00bf3) + m[12]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        m[13] = m[13] + s0(m[14]) + m[6] + s1(m[11])
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0xd5a79147) + m[13]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        m[14] = m[14] + s0(m[15]) + m[7] + s1(m[12])
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0x6ca6351) + m[14]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        m[15] = m[15] + s0(m[0]) + m[8] + s1(m[13])
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0x14292967) + m[15]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        m[0] = m[0] + s0(m[1]) + m[9] + s1(m[14])
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0x27b70a85) + m[0]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        m[1] = m[1] + s0(m[2]) + m[10] + s1(m[15])
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0x2e1b2138) + m[1]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        m[2] = m[2] + s0(m[3]) + m[11] + s1(m[0])
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0x4d2c6dfc) + m[2]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        m[3] = m[3] + s0(m[4]) + m[12] + s1(m[1])
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0x53380d13) + m[3]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        m[4] = m[4] + s0(m[5]) + m[13] + s1(m[2])
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0x650a7354) + m[4]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        m[5] = m[5] + s0(m[6]) + m[14] + s1(m[3])
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0x766a0abb) + m[5]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        m[6] = m[6] + s0(m[7]) + m[15] + s1(m[4])
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0x81c2c92e) + m[6]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        m[7] = m[7] + s0(m[8]) + m[0] + s1(m[5])
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0x92722c85) + m[7]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        m[8] = m[8] + s0(m[9]) + m[1] + s1(m[6])
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0xa2bfe8a1) + m[8]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        m[9] = m[9] + s0(m[10]) + m[2] + s1(m[7])
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0xa81a664b) + m[9]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        m[10] = m[10] + s0(m[11]) + m[3] + s1(m[8])
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0xc24b8b70) + m[10]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        m[11] = m[11] + s0(m[12]) + m[4] + s1(m[9])
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0xc76c51a3) + m[11]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        m[12] = m[12] + s0(m[13]) + m[5] + s1(m[10])
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0xd192e819) + m[12]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        m[13] = m[13] + s0(m[14]) + m[6] + s1(m[11])
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0xd6990624) + m[13]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        m[14] = m[14] + s0(m[15]) + m[7] + s1(m[12])
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0xf40e3585) + m[14]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        m[15] = m[15] + s0(m[0]) + m[8] + s1(m[13])
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0x106aa070) + m[15]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        m[0] = m[0] + s0(m[1]) + m[9] + s1(m[14])
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0x19a4c116) + m[0]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        m[1] = m[1] + s0(m[2]) + m[10] + s1(m[15])
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0x1e376c08) + m[1]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        m[2] = m[2] + s0(m[3]) + m[11] + s1(m[0])
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0x2748774c) + m[2]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        m[3] = m[3] + s0(m[4]) + m[12] + s1(m[1])
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0x34b0bcb5) + m[3]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        m[4] = m[4] + s0(m[5]) + m[13] + s1(m[2])
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0x391c0cb3) + m[4]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        m[5] = m[5] + s0(m[6]) + m[14] + s1(m[3])
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0x4ed8aa4a) + m[5]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        m[6] = m[6] + s0(m[7]) + m[15] + s1(m[4])
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0x5b9cca4f) + m[6]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        m[7] = m[7] + s0(m[8]) + m[0] + s1(m[5])
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0x682e6ff3) + m[7]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        m[8] = m[8] + s0(m[9]) + m[1] + s1(m[6])
+        h = h + b1(e) + (g ^ (e & (f ^ g))) + std.simd.u32x8.splat(0x748f82ee) + m[8]
+        d = d + h
+        h = h + b0(a) + ((a & b) | (c & (a | b)))
+        m[9] = m[9] + s0(m[10]) + m[2] + s1(m[7])
+        g = g + b1(d) + (f ^ (d & (e ^ f))) + std.simd.u32x8.splat(0x78a5636f) + m[9]
+        c = c + g
+        g = g + b0(h) + ((h & a) | (b & (h | a)))
+        m[10] = m[10] + s0(m[11]) + m[3] + s1(m[8])
+        f = f + b1(c) + (e ^ (c & (d ^ e))) + std.simd.u32x8.splat(0x84c87814) + m[10]
+        b = b + f
+        f = f + b0(g) + ((g & h) | (a & (g | h)))
+        m[11] = m[11] + s0(m[12]) + m[4] + s1(m[9])
+        e = e + b1(b) + (d ^ (b & (c ^ d))) + std.simd.u32x8.splat(0x8cc70208) + m[11]
+        a = a + e
+        e = e + b0(f) + ((f & g) | (h & (f | g)))
+        m[12] = m[12] + s0(m[13]) + m[5] + s1(m[10])
+        d = d + b1(a) + (c ^ (a & (b ^ c))) + std.simd.u32x8.splat(0x90befffa) + m[12]
+        h = h + d
+        d = d + b0(e) + ((e & f) | (g & (e | f)))
+        m[13] = m[13] + s0(m[14]) + m[6] + s1(m[11])
+        c = c + b1(h) + (b ^ (h & (a ^ b))) + std.simd.u32x8.splat(0xa4506ceb) + m[13]
+        g = g + c
+        c = c + b0(d) + ((d & e) | (f & (d | e)))
+        m[14] = m[14] + s0(m[15]) + m[7] + s1(m[12])
+        b = b + b1(g) + (a ^ (g & (h ^ a))) + std.simd.u32x8.splat(0xbef9a3f7) + m[14]
+        f = f + b
+        b = b + b0(c) + ((c & d) | (e & (c | d)))
+        m[15] = m[15] + s0(m[0]) + m[8] + s1(m[13])
+        a = a + b1(f) + (h ^ (f & (g ^ h))) + std.simd.u32x8.splat(0xc67178f2) + m[15]
+        e = e + a
+        a = a + b0(b) + ((b & c) | (d & (b | c)))
+        v = [v[0] + a, v[1] + b, v[2] + c, v[3] + d, v[4] + e, v[5] + f, v[6] + g, v[7] + h]
+        at += 64
+    }
+    v
+}
+
+fn lane0(xs: [simd<u32, 8>]) -> str {
+    let s = std.bytes.Bytes.new()
+    for x in xs { s.push_hex(std.simd.u32x8.lane(x, 0).to_u64(), 8, .Lower) }
+    s.to_str() ?? "?"
+}
+
+@overflow(wrap) fn mbs(bytes: u64, ns: u64) -> u64 { bytes * 1000 / ns }
+
+@overflow(wrap) pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    // Any argument: reuse one 1 MiB window (in L3) instead of walking 256 MiB.
+    let w = if std.os.args().len() > 0 { MB - 1 } else { TOTAL - 1 }
+    let st = (w + 1) / 8
+    assert crc64nvme(0, b"123456789") == 0xae8b14860a799888
+    let data = fill(TOTAL)
+    assert crc64nvme(0, data[0..1000003]) == crc64_slice8(0, data[0..1000003])
+    let par = Vec.with_capacity<u8>(4 * MB)
+    for i in 0..4 * MB { par.push(0) }
+    let t83 = tables(8, 3)
+    let t42 = tables(4, 2)
+    std.sys.Stdio.write_out("one-block states md5x8 ${lane0(md5x8(data[0..512], 64))} sha256x8 ${lane0(sha256x8(data[0..512], 64))}\n")?
+    let copy = std.bytes.Bytes.with_capacity(MB)
+    for round in 0..5 {
+        let o: u64 = 0
+        let s: u64 = 0
+        let a0 = std.perf.now_ns()
+        while o < TOTAL { encode(t83, data[o & w..(o & w) + MB], mut par, 8, 3, MB / 8); s ^= par[o >> 20].to_u64(); o += MB }
+        let a1 = std.perf.now_ns()
+        o = 0
+        while o < TOTAL { encode(t42, data[o & w..(o & w) + MB], mut par, 4, 2, MB / 4); s ^= par[o >> 20].to_u64(); o += MB }
+        let a2 = std.perf.now_ns()
+        o = 0
+        let c: u32 = 0
+        while o < TOTAL { c = std.hash.crc32c_from(c, data[o & w..(o & w) + MB]); o += MB }
+        let a3 = std.perf.now_ns()
+        o = 0
+        let q: u64 = 0
+        while o < TOTAL { q = crc64nvme(q, data[o & w..(o & w) + MB]); o += MB }
+        let a4 = std.perf.now_ns()
+        o = 0
+        let q2: u64 = 0
+        while o < TOTAL { q2 = crc64_slice8(q2, data[o & w..(o & w) + MB]); o += MB }
+        let a5 = std.perf.now_ns()
+        assert q == q2
+        let h = std.crypto.Sha256.new()
+        o = 0
+        while o < TOTAL / 4 { h.update(data[o & w..(o & w) + MB]); o += MB }
+        let a6 = std.perf.now_ns()
+        for _ in 0..TOTAL / (w + 1) { s ^= std.crypto.md5(data[0..(w + 1) / 4])[0].to_u64() }
+        let a7 = std.perf.now_ns()
+        for _ in 0..TOTAL / (w + 1) { s ^= std.simd.u32x8.lane(md5x8(data, st)[0], 3).to_u64() }
+        let a8 = std.perf.now_ns()
+        for _ in 0..TOTAL / (w + 1) { s ^= std.simd.u32x8.lane(sha256x8(data, st)[0], 3).to_u64() }
+        let a9 = std.perf.now_ns()
+        o = 0
+        while o < TOTAL { copy.clear(); copy.push_bytes(data[o & w..(o & w) + MB]); s ^= copy.byte(o >> 20).to_u64(); o += MB }
+        let b0 = std.perf.now_ns()
+        let bl = std.hash.Blake3.new()
+        o = 0
+        while o < TOTAL { bl.update(data[o & w..(o & w) + MB]); o += MB }
+        let b1 = std.perf.now_ns()
+        s ^= h.finish()[0].to_u64() ^ bl.finish()[0].to_u64()
+        std.sys.Stdio.write_out("blood MB/s ec8+3 ${mbs(TOTAL, a1 - a0)} ec4+2 ${mbs(TOTAL, a2 - a1)} crc32c ${mbs(TOTAL, a3 - a2)} crc64-clmul ${mbs(TOTAL, a4 - a3)} crc64-sl8 ${mbs(TOTAL, a5 - a4)} sha256 ${mbs(TOTAL / 4, a6 - a5)} md5 ${mbs(TOTAL / 4, a7 - a6)} md5x8 ${mbs(TOTAL, a8 - a7)} sha256x8 ${mbs(TOTAL, a9 - a8)} memcpy ${mbs(TOTAL, b0 - a9)} blake3 ${mbs(TOTAL, b1 - b0)} chk $c $q $s\n")?
+    }
+    0
+}
