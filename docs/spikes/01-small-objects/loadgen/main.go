@@ -203,6 +203,7 @@ func (cl *client) do(method, path string, payload []byte) (int, string, []byte, 
 type usage struct {
 	cpu            float64 // seconds, user + system
 	writes, sector uint64
+	reads          uint64
 	flushes        uint64
 	client         float64
 }
@@ -229,6 +230,7 @@ func snapshot() (u usage) {
 	for _, l := range strings.Split(string(b), "\n") {
 		f := strings.Fields(l)
 		if len(f) > 18 && f[2] == *disk {
+			u.reads, _ = strconv.ParseUint(f[3], 10, 64)
 			u.writes, _ = strconv.ParseUint(f[7], 10, 64)
 			u.sector, _ = strconv.ParseUint(f[9], 10, 64)
 			u.flushes, _ = strconv.ParseUint(f[18], 10, 64)
@@ -405,13 +407,16 @@ func main() {
 		return float64(all[min(len(all)-1, int(p*float64(len(all))))]) / 1000
 	}
 	n := float64(max(len(all), 1))
-	r := func(x float64, d int) float64 { v, _ := strconv.ParseFloat(strconv.FormatFloat(x, 'f', d, 64), 64); return v }
+	r := func(x float64, d int) float64 {
+		v, _ := strconv.ParseFloat(strconv.FormatFloat(x, 'f', d, 64), 64)
+		return v
+	}
 	res := map[string]any{
 		"label": *label, "op": *op, "conns": *conns, "size": *size, "seconds": r(el, 2), "ops": len(all), "ops_per_s": r(float64(len(all))/el, 0),
 		"p50_ms": q(.5), "p99_ms": q(.99), "p999_ms": q(.999), "max_ms": q(1),
 		"server_cores": r((u1.cpu-u0.cpu)/el, 2), "server_cpu_us_per_op": r((u1.cpu-u0.cpu)*1e6/n, 1),
 		"client_cores": r((u1.client-u0.client)/el, 2), "client_procs": runtime.GOMAXPROCS(0),
-		"disk_writes_per_op": r(float64(u1.writes-u0.writes)/n, 3), "disk_bytes_per_op": r(float64(u1.sector-u0.sector)*512/n, 0), "disk_flushes_per_s": r(float64(u1.flushes-u0.flushes)/el, 0),
+		"disk_reads_per_op": r(float64(u1.reads-u0.reads)/n, 3), "disk_writes_per_op": r(float64(u1.writes-u0.writes)/n, 3), "disk_bytes_per_op": r(float64(u1.sector-u0.sector)*512/n, 0), "disk_flushes_per_s": r(float64(u1.flushes-u0.flushes)/el, 0),
 		"errors": errs.Load(), "not_200": notOK.Load(), "wrong_data": bad.Load(), "issued": next.Load(),
 	}
 	out, _ := json.Marshal(res)
