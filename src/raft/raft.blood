@@ -1,5 +1,373 @@
-/// The Raft log and its pieces in the blob store. An `Actor` for `Role.Log`.
+/// The Raft log and its pieces in the blob store. An `Actor` for `Role.Log`. The rules are in README.md.
+///
+/// This file: the state, starting, saving and time. `vote.blood`: elections. `follow.blood`: the log of a
+/// follower. `lead.blood`: the leader. `ship.blood`: log pieces. `member.blood`: who the voters are.
 namespace raft
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// Microseconds. Chosen in spike 4.
+pub const BEAT: u64 = 100_000
+/// An election starts after a silence of one to two times this. A leader that hears no majority for as long gives up.
+pub const PATIENCE: u64 = 1_000_000
+/// Encoded bytes in one `Append`, and on the way to one voter.
+const APPEND_MAX: u64 = 1_048_576
+const WINDOW: u64 = 8_388_608
+
+@derive(Copy, Eq, Show)
+pub enum Part { Follower, Asking, Candidate, Leader }
+
+/// Planted mistakes, for tests only. Each switches one rule off.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Confirmations leave before the disks have synced.
+    AckEarly
+    /// The vote isn't saved.
+    ForgetVote
+    /// Entries of older terms are confirmed by counting copies.
+    CountOldTerms
+    /// The voter ignores that its log disk is old.
+    IgnoreDoubt
+    /// Doubt ends with the leader's own entry, whatever was confirmed before.
+    DoubtEndsEarly
+    /// Confirmed without waiting for the log piece.
+    NoPiece
+    /// A new leader's pieces go on from the end of its log.
+    PieceFromEnd
+    /// Pieces count although an earlier one is missing.
+    PieceGaps
+    /// A new leader changes the voters before its own entry is confirmed.
+    ChangeEarly
+    /// Several voters are swapped at once.
+    SwapVoters
+    /// A read joins a round that began before it.
+    OldRound
+    /// A late message cuts the log.
+    CutOnLate
+}
+
+/// A `Save` or `Trim` that the write-ahead log hasn't answered yet.
+priv struct Save { id: u64, last: u64, hard: base.Hard, doubt: bool }
+/// Mail that waits for the answer to save `id`.
+priv struct Gate { id: u64, term: u64, to: base.Voter, msg: base.RaftMsg }
+
+/// What the leader knows about another voter, or about one that is about to join.
+pub struct Peer {
+    pub voter: base.Voter
+    /// Where the next `Append` begins.
+    pub next: u64
+    /// Synced there, up to here.
+    pub have: u64
+    /// It is being asked where its log ends. One message at a time until it answers well.
+    pub probing: bool
+    pub doubt: bool
+    /// The newest round it answered, and its clock then.
+    pub round: u64
+    pub wall: u64
+    /// When it last answered.
+    pub heard: u64
+}
+
+priv struct Wait { from: base.Addr, id: u64, round: u64 }
+
+pub struct Raft {
+    pub me: base.Voter
+    seed: u64
+    pub flaw: Flaw
+    /// Encoded bytes in one `Append` and in one piece.
+    batch: u64
+    piece: u64
+    started: bool
+    /// The log disk or the note failed. This voter is silent until a restart.
+    pub broken: bool
+    now: base.Now
+    /// Mail numbers of this actor's own requests.
+    seq: u64
+    stats_due: u64
+
+    // The log
+    pub log: Slots
+    pub checkpoint: Option<base.BlobRef>
+    /// The voters as of the log's start. `None` if unknown, and then this voter never stands for election.
+    first_voters: Option<Vec<base.Voter>>
+    pub hard: base.Hard
+    pub commit: u64
+    /// The log agrees with the current leader's up to here.
+    agreed: u64
+    /// On both disks up to here.
+    durable: u64
+    /// This voter can't be sure that its log is what it once confirmed.
+    pub doubt: bool
+    noted: base.LogPos
+    saves: Vec<Save>
+    hard_done: base.Hard
+    doubt_done: bool
+    gates: Vec<Gate>
+    /// The newest wish to trim that couldn't be done yet.
+    trim: Option<(base.LogPos, base.BlobRef)>
+
+    // Elections
+    pub part: Part
+    /// The leader of this term, if known.
+    pub leader: Option<base.Voter>
+    heard: u64
+    deadline: u64
+    votes: Vec<u32>
+    /// What the leader was told last, and its newest round.
+    told: u64
+    told_round: u64
+    told_doubt: bool
+    round: u64
+
+    // Only while leading
+    pub peers: Vec<Peer>
+    /// This leader's own first entry, and whether `Led` was sent.
+    own: u64
+    pub led: bool
+    beat_due: u64
+    waits: Vec<Wait>
+    read_round: u64
+    target: Option<Vec<base.Voter>>
+    handing: bool
+
+    // Log pieces
+    generation: u64
+    /// Placement groups exist, so there is a blob store.
+    store: bool
+    ships: Vec<Ship>
+    ship_next: base.LogPos
+    /// Safe in the blob store up to here.
+    pub shipped: u64
+}
+
+const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
+
+/// `state` is the newest cluster state this machine knows. It names the voters only for a cluster of one that
+/// has just been made: `state.voters` is `[me]`. Every other voter learns them from the log, so a machine that
+/// joins starts with an empty log and waits for the leader. Voter numbers start at 1.
+pub fn Raft.new(me: base.Voter, found: base.Found, state: base.Cluster, seed: u64) -> Raft {
+    let log = Slots.new(found.start)
+    for e in found.entries { log.push(e.clone()) }
+    let last = log.last()
+    let alone = found.start.index == 0 && !found.doubt && state.voters.len() == 1 && state.voters[0].id == me.id
+    Raft {
+        me, seed, flaw: .None, batch: APPEND_MAX, piece: PIECE_MAX, started: false, broken: false, now: base.Now { mono: 0, wall: 0 }, seq: 0, stats_due: 0,
+        log, checkpoint: found.checkpoint, first_voters: if alone { .Some([me]) } else { .None },
+        hard: found.hard, commit: found.start.index, agreed: found.start.index, durable: last.index,
+        doubt: found.doubt, noted: found.noted, saves: [], hard_done: found.hard, doubt_done: found.doubt, gates: [], trim: .None,
+        part: .Follower, leader: .None, heard: 0, deadline: 0, votes: [], told: 0, told_round: 0, told_doubt: false, round: 0,
+        peers: [], own: 0, led: false, beat_due: 0, waits: [], read_round: 0, target: .None, handing: false,
+        generation: state.generation, store: found.checkpoint.is_some() || !state.groups.is_empty(), ships: [], ship_next: found.start, shipped: 0,
+    }
+}
+
+/// The disks of a voter in a cluster that begins with several voters at once. Real clusters begin with one, and
+/// add the others. This is for tests and simulations.
+pub fn first(voters: Vec<base.Voter>) -> base.Found {
+    let e = base.Entry { pos: base.LogPos { term: 1, index: 1 }, tag: base.FIRST_TAG, op: .Voters { voters: voters.clone() } }
+    base.Found { hard: base.Hard { term: 1, vote: base.NO_NODE }, start: NIL, checkpoint: .None, entries: [move e], doubt: false, noted: base.LogPos { term: 1, index: 1 } }
+}
+
+/// To `Meta` and `Control` on this machine.
+priv fn tell(mut out: base.Out, e: base.LogEv) {
+    let node = out.me.node
+    out.send(base.at(node, .Meta), 0, .Read, .LogEv { e: e.clone() })
+    out.send(base.at(node, .Control), 0, .Read, .LogEv { e: e.clone() })
+}
+
+/// The mail number between voters names both, as `to << 32 | from`. A machine whose log disk was replaced has a
+/// new voter, and mail meant for or sent by the old one must not count for it.
+priv fn to_voter(r: Raft, to: base.Voter, move m: base.RaftMsg, mut out: base.Out) {
+    out.send(base.at(to.node, .Log), (to.id.to_u64() << 32) | r.me.id.to_u64(), .Read, .Raft { m: move m })
+}
+
+priv fn next_id(mut r: Raft) -> u64 { r.seq += 1; r.seq }
+
+/// Hands the log disk what is new. Its answer releases what waits for it.
+priv fn save(mut r: Raft, cut: Option<u64>, move entries: Vec<base.Entry>, mut out: base.Out) {
+    let id = next_id(mut r)
+    if cut is .Some(c) { cut_saves(mut r, c) }
+    r.saves.push(Save { id, last: r.log.last().index, hard: r.hard, doubt: r.doubt })
+    out.send(base.at(r.me.node, .Wal), id, .Read, .WalReq { r: .Save { hard: r.hard, cut, entries, doubt: r.doubt } })
+}
+
+/// What is above `index` was thrown away, so no earlier save may vouch for it.
+priv fn cut_saves(mut r: Raft, index: u64) {
+    r.durable = std.num.min(r.durable, index)
+    for s in mut r.saves { if s.last > index { s.last = index } }
+}
+
+/// Sends `m` once the newest save is done.
+priv fn after_save(mut r: Raft, to: base.Voter, move m: base.RaftMsg, mut out: base.Out) {
+    if r.saves.is_empty() || r.flaw == .ForgetVote { to_voter(r, to, move m, mut out); return }
+    r.gates.push(Gate { id: r.saves[r.saves.len() - 1].id, term: r.hard.term, to, msg: move m })
+}
+
+priv fn hard_synced(r: Raft) -> bool { r.hard_done == r.hard }
+
+priv fn on_saved(mut r: Raft, id: u64, mut out: base.Out) {
+    let n: u64 = 0
+    while n < r.saves.len() && r.saves[n].id <= id {
+        r.durable = std.num.max(r.durable, r.saves[n].last)
+        r.hard_done = r.saves[n].hard
+        r.doubt_done = r.saves[n].doubt
+        n += 1
+    }
+    r.saves.drop_front(n)
+    let gates = std.mem.take(mut r.gates)
+    for g in move gates {
+        if g.id > id { r.gates.push(move g) }
+        else if g.term == r.hard.term { to_voter(r, g.to, g.msg.clone(), mut out) }
+    }
+    match r.part {
+        .Leader => advance(mut r, mut out),
+        .Candidate => count_votes(mut r, mut out),
+        _ => confirm(mut r, false, mut out),
+    }
+}
+
+priv fn on_broken(mut r: Raft, mut out: base.Out) {
+    if r.broken { return }
+    if r.part == .Leader { hand_over(mut r, mut out) }
+    step_down(mut r, mut out)
+    r.broken = true
+    r.gates.clear()
+    r.saves.clear()
+}
+
+@overflow(wrap) priv fn roll(mut r: Raft, span: u64) -> u64 {
+    r.seed = r.seed + 11400714819323198485
+    std.hash.mix64(r.seed) % span
+}
+
+/// Restarts the election timer.
+priv fn rest(mut r: Raft) { r.deadline = r.now.mono + PATIENCE + roll(mut r, PATIENCE) }
+
+/// Sends confirmed entries up to `to` to this machine's own parts.
+priv fn commit_to(mut r: Raft, to: u64, mut out: base.Out) {
+    let end = std.num.min(to, r.log.last().index)
+    while r.commit < end {
+        let upto = std.num.min(end, r.log.fit(r.commit, 4 * APPEND_MAX))
+        let entries = r.log.some(r.commit, upto)
+        r.commit = upto
+        let mine: Vec<base.Entry> = []
+        for e in entries { if e.op is .Cluster { .. } | .Voters { .. } { mine.push(e.clone()) } }
+        out.send(base.at(r.me.node, .Meta), 0, .Read, .LogEv { e: .Committed { entries: move entries } })
+        if !mine.is_empty() { out.send(base.at(r.me.node, .Control), 0, .Read, .LogEv { e: .Committed { entries: move mine } }) }
+    }
+    r.agreed = std.num.max(r.agreed, r.commit)
+}
+
+priv fn begin(mut r: Raft, now: base.Now, mut out: base.Out) {
+    r.now = now
+    if r.started { return }
+    r.started = true
+    tell(mut out, .Start { checkpoint: r.checkpoint, at: r.log.start })
+    rest(mut r)
+    // Nobody else could be leading.
+    if voters(r) is .Some(v) && v.len() == 1 { r.deadline = now.mono }
+}
+
+priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, q: base.LogReq, mut out: base.Out) {
+    match q {
+        .Propose { ops } => {
+            // Before `Led`, and with the number of an older term, it was judged without what came in between.
+            if !r.led || (id != 0 && id != r.hard.term) { return }
+            let entries: Vec<base.Entry> = []
+            for op in ops {
+                if op is .Voters { .. } { continue }
+                entries.push(append(mut r, op.clone()))
+            }
+            if entries.is_empty() { return }
+            save(mut r, .None, move entries, mut out)
+            send_all(mut r, mut out)
+            ship(mut r, mut out)
+        }
+        .Confirm => {
+            if !r.led { out.reply(from, id, .LogEv { e: .ReadFailed { hint: hint(r) } }); return }
+            // A round that is on its way may have been answered before this question came.
+            let open = r.round > r.read_round
+            r.waits.push(Wait { from, id, round: if open && r.flaw != .OldRound { r.round + 1 } else { r.round + if open { 0 } else { 1 } } })
+            if !open { next_round(mut r, mut out); read(mut r, mut out) }
+        }
+        .Trim { at, checkpoint } => {
+            if at.index > r.log.start.index { r.trim = .Some((at, checkpoint)) }
+            try_trim(mut r, mut out)
+        }
+        .Handoff => if r.part == .Leader { hand_over(mut r, mut out) },
+        .SetVoters { voters } => if r.part == .Leader && !voters.is_empty() {
+            r.target = .Some(voters.clone())
+            step_voters(mut r, mut out)
+        },
+    }
+}
+
+/// The leader's machine, for those who ask in the wrong place.
+pub fn hint(r: Raft) -> u32 { if r.leader is .Some(l) { l.node } else { base.NO_NODE } }
+
+impl base.Actor for Raft {
+    fn on_mail(mut a: Raft, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        begin(mut a, now, mut out)
+        if a.broken {
+            if m.msg is .LogReq { r } && r is .Confirm { out.reply(m.from, m.id, .LogEv { e: .ReadFailed { hint: base.NO_NODE } }) }
+            return
+        }
+        match m.msg {
+            .LogReq { r } => on_log_req(mut a, m.from, m.id, r, mut out),
+            .WalRsp { r } => match r {
+                .Saved { .. } => on_saved(mut a, m.id, mut out),
+                .Broken { .. } => on_broken(mut a, mut out),
+            },
+            .BlobRsp { r } => on_blob(mut a, m.id, r, mut out),
+            .State { s } => {
+                a.generation = std.num.max(a.generation, s.generation)
+                if !s.groups.is_empty() && !a.store {
+                    a.store = true
+                    if a.part == .Leader { ship(mut a, mut out); advance(mut a, mut out) }
+                }
+            }
+            .Raft { m: x } => {
+                if m.id >> 32 == a.me.id.to_u64() {
+                    on_raft(mut a, base.Voter { id: (m.id & 0xffffffff).to_u32(), node: m.from.node, log_disk: 0, note_disk: 0 }, x, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_time(mut a: Raft, now: base.Now, mut out: base.Out) {
+        begin(mut a, now, mut out)
+        if now.mono >= a.stats_due {
+            a.stats_due = now.mono + 1_000_000
+            let stats: Vec<(str, u64)> = [("raft_term", a.hard.term), ("raft_leads", if a.led { 1 } else { 0 }), ("raft_confirmed", a.commit),
+                ("raft_doubt", if a.doubt { 1 } else { 0 }), ("raft_broken", if a.broken { 1 } else { 0 })]
+            out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: move stats })
+        }
+        if a.broken { return }
+        if a.part == .Leader { lead_time(mut a, mut out) }
+        else if now.mono >= a.deadline { ask(mut a, mut out) }
+    }
+}
+
+/// Beyond these, a message is nonsense. Terms have 40 bits in blob IDs.
+const TERM_MAX: u64 = 1 << 40
+const INDEX_MAX: u64 = 1 << 60
+
+priv fn sane(m: base.RaftMsg) -> bool {
+    match m {
+        .Vote { term, .. } | .VoteRsp { term, .. } | .AppendRsp { term, .. } | .LeadNow { term } => term < TERM_MAX,
+        .Append { term, prev, .. } => term < TERM_MAX && prev.index < INDEX_MAX,
+        .Install { term, at, .. } => term < TERM_MAX && at.index < INDEX_MAX,
+    }
+}
+
+priv fn on_raft(mut r: Raft, from: base.Voter, m: base.RaftMsg, mut out: base.Out) {
+    if !sane(m) { return }
+    match m {
+        .Vote { term, last, pre } => on_vote(mut r, from, term, last, pre, mut out),
+        .VoteRsp { term, pre, yes } => on_vote_rsp(mut r, from, term, pre, yes, mut out),
+        .Append { term, prev, entries, commit, round } => on_append(mut r, from, term, prev, entries, commit, round, mut out),
+        .AppendRsp { term, ok, upto, round, doubt, wall } => on_append_rsp(mut r, from, term, ok, upto, round, doubt, wall, mut out),
+        .Install { term, checkpoint, at, voters, round } => on_install(mut r, from, term, checkpoint, at, voters, round, mut out),
+        .LeadNow { term } => if term == r.hard.term && r.part != .Leader && may_stand(r) { stand(mut r, mut out) },
+    }
+}
