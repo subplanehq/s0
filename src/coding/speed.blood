@@ -1,0 +1,107 @@
+/// Speed of each step on one core, as spike 2 measured it: input fed in 1 MiB steps, walking through
+/// 256 MiB so that it comes from memory and not from the cache. Run with `src/coding/speed.sh`.
+/// Not part of the tests. MB/s is the input of each step.
+namespace coding
+
+priv const SPEED_TOTAL: u64 = 268435456
+priv const SPEED_MB: u64 = 1048576
+
+@overflow(wrap) priv fn speed_input() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(SPEED_TOTAL)
+    let s: u64 = 88172645463325252
+    for _ in 0..SPEED_TOTAL {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        v.push((s & 255).to_u8())
+    }
+    v
+}
+
+@inline(always) priv fn speed_next(o: u64) -> u64 { (o + SPEED_MB) % SPEED_TOTAL }
+
+pub fn bench_crc64nvme(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let q: u64 = 0
+    while b.step() { q = crc64nvme(q, d[o..o + SPEED_MB]); o = speed_next(o) }
+    q
+}
+
+pub fn bench_crc32(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let q: u32 = 0
+    while b.step() { q = crc32(q, d[o..o + SPEED_MB]); o = speed_next(o) }
+    q.to_u64()
+}
+
+pub fn bench_crc32c(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let q: u32 = 0
+    while b.step() { q = crc32c(q, d[o..o + SPEED_MB]); o = speed_next(o) }
+    q.to_u64()
+}
+
+pub fn bench_md5(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let h = Md5.new()
+    while b.step() { h.update(d[o..o + SPEED_MB]); o = speed_next(o) }
+    h.finish()[0].to_u64()
+}
+
+/// Eight streams fed 128 KiB each in turn, as eight parts of one upload would arrive.
+pub fn bench_md5_x8_streams(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let h = Md5Many.new(8)
+    while b.step() {
+        for l in 0..8 { h.update(l, d[o + l * 131072..o + (l + 1) * 131072]) }
+        o = speed_next(o)
+    }
+    h.finish()[7][0].to_u64()
+}
+
+/// One 1 MiB stripe: 8 data shards of 128 KiB in, 4 parity shards out.
+pub fn bench_parity_84(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let x: u64 = 0
+    while b.step() { let p = parity(.C84, d[o..o + SPEED_MB], SPEED_MB / 8); x = x ^ p[o >> 20].to_u64(); o = speed_next(o) }
+    x
+}
+
+pub fn bench_parity_44(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let x: u64 = 0
+    while b.step() { let p = parity(.C44, d[o..o + SPEED_MB], SPEED_MB / 4); x = x ^ p[o >> 20].to_u64(); o = speed_next(o) }
+    x
+}
+
+/// Data shard 0 of a 1 MiB stripe lost, made from shards 1 to 8 (the input stands in for them). Copying the
+/// shards into `have` is counted too.
+pub fn bench_rebuild_84(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let sh = SPEED_MB / 8
+    let o: u64 = 0
+    let x: u64 = 0
+    while b.step() {
+        let have: Vec<(u8, Vec<u8>)> = []
+        for s in 1..9 { have.push((s.to_u8(), d[o + (s - 1) * sh..o + s * sh].to_vec())) }
+        let r = rebuild(.C84, have, 0) ?? []
+        x = x ^ r[o >> 20].to_u64()
+        o = speed_next(o)
+    }
+    x
+}
