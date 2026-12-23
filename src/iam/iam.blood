@@ -1,8 +1,540 @@
-/// Users, keys, policies and temporary credentials. Pure functions in the pattern of `base/s3.blood`.
+/// Users, keys, groups, policies and temporary credentials, over the APIs of AWS IAM and STS.
+/// Pure functions in the pattern of `base/s3.blood`.
+///
+/// - Every call is one change to one document, so there is no half-done state. Names are checked with the
+///   documents' versions: if someone else changed one meanwhile, the caller is told to try again.
+/// - `s3` puts the decoded form into `r.args` and has already judged `Action` and its target. The body isn't
+///   read again here, because it might say something else.
+/// - A parameter that isn't known is refused, never ignored.
+/// - Only root may touch root.
 namespace iam
 
-/// STAND-IN: refuses everything.
+/// How long temporary credentials last, in seconds.
+priv const SESSION_MIN: u64 = 900
+priv const SESSION_MAX: u64 = 129_600
+priv const SESSION_USUAL: u64 = 3600
+
+/// Everything that is stored, each with its version.
+priv struct World {
+    users: Map<str, (auth.User, u64)>
+    keys: Map<str, (auth.Key, u64)>
+    groups: Map<str, (auth.Group, u64)>
+    policies: Map<str, (auth.Policy, u64)>
+    sessions: Map<str, (auth.Session, u64)>
+    /// Secrets are made from this.
+    seed: Vec<u8>
+}
+
+/// What to do and what to say. `extra` is tidying up whose outcome nobody waits for.
+priv struct Plan { change: Option<base.Change>, extra: Vec<base.Change>, result: str }
+
 pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
-    let _ = (now, body.len(), seen.len())
-    base.Step.Reply { answer: base.error_answer(base.s3("NotImplemented"), r.head.path, r.token) }
+    let _ = body.len()
+    if r.who.user.is_empty() { return refuse(fault("AccessDenied", "Sign in first"), r) }
+    if seen.is_empty() {
+        let asks: Vec<base.MetaReq> = []
+        for space in SPACES { asks.push(base.MetaReq.ListDocs { space: space.clone() }) }
+        asks.push(base.MetaReq.GetDoc { space: "setting", name: auth.SEED })
+        return .Ask { asks: move asks }
+    }
+    let r2: Result<base.Step, base.Fault> = try go_on(now, r, seen)
+    match r2 { .Ok(s) => s.clone(), .Err(f) => refuse(f, r) }
+}
+
+priv const SPACES: [str; 5] = ["user", "key", "group", "policy", "session"]
+
+priv fn go_on(now: base.Now, r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step fails { base.Fault } {
+    let first = SPACES.len() + 1
+    for i in 0..seen.len() { if i <= first { if seen[i] is .Failed { fault: f } { fail changed_meanwhile(f) } } }
+    let w = read_world(seen)?
+    let p = plan(now, r, w)?
+    if seen.len() == first && p.change.is_some() {
+        let asks: Vec<base.MetaReq> = []
+        if p.change is .Some(c) { asks.push(commit(c)) }
+        for c in p.extra { asks.push(commit(c)) }
+        return .Ask { asks: move asks }
+    }
+    let action = r.arg("Action") ?? ""
+    let space = if r.op == base.S3Op.Sts { "https://sts.amazonaws.com/doc/2011-06-15/" } else { "https://iam.amazonaws.com/doc/2010-05-08/" }
+    let x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<${action}Response xmlns=\"$space\">"
+    if !p.result.is_empty() { x.push("<${action}Result>${p.result}</${action}Result>") }
+    x.push("<ResponseMetadata>${leaf("RequestId", r.token)}</ResponseMetadata></${action}Response>")
+    // The answer can hold a secret.
+    base.reply(200, [("content-type", "text/xml"), ("cache-control", "no-store")], std.bytes.of_str(x))
+}
+
+/// The caller fills in the request ID and the version of the documents.
+priv fn commit(c: base.Change) -> base.MetaReq { .Commit { req: base.ReqId { session: 0, seq: 0, client: (0, 0) }, docs: 0, change: c.clone() } }
+
+priv fn changed_meanwhile(f: base.Fault) -> base.Fault {
+    if f.code() == "PreconditionFailed" { fault("ConcurrentModification", "Someone else changed this at the same time. Try again.") } else { f.clone() }
+}
+
+priv fn fault(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
+
+priv fn status(code: str) -> u32 {
+    match code {
+        "NoSuchEntity" => 404,
+        "EntityAlreadyExists" | "DeleteConflict" | "ConcurrentModification" => 409,
+        "ServiceFailure" => 500,
+        _ => base.s3_status(code),
+    }
+}
+
+/// The error document of IAM and STS, which differs from the one of S3.
+pub fn error_answer(f: base.Fault, token: str) -> base.Answer {
+    let code = f.code()
+    let detail = if f is .S3 { detail, .. } && !detail.is_empty() { detail.clone() } else { code.clone() }
+    let s = status(code)
+    let kind = if s < 500 { "Sender" } else { "Receiver" }
+    let x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ErrorResponse><Error>${leaf("Type", kind)}${leaf("Code", code)}${leaf("Message", detail)}</Error>${leaf("RequestId", token)}</ErrorResponse>"
+    base.Answer { status: s, headers: [("content-type", "text/xml")], body: std.bytes.of_str(x) }
+}
+priv fn refuse(f: base.Fault, r: base.S3Req) -> base.Step { .Reply { answer: error_answer(f, r.token) } }
+
+priv fn leaf(name: str, text: str) -> str {
+    let x = std.bytes.Bytes.new()
+    xml.escape_text(mut x, text)
+    "<$name>${x.to_str() ?? ""}</$name>"
+}
+
+// ---- reading what is stored ----
+
+priv fn read_world(seen: Vec<base.MetaRsp>) -> World fails { base.Fault } {
+    let w = World { users: Map.new(), keys: Map.new(), groups: Map.new(), policies: Map.new(), sessions: Map.new(), seed: [] }
+    if seen.len() < SPACES.len() + 1 { fail fault("ServiceFailure", "The users could not be read") }
+    for i in 0..SPACES.len() + 1 {
+        let .Docs { docs, .. } = seen[i] else { fail fault("ServiceFailure", "The users could not be read") }
+        for d in docs { try { add(mut w, d)? } catch { std.Malformed { .. } => fail fault("ServiceFailure", "The document ${d.space}/${d.name} is damaged") } }
+    }
+    w
+}
+priv fn add(mut w: World, d: base.Doc) fails { std.Malformed } {
+    match d.space {
+        "user" => w.users.insert(d.name.clone(), (auth.User.decode(d.body)?, d.ver)),
+        "key" => w.keys.insert(d.name.clone(), (auth.Key.decode(d.body)?, d.ver)),
+        "group" => w.groups.insert(d.name.clone(), (auth.Group.decode(d.body)?, d.ver)),
+        "policy" => w.policies.insert(d.name.clone(), (auth.Policy.decode(d.body)?, d.ver)),
+        "session" => w.sessions.insert(d.name.clone(), (auth.Session.decode(d.body)?, d.ver)),
+        "setting" => { if d.name == auth.SEED { w.seed = d.body.clone() } }
+        _ => {}
+    }
+}
+
+priv fn missing(what: str, name: str) -> base.Fault { fault("NoSuchEntity", "The $what with name $name cannot be found.") }
+priv fn the_user(w: World, name: str) -> (auth.User, u64) fails { base.Fault } { w.users.lookup(name) ?? (fail missing("user", name)) }
+priv fn the_group(w: World, name: str) -> (auth.Group, u64) fails { base.Fault } { w.groups.lookup(name) ?? (fail missing("group", name)) }
+priv fn the_policy(w: World, r: base.S3Req) -> (auth.Policy, u64) fails { base.Fault } {
+    let arn = need(r, "PolicyArn")?
+    let name = auth.policy_name(arn)
+    let got = w.policies.lookup(name) ?? (fail missing("policy", name))
+    if arn != policy_arn(got.0) && !(arn.starts_with("arn:aws:iam:::policy/") && arn.ends_with("/$name")) { fail missing("policy", arn) }
+    got
+}
+
+priv fn policy_arn(p: auth.Policy) -> str { "arn:aws:iam::${auth.ACCOUNT}:policy${p.path}${p.name}" }
+priv fn user_arn(u: auth.User) -> str { if u.root { "arn:aws:iam::${auth.ACCOUNT}:root" } else { "arn:aws:iam::${auth.ACCOUNT}:user${u.path}${u.name}" } }
+
+// ---- parameters ----
+
+priv fn need(r: base.S3Req, name: str) -> str fails { base.Fault } {
+    let v = r.arg(name) ?? ""
+    if v.is_empty() { fail fault("ValidationError", "The parameter $name is missing") }
+    v
+}
+priv fn new_name(r: base.S3Req, param: str) -> str fails { base.Fault } {
+    let n = need(r, param)?
+    if n.len() > 64 || !auth.plain_name(n) { fail fault("ValidationError", "$param may have up to 64 letters, digits and +=,.@_-") }
+    n
+}
+/// `/`, or names between slashes.
+priv fn path_of(r: base.S3Req) -> str fails { base.Fault } {
+    let p = r.arg("Path") ?? "/"
+    if p == "/" { return p }
+    if p.len() > 512 || !p.starts_with("/") || !p.ends_with("/") { fail fault("ValidationError", "Path must begin and end with a slash") }
+    for part in p[1..p.len() - 1].clone().split("/") { if !auth.plain_name(part) { fail fault("ValidationError", "Path has characters that aren't allowed") } }
+    p
+}
+priv fn policy_doc(r: base.S3Req) -> Vec<u8> fails { base.Fault } {
+    let d = std.bytes.of_str(need(r, "PolicyDocument")?)
+    if auth.check_user_policy(d) is .Some(f) { fail fault("MalformedPolicyDocument", if f is .S3 { detail, .. } { detail.clone() } else { "" }) }
+    d
+}
+
+/// The parameters each call understands, besides `Action` and `Version`.
+priv const KNOWN: [(str, str); 41] = [
+    ("CreateUser", "UserName Path"), ("GetUser", "UserName"), ("ListUsers", "PathPrefix MaxItems"), ("DeleteUser", "UserName"),
+    ("CreateAccessKey", "UserName AccessKeyId SecretAccessKey"), ("ListAccessKeys", "UserName MaxItems"), ("DeleteAccessKey", "UserName AccessKeyId"), ("UpdateAccessKey", "UserName AccessKeyId Status"),
+    ("PutUserPolicy", "UserName PolicyName PolicyDocument"), ("GetUserPolicy", "UserName PolicyName"), ("DeleteUserPolicy", "UserName PolicyName"), ("ListUserPolicies", "UserName MaxItems"),
+    ("PutGroupPolicy", "GroupName PolicyName PolicyDocument"), ("GetGroupPolicy", "GroupName PolicyName"), ("DeleteGroupPolicy", "GroupName PolicyName"), ("ListGroupPolicies", "GroupName MaxItems"),
+    ("CreateGroup", "GroupName Path"), ("GetGroup", "GroupName MaxItems"), ("ListGroups", "PathPrefix MaxItems"), ("DeleteGroup", "GroupName"),
+    ("AddUserToGroup", "GroupName UserName"), ("RemoveUserFromGroup", "GroupName UserName"), ("ListGroupsForUser", "UserName MaxItems"),
+    ("CreatePolicy", "PolicyName PolicyDocument Path Description"), ("GetPolicy", "PolicyArn"), ("ListPolicies", "PathPrefix Scope MaxItems"), ("DeletePolicy", "PolicyArn"),
+    ("CreatePolicyVersion", "PolicyArn PolicyDocument SetAsDefault"), ("GetPolicyVersion", "PolicyArn VersionId"), ("ListPolicyVersions", "PolicyArn MaxItems"),
+    ("AttachUserPolicy", "UserName PolicyArn"), ("DetachUserPolicy", "UserName PolicyArn"), ("ListAttachedUserPolicies", "UserName MaxItems"),
+    ("AttachGroupPolicy", "GroupName PolicyArn"), ("DetachGroupPolicy", "GroupName PolicyArn"), ("ListAttachedGroupPolicies", "GroupName MaxItems"),
+    ("ListEntitiesForPolicy", "PolicyArn MaxItems"), ("GetAccountSummary", ""),
+    ("GetCallerIdentity", ""), ("GetSessionToken", "DurationSeconds"), ("AssumeRole", "RoleArn RoleSessionName DurationSeconds Policy"),
+]
+
+priv fn check_args(r: base.S3Req, action: str) fails { base.Fault } {
+    let sts = action == "GetCallerIdentity" || action == "GetSessionToken" || action == "AssumeRole"
+    for k in KNOWN {
+        if k.0 != action || sts != (r.op == base.S3Op.Sts) { continue }
+        let known = k.1.split(" ")
+        for i in 0..r.args.len() {
+            let a = r.args[i].0.clone()
+            for j in 0..i { if r.args[j].0 == a { fail fault("ValidationError", "$a is there twice") } }
+            if a != "Action" && a != "Version" && !known.contains(a) { fail fault("ValidationError", "s0 doesn't support the parameter $a of $action") }
+        }
+        return
+    }
+    fail fault("InvalidAction", "s0 doesn't support the action $action")
+}
+
+// ---- making secrets ----
+
+priv const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+/// 64 bytes that only this request gets. Asking again after a lost answer gives the same ones.
+priv fn fresh(w: World, r: base.S3Req, use_for: str) -> [u8; 64] fails { base.Fault } {
+    if w.seed.len() < 32 || r.token.is_empty() { fail fault("ServiceFailure", "The cluster has no seed for secrets") }
+    std.crypto.hmac_sha512(w.seed, "s0 iam 1\n$use_for\n${r.token}")
+}
+/// An ID with 80 random bits.
+priv fn fresh_id(w: World, r: base.S3Req, prefix: str) -> str fails { base.Fault } {
+    let b = fresh(w, r, "id $prefix")?
+    let out = prefix.clone()
+    for i in 0..16 { out.push_byte(LETTERS.byte((b[i] & 31).to_u64())) }
+    out
+}
+priv fn fresh_secret(w: World, r: base.S3Req, use_for: str, bytes: u64) -> str fails { base.Fault }
+{
+    let b = fresh(w, r, use_for)?
+    std.enc.base64_str(b[..bytes], .UrlNoPad)
+}
+
+// ---- changes ----
+
+priv fn put_user(u: auth.User, ver: u64) -> base.Change { .PutDoc { space: "user", name: u.name.clone(), body: u.encode(), if_ver: .Some(ver) } }
+priv fn put_group(g: auth.Group, ver: u64) -> base.Change { .PutDoc { space: "group", name: g.name.clone(), body: g.encode(), if_ver: .Some(ver) } }
+priv fn put_policy(p: auth.Policy, ver: u64) -> base.Change { .PutDoc { space: "policy", name: p.name.clone(), body: p.encode(), if_ver: .Some(ver) } }
+priv fn put_key(k: auth.Key, name: str, ver: u64) -> base.Change { .PutDoc { space: "key", name: name.clone(), body: k.encode(), if_ver: .Some(ver) } }
+priv fn drop_doc(space: str, name: str) -> base.Change { .DropDoc { space: space.clone(), name: name.clone() } }
+priv fn does(move c: base.Change, move result: str) -> Plan { Plan { change: .Some(move c), extra: [], result: move result } }
+priv fn says(move result: str) -> Plan { Plan { change: .None, extra: [], result: move result } }
+
+priv fn user_xml(u: auth.User) -> str { "${leaf("Path", u.path)}${leaf("UserName", u.name)}${leaf("UserId", u.id)}${leaf("Arn", user_arn(u))}${leaf("CreateDate", auth.iso_text(u.created_ms))}" }
+priv fn group_xml(g: auth.Group) -> str {
+    "${leaf("Path", g.path)}${leaf("GroupName", g.name)}${leaf("GroupId", g.id)}${leaf("Arn", "arn:aws:iam::${auth.ACCOUNT}:group${g.path}${g.name}")}${leaf("CreateDate", auth.iso_text(g.created_ms))}"
+}
+priv fn policy_xml(w: World, p: auth.Policy) -> str {
+    let n: u64 = 0
+    for u in w.users.values_view() { if u.0.attached.contains(p.name) { n += 1 } }
+    for g in w.groups.values_view() { if g.0.attached.contains(p.name) { n += 1 } }
+    "${leaf("PolicyName", p.name)}${leaf("PolicyId", p.id)}${leaf("Arn", policy_arn(p))}${leaf("Path", p.path)}${leaf("DefaultVersionId", "v1")}${leaf("AttachmentCount", "$n")}${leaf("IsAttachable", "true")}${leaf("Description", p.note)}${leaf("CreateDate", auth.iso_text(p.created_ms))}${leaf("UpdateDate", auth.iso_text(p.updated_ms))}"
+}
+priv fn member(x: str) -> str { "<member>$x</member>" }
+/// s0 always sends the whole list, whatever `MaxItems` says.
+priv fn whole_list(name: str, items: str) -> str { "${leaf("IsTruncated", "false")}<$name>$items</$name>" }
+/// IAM sends policy documents percent-encoded.
+priv fn doc_text(d: Vec<u8>) -> str {
+    let s = ""
+    std.enc.push_percent_bytes(mut s, d, .Component)
+    s
+}
+priv fn without(xs: Vec<str>, x: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in xs { if y != x { out.push(y.clone()) } }
+    out
+}
+priv fn inline_of(xs: Vec<(str, Vec<u8>)>, name: str) -> Vec<u8> fails { base.Fault } {
+    for x in xs { if x.0 == name { return x.1.clone() } }
+    fail missing("policy", name)
+}
+
+priv fn plan(now: base.Now, r: base.S3Req, w: World) -> Plan fails { base.Fault } {
+    let action = need(r, "Action")?
+    check_args(r, action)?
+    if w.sessions.contains(r.who.access) && action != "GetCallerIdentity" { fail fault("AccessDenied", "Temporary credentials can't be used for this") }
+    // The one target that a permission on users doesn't reach.
+    let target = r.arg("UserName") ?? r.who.user
+    if target == auth.ROOT && !r.who.root && r.op == base.S3Op.Iam && (r.arg("UserName").is_some() || action.contains("User")) { fail fault("AccessDenied", "Only root may do this to root") }
+    if r.op == base.S3Op.Sts { return plan_sts(now, r, w, action)? }
+    if action.contains("AccessKey") { return plan_keys(now, r, w, action, target)? }
+    if action.ends_with("PolicyVersion") || action.ends_with("PolicyVersions") || action == "CreatePolicy" || action == "GetPolicy" || action == "DeletePolicy" || action == "ListPolicies" || action == "ListEntitiesForPolicy" {
+        return plan_policies(now, r, w, action)?
+    }
+    if action.contains("Group") { return plan_groups(now, r, w, action)? }
+    plan_users(now, r, w, action, target)?
+}
+
+priv fn plan_users(now: base.Now, r: base.S3Req, w: World, action: str, target: str) -> Plan fails { base.Fault } {
+    match action {
+        "CreateUser" => {
+            let name = new_name(r, "UserName")?
+            if w.users.contains(name) { fail fault("EntityAlreadyExists", "User with name $name already exists.") }
+            let u = auth.User.new(name, fresh_id(w, r, "S0US")?, now.wall)
+            u.path = path_of(r)?
+            return does(put_user(u, 0), "<User>${user_xml(u)}</User>")
+        }
+        "ListUsers" => {
+            let out = ""
+            let prefix = r.arg("PathPrefix") ?? "/"
+            for u in w.users.values_view() { if u.0.path.starts_with(prefix) { out.push(member(user_xml(u.0))) } }
+            return says(whole_list("Users", out))
+        }
+        "GetAccountSummary" => {
+            let out = ""
+            for (name, n) in [("Users", w.users.len()), ("Groups", w.groups.len()), ("Policies", w.policies.len()), ("AccessKeysPerUserQuota", 100u64)] { out.push("<entry>${leaf("key", name)}${leaf("value", "$n")}</entry>") }
+            return says("<SummaryMap>$out</SummaryMap>")
+        }
+        _ => {}
+    }
+    let (u, ver) = the_user(w, target)?
+    match action {
+        "GetUser" => says("<User>${user_xml(u)}</User>"),
+        "DeleteUser" => {
+            need(r, "UserName")?
+            if u.root { fail fault("DeleteConflict", "The root user can't be deleted.") }
+            for k in w.keys.values_view() { if k.0.user == u.name && k.0.user_id == u.id { fail fault("DeleteConflict", "Cannot delete entity, must delete access keys first.") } }
+            if !u.attached.is_empty() { fail fault("DeleteConflict", "Cannot delete entity, must detach all policies first.") }
+            if !u.inline.is_empty() { fail fault("DeleteConflict", "Cannot delete entity, must delete policies first.") }
+            if !u.groups.is_empty() { fail fault("DeleteConflict", "Cannot delete entity, must remove users from group first.") }
+            does(drop_doc("user", u.name), "")
+        }
+        "PutUserPolicy" => {
+            let name = new_name(r, "PolicyName")?
+            let doc = policy_doc(r)?
+            u.inline.retain { x => x.0 != name }
+            u.inline.push((move name, move doc))
+            does(put_user(u, ver), "")
+        }
+        "GetUserPolicy" => {
+            let name = need(r, "PolicyName")?
+            says("${leaf("UserName", u.name)}${leaf("PolicyName", name)}${leaf("PolicyDocument", doc_text(inline_of(u.inline, name)?))}")
+        }
+        "DeleteUserPolicy" => {
+            let name = need(r, "PolicyName")?
+            let _ = inline_of(u.inline, name)?
+            u.inline.retain { x => x.0 != name }
+            does(put_user(u, ver), "")
+        }
+        "ListUserPolicies" => says(names_xml(u.inline)),
+        "AttachUserPolicy" => {
+            let (p, _) = the_policy(w, r)?
+            if !u.attached.contains(p.name) { u.attached.push(p.name.clone()) }
+            does(put_user(u, ver), "")
+        }
+        "DetachUserPolicy" => {
+            let name = auth.policy_name(need(r, "PolicyArn")?)
+            if !u.attached.contains(name) { fail missing("policy", name) }
+            u.attached = without(u.attached, name)
+            does(put_user(u, ver), "")
+        }
+        "ListAttachedUserPolicies" => says(attached_xml(w, u.attached)),
+        _ => fail fault("InvalidAction", "s0 doesn't support the action $action"),
+    }
+}
+
+priv fn names_xml(xs: Vec<(str, Vec<u8>)>) -> str {
+    let out = ""
+    for x in xs { out.push(leaf("member", x.0)) }
+    whole_list("PolicyNames", out)
+}
+priv fn attached_xml(w: World, names: Vec<str>) -> str {
+    let out = ""
+    for n in names { if w.policies.get_view(n) is .Some(p) { out.push(member("${leaf("PolicyName", n)}${leaf("PolicyArn", policy_arn(p.0))}")) } }
+    whole_list("AttachedPolicies", out)
+}
+
+priv fn plan_groups(now: base.Now, r: base.S3Req, w: World, action: str) -> Plan fails { base.Fault } {
+    match action {
+        "CreateGroup" => {
+            let name = new_name(r, "GroupName")?
+            if w.groups.contains(name) { fail fault("EntityAlreadyExists", "Group with name $name already exists.") }
+            let g = auth.Group { name: move name, id: fresh_id(w, r, "S0GR")?, path: path_of(r)?, created_ms: now.wall, attached: [], inline: [] }
+            return does(put_group(g, 0), "<Group>${group_xml(g)}</Group>")
+        }
+        "ListGroups" => {
+            let out = ""
+            let prefix = r.arg("PathPrefix") ?? "/"
+            for g in w.groups.values_view() { if g.0.path.starts_with(prefix) { out.push(member(group_xml(g.0))) } }
+            return says(whole_list("Groups", out))
+        }
+        "ListGroupsForUser" => {
+            let (u, _) = the_user(w, need(r, "UserName")?)?
+            let out = ""
+            for n in u.groups { if w.groups.get_view(n) is .Some(g) { out.push(member(group_xml(g.0))) } }
+            return says(whole_list("Groups", out))
+        }
+        _ => {}
+    }
+    let (g, ver) = the_group(w, need(r, "GroupName")?)?
+    match action {
+        "GetGroup" => {
+            let out = ""
+            for u in w.users.values_view() { if u.0.groups.contains(g.name) { out.push(member(user_xml(u.0))) } }
+            says("<Group>${group_xml(g)}</Group>${whole_list("Users", out)}")
+        }
+        "DeleteGroup" => {
+            for u in w.users.values_view() { if u.0.groups.contains(g.name) { fail fault("DeleteConflict", "Cannot delete entity, must remove users from group first.") } }
+            if !g.attached.is_empty() || !g.inline.is_empty() { fail fault("DeleteConflict", "Cannot delete entity, must delete policies first.") }
+            does(drop_doc("group", g.name), "")
+        }
+        "AddUserToGroup" | "RemoveUserFromGroup" => {
+            let (u, user_ver) = the_user(w, need(r, "UserName")?)?
+            let inside = u.groups.contains(g.name)
+            if action == "AddUserToGroup" { if !inside { u.groups.push(g.name.clone()) } }
+            else {
+                if !inside { fail missing("user", u.name) }
+                u.groups = without(u.groups, g.name)
+            }
+            does(put_user(u, user_ver), "")
+        }
+        "PutGroupPolicy" => {
+            let name = new_name(r, "PolicyName")?
+            let doc = policy_doc(r)?
+            g.inline.retain { x => x.0 != name }
+            g.inline.push((move name, move doc))
+            does(put_group(g, ver), "")
+        }
+        "GetGroupPolicy" => {
+            let name = need(r, "PolicyName")?
+            says("${leaf("GroupName", g.name)}${leaf("PolicyName", name)}${leaf("PolicyDocument", doc_text(inline_of(g.inline, name)?))}")
+        }
+        "DeleteGroupPolicy" => {
+            let name = need(r, "PolicyName")?
+            let _ = inline_of(g.inline, name)?
+            g.inline.retain { x => x.0 != name }
+            does(put_group(g, ver), "")
+        }
+        "ListGroupPolicies" => says(names_xml(g.inline)),
+        "AttachGroupPolicy" => {
+            let (p, _) = the_policy(w, r)?
+            if !g.attached.contains(p.name) { g.attached.push(p.name.clone()) }
+            does(put_group(g, ver), "")
+        }
+        "DetachGroupPolicy" => {
+            let name = auth.policy_name(need(r, "PolicyArn")?)
+            if !g.attached.contains(name) { fail missing("policy", name) }
+            g.attached = without(g.attached, name)
+            does(put_group(g, ver), "")
+        }
+        "ListAttachedGroupPolicies" => says(attached_xml(w, g.attached)),
+        _ => fail fault("InvalidAction", "s0 doesn't support the action $action"),
+    }
+}
+
+priv fn plan_policies(now: base.Now, r: base.S3Req, w: World, action: str) -> Plan fails { base.Fault } {
+    match action {
+        "CreatePolicy" => {
+            let name = new_name(r, "PolicyName")?
+            if w.policies.contains(name) { fail fault("EntityAlreadyExists", "A policy called $name already exists.") }
+            let note = r.arg("Description") ?? ""
+            if note.len() > 1000 { fail fault("ValidationError", "The description is too long") }
+            let p = auth.Policy { name: move name, id: fresh_id(w, r, "S0PO")?, path: path_of(r)?, note: move note, created_ms: now.wall, updated_ms: now.wall, doc: policy_doc(r)? }
+            return does(put_policy(p, 0), "<Policy>${policy_xml(w, p)}</Policy>")
+        }
+        "ListPolicies" => {
+            let out = ""
+            let prefix = r.arg("PathPrefix") ?? "/"
+            if (r.arg("Scope") ?? "All") != "AWS" { for p in w.policies.values_view() { if p.0.path.starts_with(prefix) { out.push(member(policy_xml(w, p.0))) } } }
+            return says(whole_list("Policies", out))
+        }
+        _ => {}
+    }
+    let (p, ver) = the_policy(w, r)?
+    let version = "${leaf("VersionId", "v1")}${leaf("IsDefaultVersion", "true")}${leaf("CreateDate", auth.iso_text(p.updated_ms))}"
+    match action {
+        "GetPolicy" => says("<Policy>${policy_xml(w, p)}</Policy>"),
+        "DeletePolicy" => {
+            for u in w.users.values_view() { if u.0.attached.contains(p.name) { fail fault("DeleteConflict", "Cannot delete a policy attached to entities.") } }
+            for g in w.groups.values_view() { if g.0.attached.contains(p.name) { fail fault("DeleteConflict", "Cannot delete a policy attached to entities.") } }
+            does(drop_doc("policy", p.name), "")
+        }
+        // s0 keeps one version, the one in force.
+        "CreatePolicyVersion" => {
+            if (r.arg("SetAsDefault") ?? "false") != "true" { fail fault("ValidationError", "s0 keeps one version of a policy, so SetAsDefault must be true") }
+            p.doc = policy_doc(r)?
+            p.updated_ms = now.wall
+            does(put_policy(p, ver), "<PolicyVersion>$version</PolicyVersion>")
+        }
+        "GetPolicyVersion" => {
+            if need(r, "VersionId")? != "v1" { fail missing("policy version", r.arg("VersionId") ?? "") }
+            says("<PolicyVersion>${leaf("Document", doc_text(p.doc))}$version</PolicyVersion>")
+        }
+        "ListPolicyVersions" => says(whole_list("Versions", member(version))),
+        "ListEntitiesForPolicy" => {
+            let users = ""
+            let groups = ""
+            for u in w.users.values_view() { if u.0.attached.contains(p.name) { users.push(member("${leaf("UserName", u.0.name)}${leaf("UserId", u.0.id)}")) } }
+            for g in w.groups.values_view() { if g.0.attached.contains(p.name) { groups.push(member("${leaf("GroupName", g.0.name)}${leaf("GroupId", g.0.id)}")) } }
+            says("<PolicyRoles></PolicyRoles><PolicyUsers>$users</PolicyUsers>${whole_list("PolicyGroups", groups)}")
+        }
+        _ => fail fault("InvalidAction", "s0 doesn't support the action $action"),
+    }
+}
+
+priv fn plan_keys(now: base.Now, r: base.S3Req, w: World, action: str, target: str) -> Plan fails { base.Fault } {
+    let (u, _) = the_user(w, target)?
+    match action {
+        "CreateAccessKey" => {
+            // An extension: keys that move here from another server keep their ID and secret.
+            let own = r.arg("AccessKeyId").is_some() || r.arg("SecretAccessKey").is_some()
+            let access = if own { need(r, "AccessKeyId")? } else { fresh_id(w, r, "S0AK")? }
+            let secret = if own { need(r, "SecretAccessKey")? } else { fresh_secret(w, r, "secret", 30)? }
+            if access.len() < 3 || access.len() > 128 || !auth.plain_name(access) || access == auth.ROOT { fail fault("ValidationError", "AccessKeyId needs 3 to 128 letters, digits and +=,.@_-") }
+            if secret.len() < 8 || secret.len() > 256 { fail fault("ValidationError", "SecretAccessKey needs 8 to 256 characters") }
+            for k in w.keys.values_view() { if k.0.access == access { fail fault("EntityAlreadyExists", "This access key already exists.") } }
+            if w.sessions.contains(access) { fail fault("EntityAlreadyExists", "This access key already exists.") }
+            let k = auth.Key { access: access.clone(), secret: secret.clone(), user: u.name.clone(), user_id: u.id.clone(), active: true, created_ms: now.wall }
+            does(put_key(k, access, 0), "<AccessKey>${leaf("UserName", u.name)}${leaf("AccessKeyId", access)}${leaf("Status", "Active")}${leaf("SecretAccessKey", secret)}${leaf("CreateDate", auth.iso_text(now.wall))}</AccessKey>")
+        }
+        "ListAccessKeys" => {
+            let out = ""
+            for k in w.keys.values_view() {
+                if k.0.user != u.name || k.0.user_id != u.id { continue }
+                out.push(member("${leaf("UserName", u.name)}${leaf("AccessKeyId", k.0.access)}${leaf("Status", if k.0.active { "Active" } else { "Inactive" })}${leaf("CreateDate", auth.iso_text(k.0.created_ms))}"))
+            }
+            says(whole_list("AccessKeyMetadata", out))
+        }
+        _ => {
+            // The permission was judged by the user's name, so the key must really be that user's.
+            let id = need(r, "AccessKeyId")?
+            let (k, ver) = w.keys.lookup(id) ?? (fail missing("Access Key", id))
+            if id == auth.ROOT || k.user != u.name { fail missing("Access Key", id) }
+            if action == "DeleteAccessKey" { return does(drop_doc("key", id), "") }
+            match need(r, "Status")? { "Active" => { k.active = true }, "Inactive" => { k.active = false }, _ => fail fault("ValidationError", "Status must be Active or Inactive") }
+            does(put_key(k, id, ver), "")
+        }
+    }
+}
+
+priv fn plan_sts(now: base.Now, r: base.S3Req, w: World, action: str) -> Plan fails { base.Fault } {
+    let (u, _) = the_user(w, r.who.user)?
+    if action == "GetCallerIdentity" { return says("${leaf("Arn", user_arn(u))}${leaf("UserId", u.id)}${leaf("Account", auth.ACCOUNT)}") }
+    let text = r.arg("DurationSeconds") ?? "$SESSION_USUAL"
+    let seconds = std.num.parse_u64(text) ?? 0
+    if seconds < SESSION_MIN || seconds > SESSION_MAX { fail fault("ValidationError", "DurationSeconds must be between $SESSION_MIN and $SESSION_MAX") }
+    // There are no roles. As on MinIO, `AssumeRole` gives the caller's own rights, narrowed by `Policy`.
+    let narrow: Vec<u8> = []
+    let name = "session"
+    if action == "AssumeRole" {
+        name = new_name(r, "RoleSessionName")?
+        if r.arg("Policy") is .Some(p) {
+            narrow = std.bytes.of_str(p)
+            if auth.check_user_policy(narrow) is .Some(f) { fail fault("MalformedPolicyDocument", if f is .S3 { detail, .. } { detail.clone() } else { "" }) }
+        }
+    }
+    let s = auth.Session { access: fresh_id(w, r, "S0AS")?, secret: fresh_secret(w, r, "session secret", 30)?, token: fresh_secret(w, r, "session token", 48)?, user: u.name.clone(), user_id: u.id.clone(),
+        name: name.clone(), until_ms: now.wall + seconds * 1000, policy: move narrow }
+    let out = "<Credentials>${leaf("AccessKeyId", s.access)}${leaf("SecretAccessKey", s.secret)}${leaf("SessionToken", s.token)}${leaf("Expiration", auth.iso_text(s.until_ms))}</Credentials>"
+    if action == "AssumeRole" { out.push("<AssumedRoleUser>${leaf("AssumedRoleId", "${u.id}:$name")}${leaf("Arn", "arn:aws:sts::${auth.ACCOUNT}:assumed-role/${u.name}/$name")}</AssumedRoleUser>") }
+    let p = does(.PutDoc { space: "session", name: s.access.clone(), body: s.encode(), if_ver: .Some(0) }, move out)
+    // Every new session clears away two that ran out more than an hour ago, so they never pile up.
+    for x in w.sessions.values_view() {
+        if p.extra.len() < 2 && x.0.until_ms + 3_600_000 < now.wall { p.extra.push(drop_doc("session", x.0.access)) }
+    }
+    p
 }

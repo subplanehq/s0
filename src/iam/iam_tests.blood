@@ -1,0 +1,197 @@
+namespace iam
+
+/// A cluster in memory whose first documents are set, as the server does it.
+priv fn cluster() -> fake.Bench {
+    let b = fake.Bench.new()
+    for c in auth.first_docs("rootkey", "rootsecret", b"0123456789abcdef0123456789abcdef").ok() ?? [] { let _ = b.change(c.clone()) }
+    b
+}
+priv fn directory(mut b: fake.Bench) -> auth.Directory {
+    let all: Vec<base.Doc> = []
+    let ver: u64 = 0
+    for space in SPACES { if b.ask(.ListDocs { space: space.clone() }) is .Docs { docs, ver: v } { ver = v; for d in docs { all.push(d.clone()) } } }
+    auth.Directory.load(move all, ver)
+}
+
+/// Signs a call as a client would, lets `auth` judge it, and runs it. `token` is the server's request ID.
+priv fn call(mut b: fake.Bench, access: str, secret: str, session: str, op: base.S3Op, args: Vec<(str, str)>, token: str) -> (u32, str) {
+    let body = ""
+    for a in args {
+        if !body.is_empty() { body.push("&") }
+        std.enc.push_percent(mut body, a.0, .Component)
+        body.push("=")
+        std.enc.push_percent(mut body, a.1, .Component)
+    }
+    let head = base.Head { method: "POST", path: "/", query: "", headers: [("host", "s0")], length: .Some(body.len()), peer: "192.0.2.1", tls: true }
+    auth.sign(mut head, auth.Keys { access: access.clone(), secret: secret.clone(), token: session.clone(), aws_region: "x" }, std.enc.hex_str(std.crypto.sha256(body)), b.now)
+    let dir = directory(mut b)
+    match auth.authenticate_body(dir, head, body, b.now) {
+        .Err(f) => (403, f.code()),
+        .Ok(who) => {
+            let r = base.S3Req { op, bucket: "", key: [], vid: .None, args: args.clone(), head: head.clone(), who: who.clone(), token: token.clone() }
+            if !auth.permit(dir, r, .None, [], b.now) { return (403, "AccessDenied") }
+            let a = b.small(r, [], answer)
+            (a.status, std.text.from_utf8_lossy(a.body))
+        }
+    }
+}
+priv fn by_root(mut b: fake.Bench, args: Vec<(str, str)>, token: str) -> (u32, str) { call(mut b, "rootkey", "rootsecret", "", .Iam, args, token) }
+priv fn ok(mut b: fake.Bench, args: Vec<(str, str)>, token: str) -> str {
+    let (s, text) = by_root(mut b, args, token)
+    assert (s, text.clone()) == (200, text.clone())
+    text
+}
+priv fn between(text: str, tag: str) -> str {
+    let from = (text.find("<$tag>") ?? 0) + tag.len() + 2
+    text[from..(text.find("</$tag>") ?? from)].clone()
+}
+priv fn code(r: (u32, str)) -> str { if r.1.contains("<Code>") { between(r.1, "Code") } else { r.1.clone() } }
+
+priv const READ_ALL: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:Get*\",\"Resource\":\"*\"}]}"
+priv const IAM_ALL: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"iam:*\",\"Resource\":\"*\"}]}"
+
+/// Makes a user with a key. Gives the key and its secret.
+priv fn user_with_key(mut b: fake.Bench, name: str) -> (str, str) {
+    ok(mut b, [("Action", "CreateUser"), ("UserName", name.clone())], "u-$name")
+    let k = ok(mut b, [("Action", "CreateAccessKey"), ("UserName", name.clone())], "k-$name")
+    (between(k, "AccessKeyId"), between(k, "SecretAccessKey"))
+}
+
+priv fn may_get(mut b: fake.Bench, access: str, secret: str, session: str) -> bool {
+    let head = base.Head { method: "GET", path: "/b/k", query: "", headers: [("host", "s0")], length: .Some(0), peer: "192.0.2.1", tls: true }
+    auth.sign(mut head, auth.Keys { access: access.clone(), secret: secret.clone(), token: session.clone(), aws_region: "x" }, "UNSIGNED-PAYLOAD", b.now)
+    let dir = directory(mut b)
+    if auth.authenticate(dir, head, b.now) is .Ok(who) {
+        auth.permit(dir, base.S3Req { op: .GetObject, bucket: "b", key: b"k", vid: .None, args: [], head: head.clone(), who: who.clone(), token: "t" }, .None, [], b.now)
+    } else { false }
+}
+
+test "a user from birth to end" {
+    let b = cluster()
+    let (access, secret) = user_with_key(mut b, "ann")
+    assert access.starts_with("S0AK") && access.len() == 20 && secret.len() == 40
+    assert !may_get(mut b, access, secret, "")
+    ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "1")
+    assert may_get(mut b, access, secret, "")
+    assert between(ok(mut b, [("Action", "GetUserPolicy"), ("UserName", "ann"), ("PolicyName", "p")], "2"), "PolicyDocument").starts_with("%7B%22Version")
+    ok(mut b, [("Action", "UpdateAccessKey"), ("UserName", "ann"), ("AccessKeyId", access.clone()), ("Status", "Inactive")], "3")
+    assert !may_get(mut b, access, secret, "")
+    ok(mut b, [("Action", "UpdateAccessKey"), ("UserName", "ann"), ("AccessKeyId", access.clone()), ("Status", "Active")], "4")
+    assert code(by_root(mut b, [("Action", "DeleteUser"), ("UserName", "ann")], "5")) == "DeleteConflict"
+    ok(mut b, [("Action", "DeleteAccessKey"), ("UserName", "ann"), ("AccessKeyId", access.clone())], "6")
+    ok(mut b, [("Action", "DeleteUserPolicy"), ("UserName", "ann"), ("PolicyName", "p")], "7")
+    ok(mut b, [("Action", "DeleteUser"), ("UserName", "ann")], "8")
+    assert by_root(mut b, [("Action", "GetUser"), ("UserName", "ann")], "9").0 == 404
+}
+
+test "groups and shared policies" {
+    let b = cluster()
+    let (access, secret) = user_with_key(mut b, "ann")
+    let arn = between(ok(mut b, [("Action", "CreatePolicy"), ("PolicyName", "read"), ("PolicyDocument", READ_ALL)], "1"), "Arn")
+    ok(mut b, [("Action", "CreateGroup"), ("GroupName", "staff"), ("Path", "/x/")], "2")
+    ok(mut b, [("Action", "AttachGroupPolicy"), ("GroupName", "staff"), ("PolicyArn", arn.clone())], "3")
+    assert !may_get(mut b, access, secret, "")
+    ok(mut b, [("Action", "AddUserToGroup"), ("GroupName", "staff"), ("UserName", "ann")], "4")
+    assert may_get(mut b, access, secret, "")
+    assert ok(mut b, [("Action", "GetGroup"), ("GroupName", "staff")], "5").contains("<UserName>ann</UserName>")
+    assert ok(mut b, [("Action", "GetPolicy"), ("PolicyArn", arn.clone())], "6").contains("<AttachmentCount>1<")
+    let kept: Vec<Vec<(str, str)>> = [[("Action", "DeletePolicy"), ("PolicyArn", arn.clone())], [("Action", "DeleteGroup"), ("GroupName", "staff")], [("Action", "DeleteUser"), ("UserName", "ann")]]
+    for args in kept {
+        assert code(by_root(mut b, args, "7")) == "DeleteConflict"
+    }
+    ok(mut b, [("Action", "DetachGroupPolicy"), ("GroupName", "staff"), ("PolicyArn", arn.clone())], "8")
+    assert !may_get(mut b, access, secret, "")
+    ok(mut b, [("Action", "AttachUserPolicy"), ("UserName", "ann"), ("PolicyArn", arn.clone())], "9")
+    assert may_get(mut b, access, secret, "")
+    // A lost policy document denies, because it might have held a denial.
+    ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "10")
+    let _ = b.change(.DropDoc { space: "policy", name: "read" })
+    assert !may_get(mut b, access, secret, "")
+}
+
+test "temporary credentials run out and can't grow" {
+    let b = cluster()
+    let (access, secret) = user_with_key(mut b, "ann")
+    let assume: Vec<(str, str)> = [("Action", "AssumeRole"), ("RoleArn", "arn:aws:iam::000000000000:role/any"), ("RoleSessionName", "job"), ("DurationSeconds", "900")]
+    let t = call(mut b, access, secret, "", .Sts, assume, "s1").1
+    let a2 = between(t, "AccessKeyId")
+    let s2 = between(t, "SecretAccessKey")
+    let token = between(t, "SessionToken")
+    // Ann herself may not read yet, so neither may the session.
+    assert !may_get(mut b, a2, s2, token)
+    ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL.replace("s3:Get*", "*"))], "1")
+    assert may_get(mut b, a2, s2, token)
+    assert !may_get(mut b, a2, s2, "")
+    // F-PRIVESC-INHERIT: no lasting key, and no longer session, out of a session.
+    assert code(call(mut b, a2, s2, token, .Iam, [("Action", "CreateAccessKey"), ("UserName", "ann")], "2")) == "AccessDenied"
+    assert code(call(mut b, a2, s2, token, .Sts, assume, "3")) == "AccessDenied"
+    assert call(mut b, a2, s2, token, .Sts, [("Action", "GetCallerIdentity")], "4").1.contains("user/ann<")
+    let narrow = assume.clone()
+    narrow.push(("Policy", READ_ALL.replace("s3:Get*", "s3:PutObject")))
+    let n = call(mut b, access, secret, "", .Sts, narrow, "s2").1
+    assert !may_get(mut b, between(n, "AccessKeyId"), between(n, "SecretAccessKey"), between(n, "SessionToken"))
+    b.now.wall += 900_000
+    assert !may_get(mut b, a2, s2, token)
+    assert may_get(mut b, access, secret, "")
+    // The next session tidies up the old ones.
+    b.now.wall += 4_000_000
+    let _ = call(mut b, access, secret, "", .Sts, assume, "s3")
+    if b.ask(.ListDocs { space: "session" }) is .Docs { docs, .. } { assert docs.len() == 1 }
+}
+
+test "whoever manages users still can't reach root" {
+    let b = cluster()
+    let (access, secret) = user_with_key(mut b, "eve")
+    ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "eve"), ("PolicyName", "p"), ("PolicyDocument", IAM_ALL)], "1")
+    let (ann_key, _) = user_with_key(mut b, "ann")
+    let tries: Vec<Vec<(str, str)>> = [
+        [("Action", "CreateAccessKey"), ("UserName", "root")], [("Action", "ListAccessKeys"), ("UserName", "root")], [("Action", "GetUser"), ("UserName", "root")],
+    ]
+    for args in tries { assert code(call(mut b, access, secret, "", .Iam, args, "2")) == "AccessDenied" }
+    assert code(call(mut b, access, secret, "", .Iam, [("Action", "PutUserPolicy"), ("UserName", "root"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "3")) == "AccessDenied"
+    assert code(by_root(mut b, [("Action", "DeleteUser"), ("UserName", "root")], "4")) == "DeleteConflict"
+    // The key named must belong to the user named, because only the user was judged.
+    assert code(by_root(mut b, [("Action", "DeleteAccessKey"), ("UserName", "eve"), ("AccessKeyId", ann_key.clone())], "5")) == "NoSuchEntity"
+    assert code(by_root(mut b, [("Action", "DeleteAccessKey"), ("UserName", "root"), ("AccessKeyId", "root")], "6")) == "NoSuchEntity"
+    // Without a permission, only the calls about oneself that need none.
+    let (a, s) = user_with_key(mut b, "bob")
+    assert code(call(mut b, a, s, "", .Iam, [("Action", "ListUsers")], "7")) == "AccessDenied"
+    assert call(mut b, a, s, "", .Sts, [("Action", "GetCallerIdentity")], "8").0 == 200
+}
+
+test "an old key doesn't come back with a new user of the same name" {
+    let b = cluster()
+    let (access, secret) = user_with_key(mut b, "ann")
+    // As if the key was made while the user was being deleted.
+    let _ = b.change(.DropDoc { space: "user", name: "ann" })
+    ok(mut b, [("Action", "CreateUser"), ("UserName", "ann")], "again")
+    ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "1")
+    assert !may_get(mut b, access, secret, "")
+}
+
+test "moved keys, and refusals" {
+    let b = cluster()
+    ok(mut b, [("Action", "CreateUser"), ("UserName", "ann")], "1")
+    ok(mut b, [("Action", "CreateAccessKey"), ("UserName", "ann"), ("AccessKeyId", "oldminio"), ("SecretAccessKey", "oldsecret")], "2")
+    ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "3")
+    assert may_get(mut b, "oldminio", "oldsecret", "")
+    let bad: Vec<(Vec<(str, str)>, str)> = [
+        ([("Action", "CreateAccessKey"), ("UserName", "ann"), ("AccessKeyId", "rootkey"), ("SecretAccessKey", "12345678")], "EntityAlreadyExists"),
+        ([("Action", "CreateUser"), ("UserName", "ann")], "EntityAlreadyExists"), ([("Action", "CreateUser"), ("UserName", "a/b")], "ValidationError"),
+        ([("Action", "CreateUser"), ("UserName", "x"), ("PermissionsBoundary", "arn")], "ValidationError"), ([("Action", "CreateUser"), ("UserName", "x"), ("UserName", "y")], "ValidationError"),
+        ([("Action", "MakeCoffee")], "InvalidAction"), ([("Action", "AssumeRole")], "InvalidAction"),
+        ([("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "q"), ("PolicyDocument", "{}")], "MalformedPolicyDocument"),
+    ]
+    for x in bad { assert code(by_root(mut b, x.0, "4")) == x.1 }
+}
+
+test "a change that someone else overtook is refused" {
+    let r = fake.request(.Iam, "", "", [("Action", "CreateUser"), ("UserName", "ann")])
+    let b = cluster()
+    let seen: Vec<base.MetaRsp> = []
+    if answer(b.now, r, [], seen) is .Ask { asks } { for q in asks { seen.push(b.ask(q)) } }
+    ok(mut b, [("Action", "CreateUser"), ("UserName", "ann")], "other")
+    if answer(b.now, r, [], seen) is .Ask { asks } { for q in asks { if q is .Commit { change, .. } { seen.push(b.change(change.clone())) } } }
+    assert seen.len() == 7
+    if answer(b.now, r, [], seen) is .Reply { answer: a } { assert a.status == 409 } else { assert false }
+}

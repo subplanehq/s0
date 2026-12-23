@@ -1,0 +1,341 @@
+/// Uploads from a browser's form: `PostObject`, a `multipart/form-data` body.
+///
+/// Feed the body in. Once `ready`, every field is known and the file begins: ask `sign_in` who sent it, and
+/// `permit` whether they may, before storing anything. Bytes that came out until then must wait.
+namespace auth
+
+/// All fields together, and also the headers of one part.
+priv const FIELDS_MAX: u64 = 65536
+priv const FIELD_COUNT_MAX: u64 = 200
+
+@derive(Copy, Eq) priv enum FormAt { Edge, Headers, Value, File, End, Broken }
+
+pub struct Form {
+    at: FormAt
+    /// `\r\n--boundary`
+    edge: Vec<u8>
+    held: Vec<u8>
+    /// Up to here, `held` has no edge.
+    searched: u64
+    name: str
+    used: u64
+    /// Names are lower-case. In order.
+    pub fields: Vec<(str, str)>
+    pub filename: str
+    file_seen: bool
+    /// `content-type` came with the file, not as a field.
+    own_kind: bool
+    pub size: u64
+    range: Option<(u64, u64)>
+    sum: Option<Summer>
+}
+
+pub fn Form.new(h: base.Head) -> Result<Form, base.Fault> { try open_form(h) }
+
+priv fn open_form(h: base.Head) -> Form fails { base.Fault } {
+    let kind = h.header("content-type") ?? ""
+    if !std.text.ascii_lower_str(kind).starts_with("multipart/form-data") { fail bad("PreconditionFailed", "Bucket POST must be of the enclosure-type multipart/form-data") }
+    let boundary = parameter(kind, "boundary") ?? ""
+    if boundary.is_empty() || boundary.len() > 70 { fail bad("MalformedPOSTRequest", "The form has no usable boundary") }
+    // The first edge has no line break before it. Pretend it does.
+    Form { at: .Edge, edge: std.bytes.of_str("\r\n--$boundary"), held: b"\r\n", searched: 0, name: "", used: 0, fields: [], filename: "", file_seen: false, own_kind: false, size: 0, range: .None, sum: .None }
+}
+
+/// A parameter of a header such as `form-data; name="key"; filename="a;b"`. Names ignore case.
+priv fn parameter(header: str, name: str) -> Option<str> {
+    let i = std.text.find_byte_in(header, 0, header.len(), ';')
+    while i < header.len() {
+        i += 1
+        let from = i
+        while i < header.len() && header.byte(i) != '=' && header.byte(i) != ';' { i += 1 }
+        let key = std.text.from_utf8_lossy(std.bytes.of_str(header).view_of()[from..i]).trim()
+        let value: Vec<u8> = []
+        if i < header.len() && header.byte(i) == '=' {
+            i += 1
+            if i < header.len() && header.byte(i) == '"' {
+                i += 1
+                while i < header.len() && header.byte(i) != '"' {
+                    // Browsers write a quote as %22. Others write \" instead.
+                    if header.byte(i) == '\\' && i + 1 < header.len() && header.byte(i + 1) == '"' { i += 1 }
+                    value.push(header.byte(i))
+                    i += 1
+                }
+                while i < header.len() && header.byte(i) != ';' { i += 1 }
+            } else {
+                while i < header.len() && header.byte(i) != ';' { value.push(header.byte(i)); i += 1 }
+            }
+        }
+        if std.text.eq_ignore_ascii_case(key, name) { return (try std.text.from_utf8(value)).ok() }
+    }
+    .None
+}
+
+/// Adds the file's bytes to `out`. After a fault, every further call fails too.
+pub fn Form.feed(mut f: Form, data: [u8], mut out: Vec<u8>) -> Option<base.Fault> {
+    let r: Result<(), base.Fault> = try feed_form(mut f, data, mut out)
+    if r is .Err(e) { f.at = .Broken; return .Some(e.clone()) }
+    .None
+}
+
+priv fn form_fault(why: str) -> base.Fault { bad("MalformedPOSTRequest", why) }
+
+priv fn feed_form(mut f: Form, data: [u8], mut out: Vec<u8>) fails { base.Fault } {
+    if f.at == FormAt.Broken { fail form_fault("The form already failed") }
+    if f.at == FormAt.End { return }
+    f.held.push_bytes(data)
+    // `held[from..]` is what isn't dealt with yet.
+    let from: u64 = 0
+    loop {
+        let left = f.held.len() - from
+        match f.at {
+            .Edge => {
+                let n = f.edge.len()
+                if left < n + 2 { break }
+                if !std.bytes.eq(f.held.view_of()[from..from + n], f.edge) { fail form_fault("The form doesn't start with its boundary") }
+                let a = f.held[from + n]
+                let b = f.held[from + n + 1]
+                from += n + 2
+                f.searched = 0
+                if a == '-' && b == '-' { f.at = .End; break }
+                if a != '\r' || b != '\n' { fail form_fault("A boundary isn't followed by a line break") }
+                if f.file_seen { f.at = .End; break }
+                f.at = .Headers
+            }
+            .Headers => {
+                let end = hunt(mut f, from, b"\r\n\r\n")
+                let .Some(at) = end else {
+                    if left > 8192 { fail form_fault("The headers of a field are too long") }
+                    break
+                }
+                part_headers(mut f, from, at)?
+                from = at + 4
+                f.searched = 0
+            }
+            .Value => {
+                let edge = f.edge.clone()
+                let end = hunt(mut f, from, edge)
+                let .Some(at) = end else {
+                    if f.used + left > FIELDS_MAX + edge.len() { fail bad("MaxPostPreDataLengthExceeded", "Your POST request fields preceding the upload file were too large.") }
+                    break
+                }
+                let text = std.text.from_utf8(f.held.slice(from, at)) ?? (fail form_fault("A field isn't UTF-8"))
+                f.used += text.len() + f.name.len()
+                if f.used > FIELDS_MAX || f.fields.len() >= FIELD_COUNT_MAX { fail bad("MaxPostPreDataLengthExceeded", "Your POST request fields preceding the upload file were too large.") }
+                for x in f.fields { if x.0 == f.name { fail bad("InvalidArgument", "POST requires exactly one ${f.name}") } }
+                f.fields.push((f.name.clone(), move text))
+                from = at
+                f.searched = 0
+                f.at = .Edge
+            }
+            .File => {
+                let edge = f.edge.clone()
+                let end = hunt(mut f, from, edge)
+                // Without an edge, only the last few bytes could still begin one.
+                let safe = if end is .Some(at) { at } else if left >= edge.len() { f.held.len() - (edge.len() - 1) } else { from }
+                let piece = f.held.slice(from, safe)
+                f.size += piece.len()
+                if f.range is .Some(x) && f.size > x.1 { fail bad("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
+                if std.mem.replace(mut f.sum, .None) is .Some(s) {
+                    let t = s.clone()
+                    sum_add(mut t, piece)
+                    f.sum = .Some(move t)
+                }
+                out.push_bytes(piece)
+                from = safe
+                f.searched = 0
+                if end.is_none() { break }
+                f.at = .Edge
+            }
+            .End | .Broken => break,
+        }
+    }
+    f.held = f.held.slice(from, f.held.len())
+    f.searched = if f.searched > from { f.searched - from } else { 0 }
+}
+
+/// Finds `what` in `held[from..]`. Remembers how far it looked, so that tiny pieces don't cost a full search each.
+priv fn hunt(mut f: Form, from: u64, what: [u8]) -> Option<u64> {
+    let start = if f.searched > from { f.searched } else { from }
+    let at = std.bytes.find(f.held, start, f.held.len(), what)
+    if at < f.held.len() { return .Some(at) }
+    let back = if f.held.len() > what.len() { f.held.len() - what.len() } else { 0 }
+    f.searched = if back > start { back } else { start }
+    .None
+}
+
+priv fn part_headers(mut f: Form, from: u64, to: u64) fails { base.Fault } {
+    let text = std.text.from_utf8(f.held.slice(from, to)) ?? (fail form_fault("The headers of a field aren't UTF-8"))
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    let kind = ""
+    for line in text.split("\r\n") {
+        let colon = line.find(":") ?? (fail form_fault("A field has a bad header"))
+        let value = line[colon + 1..].trim()
+        let title = std.text.ascii_lower_str(line[..colon].clone())
+        match title {
+            "content-disposition" => { name = parameter(value, "name"); filename = parameter(value, "filename") }
+            "content-type" => { kind = value.clone() }
+            _ => {}
+        }
+    }
+    f.name = std.text.ascii_lower_str(name ?? (fail form_fault("A field has no name")))
+    if f.name != "file" { f.at = .Value; return }
+    f.at = .File
+    f.file_seen = true
+    let full = filename ?? ""
+    // Some browsers send the whole path.
+    let cut = std.bytes.rfind_byte(full, '\\') ?? 0
+    f.filename = if cut > 0 { full[cut + 1..].clone() } else { full.clone() }
+    if f.field("content-type").is_none() && !kind.is_empty() { f.fields.push(("content-type", kind.clone())); f.own_kind = true }
+    for x in f.fields {
+        if !x.0.starts_with("x-amz-checksum-") || x.0 == "x-amz-checksum-algorithm" || x.0 == "x-amz-checksum-type" { continue }
+        let k = sum_kind(x.0) ?? (fail bad("InvalidRequest", "${x.0} isn't a checksum s0 knows"))
+        if f.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- field") }
+        f.sum = .Some(sum_start(k, sum_value(k, x.1)?))
+    }
+}
+
+/// Whether the fields are complete and the file has begun.
+pub fn Form.ready(f: Form) -> bool { f.file_seen }
+
+pub fn Form.field(f: Form, name: str) -> Option<str> {
+    for x in f.fields { if x.0 == name { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// The object key, with `${filename}` filled in.
+pub fn Form.key(f: Form) -> Result<Vec<u8>, base.Fault> {
+    let k = f.field("key") ?? ""
+    if k.is_empty() { return .Err(bad("InvalidArgument", "Bucket POST must contain a field named 'key'.")) }
+    .Ok(std.bytes.of_str(k.replace("$${filename}", f.filename)))
+}
+
+/// Who sent the form. Checks the policy's signature, its date, and that it covers every field.
+/// A form without any of that is anonymous, and only the bucket policy can let it in.
+pub fn Form.sign_in(mut f: Form, dir: Directory, bucket: str, now: base.Now) -> Result<base.Identity, base.Fault> { try form_identity(mut f, dir, bucket, now) }
+
+priv fn form_identity(mut f: Form, dir: Directory, bucket: str, now: base.Now) -> base.Identity fails { base.Fault } {
+    if !f.file_seen { fail bad("InvalidArgument", "POST requires exactly one file upload per request.") }
+    if f.field("awsaccesskeyid").is_some() || f.field("signature").is_some() { fail bad("InvalidRequest", "Signature Version 2 isn't supported. Use AWS4-HMAC-SHA256.") }
+    let policy = f.field("policy") ?? ""
+    let any = !policy.is_empty()
+    for name in ["x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-signature"] { if f.field(name).is_some() { any = true } }
+    if !any { return base.Identity.nobody() }
+    for name in ["policy", "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-signature"] {
+        if (f.field(name) ?? "").is_empty() { fail bad("InvalidArgument", "Bucket POST must contain a field named '$name'.") }
+    }
+    if (f.field("x-amz-algorithm") ?? "") != ALGORITHM { fail bad("InvalidArgument", "x-amz-algorithm only supports AWS4-HMAC-SHA256") }
+    let who = base.Identity.nobody()
+    if dir.testing { who = base.Identity { user: ROOT, access: ROOT, root: true, policies: [], session_policy: [] } }
+    else {
+        let stamp = f.field("x-amz-date") ?? ""
+        let at_ms = stamp_ms(stamp) ?? (fail bad("InvalidArgument", "x-amz-date must look like 20130524T000000Z"))
+        let c = claim_of(f.field("x-amz-credential") ?? "", "host", f.field("x-amz-signature") ?? "", stamp, at_ms, UNSIGNED, f.field("x-amz-security-token") ?? "", false, 0)?
+        if c.service != "s3" { fail bad("InvalidArgument", "The service in the credential must be s3") }
+        let holder = find_holder(dir, c.access)?
+        let want = std.enc.hex_str(std.crypto.hmac_sha256(signing_key(holder.secret, c.date, c.aws_region, c.service), policy))
+        if !std.crypto.ct_eq(want, c.sig) { fail bad("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method.") }
+        if at_ms > now.wall + SKEW_MS { fail bad("AccessDenied", "Request is not yet valid") }
+        check_token(holder, c.token, now)?
+        who = identity_of(dir, c.access, holder)?
+    }
+    f.range = check_form_policy(f, policy, bucket, now)?
+    if f.range is .Some(x) && f.size > x.1 { fail bad("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
+    who
+}
+
+priv fn bad_policy(why: str) -> base.Fault { bad("InvalidPolicyDocument", why) }
+
+/// The allowed sizes, if the policy says so.
+priv fn check_form_policy(f: Form, policy: str, bucket: str, now: base.Now) -> Option<(u64, u64)> fails { base.Fault } {
+    let raw = std.enc.base64_decode_vec(policy, .Standard) ?? (fail bad_policy("Invalid Policy: Invalid Base64"))
+    let v = std.json.decode_value_bytes(raw, 8) ?? (fail bad_policy("Invalid Policy: Invalid JSON"))
+    let .Object { keys, values } = v else { fail bad_policy("Invalid Policy: Invalid JSON") }
+    let until: Option<u64> = .None
+    let conditions: Option<u64> = .None
+    for i in 0..keys.len() {
+        for j in 0..i { if keys.get(i) == keys.get(j) { fail bad_policy("Invalid Policy: ${keys.get(i)} is there twice") } }
+        match keys.get(i) {
+            "expiration" => { until = moment(values.get(i).as_str() ?? "") }
+            "conditions" => { conditions = .Some(i) }
+            _ => fail bad_policy("Invalid Policy: Unexpected: '${keys.get(i)}'"),
+        }
+    }
+    let end = until ?? (fail bad_policy("Invalid Policy: Policy missing or invalid expiration."))
+    let where_at = conditions ?? (fail bad_policy("Invalid Policy: Policy missing conditions."))
+    let .List { items } = values.get(where_at) else { fail bad_policy("Invalid Policy: Invalid Conditions.") }
+    if now.wall >= end { fail bad("AccessDenied", "Invalid according to Policy: Policy expired.") }
+    let covered: Vec<str> = []
+    let range: Option<(u64, u64)> = .None
+    for i in 0..items.len() {
+        match items.get(i) {
+            .Object { keys: names, values: wants } => {
+                if names.len() == 0 { fail bad_policy("Invalid Policy: Invalid Simple-Condition") }
+                for j in 0..names.len() {
+                    let name = std.text.ascii_lower_str(names.get(j))
+                    let want = wants.get(j).as_str() ?? (fail bad_policy("Invalid Policy: Invalid Simple-Condition"))
+                    meet(f, bucket, name, want, true)?
+                    covered.push(move name)
+                }
+            }
+            .List { items: three } => {
+                if three.len() != 3 { fail bad_policy("Invalid Policy: Invalid Condition: wrong number of arguments.") }
+                let op = std.text.ascii_lower_str(three.get(0).as_str() ?? "")
+                if op == "content-length-range" {
+                    let lo = size_of_value(three.get(1))?
+                    let hi = size_of_value(three.get(2))?
+                    // Two ranges must both hold.
+                    range = if range is .Some(r) { .Some((std.num.max(r.0, lo), std.num.min(r.1, hi))) } else { .Some((lo, hi)) }
+                    continue
+                }
+                if op != "eq" && op != "starts-with" { fail bad_policy("Invalid Policy: Invalid Condition: unknown operation '$op'.") }
+                let field = std.text.ascii_lower_str(three.get(1).as_str() ?? "")
+                let want = three.get(2).as_str() ?? (fail bad_policy("Invalid Policy: Invalid Condition"))
+                if !field.starts_with("$$") { fail bad_policy("Invalid Policy: Invalid Condition: the field needs a dollar sign") }
+                let name = field[1..].clone()
+                meet(f, bucket, name, want, op == "eq")?
+                covered.push(move name)
+            }
+            _ => fail bad_policy("Invalid Policy: Invalid Condition"),
+        }
+    }
+    for x in f.fields {
+        if x.0 == "policy" || x.0 == "x-amz-signature" || x.0 == "file" || x.0.starts_with("x-ignore-") || covered.contains(x.0) { continue }
+        // The file part's own type, which the browser chose.
+        if x.0 == "content-type" && f.own_kind { continue }
+        fail bad("AccessDenied", "Invalid according to Policy: Extra input fields: ${x.0}")
+    }
+    range
+}
+
+priv fn size_of_value(v: std.json.Value) -> u64 fails { base.Fault } {
+    let text = plain_text(v) ?? ""
+    number(text) ?? (fail bad_policy("Invalid Policy: Invalid content-length-range"))
+}
+
+/// Judges one condition. The key is judged with the file's name filled in, because that is what gets stored.
+priv fn meet(f: Form, bucket: str, name: str, want: str, exact: bool) fails { base.Fault } {
+    let have = if name == "bucket" { bucket.clone() } else if name == "key" { (if f.key() is .Ok(k) { std.text.from_utf8_lossy(k) } else { "" }) } else { f.field(name) ?? "" }
+    if !(if exact { have == want } else { have.starts_with(want) }) { fail bad("AccessDenied", "Invalid according to Policy: Policy Condition failed: [\"${if exact { "eq" } else { "starts-with" }}\", \"$$$name\", \"$want\"]") }
+}
+
+/// The checksums to store. Fails unless the form was whole, its size allowed and its checksum right.
+pub fn Form.finish(move f: Form) -> Result<Vec<base.Sum>, base.Fault> { try finish_form(move f) }
+
+priv fn finish_form(move f: Form) -> Vec<base.Sum> fails { base.Fault } {
+    if !f.file_seen { fail bad("InvalidArgument", "POST requires exactly one file upload per request.") }
+    if f.at != FormAt.End { fail bad("IncompleteBody", "The form ended too early") }
+    if f.range is .Some(x) {
+        if f.size < x.0 { fail bad("EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size") }
+        if f.size > x.1 { fail bad("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
+    }
+    let out: Vec<base.Sum> = []
+    if std.mem.replace(mut f.sum, .None) is .Some(s) {
+        let kind = s.kind
+        let h = s.clone()
+        let got = sum_finish(mut h)
+        if got != s.want { fail bad("BadDigest", "The ${sum_name(kind)} you specified did not match the calculated checksum.") }
+        out.push(base.Sum { kind, value: move got, full: true })
+    }
+    out
+}
