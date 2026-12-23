@@ -1,0 +1,79 @@
+namespace blob
+
+priv fn some_code(mut t: std.Tape) -> base.Code {
+    match t.pick(3) { 0 => .C44, 1 => .C84, _ => .Copies { n: t.uint_span(1, 3).to_u32() } }
+}
+/// Lengths near the edges of blocks, shards and stripes.
+priv fn some_len(mut t: std.Tape, most: u64) -> u64 {
+    let edge: [u64; 10] = [1, 4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 1572864]
+    let n = if t.bool() { edge[t.pick(10)] + t.pick(9) } else { t.uint_span(1, 3000000) }
+    if n > 4 && t.bool() { n -= 4 }
+    if n > most { 1 + n % most } else { n }
+}
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let x = seed | 1
+    for _ in 0..n { x = (x ^ (x << 13)) & 0xffffffffffff; x = x ^ (x >> 7); x = (x ^ (x << 17)) & 0xffffffffffff; v.push((x & 255).to_u8()) }
+    v
+}
+
+test "stripes are the shards that coding.split makes, and every checksum covers what it says" {
+    verify.property(seed: 11, trials: 60) { mut t =>
+        let code = some_code(mut t)
+        let len = some_len(mut t, 1700000)
+        let equal = code.data() > 1 && len <= 1048576 && t.bool()
+        let b = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code, unit: if equal { 0 } else { 131072 }, len }
+        let body = noise(len, t.pick(1000))
+        let sums = Sums.new(code.total())
+        let shards: Vec<Vec<u8>> = []
+        for _ in 0..code.total() { shards.push([]) }
+        let at: u64 = 0
+        let ok = true
+        while at < len {
+            let n = if equal { len } else { std.num.min(len - at, stripe_len(code)) }
+            let .Some(s) = Stripe.make(code, equal, shards[0].len(), body.view_of()[at..at + n], mut sums) else { return false }
+            for i in 0..shards.len() { shards[i].append_copy(s.shard(code, i)) }
+            at += n
+        }
+        ok = ok && shards == coding.split(b, body) && sums.crc == coding.crc32(0, body)
+        for i in 0..shards.len() { ok = ok && sums.own[i] == coding.block_sums(shards[i], base.BLOCK) }
+        for i in 0..code.data() {
+            ok = ok && check_rebuilt(b, i.to_u8(), 0, shards[i], sums.all)
+            if shards[i].is_empty() { continue }
+            // From the middle, with one byte changed: noticed, padding included.
+            let from = t.pick(shards[i].len()) / WIDE * WIDE
+            let part = shards[i].slice(from, std.num.min(from + 2 * WIDE, shards[i].len()))
+            ok = ok && check_rebuilt(b, i.to_u8(), from, part, sums.all)
+            part[t.pick(part.len())] ^= 1
+            ok = ok && !check_rebuilt(b, i.to_u8(), from, part, sums.all)
+        }
+        ok
+    }
+}
+
+test "a wrong byte in any parity shard is noticed before confirming" {
+    for code in [base.Code.C44, base.Code.C84] {
+        let k = code.data()
+        let flat = noise(k * 8192, 5)
+        let parity = coding.parity(code, flat, 8192)
+        let first = coding.block_sums(flat.view_of()[0..8192], base.BLOCK)
+        assert parity_right(code, flat, parity, 8192, first)
+        for p in 0..4 {
+            let bad = parity.clone()
+            bad[p * 8192 + 5000] ^= 64
+            assert !parity_right(code, flat, bad, 8192, first)
+        }
+    }
+}
+
+test "enough agrees with place.safe" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let c = place.example(t.uint_span(1, 12).to_u32(), t.uint_span(1, 4).to_u32())
+        let g = c.groups[t.pick(c.groups.len())].clone()
+        let nodes: Vec<u32> = []
+        let synced: Vec<bool> = []
+        for d in g.disks { nodes.push(c.node_of(d)); synced.push(t.pick(4) > 0) }
+        let m = t.pick(4).to_u32()
+        enough(g.code, nodes, synced, m) == place.safe(c, g.code, g.disks, synced, m)
+    }
+}
