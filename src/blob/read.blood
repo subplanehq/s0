@@ -1,0 +1,411 @@
+/// Downloads. A read is cut into stretches that each lie in one shard. Each asks that shard's disk, and
+/// if the answer is late, missing or wrong, enough other shards to work the bytes out.
+namespace blob
+
+@derive(Copy, Eq)
+priv enum Health { Good, Missing, Damaged, Broken }
+
+/// One shard, as this read sees it.
+priv struct View {
+    /// 0 is where the group map has it. 1 is where it still is while it moves.
+    place: u64
+    health: Health
+    /// The open question for its checksums, or 0.
+    ask: u64
+    /// That question has been open for too long.
+    late: bool
+}
+
+/// Bytes from a disk: of shard `shard`, from `from` on. Used only after `right`.
+priv struct Got { shard: u8, from: u64, data: Vec<u8>, right: bool }
+@derive(Copy)
+priv struct Wait { shard: u8, ask: u64, late: bool }
+
+/// A stretch: `len` bytes of the blob, which are bytes `at` and on of data shard `shard`.
+priv struct Part {
+    n: u64
+    shard: u8
+    /// The shard that is asked first. Another copy, or `shard` itself.
+    first: u8
+    at: u64
+    len: u64
+    /// Other shards are asked for bytes `from` to `to`, which is `at..at + len` in whole blocks.
+    wide: bool
+    from: u64
+    to: u64
+    got: Vec<Got>
+    waits: Vec<Wait>
+    ready: Option<Vec<u8>>
+}
+
+priv struct Read {
+    name: Name
+    class: base.Class
+    blob: base.BlobRef
+    next: u64
+    end: u64
+    room: u64
+    parts: Vec<Part>
+    views: Vec<View>
+    /// The map version that `views` was made with.
+    ver: u64
+    /// Shards that the map promises and that weren't there, or wrong.
+    fix: Vec<u8>
+    count: u64
+    moved: u64
+}
+
+priv enum Pull {
+    More { bytes: u64 }
+    Cancel
+    Answer { id: u64, k: Ask, r: base.DiskRsp }
+    Late { id: u64 }
+    Go
+    Tick
+}
+
+/// Whether a reference makes sense. It comes from metadata, which another release may have written.
+priv fn sound(b: base.BlobRef) -> bool {
+    let copies = if b.code is .Copies { n } { n >= 1 && n <= 64 } else { true }
+    copies && b.len <= base.BLOB_MAX && b.unit % 16384 == 0
+}
+
+priv fn start_read(mut a: Blob, name: Name, class: base.Class, blob: base.BlobRef, off: u64, len: u64, room: u64, now: base.Now, mut out: base.Out) {
+    if !sound(blob) { say(name, .Failed { fault: .Damaged }, mut out); return }
+    if off > blob.len || len > blob.len - off { say(name, .Failed { fault: base.s3("InvalidRange") }, mut out); return }
+    if len == 0 { say(name, .Data { data: [], last: true }, mut out); return }
+    let t = next(mut a)
+    let r = Read { name, class, blob, next: off, end: off + len, room, parts: [], views: [], ver: 0, fix: [], count: 0, moved: now.mono }
+    look(a, mut r)
+    a.names.insert(name, t)
+    a.reads.insert(t, move r)
+    with_read(mut a, t, now, mut out, .Go)
+}
+
+/// Takes every shard for good, under the map as it is now.
+priv fn look(a: Blob, mut r: Read) {
+    r.ver = a.state.map_ver
+    r.views = []
+    for _ in 0..r.blob.code.total() { r.views.push(View { place: 0, health: .Good, ask: 0, late: false }) }
+}
+
+/// The disk of a shard that a read should ask now.
+priv fn disk_of(a: Blob, b: base.BlobRef, shard: u64, place: u64) -> Option<u32> {
+    let .Some(i) = a.state.group_at(b.group) else { return .None }
+    let g = a.state.groups[i]
+    if place == 0 { return g.disks.get_cloned(shard) }
+    let .Some(d) = g.from.get_cloned(shard) else { return .None }
+    if place == 1 && g.disks.get_view(shard) != .Some(d) { .Some(d) } else { .None }
+}
+
+priv fn with_read(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, p: Pull) {
+    let .Some(r) = a.reads.remove(t) else { return }
+    let over = false
+    match p {
+        .More { bytes } => { r.room += std.num.min(bytes, base.BLOB_MAX) }
+        .Cancel => { over = true }
+        .Answer { id, k, r: rsp } => { r.moved = now.mono; on_part(mut a, mut r, id, k, rsp) }
+        .Late { id } => { for q in mut r.parts { for w in mut q.waits { if w.ask == id { w.late = true } } }; for v in mut r.views { if v.ask == id { v.late = true } } }
+        .Go | .Tick => {}
+    }
+    if !over { over = !read_on(mut a, mut r, t, now, mut out) }
+    if !over { a.reads.insert(t, move r); return }
+    for q in r.parts { for w in q.waits { let _ = a.asks.remove(w.ask) } }
+    for v in r.views { if v.ask != 0 { let _ = a.asks.remove(v.ask) } }
+    let _ = a.names.remove(r.name)
+}
+
+/// Does what can be done now. False once the read is over.
+priv fn read_on(mut a: Blob, mut r: Read, t: u64, now: base.Now, mut out: base.Out) -> bool {
+    plan(mut a, mut r, now)
+    for i in 0..r.parts.len() {
+        if r.parts[i].ready.is_some() { continue }
+        check(mut a, mut r, i)
+        finish(mut a, mut r, i)
+        if r.parts[i].ready.is_some() { continue }
+        if !fetch(mut a, mut r, i, t, now, mut out) {
+            // Too few shards are left. If the map has changed since, they may have moved.
+            if a.state.map_ver > r.ver { restart(mut a, mut r); return read_on(mut a, mut r, t, now, mut out) }
+            return fail_read(mut a, r, why(r), mut out)
+        }
+    }
+    while !r.parts.is_empty() {
+        let .Some(data) = std.mem.replace(mut r.parts[0].ready, .None) else { break }
+        for w in r.parts[0].waits { let _ = a.asks.remove(w.ask) }
+        let _ = r.parts.remove(0) catch { NotFound { .. } => return false }
+        r.moved = now.mono
+        a.bytes_out += data.len()
+        let last = r.parts.is_empty() && r.next == r.end
+        out.reply(r.name.who, r.name.id, .BlobRsp { r: .Data { data: move data, last } })
+        if last {
+            for s in r.fix { hand_over(mut a, r.blob, s, mut out) }
+            return false
+        }
+    }
+    if r.parts.is_empty() {
+        // Nothing to wait for but room, or there is new room for a stretch.
+        r.moved = now.mono
+        if r.room > 0 { return read_on(mut a, mut r, t, now, mut out) }
+    }
+    if now.mono - r.moved > READ_LIMIT { return fail_read(mut a, r, .Busy, mut out) }
+    true
+}
+
+priv fn fail_read(mut a: Blob, r: Read, fault: base.Fault, mut out: base.Out) -> bool {
+    a.failed += 1
+    say(r.name, .Failed { fault: fault.clone() }, mut out)
+    false
+}
+
+/// Why a read can't go on. Shards that are gone everywhere mean that the blob was freed.
+priv fn why(r: Read) -> base.Fault {
+    let missing: u64 = 0
+    let damaged: u64 = 0
+    for v in r.views {
+        if v.health is .Missing { missing += 1 }
+        if v.health is .Damaged { damaged += 1 }
+    }
+    if missing > r.blob.code.total() - r.blob.code.data() || (missing > 0 && damaged == 0) { .Gone } else { .Damaged }
+}
+
+priv fn restart(mut a: Blob, mut r: Read) {
+    for v in r.views { if v.ask != 0 { let _ = a.asks.remove(v.ask) } }
+    for q in mut r.parts {
+        for w in q.waits { let _ = a.asks.remove(w.ask) }
+        q.waits = []
+        q.wide = false
+    }
+    r.fix = []
+    look(a, mut r)
+}
+
+// ---- stretches ----
+
+priv const STRETCH: u64 = 131072
+
+/// Adds stretches while there is room and not too much is on its way.
+priv fn plan(mut a: Blob, mut r: Read, now: base.Now) {
+    let busy: u64 = 0
+    for q in r.parts { busy += q.len }
+    while r.next < r.end && busy < AHEAD {
+        let (shard, at, run) = coding.locate(r.blob, r.next)
+        let n = std.num.min(std.num.min(run, r.end - r.next), STRETCH - at % STRETCH)
+        if n > r.room {
+            // Better to wait for more than to read a block twice, unless nothing else is going on.
+            if !r.parts.is_empty() || r.room == 0 { break }
+            n = r.room
+        }
+        r.room -= n
+        r.next += n
+        busy += n
+        r.count += 1
+        let size = coding.shard_size(r.blob)
+        let first = if r.blob.code.data() == 1 { nearest(mut a, r, now) } else { shard }
+        r.parts.push(Part { n: r.count, shard, first, at, len: n, wide: false, from: at / base.BLOCK * base.BLOCK,
+            to: std.num.min((at + n + base.BLOCK - 1) / base.BLOCK * base.BLOCK, size), got: [], waits: [], ready: .None })
+    }
+}
+
+/// Which copy to read: one on this machine, else any that answers.
+priv fn nearest(mut a: Blob, r: Read, now: base.Now) -> u8 {
+    let total = r.blob.code.total()
+    let start = roll(mut a, total)
+    let best: u64 = 0
+    let points: u64 = 0
+    for j in 0..total {
+        let i = (start + j) % total
+        let .Some(d) = disk_of(a, r.blob, i, r.views[i].place) else { continue }
+        let p: u64 = if !(r.views[i].health is .Good) || suspected(a, d, now) { 1 } else if node_of(a, d) == a.me.node { 3 } else { 2 }
+        if p > points { points = p; best = i }
+    }
+    best.to_u8()
+}
+
+/// Asks for what a stretch still needs. False if it can't be had any more.
+priv fn fetch(mut a: Blob, mut r: Read, i: u64, t: u64, now: base.Now, mut out: base.Out) -> bool {
+    let first = r.parts[i].first.to_u64()
+    if !r.parts[i].wide {
+        let late = r.views[first].late
+        for w in r.parts[i].waits { if w.shard.to_u64() == first && w.late { late = true } }
+        let slow = if disk_of(a, r.blob, first, r.views[first].place) is .Some(d) { suspected(a, d, now) } else { true }
+        let asked = has(r.parts[i], first)
+        if (r.views[first].health is .Good) && !late && (asked || !slow) {
+            if !asked { ask_part(mut a, mut r, i, first, t, now, mut out) }
+            if r.views[first].health is .Good { return true }
+        }
+        let size = coding.shard_size(r.blob)
+        r.parts[i].wide = true
+        r.parts[i].from = r.parts[i].at / WIDE * WIDE
+        r.parts[i].to = std.num.min((r.parts[i].at + r.parts[i].len + WIDE - 1) / WIDE * WIDE, size)
+        // What came in time stays only if it covers the wider stretch.
+        let (from, to) = (r.parts[i].from, r.parts[i].to)
+        only_covering(mut r.parts[i].got, from, to)
+    }
+    let need = r.blob.code.data()
+    // First those that answer, then the suspects, and the late ones only count as a last hope.
+    for round in 0..2 {
+        for s in 0..r.views.len() {
+            let coming: u64 = 0
+            for g in r.parts[i].got {
+                if g.from <= r.parts[i].from && g.from + g.data.len() >= r.parts[i].to && (g.right || !r.views[g.shard.to_u64()].late) { coming += 1 }
+            }
+            for w in r.parts[i].waits { if !w.late && covers(r, i, w, a) { coming += 1 } }
+            if coming >= need { return true }
+            if !(r.views[s].health is .Good) || has_wide(a, r.parts[i], s) { continue }
+            let .Some(d) = disk_of(a, r.blob, s, r.views[s].place) else { r.views[s].health = .Broken; continue }
+            if round == 0 && suspected(a, d, now) { continue }
+            ask_part(mut a, mut r, i, s, t, now, mut out)
+        }
+    }
+    let hope: u64 = 0
+    for v in r.views { if v.health is .Good { hope += 1 } }
+    hope >= need || (r.views[first].health is .Good)
+}
+
+/// Whether shard `s` was asked for this stretch, or has answered.
+priv fn has(q: Part, s: u64) -> bool {
+    for g in q.got { if g.shard.to_u64() == s { return true } }
+    for w in q.waits { if w.shard.to_u64() == s { return true } }
+    false
+}
+priv fn has_wide(a: Blob, q: Part, s: u64) -> bool {
+    for g in q.got { if g.shard.to_u64() == s && g.from <= q.from && g.from + g.data.len() >= q.to { return true } }
+    for w in q.waits {
+        if w.shard.to_u64() != s { continue }
+        if a.asks.get_view(w.ask) is .Some(k) && k.what is .Data { from, to, .. } && from <= q.from && to >= q.to { return true }
+    }
+    false
+}
+priv fn covers(r: Read, i: u64, w: Wait, a: Blob) -> bool {
+    if a.asks.get_view(w.ask) is .Some(k) && k.what is .Data { from, to, .. } { from <= r.parts[i].from && to >= r.parts[i].to } else { false }
+}
+
+/// Asks shard `s` for the bytes of stretch `i`, and for its checksums if we don't have them.
+priv fn ask_part(mut a: Blob, mut r: Read, i: u64, s: u64, t: u64, now: base.Now, mut out: base.Out) {
+    let .Some(disk) = disk_of(a, r.blob, s, r.views[s].place) else { r.views[s].health = .Broken; return }
+    let what: What = .Data { seg: r.parts[i].n, from: r.parts[i].from, to: r.parts[i].to }
+    let id = new_ask(mut a, t, s.to_u8(), disk, what, r.class, now)
+    r.parts[i].waits.push(Wait { shard: s.to_u8(), ask: id, late: false })
+    send_ask(a, r.blob, id, mut out)
+    ask_head(mut a, mut r, s, t, now, mut out)
+}
+priv fn ask_head(mut a: Blob, mut r: Read, s: u64, t: u64, now: base.Now, mut out: base.Out) {
+    if r.views[s].ask != 0 || known(a, r.blob.id, s.to_u8()) { return }
+    let .Some(disk) = disk_of(a, r.blob, s, r.views[s].place) else { return }
+    let id = new_ask(mut a, t, s.to_u8(), disk, .Head, r.class, now)
+    r.views[s].ask = id
+    send_ask(a, r.blob, id, mut out)
+}
+priv fn send_ask(a: Blob, b: base.BlobRef, id: u64, mut out: base.Out) { if a.asks.get_view(id) is .Some(k) { ask_shard(a, b, k, id, mut out) } }
+priv fn ask_shard(a: Blob, b: base.BlobRef, k: Ask, id: u64, mut out: base.Out) {
+    match k.what {
+        .Data { from, to, .. } => tell_disk(a, k.disk, id, k.class, .Read { id: b.id, shard: k.shard, off: from, len: to - from }, mut out),
+        .Head => tell_disk(a, k.disk, id, k.class, .Head { id: b.id, shard: k.shard }, mut out),
+        _ => {}
+    }
+}
+
+// ---- answers ----
+
+priv fn no_waits(mut ws: Vec<Wait>, s: u64) { ws.retain { w => w.shard.to_u64() != s } }
+priv fn answered(mut ws: Vec<Wait>, ask: u64) { ws.retain { w => w.ask != ask } }
+priv fn only_right(mut gs: Vec<Got>, s: u64) { gs.retain { g => g.shard.to_u64() != s || g.right } }
+priv fn only_covering(mut gs: Vec<Got>, from: u64, to: u64) { gs.retain { g => g.from <= from && g.from + g.data.len() >= to } }
+priv fn without(mut gs: Vec<Got>, shard: u8) { gs.retain { g => g.shard != shard } }
+
+/// A shard can't be used where we asked. It may still be in its old place.
+priv fn bad(mut a: Blob, mut r: Read, s: u64, disk: u32, health: Health) {
+    if !(r.views[s].health is .Good) { return }
+    let here = disk_of(a, r.blob, s, r.views[s].place)
+    // An answer from the place that we have already given up.
+    if here != .Some(disk) { return }
+    let _ = a.asks.remove(r.views[s].ask)
+    r.views[s].ask = 0
+    r.views[s].late = false
+    if health is .Damaged { forget(mut a, r.blob.id, s.to_u8()); a.wrong += 1 }
+    let old = disk_of(a, r.blob, s, 1)
+    if r.views[s].place == 0 && (old.is_none() || !(health is .Missing)) && !r.fix.contains(s.to_u8()) { r.fix.push(s.to_u8()) }
+    if r.views[s].place == 0 && old.is_some() { r.views[s].place = 1 } else { r.views[s].health = health }
+    for q in mut r.parts {
+        for w in q.waits { if w.shard.to_u64() == s { let _ = a.asks.remove(w.ask) } }
+        no_waits(mut q.waits, s)
+        only_right(mut q.got, s)
+    }
+}
+
+priv fn on_part(mut a: Blob, mut r: Read, id: u64, k: Ask, rsp: base.DiskRsp) {
+    let s = k.shard.to_u64()
+    if s >= r.views.len() { return }
+    if r.views[s].ask == id { r.views[s].ask = 0; r.views[s].late = false }
+    for q in mut r.parts { answered(mut q.waits, id) }
+    match rsp {
+        .Head { head } => {
+            let blocks = (coding.shard_size(r.blob) + base.BLOCK - 1) / base.BLOCK
+            if head.blob == r.blob && head.shard == k.shard && head.own.len() == blocks { remember(mut a, r.blob.id, k.shard, head) }
+            else { bad(mut a, mut r, s, k.disk, .Damaged) }
+        }
+        .Data { off, data } => {
+            let .Data { seg, from, to } = k.what else { return }
+            if off != from || data.len() != to - from { bad(mut a, mut r, s, k.disk, .Damaged); return }
+            for q in mut r.parts { if q.n == seg { q.got.push(Got { shard: k.shard, from, data: data.clone(), right: false }) } }
+        }
+        .Missing => bad(mut a, mut r, s, k.disk, .Missing),
+        .Damaged => bad(mut a, mut r, s, k.disk, .Damaged),
+        _ => bad(mut a, mut r, s, k.disk, .Broken),
+    }
+}
+
+/// Compares what came for stretch `i` with the checksums of its shard, as far as those are here.
+priv fn check(mut a: Blob, mut r: Read, i: u64) {
+    let wrong: Vec<u8> = []
+    for g in mut r.parts[i].got {
+        if g.right || !known(a, r.blob.id, g.shard) { continue }
+        let sums = coding.block_sums(g.data, base.BLOCK)
+        if own_match(a, r.blob.id, g.shard, g.from / base.BLOCK, sums) { g.right = true } else { wrong.push(g.shard) }
+    }
+    for s in wrong {
+        let .Some(d) = disk_of(a, r.blob, s.to_u64(), r.views[s.to_u64()].place) else { continue }
+        without(mut r.parts[i].got, s)
+        bad(mut a, mut r, s.to_u64(), d, .Damaged)
+    }
+}
+
+/// Makes the bytes of stretch `i`, if enough of it has come.
+priv fn finish(mut a: Blob, mut r: Read, i: u64) {
+    let q = r.parts[i]
+    let one = r.blob.code.data() == 1
+    for g in q.got {
+        if !g.right || (!one && g.shard != q.shard) || g.from > q.at || g.from + g.data.len() < q.at + q.len { continue }
+        r.parts[i].ready = .Some(g.data.slice(q.at - g.from, q.at - g.from + q.len))
+        return
+    }
+    if !q.wide || one { return }
+    let have: Vec<(u8, Vec<u8>)> = []
+    for g in q.got {
+        if !g.right || g.from > q.from || g.from + g.data.len() < q.to { continue }
+        have.push((g.shard, g.data.slice(q.from - g.from, q.to - g.from)))
+    }
+    if have.len() < r.blob.code.data() { return }
+    let data = coding.rebuild(r.blob.code, have, q.shard) ?? []
+    let (from, at, len, shard) = (q.from, q.at, q.len, q.shard)
+    a.rebuilt += 1
+    if data.is_empty() || !check_rebuilt(r.blob, shard, from, data, agreed(a, r.blob.id, have)) {
+        // Every source was right by its own checksums, so the blob was wrong from the start.
+        for v in mut r.views { v.health = .Damaged }
+        return
+    }
+    r.parts[i].ready = .Some(data.slice(at - from, at - from + len))
+}
+
+/// The checksums of all data blocks, as most of the given shards have them.
+priv fn agreed(a: Blob, id: base.BlobId, have: Vec<(u8, Vec<u8>)>) -> Vec<u32> {
+    let seen: Vec<(Vec<u32>, u64)> = []
+    for h in have {
+        let .Some(all) = all_of(a, id, h.0) else { continue }
+        let new = true
+        for s in mut seen { if s.0 == all { s.1 += 1; new = false } }
+        if new { seen.push((move all, 1)) }
+    }
+    seen.sort_by { x, y => y.1.cmp(x.1) }
+    if seen.is_empty() { [] } else { seen[0].0.clone() }
+}
