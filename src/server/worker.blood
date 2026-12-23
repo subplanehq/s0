@@ -1,0 +1,83 @@
+/// The seats that wait for disks: the log's thread, and two threads for each data disk.
+/// Each takes all the mail it has at once, so that many requests share one sync.
+namespace server
+
+/// Bytes and requests that one sync covers at most. More would make the first of them wait too long.
+priv const BATCH_BYTES: u64 = 8388608
+priv const BATCH_COUNT: u64 = 256
+
+/// Goes to the thread that only reads. Reads don't wait for a sync that way.
+pub fn only_reads(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
+
+priv fn weight(r: base.DiskReq) -> u64 {
+    match r {
+        .Put { data, .. } => data.len(),
+        .Append { data, .. } => data.len(),
+        _ => 0,
+    }
+}
+
+/// Urgent work first. Within a class the order stays, because the pieces of a shard follow each other.
+pub fn by_class(move mail: Vec<base.Mail>) -> Vec<base.Mail> {
+    let lists: Vec<Vec<base.Mail>> = [[], [], []]
+    for m in move mail {
+        let i: u64 = match m.class { .Read => 0, .Upload => 1, .Background => 2 }
+        lists[i].push(move m)
+    }
+    let all = std.mem.take(mut lists[0])
+    all.append_move(std.mem.take(mut lists[1]))
+    all.append_move(std.mem.take(mut lists[2]))
+    all
+}
+
+priv fn answer_mail(m: base.Mail, move msg: base.Msg, mut away: Vec<base.Mail>) {
+    away.push(base.Mail { from: m.to, to: m.from, id: m.id, class: m.class, msg: move msg })
+}
+
+/// Everything in `mail` that changes the disk, a batch at a time. Answers go to `away` in the same order.
+pub fn write_disk(disk: u32, move mail: Vec<base.Mail>, mut away: Vec<base.Mail>) needs { base.Drives } {
+    let who: Vec<base.Mail> = []
+    let reqs: Vec<base.DiskReq> = []
+    let bytes: u64 = 0
+    for m in move mail {
+        let base.Mail { from, to, id, class, msg } = move m
+        let .DiskReq { r } = move msg else { continue }
+        bytes += weight(r)
+        who.push(base.Mail { from, to, id, class, msg: .DiskReq { r: .Stat } })
+        reqs.push(move r)
+        if bytes >= BATCH_BYTES || reqs.len() >= BATCH_COUNT { flush_disk(disk, mut who, mut reqs, mut away); bytes = 0 }
+    }
+    flush_disk(disk, mut who, mut reqs, mut away)
+}
+
+priv fn flush_disk(disk: u32, mut who: Vec<base.Mail>, mut reqs: Vec<base.DiskReq>, mut away: Vec<base.Mail>) needs { base.Drives } {
+    if reqs.is_empty() { return }
+    let rsps = base.Drives.write(disk, reqs)
+    assert rsps.len() == who.len()
+    let i: u64 = 0
+    for r in move rsps { answer_mail(who[i], .DiskRsp { r: move r }, mut away); i += 1 }
+    who.clear()
+    reqs.clear()
+}
+
+/// Answers one read.
+pub fn read_disk(disk: u32, move m: base.Mail, mut away: Vec<base.Mail>) needs { base.Drives } {
+    if m.msg is .DiskReq { r } { answer_mail(m, .DiskRsp { r: base.Drives.read(disk, r.clone()) }, mut away) }
+}
+
+/// The whole of `mail` shares one sync of the log and one of the note.
+pub fn write_log(move mail: Vec<base.Mail>, mut away: Vec<base.Mail>) needs { base.LogStore } {
+    let who: Vec<base.Mail> = []
+    let reqs: Vec<base.WalReq> = []
+    for m in move mail {
+        let base.Mail { from, to, id, class, msg } = move m
+        let .WalReq { r } = move msg else { continue }
+        who.push(base.Mail { from, to, id, class, msg: .DiskReq { r: .Stat } })
+        reqs.push(move r)
+    }
+    if reqs.is_empty() { return }
+    let rsps = base.LogStore.save(reqs)
+    assert rsps.len() == who.len()
+    let i: u64 = 0
+    for r in move rsps { answer_mail(who[i], .WalRsp { r: move r }, mut away); i += 1 }
+}
