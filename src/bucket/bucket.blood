@@ -1,8 +1,216 @@
 /// Buckets and their settings. Pure functions in the pattern of `base/s3.blood`.
 namespace bucket
 
-/// STAND-IN: refuses everything.
 pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
-    let _ = (now, body.len(), seen.len())
-    base.Step.Reply { answer: base.error_answer(base.s3("NotImplemented"), r.head.path, r.token) }
+    let _ = now.mono
+    match r.op {
+        .ListBuckets => list_buckets(r, seen),
+        .CreateBucket => create(r, body, seen),
+        .DeleteBucket => {
+            if seen.is_empty() { return commit(.DropBucket { name: r.bucket.clone() }) }
+            if failed(r, seen) is .Some(s) { return s }
+            base.reply(204, [], [])
+        }
+        .HeadBucket | .GetBucketLocation | .GetBucketSetting => {
+            if seen.is_empty() { return find(r) }
+            let b = match seen[0] {
+                .Bucket { bucket } => bucket.clone(),
+                _ => return failed(r, seen) ?? refuse(r, base.s3("InternalError")),
+            }
+            match r.op {
+                .HeadBucket => base.reply(200, [("x-amz-bucket-region", home(b)), ("x-amz-access-point-alias", "false")], []),
+                .GetBucketLocation => {
+                    let x = base.Xml.new()
+                    x.open("LocationConstraint $XMLNS")
+                    x.text(text_of(b, "location"))
+                    x.close("LocationConstraint")
+                    xml_reply(move x)
+                }
+                _ => get_setting(r, b),
+            }
+        }
+        .PutBucketSetting => put_setting(r, body, seen),
+        .DeleteBucketSetting => {
+            let .Some(name) = setting_of(r) else { return refuse(r, base.s3("NotImplemented")) }
+            if one_of(["versioning", "object-lock", "notification", "policy-status"], name) { return refuse(r, base.s3("MethodNotAllowed")) }
+            if seen.is_empty() { return commit(.SetBucket { name: r.bucket.clone(), setting: name, doc: [] }) }
+            if failed(r, seen) is .Some(s) { return s }
+            base.reply(204, [], [])
+        }
+        _ => refuse(r, base.s3("NotImplemented")),
+    }
+}
+
+// ---- Shared with `listing`
+
+pub fn refuse(r: base.S3Req, f: base.Fault) -> base.Step { base.Step.Reply { answer: base.error_answer(f, r.head.path, r.token) } }
+pub fn fault(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
+/// The answer to the first refusal of the leader, if there is one.
+pub fn failed(r: base.S3Req, seen: Vec<base.MetaRsp>) -> Option<base.Step> {
+    for s in seen { if s is .Failed { fault } { return .Some(refuse(r, fault)) } }
+    .None
+}
+pub fn find(r: base.S3Req) -> base.Step { base.Step.Ask { asks: [base.MetaReq.GetBucket { name: r.bucket.clone() }] } }
+/// The caller fills in the request ID and the documents' version.
+pub fn change(move c: base.Change) -> base.MetaReq { .Commit { req: base.ReqId { session: 0, seq: 0, client: (0, 0) }, docs: 0, change: move c } }
+pub fn commit(move c: base.Change) -> base.Step { .Ask { asks: [change(move c)] } }
+pub fn xml_reply(move x: base.Xml) -> base.Step { base.reply(200, [("content-type", "application/xml")], x.finish()) }
+
+pub fn setting(b: base.Bucket, name: str) -> Option<Vec<u8>> {
+    for s in b.settings { if s.0 == name { return .Some(s.1.clone()) } }
+    .None
+}
+/// A stored setting as a tree. It was checked when it was stored.
+pub fn stored(b: base.Bucket, name: str) -> Option<Node> {
+    let .Some(doc) = setting(b, name) else { return .None }
+    try { .Some(read(doc)?) } catch { std.Malformed { .. } => .None }
+}
+priv fn text_of(b: base.Bucket, name: str) -> str { std.text.from_utf8_lossy(setting(b, name) ?? []) }
+priv fn home(b: base.Bucket) -> str {
+    let l = text_of(b, "location")
+    if l.is_empty() { "us-east-1" } else { l }
+}
+
+/// s0 has no access lists. Asking for one that would open something up must fail, not be ignored.
+pub fn no_acl(h: base.Head) -> Option<base.Fault> {
+    for x in h.headers {
+        let bad = (x.0 == "x-amz-acl" && x.1 != "private" && x.1 != "bucket-owner-full-control") || x.0.starts_with("x-amz-grant-")
+            || (x.0 == "x-amz-object-ownership" && x.1 != "BucketOwnerEnforced")
+        if bad { return .Some(fault("AccessControlListNotSupported", "This server has no access lists. Use a bucket policy.")) }
+    }
+    .None
+}
+
+pub fn valid_name(n: str) -> bool {
+    if n.len() < 3 || n.len() > 63 { return false }
+    let digits_only = true
+    let dots: u64 = 0
+    for i in 0..n.len() {
+        let c = n.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !plain && c != '.' && c != '-' { return false }
+        if !plain && (i == 0 || i + 1 == n.len()) { return false }
+        if c == '.' { dots += 1; if n.byte(i - 1) == '.' { return false } }
+        if c != '.' && (c < '0' || c > '9') { digits_only = false }
+    }
+    if digits_only && dots == 3 { return false }
+    !n.starts_with("xn--") && !n.starts_with("sthree-") && !n.starts_with("amzn-s3-demo-") && !n.ends_with("-s3alias") && !n.ends_with("--ol-s3") && !n.ends_with(".mrap") && !n.ends_with("--x-s3")
+}
+
+// ---- The bucket itself
+
+priv fn create(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    if !valid_name(r.bucket) { return refuse(r, base.s3("InvalidBucketName")) }
+    if no_acl(r.head) is .Some(f) { return refuse(r, f) }
+    if r.who.user.is_empty() { return refuse(r, base.s3("AccessDenied")) }
+    let locks = match r.head.header("x-amz-bucket-object-lock-enabled") {
+        .None => false,
+        .Some(v) => {
+            let v = lower(v)
+            if v != "true" && v != "false" { return refuse(r, base.s3("InvalidArgument")) }
+            v == "true"
+        }
+    }
+    let place = ""
+    if body.len() > 0 {
+        let n = try { read(body)? } catch { std.Malformed { .. } => return refuse(r, base.s3("MalformedXML")) }
+        if n.name != "CreateBucketConfiguration" || !n.shaped(["LocationConstraint"], []) { return refuse(r, base.s3("MalformedXML")) }
+        place = n.get_text("LocationConstraint") ?? ""
+        for i in 0..place.len() {
+            let c = place.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+            if !ok || place.len() > 64 { return refuse(r, base.s3("InvalidLocationConstraint")) }
+        }
+        if place == "us-east-1" { place = "" }
+    }
+    let ok = base.reply(200, [("location", "/${r.bucket}")], [])
+    if seen.is_empty() { return commit(.CreateBucket { name: r.bucket.clone(), owner: r.who.user.clone(), locks }) }
+    if seen[0] is .Failed { fault: first } {
+        // Creating your own bucket again changes nothing and is fine, unless you ask for something else.
+        if first.code() != "BucketAlreadyOwnedByYou" { return refuse(r, first) }
+        if seen.len() == 1 { return find(r) }
+        if seen[1] is .Bucket { bucket } && (bucket.locks || !locks) { return ok }
+        return refuse(r, first)
+    }
+    if !place.is_empty() && seen.len() == 1 { return commit(.SetBucket { name: r.bucket.clone(), setting: "location", doc: std.bytes.of_str(place) }) }
+    if failed(r, seen) is .Some(s) { return s }
+    ok
+}
+
+priv fn list_buckets(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    let max: u64 = 10000
+    if r.arg("max-buckets") is .Some(t) {
+        max = std.num.parse_u64(t) ?? 0
+        if max == 0 || max > 10000 { return refuse(r, base.s3("InvalidArgument")) }
+    }
+    let prefix = r.arg("prefix") ?? ""
+    let after = ""
+    if r.arg("continuation-token") is .Some(t) && !t.is_empty() {
+        let .Some(k) = from_token(t) else { return refuse(r, base.s3("InvalidArgument")) }
+        after = std.text.from_utf8(k) ?? ""
+    }
+    let rows: Vec<base.Bucket> = []
+    let more = seen.is_empty()
+    for s in seen {
+        match s {
+            .Buckets { buckets, more: m } => {
+                more = m
+                for b in buckets {
+                    after = b.name.clone()
+                    if b.name.starts_with(prefix) { rows.push(b.clone()) }
+                }
+                if buckets.is_empty() { more = false }
+            }
+            .Failed { fault } => return refuse(r, fault),
+            _ => return refuse(r, base.s3("InternalError")),
+        }
+    }
+    // One more than asked for tells whether there are more, also when the prefix hides some.
+    if more && rows.len() <= max { return .Ask { asks: [base.MetaReq.ListBuckets { after, max: 1000 }] } }
+    let x = base.Xml.new()
+    x.open("ListAllMyBucketsResult $XMLNS")
+    owner(mut x, "Owner", r.who.user)
+    x.open("Buckets")
+    for i in 0..std.num.min(rows.len(), max) {
+        x.open("Bucket")
+        x.leaf("Name", rows[i].name)
+        x.leaf("CreationDate", iso(rows[i].created_ms))
+        x.leaf("BucketRegion", home(rows[i]))
+        x.close("Bucket")
+    }
+    x.close("Buckets")
+    if r.arg("prefix").is_some() { x.leaf("Prefix", prefix) }
+    if rows.len() > max { x.leaf("ContinuationToken", to_token(std.bytes.of_str(rows[max - 1].name))) }
+    x.close("ListAllMyBucketsResult")
+    xml_reply(move x)
+}
+
+pub fn owner(mut x: base.Xml, tag: str, id: str) {
+    x.open(tag)
+    x.leaf("ID", id)
+    x.leaf("DisplayName", id)
+    x.close(tag)
+}
+
+/// Continuation tokens hold a key and a version of the format. They grant nothing: a listing that
+/// starts from a made-up token shows what the same client could list anyway.
+pub fn to_token(key: [u8]) -> str {
+    let b: Vec<u8> = [1]
+    b.push_bytes(key)
+    std.enc.base64_str(b, .UrlNoPad)
+}
+pub fn from_token(t: str) -> Option<Vec<u8>> {
+    if t.len() > 4096 { return .None }
+    let b = try { std.enc.base64_decode_vec(std.bytes.of_str(t), .UrlNoPad)? } catch { std.Malformed { .. } => return .None }
+    if b.is_empty() || b[0] != 1 { return .None }
+    .Some(b.slice(1, b.len()))
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
 }
