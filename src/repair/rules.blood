@@ -1,0 +1,105 @@
+/// Pure rules: how far a blob is from being lost, and how to get the right bytes out of what the disks gave.
+namespace repair
+
+/// Bytes of every shard that are worked on at a time. A multiple of `blob.WIDE`.
+pub const STRETCH: u64 = 262144
+
+/// How many more machines can go before a blob can't be read, if the machines in `nodes` hold one shard
+/// each time they are listed. `None` if too few shards are left already.
+pub fn margin(need: u64, nodes: [u32]) -> Option<u32>
+    requires need > 0
+    ensures { r => r.is_some() == (nodes.len() >= need) }
+{
+    if nodes.len() < need { return .None }
+    let count: Vec<(u32, u64)> = []
+    for n in nodes {
+        let known = false
+        for c in mut count { if c.0 == n { c.1 += 1; known = true } }
+        if !known { count.push((n, 1)) }
+    }
+    count.sort_by { a, b => b.1.cmp(a.1) }
+    let left = nodes.len()
+    let m: u32 = 0
+    for c in count {
+        if left < need + c.1 { break }
+        left -= c.1
+        m += 1
+    }
+    .Some(m)
+}
+
+/// Whether a reference makes sense. It came from a disk or from another machine.
+pub fn sane(b: base.BlobRef) -> bool {
+    let copies = if b.code is .Copies { n } { n >= 1 && n <= 64 } else { true }
+    copies && b.len <= base.BLOB_MAX && b.unit % 16384 == 0
+}
+
+/// How many shards a blob should have. A group of copies can have grown since the blob was written, and
+/// then the blob gets more copies too. `None` if the blob doesn't fit the group at all.
+pub fn shards_of(b: base.BlobRef, g: base.Group) -> Option<u64> {
+    let same = if b.code is .Copies { .. } { g.code is .Copies { .. } } else { b.code == g.code }
+    if same && g.disks.len() == g.code.total() && g.from.len() == g.disks.len() { .Some(g.disks.len()) } else { .None }
+}
+
+/// All data shards of one stretch, from what the disks gave for it, checked against `all`. `have` holds
+/// shard numbers and bytes `off` and on, all of the same length. A shard that is wrong is worked around if
+/// the others are enough, even if its own checksums fit.
+pub fn solve(b: base.BlobRef, off: u64, have: Vec<(u8, Vec<u8>)>, all: [u32]) -> Option<Vec<Vec<u8>>>
+    requires off % blob.WIDE == 0
+{
+    let k = b.code.data()
+    if k == 1 {
+        for h in have { if blob.check_rebuilt(b, 0, off, h.1, all) { return .Some([h.1.clone()]) } }
+        return .None
+    }
+    let right: Vec<(u8, Vec<u8>)> = []
+    let parity: Vec<u64> = []
+    for i in 0..have.len() {
+        let s = have[i].0
+        if s.to_u64() >= k { parity.push(i); continue }
+        let twice = false
+        for r in right { if r.0 == s { twice = true } }
+        if !twice && blob.check_rebuilt(b, s, off, have[i].1, all) { right.push((s, have[i].1.clone())) }
+    }
+    let gone: Vec<u8> = []
+    for s in 0..k {
+        let there = false
+        for r in right { if r.0.to_u64() == s { there = true } }
+        if !there { gone.push(s.to_u8()) }
+    }
+    if !gone.is_empty() {
+        if parity.len() < gone.len() || parity.len() > 8 { return .None }
+        // Every choice of parity shards, until one gives data that fits.
+        let found = false
+        for pick in 0u64..(1 << parity.len()) {
+            if bits(pick) != gone.len() { continue }
+            let from = right.clone()
+            for i in 0..parity.len() { if (pick >> i) & 1 == 1 { from.push((have[parity[i]].0, have[parity[i]].1.clone())) } }
+            let new: Vec<(u8, Vec<u8>)> = []
+            for s in gone {
+                let data = coding.rebuild(b.code, from, s) ?? []
+                if data.len() != from[0].1.len() || !blob.check_rebuilt(b, s, off, data, all) { break }
+                new.push((s, move data))
+            }
+            if new.len() == gone.len() { right.append_move(move new); found = true; break }
+        }
+        if !found { return .None }
+    }
+    right.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<Vec<u8>> = []
+    for r in move right { out.push(r.1.clone()) }
+    .Some(move out)
+}
+priv fn bits(x: u64) -> u64 { let n: u64 = 0; let v = x; while v != 0 { n += v & 1; v >>= 1 }; n }
+
+/// Shard `want` of a stretch, from all of its data shards.
+pub fn derive(code: base.Code, data: Vec<Vec<u8>>, want: u8) -> Vec<u8>
+    requires data.len() == code.data() && (want.to_u64() < code.total() || code.data() == 1)
+{
+    let k = code.data()
+    if k == 1 { return data[0].clone() }
+    if want.to_u64() < k { return data[want.to_u64()].clone() }
+    let have: Vec<(u8, Vec<u8>)> = []
+    for i in 0..k { have.push((i.to_u8(), data[i].clone())) }
+    coding.rebuild(code, have, want) ?? []
+}
