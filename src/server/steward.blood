@@ -3,12 +3,26 @@
 /// STAND-IN for `Control`, which also joins machines and moves data.
 namespace server
 
+/// How the root user comes to be. `docs` are from `auth.first_docs`.
+pub struct Root {
+    pub docs: Vec<base.Change>
+    /// The operator chose the key, so it replaces the stored one. A key that s0 made up never does.
+    pub given: bool
+    /// What to tell the operator once the key is confirmed.
+    pub notice: str
+}
+
 pub struct Steward {
     me: base.Addr
     lanes: u32
     disks: Vec<u32>
     /// What makes this machine a cluster. Proposed once, if the log holds no cluster yet.
     plan: Vec<base.ClusterOp>
+    root: Root
+    /// The number of the last question to `Meta` about the root user, and the confirmations still to come.
+    asked: u64
+    open: u64
+    say: str
     pub now: Saved
     /// `now` changed since it was last taken with `take_saved`.
     fresh: bool
@@ -16,8 +30,8 @@ pub struct Steward {
 }
 
 /// `plan` is empty for a cluster that already exists.
-pub fn Steward.new(node: u32, lanes: u32, disks: Vec<u32>, move plan: Vec<base.ClusterOp>, move saved: Saved) -> Steward {
-    Steward { me: base.at(node, .Control), lanes, disks: disks.clone(), plan: move plan, now: move saved, fresh: false, told: false }
+pub fn Steward.new(node: u32, lanes: u32, disks: Vec<u32>, move plan: Vec<base.ClusterOp>, move root: Root, move saved: Saved) -> Steward {
+    Steward { me: base.at(node, .Control), lanes, disks: disks.clone(), plan: move plan, root: move root, asked: 0, open: 0, say: "", now: move saved, fresh: false, told: false }
 }
 
 /// The state to write to every disk, if there is a new one.
@@ -25,6 +39,34 @@ pub fn Steward.take_saved(mut a: Steward) -> Option<Saved> {
     if !a.fresh { return .None }
     a.fresh = false
     .Some(a.now.clone())
+}
+
+/// Lines for the operator.
+pub fn Steward.take_notice(mut a: Steward) -> str { std.mem.take(mut a.say) }
+
+/// Commits the documents of the root user. Those that exist already are refused by themselves, except the key.
+/// The term makes the request numbers new for each leader, so that a key from the operator isn't taken for a repeat.
+priv fn make_root(mut a: Steward, mut out: base.Out) {
+    a.open = a.root.docs.len()
+    let i: u64 = 0
+    for c in a.root.docs {
+        i += 1
+        out.send(base.at(a.me.node, .Meta), a.asked + i, .Read, .MetaReq { r: .Commit { req: base.ReqId { session: 0, seq: a.asked + i, client: (0, 0) }, docs: 0, change: c.clone() } })
+    }
+}
+
+priv fn on_meta(mut a: Steward, id: u64, r: base.MetaRsp, mut out: base.Out) {
+    if id == a.asked {
+        let .Docs { docs, .. } = r else { return }
+        if docs.is_empty() || a.root.given { make_root(mut a, mut out) }
+        return
+    }
+    // From an older term.
+    if id < a.asked || a.open == 0 { return }
+    if r is .Done { .. } {
+        a.open -= 1
+        if a.open == 0 { a.say = std.mem.take(mut a.root.notice) }
+    }
 }
 
 priv fn tell_all(mut a: Steward, mut out: base.Out) {
@@ -59,7 +101,11 @@ impl base.Actor for Steward {
                     for p in a.plan { ops.push(.Cluster { op: p.clone() }) }
                     out.send(base.at(a.me.node, .Log), term, .Read, .LogReq { r: .Propose { ops } })
                 }
+                a.asked = term << 8
+                a.open = 0
+                out.send(base.at(a.me.node, .Meta), a.asked, .Read, .MetaReq { r: .GetDoc { space: "user", name: auth.ROOT } })
             }
+            .MetaRsp { r } => on_meta(mut a, m.id, r, mut out),
             .AdminReq { .. } => out.reply(m.from, m.id, .AdminRsp { r: base.AdminRsp { status: 501, json: "{\"error\":\"This server can't do that yet.\"}" } }),
             _ => {}
         }

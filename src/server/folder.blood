@@ -47,7 +47,7 @@ pub fn Label.decode(d: [u8]) -> Label fails { std.Malformed } { unseal<Label>(KI
 pub fn Saved.encode(x: Saved) -> Vec<u8> { seal(KIND_STATE, x) }
 pub fn Saved.decode(d: [u8]) -> Saved fails { std.Malformed } { unseal<Saved>(KIND_STATE, d)? }
 
-/// What one folder looked like at the start.
+/// What one folder looked like at the start. `log` and `note` say whether those folders have files.
 pub struct Look { pub path: str, pub label: Option<Label>, pub state: Option<Saved>, pub bad: bool, pub strangers: bool, pub log: bool, pub note: bool }
 
 /// What to do with the folders.
@@ -103,8 +103,8 @@ pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
         match e.name {
             "s0.label" => { l.label = try { .Some(Label.decode(std.sys.Fs.read(std.path.join(path, "s0.label"))?)?) } catch { std.Malformed { .. } => { l.bad = true; .None }, _ => ? } }
             "s0.state" => { l.state = try { .Some(Saved.decode(std.sys.Fs.read(std.path.join(path, "s0.state"))?)?) } catch { std.Malformed { .. } => { l.bad = true; .None }, _ => ? } }
-            "log" => { l.log = true; l.strangers = true }
-            "note" => { l.note = true; l.strangers = true }
+            "log" => { l.log = !std.sys.Fs.list(std.path.join(path, "log"))?.is_empty(); l.strangers = true }
+            "note" => { l.note = !std.sys.Fs.list(std.path.join(path, "note"))?.is_empty(); l.strangers = true }
             // A new file system has the last one. The others are left by a write that a crash cut short.
             "s0.lock" | "s0.label.new" | "s0.state.new" | "lost+found" => {}
             _ => { l.strangers = true }
@@ -142,6 +142,8 @@ pub fn settle_in(looks: Vec<Look>, cluster: [u8], node: u32, voter: base.Voter) 
             if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
         } }
         put_label(l.path, Label { cluster: id.clone(), node, disk: (i + 1).to_u32(), ready: false })?
+        // The log holds the secret keys of users, so other accounts on this machine may not look inside.
+        for d in ["log", "note", "shards"] { std.sys.Fs.create_dir_mode(std.path.join(l.path, d), 448)? }
     }
     let state = base.Cluster.empty()
     state.voters = [voter]
@@ -151,3 +153,23 @@ pub fn settle_in(looks: Vec<Look>, cluster: [u8], node: u32, voter: base.Voter) 
     for i in 0..looks.len() { put_label(looks[i].path, Label { cluster: id.clone(), node, disk: (i + 1).to_u32(), ready: true })? }
     first
 }
+
+/// Takes every folder for this process alone, or fails if another server has one of them. The system lets go
+/// of the locks when the process ends, however that happens.
+pub fn lock_all(dirs: Vec<str>) -> Vec<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    let held = Vec.new_linear<std.os.Fd>()
+    let got: Result<(), BadSetting> = try {
+        for d in dirs {
+            let fd = try { std.sys.Fs.open(std.path.join(d, "s0.lock"), .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { kind, .. } => fail BadSetting { why: "can't use the folder $d: $kind" } }
+            let mine = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+            held.push_linear(move fd)
+            if mine is .Err(_) { fail BadSetting { why: "another server is using $d" } }
+        }
+    }
+    if got is .Err(e) {
+        unlock_all(move held)
+        fail e
+    }
+    held
+}
+pub fn unlock_all(move held: Vec<std.os.Fd>) needs { std.sys.Fs } { for fd in move held { std.sys.Fs.close_quiet(move fd) } }
