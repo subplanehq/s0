@@ -91,7 +91,7 @@ s0 rebalance pause | resume | --limit 30%
 
 **Raising the promise can cost space.** At 6 and at 12 machines, fewer shards may share a machine. With equal machines that costs nothing, but with mixed sizes usable space can fall, to 44% and 33% in the worst mixes tried (derived). So s0 raises it by itself only if usable space doesn't shrink. Otherwise it keeps the old promise and shows the choice.
 
-**From 1 machine to 3:** both new machines must be in before anything moves. Then voters go from 1 to 3, and data spreads. Until that ends, the promise is still "disk failures only", and `status` says so. Changing the voters is being modelled in the core design.
+**From 1 machine to 3:** both new machines must be in before anything moves. Then voters go from 1 to 3, one at a time, and data spreads. Until that ends, the promise is still "disk failures only", and `status` says so. Changing the voters is being modelled in the core design.
 
 ## Remove a machine
 
@@ -109,7 +109,8 @@ s0 rebalance pause | resume | --limit 30%
 | Nothing mounted, so the folder is on the system disk | Refuses. Otherwise it would fill the system disk |
 | A disk from this cluster that was already replaced | Refuses, and offers `s0 disk wipe` |
 | A disk from another cluster, or other files | Refuses, and never erases |
-| The disk that holds the metadata log | Asks the other voters first. If one of them is down, it needs `--approve` ([spike 3](spikes/03-protocol-models.md), rule 11) |
+| A blank disk where the metadata log was | Removes the old voter and joins the machine as a new one. Needs a majority of voters up, but no approval |
+| An old or damaged metadata log | Notices it by a note kept on a second disk, and the leader repairs it. A machine with one disk can't notice, so `status` warns about it |
 
 ## Replace a machine
 

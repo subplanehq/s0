@@ -67,7 +67,7 @@ BIN=<minio and mc> DIR=<empty folder> minio/probe.sh      # and minio/hidden.sh
 7. A majority must accept the restore's choice. A second restore takes over the first one's choice, so starting again after a crash is safe.
 8. Blob IDs carry a restore generation, so none is used twice.
 
-Rule 11 of [spike 3](03-protocol-models.md) still decides how one old disk may return.
+How one old or blank log disk returns while the cluster is up is part of the core design. It replaces rule 11 of [spike 3](03-protocol-models.md) with a note on a second disk.
 
 **Moving in (`Migrate`)**
 
