@@ -52,7 +52,7 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
         }
         .ListDocs { space } => {
             let docs: Vec<base.Doc> = []
-            s.docs.for_each { k, d => if k.0 == space { docs.push(d.to_owned()) } }
+            s.docs.for_each { k, d => if k.0 == space { docs.push(d.clone()) } }
             .Docs { docs: move docs, ver: s.docs_ver }
         }
         .Events { queue, after, max } => match queue { .Notify => events(s.notify, after, max), .Replicate => events(s.replicate, after, max) },
@@ -111,17 +111,20 @@ priv fn names(val: Vec<u8>, kind: u8, blob: base.BlobId) -> bool {
 /// bodies out yet, and then they go through `Garbage`.
 pub fn needed(s: State, mut c: Cache, blob: base.BlobId, owner: Vec<u8>) -> bool fails { Wait, Broken } {
     if s.dead.contains(blob) || s.spent.contains(blob) { return true }
-    let cut: u64 = 0
-    while cut < owner.len() && owner[cut] != 0 { cut += 1 }
-    if cut == owner.len() { return true }
-    if cut == 0 {
-        // Pieces of the log aren't ours to judge.
-        if !std.bytes.eq(owner, std.bytes.of_str(OWN_BLOB)) { return true }
+    if blob.session >= base.LEADER_SESSION {
+        if !std.bytes.eq(owner, std.bytes.of_str(OWN_BLOB)) {
+            // A piece of the log. It is needed until every kept checkpoint reaches past it.
+            let span = base.decode<raft.Span>(owner) catch { std.Malformed { .. } => return true }
+            return s.kept.is_empty() || s.kept[0].index < span.last.index
+        }
         if s.packs.contains(blob) { return true }
         for t in s.tables { if t.blob.id == blob { return true } }
         for k in s.kept { if k.blob.id == blob { return true } }
         return false
     }
+    let cut: u64 = 0
+    while cut < owner.len() && owner[cut] != 0 { cut += 1 }
+    if cut == owner.len() { return true }
     let bucket = std.text.from_utf8_slice(owner.view_of()[..cut]) catch { std.Malformed { .. } => return true }
     let key = owner.view_of()[cut + 1..].to_vec()
     let ids: Vec<u64> = []
@@ -209,7 +212,7 @@ priv fn keys(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec<u8>
     while sc.next(s, mut c)? is .Some(r) {
         let n = key_of(r)?
         let o = row_object(r)?
-        if o.deleted { p.next = n.key.clone(); continue }
+        if o.deleted { continue }
         let group = group_of(q, n.key)
         if !group.is_empty() {
             if !add_group(mut p, max, group) { return }
