@@ -197,7 +197,11 @@ priv fn lie(seed: u64, l: Lie, nth: u64, late: bool, mut n: (u64, u64, u64, u64)
     // Only the process restarts. What a failed sync left in memory can still be read, but isn't on the disk.
     let again = try { Option<(Wal, base.Found)>.Some(open_sized("/log", "/note", TINY)?) } catch { std.sys.IoError { .. } => .None }
     told = Lies.told()
-    if again is .Some(o) { if v.judge(o.1, told) is .Some(why) { return .Some("restart: $why") } }
+    let settled = false
+    if again is .Some(o) {
+        if v.judge(o.1, told) is .Some(why) { return .Some("restart: $why") }
+        settled = !o.1.doubt
+    }
     let c = Lies.counts()
     n = (c.0, c.1, c.2, 0)
     let cut = v.pick(1000)
@@ -208,6 +212,8 @@ priv fn lie(seed: u64, l: Lie, nth: u64, late: bool, mut n: (u64, u64, u64, u64)
     let last = open_sized("/log", "/note", TINY)?
     n.3 = Lies.counts().1
     if v.judge(last.1, told || Lies.told()) is .Some(why) { return .Some("third start: $why") }
+    // What the first start after a failed sync found has to be on the disks by then.
+    if (l is .SyncForgets) && settled && last.1.doubt { return .Some("a start left something in memory only") }
     n.3 += if last.1.doubt { 1000 } else { 0 }
     .None
 }
@@ -267,6 +273,59 @@ test "whatever one disk lies about, the answer is right or in doubt, part 4" {
     provide { std.sim.SimDisk, std.sys.SimFs, Lies.Live, std.sys.Fs.Lying } {
         let (runs, doubts, bad) = all_lies(9, 12)?
         assert bad == 0 && doubts > 0 && doubts < runs
+    }
+}
+
+test "an old disk put back means doubt, or changes nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let doubts: u64 = 0
+        for seed in 0..150 {
+            wipe_disk()?
+            let v = Voter.new(seed)
+            let (w, _) = open_sized("/log", "/note", TINY)?
+            let before = v.pick(12)
+            assert v.work(mut w, before).is_none()
+            let dir = if seed % 3 == 0 { "/note" } else { "/log" }
+            let old = files(dir)?
+            let since = v.pick(12)
+            assert v.work(mut w, since).is_none()
+            put_back(dir, old)?
+            let (_, f) = open_sized("/log", "/note", TINY)?
+            if v.judge(f, true) is .Some(why) { let _ = dbg("seed $seed: $why"); assert false }
+            if f.doubt { doubts += 1 }
+        }
+        assert doubts > 50
+    }
+}
+
+test "every changed byte of a synced log is noticed, or makes no difference" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let v = Voter.new(5)
+        let (w, _) = open_sized("/log", "/note", TINY)?
+        assert v.work(mut w, 9).is_none()
+        let logs = files("/log")?
+        let notes = files("/note")?
+        let doubts: u64 = 0
+        for f in logs {
+            // From its place on, the log's last segment holds nothing yet.
+            let end = if f.0 == seg_path("/log", w.log.at.seg) { w.log.at.bytes } else { f.1.len() }
+            for i in 0..end {
+                let bad = f.1.clone()
+                bad[i] = bad[i] ^ (1 << (i % 8)).to_u8()
+                std.sys.Fs.write(f.0, bad)?
+                let x = v.clone()
+                let opened = try open_sized("/log", "/note", TINY)
+                if opened is .Ok(o) {
+                    if x.judge(o.1, true) is .Some(why) { let _ = dbg("${f.0} byte $i: $why"); assert false }
+                    if o.1.doubt { doubts += 1 }
+                    // The last segment is needed whole.
+                    assert o.1.doubt || f.0 != seg_path("/log", w.log.at.seg)
+                } else { assert i == 7 }
+                put_back("/log", logs)?
+                put_back("/note", notes)?
+            }
+        }
+        assert doubts > 50
     }
 }
 
