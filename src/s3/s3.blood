@@ -38,6 +38,8 @@ priv struct Op {
     r: base.S3Req
     at: base.Now
     stage: Stage
+    /// How new the users and policies were that it was judged by.
+    docs: u64 = 0
     /// The gateway session that its blobs and changes belong to.
     session: u64
     tries: u64 = 0
@@ -229,7 +231,7 @@ priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
             if o.judged { judge(a, o)? }
         }
         match again {
-            .Ok(_) => send_ask(mut a, k.op, k.slot, with_docs(k.q, a.dir.ver), now, mut out),
+            .Ok(_) => send_ask(mut a, k.op, k.slot, with_docs(k.q, o.docs), now, mut out),
             .Err(f) => { o.sure = true; refuse_op(mut a, mut o, f, now, mut out) }
         }
         keep(mut a, move o, mut out)
@@ -271,7 +273,7 @@ priv fn client_of(o: Op, n: u64) -> (u64, u64) {
 priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     o.changes += 1
     let seq = next_id(mut a)
-    .Commit { req: base.ReqId { session: o.session, seq, client: client_of(o, o.changes) }, docs: docs_ver(a), change: move c }
+    .Commit { req: base.ReqId { session: o.session, seq, client: client_of(o, o.changes) }, docs: o.docs, change: move c }
 }
 
 /// `true` if the question was asked again or waits, so there is nothing to hand on.
@@ -293,8 +295,12 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
         .StaleDocs { ver } => {
             if k.op == 0 || a.dir.fixed() { return false }
             if ver > a.want_docs { a.want_docs = ver }
-            k.stale = a.dir.ver < a.want_docs
-            if !k.stale { k.q = with_docs(k.q, a.dir.ver) }
+            // Even if newer documents are already here, the request was judged by the old ones.
+            k.stale = true
+            a.asks.insert(id, move k)
+            prepare(mut a, now, mut out)
+            if ready(a) { wake(mut a, now, mut out) }
+            return true
         }
         _ => {
             if (f is .Fenced) && a.session != 0 {
@@ -382,6 +388,7 @@ priv fn begin(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
 }
 
 priv fn authenticate(a: S3, mut o: Op) fails { base.Fault } {
+    o.docs = docs_ver(a)
     // As of its arrival: an upload may take longer than its signature is good for.
     let who = if is_api(o.r.op) { auth.authenticate_body(a.dir, o.raw, o.body, o.at) }
         else if o.form is .Some(f) {
@@ -455,9 +462,9 @@ priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { ba
 /// Asks for all that `judge` needs to know, and for what the operation works on.
 priv fn find(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
     let qs: Vec<base.MetaReq> = []
-    if about_object(o.r.op) { qs.push(look(a, o)) } else { qs.push(.GetBucket { name: o.r.bucket.clone() }) }
+    if about_object(o.r.op) { qs.push(look(o)) } else { qs.push(.GetBucket { name: o.r.bucket.clone() }) }
     if o.src is .Some(s) {
-        qs.push(.Lookup { bucket: s.bucket.clone(), key: s.key.clone(), vid: s.vid.clone(), docs: docs_ver(a) })
+        qs.push(.Lookup { bucket: s.bucket.clone(), key: s.key.clone(), vid: s.vid.clone(), docs: o.docs })
         qs.push(.GetBucket { name: s.bucket.clone() })
     }
     if o.r.op is .UploadPart | .UploadPartCopy {
@@ -492,7 +499,7 @@ priv fn tag_keys(x: base.Object) -> Vec<(str, str)> {
 priv fn bucket_of(r: base.MetaRsp) -> base.Bucket fails { base.Fault } { if r is .Bucket { bucket: b } { b.clone() } else { fail fault_of(r) } }
 priv fn is_true(h: base.Head, name: str) -> bool { std.text.ascii_lower_str(h.header(name) ?? "") == "true" }
 
-priv fn look(a: S3, o: Op) -> base.MetaReq { .Lookup { bucket: o.r.bucket.clone(), key: o.r.key.clone(), vid: o.r.vid.clone(), docs: docs_ver(a) } }
+priv fn look(o: Op) -> base.MetaReq { .Lookup { bucket: o.r.bucket.clone(), key: o.r.key.clone(), vid: o.r.vid.clone(), docs: o.docs } }
 
 /// The request passed `judge`. Reads go on in `send_object`.
 priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
@@ -623,7 +630,7 @@ priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
         .Ask { asks } => {
             let qs: Vec<base.MetaReq> = []
             for q in asks {
-                if q is .Commit { change, .. } { qs.push(commit(mut a, mut o, change.clone())) } else { qs.push(with_docs(q, docs_ver(a))) }
+                if q is .Commit { change, .. } { qs.push(commit(mut a, mut o, change.clone())) } else { qs.push(with_docs(q, o.docs)) }
             }
             if qs.is_empty() || o.seen.len() > 100_000 { fail base.s3("InternalError") }
             ask(mut a, mut o, .Step, move qs, now, mut out)

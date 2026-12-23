@@ -3,7 +3,90 @@ namespace server
 
 pub const RELEASE: str = "0.1.0"
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("s0 $RELEASE: no server yet, see docs/build-plan.md")
-    2
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "version") {
+        std.sys.Stdio.eprintln("s0 $RELEASE")
+        return 0
+    }
+    if args.is_empty() || args[0] != "server" || args.contains("--help") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        provide { std.tasks.PoolTasks, web.Peers.Live } {
+            let s = parse(args[1..], std.tasks.Tasks.width())?
+            serve(s)?
+        }
+    } catch {
+        BadSetting { why } => { std.sys.Stdio.eprintln("s0: $why"); 2 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("s0: can't start, because a system call failed: $kind"); 1 }
+        std.os.Errno { .. } => { std.sys.Stdio.eprintln("s0: can't start: the system gave no random numbers"); 1 }
+    }
+}
+
+/// What a thread needs to start.
+priv enum Seat {
+    Gate { seat: u64, poll: std.sys.Poller, w: web.Web, c: Gateway }
+    Store { seat: u64, poll: std.sys.Poller, c: MemoryStore }
+}
+
+/// Runs until the operator stops the server. Answers the exit status.
+fn serve(s: Settings) -> u8 needs { std.sys.Host, std.tasks.Tasks, web.Peers } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+    let key = root_key(std.sys.Env.var("MINIO_ROOT_USER"), std.sys.Env.var("MINIO_ROOT_PASSWORD"), std.sys.Random.bytes(32)?)?
+    let first = match auth.first_docs(key.access, key.secret, std.sys.Random.bytes(32)?) {
+        .Ok(docs) => docs,
+        .Err(f) => fail BadSetting { why: if f is .S3 { detail, .. } { detail.clone() } else { f.code() } },
+    }
+    let store = try { MemoryStore.new(0, first, read_clock())? } catch { _ => fail BadSetting { why: "the root key was refused" } }
+
+    // The cores share the port, which would also let a second server share it without a word. So this looks first.
+    let probe = try { std.sys.Net.listen(s.listen, std.sys.ListenOptions { backlog: 1 })? } catch {
+        std.sys.IoError { .. } => fail BadSetting { why: "can't listen on ${s.listen.text()}. Is another server using it?" }
+    }
+    std.sys.Net.close_quiet(move probe)
+
+    // Before the threads, so that they inherit the blocked signals. The store's poller watches for them.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let seats = std.sync.Channel.new<Seat>(s.gates + 1)
+    defer std.sync.Channel.release(move seats)
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    let made: Result<(), std.sys.IoError> = try {
+        for i in 0..s.gates {
+            let poll = std.sys.Poll.open()?
+            wakers.push_linear(poll.waker(std.sys.WAKE_TOKEN)?)
+            let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
+            let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.sys.io(.Invalid, "random numbers") }
+            web.Web.start(mut w, mut poll)?
+            let _ = seats.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(0, i.to_u32(), s.domain, seed) })
+        }
+        let poll = std.sys.Poll.open()?
+        wakers.push_linear(poll.waker(std.sys.WAKE_TOKEN)?)
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), SIGNALS, std.sys.Interest.of(.Readable).with(.Edge))? }
+        let _ = seats.try_send(.Store { seat: s.gates, poll: move poll, c: move store })
+    }
+    let post = Post.new(Seats { gates: s.gates, blobs_at_gates: false, disks: [] }, move wakers)
+    defer Post.close(move post)
+    if made is .Err(e) { fail e }
+
+    if key.made { std.sys.Stdio.eprintln("s0: root access key ${key.access}\ns0: root secret key ${key.secret}\ns0: these are shown only this once") }
+    std.sys.Stdio.eprintln("s0 $RELEASE: listening on http://${s.listen.text()} with ${s.gates} gateway threads. Everything is in memory and is lost when the server stops.")
+    std.tasks.parallel_for(s.gates + 1) { _i => take_seat(seats, post) }
+    if post.has_failed() { 1 } else { 0 }
+}
+
+/// Runs one thread. If its loop breaks, the whole server stops: half a server would only look alive.
+priv fn take_seat(seats: std.sync.Channel<Seat>, p: Post) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, web.Peers } {
+    let .Ok(s) = seats.try_recv() else { return }
+    match move s {
+        .Gate { seat, poll, w, c } => {
+            try { run_gateway(p, seat, mut poll, mut w, mut c)? } catch { e => { std.sys.Stdio.eprintln("s0: gateway thread $seat broke: $e"); p.fail_all() } }
+            p.gate_closed()
+        }
+        .Store { seat, poll, c } => {
+            try { run_store(p, seat, mut poll, mut c)? } catch { e => { std.sys.Stdio.eprintln("s0: the store thread broke: $e"); p.fail_all() } }
+            p.store_closed()
+        }
+    }
 }

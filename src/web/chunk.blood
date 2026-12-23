@@ -1,0 +1,87 @@
+/// Takes the framing off a chunked request body, in pieces of any size.
+namespace web
+
+/// Longest line with a chunk's size, and longest trailer section.
+priv const LINE_MAX: u64 = 256
+priv const TRAILER_MAX: u64 = 8192
+
+@derive(Copy, Eq, Show)
+priv enum Part { Size, Data, DataEnd, Trailer, Over }
+
+@derive(Copy)
+pub struct Chunks { priv part: Part = .Size, priv left: u64 = 0, priv trailer: u64 = 0 }
+
+pub fn Chunks.over(c: Chunks) -> bool { c.part == Part.Over }
+
+/// What to do with the start of the input.
+@derive(Copy, Eq, Show)
+pub enum Piece {
+    /// Drop this many bytes.
+    Skip { bytes: u64 }
+    /// This many bytes are body.
+    Data { bytes: u64 }
+    /// Needs more input, or more room.
+    More
+}
+
+/// Looks at the start of `d`. At most `room` bytes are called body. The caller takes the answered
+/// bytes off and calls again.
+pub fn Chunks.next(mut c: Chunks, d: [u8], room: u64) -> Piece fails { Refusal } {
+    match c.part {
+        .Over => .More,
+        .Data => {
+            let n = std.num.min(std.num.min(d.len(), room), c.left)
+            if n == 0 { return .More }
+            c.left -= n
+            if c.left == 0 { c.part = .DataEnd }
+            .Data { bytes: n }
+        }
+        .DataEnd => {
+            if d.len() < 2 { return .More }
+            if d[0] != '\r' || d[1] != '\n' { fail Refusal.BadChunk }
+            c.part = .Size
+            .Skip { bytes: 2 }
+        }
+        .Size => {
+            let .Some(end) = line(d, LINE_MAX)? else { return .More }
+            c.left = size(d[0..end])?
+            c.part = if c.left == 0 { .Trailer } else { .Data }
+            .Skip { bytes: end + 2 }
+        }
+        .Trailer => {
+            // Trailers are read and dropped. S3 has its own, inside `aws-chunked`.
+            let .Some(end) = line(d, TRAILER_MAX - c.trailer)? else { return .More }
+            c.trailer += end + 2
+            if end == 0 { c.part = .Over } else {
+                let colon = std.bytes.find_byte(d, 0, end, ':')
+                if colon == end || !all_token(d[0..colon]) || c.trailer >= TRAILER_MAX { fail Refusal.BadChunk }
+            }
+            .Skip { bytes: end + 2 }
+        }
+    }
+}
+
+/// The length of the first line without its CR LF, or `None` if it isn't whole yet.
+priv fn line(d: [u8], max: u64) -> Option<u64> fails { Refusal } {
+    let nl = std.bytes.find_byte(d, 0, d.len(), '\n')
+    if nl == d.len() {
+        if d.len() > max { fail Refusal.BadChunk }
+        return .None
+    }
+    if nl == 0 || nl > max || d[nl - 1] != '\r' || !value_ok(d[0..nl - 1]) { fail Refusal.BadChunk }
+    .Some(nl - 1)
+}
+
+/// Hexadecimal digits, then perhaps an extension, which is ignored.
+priv fn size(d: [u8]) -> u64 fails { Refusal } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < d.len() && std.text.is_ascii_hexdigit(d[i]) {
+        if i == 15 { fail Refusal.BadChunk }
+        let b = d[i]
+        n = n * 16 + (if b <= '9' { b - '0' } else { (b | 32) - 'a' + 10 }).to_u64()
+        i += 1
+    }
+    if i == 0 || i < d.len() && d[i] != ';' { fail Refusal.BadChunk }
+    n
+}
