@@ -1,0 +1,143 @@
+/// What a request says about encryption. Anything unclear is refused, never stored plainly.
+namespace crypt
+
+const SSE: str = "x-amz-server-side-encryption"
+const KEY_ID: str = "x-amz-server-side-encryption-aws-kms-key-id"
+const BUCKET_KEY: str = "x-amz-server-side-encryption-bucket-key-enabled"
+const CUSTOMER_ALGORITHM: str = "x-amz-server-side-encryption-customer-algorithm"
+const CUSTOMER_KEY: str = "x-amz-server-side-encryption-customer-key"
+const CUSTOMER_MD5: str = "x-amz-server-side-encryption-customer-key-md5"
+
+priv fn refuse(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
+
+/// A header that may appear once. Two could be read differently by whoever checked the request before.
+priv fn one(h: base.Head, name: str) -> Option<str> fails { base.Fault } {
+    let found: Option<str> = .None
+    for x in h.headers {
+        if x.0 != name { continue }
+        if found.is_some() { fail refuse("InvalidArgument", "The header $name appears twice.") }
+        found = .Some(x.1.clone())
+    }
+    found
+}
+
+priv struct Customer { secret: [u8; 32], md5: [u8; 16] }
+
+priv fn customer(ring: Ring, h: base.Head) -> Option<Customer> fails { base.Fault } {
+    let algorithm = one(h, CUSTOMER_ALGORITHM)?
+    let key = one(h, CUSTOMER_KEY)?
+    let md5 = one(h, CUSTOMER_MD5)?
+    if algorithm.is_none() && key.is_none() && md5.is_none() { return .None }
+    if !h.tls && !ring.plain_http { fail refuse("InvalidRequest", "Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection.") }
+    let .Some(a) = algorithm else { fail refuse("InvalidArgument", "Requests specifying Server Side Encryption with Customer provided keys must provide a valid encryption algorithm.") }
+    if a != "AES256" { fail refuse("InvalidEncryptionAlgorithmError", "The encryption request you specified is not valid. The valid value is AES256.") }
+    let .Some(k) = key else { fail refuse("InvalidArgument", "Requests specifying Server Side Encryption with Customer provided keys must provide an appropriate secret key.") }
+    let .Some(m) = md5 else { fail refuse("InvalidArgument", "Requests specifying Server Side Encryption with Customer provided keys must provide the client calculated MD5 of the secret key.") }
+    let raw = decode(k)
+    if raw.len() != 32 { fail refuse("InvalidArgument", "The secret key was invalid for the specified algorithm.") }
+    let sum = std.crypto.md5(raw)
+    if !std.crypto.ct_eq(sum, decode(m)) { fail refuse("InvalidArgument", "The calculated MD5 hash of the key did not match the hash that was provided.") }
+    .Some(Customer { secret: first32(raw), md5: sum })
+}
+/// Empty if it isn't base64. Longer text than any key or MD5 isn't looked at.
+priv fn decode(t: str) -> Vec<u8> {
+    if t.len() > 64 { return [] }
+    try { std.enc.base64_decode_vec(std.bytes.of_str(t), .Standard)? } catch { std.Malformed { .. } => [] }
+}
+
+/// What the bucket's `encryption` setting says.
+priv struct Default { kind: Kind, name: Option<str>, customer: Option<bool> }
+
+priv fn default_of(b: base.Bucket) -> Default fails { base.Fault } {
+    let d = Default { kind: .Plain, name: .None, customer: .None }
+    for s in b.settings {
+        if s.0 != "encryption" { continue }
+        // It was checked when it was set. If it can't be read now, storing plainly would break a promise.
+        let n = try { bucket.read(s.1)? } catch { std.Malformed { .. } => fail base.s3("InternalError") }
+        let .Some(rule) = n.kid("Rule") else { fail base.s3("InternalError") }
+        if rule.kid("ApplyServerSideEncryptionByDefault") is .Some(a) {
+            d.kind = match a.get_text("SSEAlgorithm") ?? "" { "AES256" => Kind.Server, "aws:kms" => Kind.Named, _ => fail base.s3("InternalError") }
+            d.name = a.get_text("KMSMasterKeyID")
+        }
+        if rule.kid("BlockedEncryptionTypes") is .Some(t) {
+            d.customer = .Some(true)
+            for k in t.kids { if k.text == "SSE-C" { d.customer = .Some(false) } }
+        }
+    }
+    d
+}
+
+/// How to store a new object.
+priv fn wanted(ring: Ring, b: base.Bucket, h: base.Head) -> Want fails { base.Fault } {
+    for x in h.headers {
+        if x.0.starts_with(SSE) && !(x.0 == SSE || x.0 == KEY_ID || x.0 == BUCKET_KEY || x.0 == CUSTOMER_ALGORITHM || x.0 == CUSTOMER_KEY || x.0 == CUSTOMER_MD5) {
+            fail refuse("NotImplemented", "The header ${x.0} isn't supported.")
+        }
+    }
+    let sse = one(h, SSE)?
+    let id = one(h, KEY_ID)?
+    let d = default_of(b)?
+    if customer(ring, h)? is .Some(c) {
+        if sse.is_some() || id.is_some() { fail refuse("InvalidArgument", "Server Side Encryption with Customer provided key is incompatible with the encryption method specified") }
+        if !(d.customer ?? !ring.customer_opt_in) { fail refuse("AccessDenied", "This bucket doesn't allow encryption with customer keys.") }
+        return Want { kind: .Customer, name: "", version: 0, md5: c.md5, secret: c.secret }
+    }
+    let kind = match sse {
+        .Some(a) => match a {
+            "AES256" => Kind.Server,
+            "aws:kms" => Kind.Named,
+            "aws:kms:dsse" => fail refuse("NotImplemented", "aws:kms:dsse isn't supported."),
+            _ => fail refuse("InvalidArgument", "The encryption method specified is not supported"),
+        },
+        .None => {
+            if id.is_some() { fail refuse("InvalidArgument", "A key ID needs $SSE: aws:kms.") }
+            if d.kind is .Plain && ring.always { Kind.Server } else { d.kind }
+        }
+    }
+    if one(h, BUCKET_KEY)? is .Some(v) && v != "true" && v != "false" { fail refuse("InvalidArgument", "$BUCKET_KEY is true or false.") }
+    let name = match kind {
+        .Named => id ?? (if d.kind is .Named { d.name ?? "" } else { "" }),
+        .Server => {
+            if id.is_some() { fail refuse("InvalidArgument", "A key ID needs $SSE: aws:kms.") }
+            SERVER_KEY
+        }
+        _ => return Want { kind: .Plain, name: "", version: 0, md5: [0; 16], secret: [0; 32] },
+    }
+    if name.is_empty() { fail refuse("InvalidArgument", "aws:kms needs a key ID, in the request or in the bucket's default encryption.") }
+    if kind is .Named && name == SERVER_KEY { fail refuse("InvalidArgument", "The key $SERVER_KEY is only for AES256.") }
+    let .Some(k) = current_key(ring, name) else {
+        if kind is .Server { fail refuse("NotImplemented", "This server has no encryption key. Its operator must add one.") }
+        fail refuse("KMS.NotFoundException", "The key ID doesn't exist.")
+    }
+    Want { kind, name, version: k.version, md5: [0; 16], secret: k.secret }
+}
+
+/// The data key of an envelope. `None` if it isn't encrypted.
+priv fn unlock(ring: Ring, envelope: [u8], h: base.Head) -> Option<[u8; 32]> fails { base.Fault } {
+    let e = read(envelope)?
+    let c = customer(ring, h)?
+    if e.kind is .Customer {
+        let .Some(k) = c else { fail refuse("InvalidRequest", "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.") }
+        let .Some(key) = unwrap(e, k.secret)? else { fail refuse("InvalidRequest", "The provided encryption parameters did not match the ones used originally.") }
+        return .Some(key)
+    }
+    if c.is_some() { fail refuse("InvalidRequest", "The encryption parameters are not applicable to this object.") }
+    if e.kind is .Plain { return .None }
+    .Some(unwrap(e, server_secret(ring, e)?)? ?? (fail wrong_key(e)))
+}
+
+// A missing or wrong server key is the operator's mistake, not damage: the data is fine once the right
+// key is back.
+priv fn server_secret(ring: Ring, e: Envelope) -> [u8; 32] fails { base.Fault } {
+    let .Some(k) = find_key(ring, e.name, e.version) else { fail refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't loaded.") }
+    k.secret
+}
+priv fn wrong_key(e: Envelope) -> base.Fault { refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't the one that was used.") }
+
+/// Reads don't choose an encryption, so S3 refuses requests that name one.
+priv fn unlock_read(ring: Ring, envelope: [u8], h: base.Head) -> Option<[u8; 32]> fails { base.Fault } {
+    for x in h.headers {
+        if x.0.starts_with(SSE) && !x.0.starts_with("$SSE-customer-") { fail refuse("InvalidArgument", "${x.0} header is not supported for this operation.") }
+    }
+    unlock(ring, envelope, h)?
+}
