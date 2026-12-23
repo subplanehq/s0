@@ -19,3 +19,10 @@ for N in (3,4,5,6,7,8,11,12,13,16):
         out.append(f"{d}:{ok[0] if ok else 'refuse'}")
         if not ok: break
     print(N,m,"  ".join(out))
+
+# Two codes only (8+4 and 4+4, every shard confirmed): with up to m machines down,
+# does one of them still survive m more machine losses?
+def full(N): return 1 if N<=5 else 2 if N<=11 else 3
+bad=[(N,d) for N in range(3,65) for d in range(full(N)+1)
+     if max(tol(8,4,N-d),tol(4,4,N-d))<full(N)]
+print("\n8+4 and 4+4 only, N=3..64, up to m down, cases that miss the promise:",bad or "none")
