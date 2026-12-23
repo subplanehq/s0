@@ -1,0 +1,191 @@
+/// GF(2^8) with polynomial 0x11d, and the SIMD kernels that multiply whole shards by constants.
+///
+/// Each multiply by a constant `c` is two 16-entry lookups, one for the low and one for the high half
+/// of every byte (`swizzle`, which is `vpshufb`). The tables hold each 16-byte half four times, because
+/// `vpshufb` looks up within each 128-bit lane. Blood has no GFNI intrinsic, which would be faster.
+namespace coding
+
+/// Powers of 2, twice over, so that `GF_EXP[log a + log b]` needs no `% 255`.
+priv const GF_EXP: [u8; 512] = gf_exp_table()
+/// `GF_LOG[GF_EXP[i]] == i` for i < 255. `GF_LOG[0]` is unused.
+priv const GF_LOG: [u8; 256] = gf_log_table()
+
+@overflow(wrap) priv fn gf_exp_table() -> [u8; 512] {
+    let t: [u8; 512] = [0; 512]
+    let x: u64 = 1
+    for i in 0..512 {
+        t[i] = x.to_u8()
+        x = x << 1
+        if (x & 256) != 0 { x = x ^ 285 }
+    }
+    t
+}
+
+priv fn gf_log_table() -> [u8; 256] {
+    let e = gf_exp_table()
+    let t: [u8; 256] = [0; 256]
+    for i in 0..255 { t[e[i].to_u64()] = i.to_u8() }
+    t
+}
+
+@inline(always) priv fn gf_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { 0 } else { GF_EXP[GF_LOG[a].to_u64() + GF_LOG[b].to_u64()].to_u64() }
+}
+
+/// The inverse of a nonzero element.
+priv fn gf_inv(a: u64) -> u64
+    requires a > 0 && a < 256
+{
+    GF_EXP[255 - GF_LOG[a].to_u64()].to_u64()
+}
+
+/// 128 bytes for constant `c`: products with every low nibble, then with every high nibble, each 16
+/// bytes repeated four times.
+priv fn gf_table_into(c: u64, mut t: Vec<u8>) {
+    for i in 0..64 { t.push(gf_mul(c, i & 15).to_u8()) }
+    for i in 0..64 { t.push(gf_mul(c, (i & 15) << 4).to_u8()) }
+}
+
+/// Tables of the parity code for parity shard `p` and data shard `d`, at `(p * 8 + d) * 128`.
+/// The same for 8+4 and 4+4, because 4+4 is 8+4 with data shards 4 to 7 empty.
+priv const PARITY_T: [u8; 4096] = parity_tables()
+
+priv fn parity_tables() -> [u8; 4096] {
+    let e = gf_exp_table()
+    let l = gf_log_table()
+    let t: [u8; 4096] = [0; 4096]
+    for p in 0..4 {
+        for d in 0..8 {
+            let x = (8 + p) ^ d
+            let c = e[255 - l[x].to_u64()].to_u64()
+            let at = (p * 8 + d) * 128
+            for i in 0..64 {
+                let lo = i & 15
+                let hi = (i & 15) << 4
+                t[at + i] = if lo == 0 { 0 } else { e[l[c].to_u64() + l[lo].to_u64()] }
+                t[at + 64 + i] = if hi == 0 { 0 } else { e[l[c].to_u64() + l[hi].to_u64()] }
+            }
+        }
+    }
+    t
+}
+
+/// The four parity shards of `k` data shards of `size` bytes each, all at once, so that each data
+/// byte is loaded once. `par` holds four shards of `size` bytes.
+@overflow(wrap) priv fn encode4(k: u64, data: [u8], mut par: [u8], size: u64)
+    requires (k == 4 || k == 8) && data.len() == k * size && par.len() == 4 * size
+{
+    let t: [u8] = PARITY_T
+    let mask = std.simd.u8x64.splat(15)
+    let i: u64 = 0
+    while i + 64 <= size {
+        let a0 = std.simd.u8x64.splat(0)
+        let a1 = std.simd.u8x64.splat(0)
+        let a2 = std.simd.u8x64.splat(0)
+        let a3 = std.simd.u8x64.splat(0)
+        for d in 0..k {
+            let x = std.simd.u8x64.load_slice(data, d * size + i)
+            let xl = x & mask
+            let xh = (x >> 4) & mask
+            a0 = a0 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, d * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, d * 128 + 64), xh)
+            a1 = a1 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (8 + d) * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (8 + d) * 128 + 64), xh)
+            a2 = a2 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (16 + d) * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (16 + d) * 128 + 64), xh)
+            a3 = a3 ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (24 + d) * 128), xl) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, (24 + d) * 128 + 64), xh)
+        }
+        std.simd.u8x64.store_slice(a0, mut par, i)
+        std.simd.u8x64.store_slice(a1, mut par, size + i)
+        std.simd.u8x64.store_slice(a2, mut par, 2 * size + i)
+        std.simd.u8x64.store_slice(a3, mut par, 3 * size + i)
+        i += 64
+    }
+    // The last bytes, when `size` isn't a multiple of 64. Shards are 4 KiB multiples in practice.
+    while i < size {
+        for p in 0..4 {
+            let x: u64 = 0
+            for d in 0..k { x = x ^ gf_mul(coefficient(p, d), data[d * size + i].to_u64()) }
+            par[p * size + i] = x.to_u8()
+        }
+        i += 1
+    }
+}
+
+/// `out = sum of mix[r] * src[r]` over the chosen shards `have[sel[r]]`, all `size` bytes long.
+@overflow(wrap) priv fn mix_into(mix: [u64], have: [(u8, Vec<u8>)], sel: [u64], mut out: [u8], size: u64)
+    requires mix.len() == sel.len() && out.len() == size
+{
+    let n = mix.len()
+    let t = Vec.with_capacity<u8>(n * 128)
+    for c in mix { gf_table_into(c, mut t) }
+    let tv: [u8] = t
+    let mask = std.simd.u8x64.splat(15)
+    let i: u64 = 0
+    while i + 128 <= size {
+        let a0 = std.simd.u8x64.splat(0)
+        let a1 = std.simd.u8x64.splat(0)
+        for r in 0..n {
+            let src: [u8] = have[sel[r]].1
+            let lo = std.simd.u8x64.load_slice(tv, r * 128)
+            let hi = std.simd.u8x64.load_slice(tv, r * 128 + 64)
+            let x0 = std.simd.u8x64.load_slice(src, i)
+            let x1 = std.simd.u8x64.load_slice(src, i + 64)
+            a0 = a0 ^ std.simd.u8x64.swizzle(lo, x0 & mask) ^ std.simd.u8x64.swizzle(hi, (x0 >> 4) & mask)
+            a1 = a1 ^ std.simd.u8x64.swizzle(lo, x1 & mask) ^ std.simd.u8x64.swizzle(hi, (x1 >> 4) & mask)
+        }
+        std.simd.u8x64.store_slice(a0, mut out, i)
+        std.simd.u8x64.store_slice(a1, mut out, i + 64)
+        i += 128
+    }
+    while i < size {
+        let x: u64 = 0
+        for r in 0..n { x = x ^ gf_mul(mix[r], have[sel[r]].1[i].to_u64()) }
+        out[i] = x.to_u8()
+        i += 1
+    }
+}
+
+/// Row `s` of the code: shard `s` as a sum of the `k` data shards.
+priv fn code_row(k: u64, s: u64, d: u64) -> u64 {
+    if s < k { if s == d { 1 } else { 0 } } else { coefficient(s - k, d) }
+}
+
+/// How to make shard `want` from the shards `rows`: one factor for each. `rows` are `k` different
+/// shard numbers below `k + 4`, so the matrix can always be inverted (it is a Cauchy code).
+priv fn solve(k: u64, rows: [u64], want: u64) -> Vec<u64>
+    requires rows.len() == k && want < k + 4
+    ensures { r => r.len() == k || r.is_empty() }
+{
+    // [A | I], with A the code rows of the shards at hand; reduce to [I | A^-1].
+    let a: Vec<Vec<u64>> = []
+    for r in 0..k {
+        let row: Vec<u64> = []
+        for d in 0..k { row.push(code_row(k, rows[r], d)) }
+        for d in 0..k { row.push(if d == r { 1 } else { 0 }) }
+        a.push(move row)
+    }
+    for c in 0..k {
+        let p = c
+        while p < k && a[p][c] == 0 { p += 1 }
+        // Distinct rows of a Cauchy code are independent, so a pivot always exists.
+        if p == k { return [] }
+        if p != c {
+            let tmp = a[p].clone()
+            a[p] = a[c].clone()
+            a[c] = move tmp
+        }
+        let inv = gf_inv(a[c][c])
+        for j in 0..2 * k { a[c][j] = gf_mul(a[c][j], inv) }
+        for r in 0..k {
+            let f = a[r][c]
+            if r == c || f == 0 { continue }
+            for j in 0..2 * k { a[r][j] = a[r][j] ^ gf_mul(f, a[c][j]) }
+        }
+    }
+    // Data shard d = sum over r of inv[d][r] * have[r]; the wanted shard is its row times that.
+    let mix: Vec<u64> = []
+    for r in 0..k {
+        let x: u64 = 0
+        for d in 0..k { x = x ^ gf_mul(code_row(k, want, d), a[d][k + r]) }
+        mix.push(x)
+    }
+    mix
+}

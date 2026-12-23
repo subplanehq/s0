@@ -1,0 +1,225 @@
+namespace bucket
+
+priv fn ask(mut b: fake.Bench, op: base.S3Op, name: str, arg: str, body: str) -> base.Answer {
+    let args: Vec<(str, str)> = if arg.is_empty() { [] } else { [(arg.clone(), "")] }
+    b.small(fake.request(op, name, "", args), std.bytes.of_str(body), answer)
+}
+priv fn text(a: base.Answer) -> str { std.text.from_utf8_lossy(a.body) }
+/// Whether the answer is this error.
+priv fn is_error(a: base.Answer, status: u32, code: str) -> bool { a.status == status && text(a).contains("<Code>$code</Code>") }
+
+/// Stores a setting, and reads it back.
+priv fn put_get(mut b: fake.Bench, arg: str, body: str) -> str {
+    let a = ask(mut b, .PutBucketSetting, "box", arg, body)
+    if a.status >= 300 { return text(a) }
+    text(ask(mut b, .GetBucketSetting, "box", arg, ""))
+}
+priv fn with_box() -> fake.Bench {
+    let b = fake.Bench.new()
+    let _ = ask(mut b, .CreateBucket, "box", "", "")
+    b
+}
+const ON: str = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+const OFF: str = "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"
+
+test "create, find, list and delete buckets" {
+    let b = fake.Bench.new()
+    for n in ["box", "a.b-c", "zoo"] { assert ask(mut b, .CreateBucket, n, "", "").status == 200 }
+    assert ask(mut b, .CreateBucket, "box", "", "").status == 200
+    let other = fake.request(.CreateBucket, "box", "", [])
+    other.who.user = "someone"
+    assert is_error(b.small(other, [], answer), 409, "BucketAlreadyExists")
+    let locked = fake.request(.CreateBucket, "box", "", [])
+    locked.head.headers.push(("x-amz-bucket-object-lock-enabled", "true"))
+    assert is_error(b.small(locked, [], answer), 409, "BucketAlreadyOwnedByYou")
+    assert ask(mut b, .HeadBucket, "box", "", "").status == 200
+    let all = text(ask(mut b, .ListBuckets, "", "", ""))
+    assert all.contains("<Name>a.b-c</Name>") && all.contains("<Name>box</Name>") && !all.contains("ContinuationToken")
+    assert ask(mut b, .DeleteBucket, "box", "", "").status == 204
+    assert is_error(ask(mut b, .DeleteBucket, "box", "", ""), 404, "NoSuchBucket")
+    assert is_error(ask(mut b, .GetBucketSetting, "box", "cors", ""), 404, "NoSuchBucket")
+}
+
+test "buckets by page" {
+    let b = fake.Bench.new()
+    for n in ["aa1", "aa2", "aa3", "bb1"] { let _ = ask(mut b, .CreateBucket, n, "", "") }
+    let args: Vec<(str, str)> = [("max-buckets", "2"), ("prefix", "aa")]
+    let first = read(b.small(fake.request(.ListBuckets, "", "", args), [], answer).body)?
+    assert (first.kid("Buckets") ?? leaf("", "")).kids.len() == 2
+    args.push(("continuation-token", first.get_text("ContinuationToken") ?? ""))
+    let second = read(b.small(fake.request(.ListBuckets, "", "", args), [], answer).body)?
+    assert (second.kid("Buckets") ?? leaf("", "")).kids.len() == 1 && !second.has("ContinuationToken")
+}
+
+test "locations are kept, and access lists refused" {
+    let b = fake.Bench.new()
+    let body = "<CreateBucketConfiguration xmlns=\"x\"><LocationConstraint>eu-west-1</LocationConstraint></CreateBucketConfiguration>"
+    assert ask(mut b, .CreateBucket, "box", "", body).status == 200
+    assert text(ask(mut b, .GetBucketLocation, "box", "", "")).contains(">eu-west-1</LocationConstraint>")
+    let r = fake.request(.CreateBucket, "open", "", [])
+    r.head.headers.push(("x-amz-acl", "public-read"))
+    assert is_error(b.small(r, [], answer), 400, "AccessControlListNotSupported")
+    assert is_error(ask(mut b, .HeadBucket, "open", "", ""), 404, "NoSuchBucket")
+}
+
+test "bucket names" {
+    for n in ["abc", "a.b", "1ab", "a-b-c", "192.168.5.a"] { assert valid_name(n) }
+    for n in ["", "ab", "Abc", "a_b", "-ab", "ab-", ".ab", "a..b", "192.168.5.4", "xn--ab", "a/b", "../..", "\u{e9}abc"] { assert !valid_name(n) }
+    assert valid_name(std.text.repeat("a", 63)) && !valid_name(std.text.repeat("a", 64))
+}
+
+test "every setting is stored, read back and removed" {
+    let b = with_box()
+    assert ask(mut b, .PutBucketSetting, "box", "versioning", ON).status == 200
+    let docs = [
+        ("tagging", "<Tagging><TagSet><Tag><Key>k</Key><Value>v &amp; w</Value></Tag></TagSet></Tagging>", "NoSuchTagSet"),
+        ("cors", "<CORSConfiguration><CORSRule><AllowedMethod>GET</AllowedMethod><AllowedOrigin>*.example.com</AllowedOrigin></CORSRule></CORSConfiguration>", "NoSuchCORSConfiguration"),
+        ("lifecycle", "<LifecycleConfiguration><Rule><ID>a</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>", "NoSuchLifecycleConfiguration"),
+        ("encryption", "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>", "ServerSideEncryptionConfigurationNotFoundError"),
+        ("replication", "<ReplicationConfiguration><Role>r</Role><Rule><ID>a</ID><Status>Enabled</Status><Prefix></Prefix><Destination><Bucket>arn:x</Bucket></Destination></Rule></ReplicationConfiguration>", "ReplicationConfigurationNotFoundError"),
+        ("publicAccessBlock", "<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>false</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>false</RestrictPublicBuckets></PublicAccessBlockConfiguration>", "NoSuchPublicAccessBlockConfiguration"),
+    ]
+    for d in docs {
+        assert is_error(ask(mut b, .GetBucketSetting, "box", d.0, ""), 404, d.2)
+        let got = put_get(mut b, d.0, d.1)
+        assert read(std.bytes.of_str(got))? == read(std.bytes.of_str(d.1))?
+        assert ask(mut b, .DeleteBucketSetting, "box", d.0, "").status == 204
+        assert is_error(ask(mut b, .GetBucketSetting, "box", d.0, ""), 404, d.2)
+    }
+    assert is_error(ask(mut b, .DeleteBucketSetting, "box", "versioning", ""), 405, "MethodNotAllowed")
+}
+
+test "versioning, and why locks forbid suspending it" {
+    let b = with_box()
+    assert !text(ask(mut b, .GetBucketSetting, "box", "versioning", "")).contains("Status")
+    assert put_get(mut b, "versioning", ON).contains("<Status>Enabled</Status>")
+    assert put_get(mut b, "versioning", OFF).contains("<Status>Suspended</Status>")
+    // The leader looks for the word "Enabled", so this one must never reach it.
+    let mfa = "<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>"
+    assert is_error(ask(mut b, .PutBucketSetting, "box", "versioning", mfa), 501, "NotImplemented")
+    let lock = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>1</Years></DefaultRetention></Rule></ObjectLockConfiguration>"
+    assert is_error(ask(mut b, .GetBucketSetting, "box", "object-lock", ""), 404, "ObjectLockConfigurationNotFoundError")
+    assert is_error(ask(mut b, .PutBucketSetting, "box", "object-lock", lock), 409, "InvalidBucketState")
+    let _ = ask(mut b, .PutBucketSetting, "box", "versioning", ON)
+    assert put_get(mut b, "object-lock", lock).contains("<Years>1</Years>")
+    assert is_error(ask(mut b, .PutBucketSetting, "box", "versioning", OFF), 409, "InvalidBucketState")
+}
+
+/// Wraps `inner` in elements, outermost first.
+priv fn wrap(tags: str, inner: str) -> str {
+    let names = tags.split(" ")
+    let out = inner.clone()
+    for i in 0..names.len() {
+        let n = names[names.len() - 1 - i].clone()
+        out = "<$n>$out</$n>"
+    }
+    out
+}
+
+test "documents that must be refused" {
+    let b = with_box()
+    let _ = ask(mut b, .PutBucketSetting, "box", "versioning", ON)
+    let life = "LifecycleConfiguration Rule"
+    let ok = "<Status>Enabled</Status>"
+    let lock = "ObjectLockConfiguration"
+    let on = "<ObjectLockEnabled>Enabled</ObjectLockEnabled>"
+    let sse = "ServerSideEncryptionConfiguration"
+    let bad = [
+        ("versioning", "<VersioningConfiguration><Status>Enabled</Status><Status>Suspended</Status></VersioningConfiguration>", "MalformedXML"),
+        ("lifecycle", wrap(life, "<Status>enabled</Status><Expiration><Days>1</Days></Expiration>"), "MalformedXML"),
+        ("lifecycle", wrap(life, "$ok<Expiration><Days>0</Days></Expiration>"), "InvalidArgument"),
+        ("lifecycle", wrap(life, "$ok<Expiration><Date>2027-01-01T10:00:00Z</Date></Expiration>"), "InvalidArgument"),
+        ("lifecycle", wrap(life, "$ok<Expiration><Date>soon</Date></Expiration>"), "MalformedXML"),
+        ("lifecycle", wrap(life, "$ok<Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition>"), "InvalidStorageClass"),
+        ("lifecycle", wrap(life, "<ID>${std.text.repeat("a", 256)}</ID>$ok<Expiration><Days>1</Days></Expiration>"), "InvalidArgument"),
+        ("lifecycle", wrap("LifecycleConfiguration", "${wrap("Rule", "<ID>a</ID>$ok<Expiration><Days>1</Days></Expiration>")}${wrap("Rule", "<ID>a</ID>$ok<Expiration><Days>1</Days></Expiration>")}"), "InvalidArgument"),
+        ("object-lock", wrap(lock, "<ObjectLockEnabled>Disabled</ObjectLockEnabled>"), "MalformedXML"),
+        ("object-lock", wrap(lock, "$on${wrap("Rule DefaultRetention", "<Mode>GOVERNANCE</Mode><Days>0</Days>")}"), "InvalidRetentionPeriod"),
+        ("object-lock", wrap(lock, "$on${wrap("Rule DefaultRetention", "<Mode>GOVERNANCE</Mode><Years>-1</Years>")}"), "InvalidRetentionPeriod"),
+        ("object-lock", wrap(lock, "$on${wrap("Rule DefaultRetention", "<Mode>governance</Mode><Days>1</Days>")}"), "MalformedXML"),
+        ("object-lock", wrap(lock, "$on${wrap("Rule DefaultRetention", "<Mode>GOVERNANCE</Mode><Days>1</Days><Years>1</Years>")}"), "MalformedXML"),
+        ("encryption", wrap(sse, "<Rule></Rule>"), "MalformedXML"),
+        ("encryption", wrap(sse, ""), "MalformedXML"),
+        ("encryption", wrap("$sse Rule ApplyServerSideEncryptionByDefault", "<SSEAlgorithmm>AES256</SSEAlgorithmm>"), "MalformedXML"),
+        ("encryption", wrap("$sse Rule BlockedEncryptionTypes", "<EncryptionTypo>SSE-C</EncryptionTypo>"), "MalformedXML"),
+        ("cors", wrap("CORSConfiguration CORSRule", "<AllowedMethod>PATCH</AllowedMethod><AllowedOrigin>*</AllowedOrigin>"), "InvalidRequest"),
+        ("tagging", wrap("Tagging TagSet", "<Tag><Key>k</Key><Value>1</Value></Tag><Tag><Key>k</Key><Value>2</Value></Tag>"), "InvalidTag"),
+        ("publicAccessBlock", wrap("PublicAccessBlockConfiguration", "<BlockPublicPolicy>maybe</BlockPublicPolicy>"), "MalformedXML"),
+        ("notification", wrap("NotificationConfiguration QueueConfiguration", "<Queue>q</Queue><Event>made:up</Event>"), "InvalidArgument"),
+        ("ownershipControls", wrap("OwnershipControls Rule", "<ObjectOwnership>ObjectWriter</ObjectOwnership>"), "AccessControlListNotSupported"),
+        ("policy", "[]", "MalformedPolicy"),
+        ("policy", "{\"Statement\": [", "MalformedPolicy"),
+        ("cors", "", "MalformedXML"),
+        ("cors", "<!DOCTYPE a [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><CORSConfiguration/>", "MalformedXML"),
+    ]
+    for x in bad {
+        let a = ask(mut b, .PutBucketSetting, "box", x.0, x.1)
+        if !text(a).contains("<Code>${x.2}</Code>") { dbg("${x.0} ${x.1} gave ${text(a)}"); assert false }
+        assert a.status == 400
+    }
+}
+
+test "rules without an ID get one, and an empty notification removes it" {
+    let b = with_box()
+    assert put_get(mut b, "lifecycle", wrap("LifecycleConfiguration Rule", "<Status>Enabled</Status><Expiration><Days>1</Days></Expiration>")).contains("<ID>test-0</ID>")
+    assert put_get(mut b, "notification", wrap("NotificationConfiguration QueueConfiguration", "<Queue>q</Queue><Event>s3:ObjectCreated:*</Event>")).contains("<Id>test-0</Id>")
+    assert !put_get(mut b, "notification", "<NotificationConfiguration/>").contains("Queue")
+}
+
+test "policies, and blocking public ones" {
+    let b = with_box()
+    let open = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::box/*\"}]}"
+    assert is_error(ask(mut b, .GetBucketSetting, "box", "policy", ""), 404, "NoSuchBucketPolicy")
+    assert text(ask(mut b, .GetBucketSetting, "box", "policyStatus", "")).contains("<IsPublic>false<")
+    assert put_get(mut b, "policy", open) == open
+    assert text(ask(mut b, .GetBucketSetting, "box", "policyStatus", "")).contains("<IsPublic>true<")
+    let _ = put_get(mut b, "publicAccessBlock", wrap("PublicAccessBlockConfiguration", "<BlockPublicPolicy>TRUE</BlockPublicPolicy>"))
+    assert is_error(ask(mut b, .PutBucketSetting, "box", "policy", open), 403, "AccessDenied")
+}
+
+test "default retention" {
+    let b = with_box()
+    let _ = ask(mut b, .PutBucketSetting, "box", "versioning", ON)
+    let day: u64 = 86_400_000
+    // 29 February 2028, noon.
+    let wall = 21243 * day + day / 2
+    assert iso(wall) == "2028-02-29T12:00:00.000Z"
+    for x in [("<Days>10</Days>", 10u64), ("<Years>1</Years>", 365u64), ("<Years>4</Years>", 1461u64)] {
+        let doc = wrap("ObjectLockConfiguration", "<ObjectLockEnabled>Enabled</ObjectLockEnabled>${wrap("Rule DefaultRetention", "<Mode>COMPLIANCE</Mode>${x.0}")}")
+        assert ask(mut b, .PutBucketSetting, "box", "object-lock", doc).status == 200
+        assert default_lock(b.meta.buckets[0], wall) == base.Lock { mode: .Compliance, until_ms: wall + x.1 * day, hold: false }
+    }
+}
+
+test "cross-origin rules" {
+    let b = with_box()
+    let doc = wrap("CORSConfiguration", "${wrap("CORSRule", "<AllowedOrigin>https://*.example.com</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedHeader>x-amz-*</AllowedHeader><MaxAgeSeconds>60</MaxAgeSeconds>")}${wrap("CORSRule", "<AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod>")}")
+    let _ = put_get(mut b, "cors", doc)
+    let k = b.meta.buckets[0].clone()
+    let .Some(h) = cors(k, "https://a.example.com", "PUT", ["X-Amz-Date"]) else { assert false; return }
+    assert h.contains(("access-control-allow-origin", "https://a.example.com")) && h.contains(("access-control-max-age", "60"))
+    assert cors(k, "https://a.example.com", "PUT", ["Content-Type"]).is_none()
+    assert cors(k, "https://example.com.evil", "PUT", []).is_none()
+    let .Some(g) = cors(k, "https://evil", "GET", []) else { assert false; return }
+    assert g.contains(("access-control-allow-origin", "*"))
+    for x in g { assert x.0 != "access-control-allow-credentials" }
+}
+
+/// A random tree with names and texts that need escaping.
+priv fn some_tree(mut t: std.Tape, depth: u64) -> Node {
+    let n = leaf(["a", "Rule", "b-c"][t.pick(3)], "")
+    if depth > 0 && t.bool() { for _ in 0..t.uint_span(1, 3) { n.kids.push(some_tree(mut t, depth - 1)) } }
+    else { for _ in 0..t.pick(6) { n.text.push(["<", "&", "\"", "]]>", "x", " ", "\r", "\u{e9}", "&lt;"][t.pick(9)]) } }
+    n
+}
+test "a document read back is the same, and random input never traps" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let n = some_tree(mut t, 4)
+        let doc = n.write()
+        let same = try { read(doc)? == n } catch { std.Malformed { .. } => false }
+        for _ in 0..3 { doc[t.pick(doc.len())] = t.draw<u8>() }
+        // Whatever still reads must also survive being stored.
+        let safe = try { let m = read(doc)?; m.kids.len() > 0 || read(m.write())? == m } catch { std.Malformed { .. } => true }
+        same && safe
+    }
+}

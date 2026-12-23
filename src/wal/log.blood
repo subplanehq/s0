@@ -1,0 +1,276 @@
+/// What the log holds and what each request does to it. Pure: `wal.blood` does the reading and writing.
+namespace wal
+
+const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
+
+/// A file on the log disk, and the log's end when it began.
+@derive(Copy, Eq, Show)
+pub struct Seg { pub no: u64, pub prev: u64 }
+
+/// The state after everything written so far. Entries themselves are only on disk.
+pub struct Log {
+    pub hard: base.Hard
+    pub start: Start
+    pub end: base.LogPos
+    /// The first position of each stretch of entries with one term, in order.
+    pub terms: Vec<base.LogPos>
+    pub at: Place
+    /// Oldest first. The last one is being written.
+    pub segs: Vec<Seg>
+    /// The note on disk.
+    pub slip: Slip
+}
+
+/// The term of the entry at `index`, if the log still knows it.
+pub fn Log.term_at(l: Log, index: u64) -> Option<u64> {
+    if index == l.start.at.index { return .Some(l.start.at.term) }
+    if index < l.start.at.index || index > l.end.index { return .None }
+    for i in 0..l.terms.len() {
+        let t = l.terms[l.terms.len() - 1 - i]
+        if t.index <= index { return .Some(t.term) }
+    }
+    .None
+}
+
+/// The caller asked for something that no log can do, such as a gap.
+pub struct Misuse { pub why: str }
+
+/// The writes for one batch, in this order: `lower`, `bytes`, `slip`, then `drop`.
+pub struct Plan {
+    /// The note must stop claiming what is about to be thrown away, before it is.
+    pub lower: Option<Slip>
+    /// Goes to `file` at `from`.
+    pub file: u64
+    pub from: u64
+    pub bytes: buf<u8>
+    /// `file` is new.
+    pub fresh: bool
+    pub slip: Option<Slip>
+    /// Segments no longer needed, oldest first.
+    pub drop: Vec<u64>
+    pub answers: Vec<base.WalRsp>
+}
+
+priv fn Log.cut(mut l: Log, to: base.LogPos) {
+    while l.terms.len() > 0 && l.terms[l.terms.len() - 1].index > to.index { let _ = l.terms.pop() ?? NIL }
+    l.end = to
+}
+
+/// Applies `reqs` and says what to write. A batch that changes nothing writes nothing.
+/// `limit` is the size from which on a new segment begins.
+pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { Misuse } {
+    let out: buf<u8> = std.buf.new<u8>()
+    let fresh = l.at.bytes >= limit
+    let from = l.at.bytes
+    if fresh {
+        from = 0
+        let no = l.at.seg + 1
+        let mark = put_head(mut out, Head { before: l.at, no, hard: l.hard, start: l.start, prev: l.end })
+        l.segs.push(Seg { no, prev: l.end.index })
+        l.at = Place { seg: no, bytes: out.len(), mark }
+    }
+    let old = l.slip
+    // While in doubt, the claim stays as it is until the leader has given everything back.
+    let claim = old.note.last
+    let start = old.start
+    let doubt = old.note.doubt
+    let changed = false
+    let answers: Vec<base.WalRsp> = []
+    for r in reqs {
+        match r {
+            .Save { hard, cut, entries, doubt: d } => {
+                if hard.term < l.hard.term { fail Misuse { why: "term ${hard.term} after ${l.hard.term}" } }
+                let cuts: Option<u64> = .None
+                if cut is .Some(c) && c < l.end.index {
+                    let .Some(term) = l.term_at(c) else { fail Misuse { why: "cut at $c before the start" } }
+                    cuts = .Some(c)
+                    l.cut(base.LogPos { term, index: c })
+                    if !old.note.doubt && c < claim.index { claim = l.end }
+                }
+                for e in entries {
+                    if e.pos.index != l.end.index + 1 || e.pos.term < l.end.term {
+                        fail Misuse { why: "entry ${e.pos.term}.${e.pos.index} after ${l.end.term}.${l.end.index}" }
+                    }
+                    if e.pos.term != l.end.term || l.terms.is_empty() { l.terms.push(e.pos) }
+                    l.end = e.pos
+                }
+                if hard != l.hard || cuts.is_some() || !entries.is_empty() {
+                    l.at.mark = put_rec(mut out, l.at.mark, hard, cuts, .None, false, entries)
+                    changed = true
+                }
+                l.hard = hard
+                doubt = d
+            }
+            .Trim { at, checkpoint } => {
+                if at.index > l.start.at.index {
+                    let wipe = l.term_at(at.index) != .Some(at.term)
+                    let s = Start { at, checkpoint: .Some(checkpoint) }
+                    l.start = s
+                    if wipe {
+                        l.terms.clear()
+                        l.end = at
+                        start = s
+                        if !old.note.doubt { claim = at }
+                    }
+                    l.at.mark = put_rec(mut out, l.at.mark, l.hard, .None, .Some(s), wipe, [])
+                    changed = true
+                }
+            }
+        }
+        answers.push(.Saved { last: l.end })
+    }
+    l.at.bytes = from + out.len()
+    let plan = Plan { lower: .None, file: l.at.seg, from, bytes: move out, fresh, slip: .None, drop: [], answers: move answers }
+    if !changed && !fresh && doubt == old.note.doubt && (doubt || old.note.last == l.end) { return move plan }
+    let seq = old.seq + 1
+    if claim != old.note.last || start != old.start {
+        plan.lower = .Some(Slip { seq, note: base.Note { last: claim, ..old.note }, start, ..old })
+        seq += 1
+    }
+    l.slip = Slip { seq, note: base.Note { hard: l.hard, last: if doubt { claim } else { l.end }, doubt }, synced: l.at, start: l.start }
+    plan.slip = .Some(l.slip)
+    // A segment can go once the next one begins at or before the start.
+    while l.segs.len() > 1 && l.segs[1].prev <= l.start.at.index {
+        plan.drop.push(l.segs[0].no)
+        l.segs = l.segs.slice(1, l.segs.len())
+    }
+    plan
+}
+
+/// Reads segments back, oldest first.
+pub struct Replay {
+    pub hard: base.Hard
+    pub start: Start
+    /// The position just before the first of `entries`. Term 0 above index 0 means unknown.
+    pub base: base.LogPos
+    pub entries: Vec<base.Entry>
+    pub at: Place
+    pub segs: Vec<Seg>
+    /// What the note says was synced, and whether it turned up.
+    want: Place
+    pub reached: bool
+    /// Synced bytes can't be read.
+    pub damaged: bool
+    /// Bytes after the end, from a write that was never confirmed.
+    pub junk: bool
+}
+
+pub fn Replay.new(want: Place) -> Replay {
+    Replay {
+        hard: base.Hard { term: 0, vote: base.NO_NODE }, start: Start { at: NIL, checkpoint: .None }, base: NIL, entries: [],
+        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false, junk: false,
+    }
+}
+
+pub fn Replay.end(r: Replay) -> base.LogPos {
+    if r.entries.is_empty() { r.base } else { r.entries[r.entries.len() - 1].pos }
+}
+
+priv fn Replay.wipe(mut r: Replay, at: base.LogPos) {
+    r.entries.clear()
+    r.base = at
+}
+
+/// False if the record can't follow what came before.
+priv fn Replay.apply(mut r: Replay, rec: Rec) -> bool {
+    if rec.cut is .Some(c) {
+        if c > r.end().index { return false }
+        // Older segments are gone, so the start has passed `c` by the end of this replay.
+        if c < r.base.index { r.wipe(base.LogPos { term: 0, index: c }) }
+        else { r.entries.truncate(c - r.base.index) }
+    }
+    if rec.start is .Some(s) {
+        r.start = s
+        if rec.wipe { r.wipe(s.at) }
+    }
+    for e in rec.entries {
+        if e.pos.index != r.end().index + 1 { return false }
+        r.entries.push(e.clone())
+    }
+    r.hard = rec.hard
+    true
+}
+
+/// One segment. `next` is the head of the one after it. False if the replay can't go on after it.
+pub fn Replay.segment(mut r: Replay, bytes: [u8], h: Head, body: u64, mark: u32, next: Option<Head>) -> bool {
+    if r.segs.is_empty() {
+        r.hard = h.hard
+        r.start = h.start
+        r.base = h.prev
+        // Segments go only after the note has moved past them.
+        if r.want.seg < h.no { r.reached = true }
+    }
+    r.segs.push(Seg { no: h.no, prev: h.prev.index })
+    let at = Place { seg: h.no, bytes: body, mark }
+    loop {
+        r.at = at
+        if at == r.want { r.reached = true }
+        if next is .Some(n) && n.before == at { return true }
+        let .Some((rec, end, crc)) = get_rec(bytes, at.bytes, at.mark) else { break }
+        if !r.apply(rec) { break }
+        at = Place { seg: h.no, bytes: end, mark: crc }
+    }
+    if next.is_some() {
+        r.damaged = true
+        return false
+    }
+    for b in bytes[at.bytes..] { if b != 0 { r.junk = true; break } }
+    true
+}
+
+/// What the start of a voter needs: what to report, and what to write first.
+pub struct Opening {
+    pub found: base.Found
+    /// False if both disks already agree and the last segment can go on.
+    pub rewrite: bool
+    /// Entries after this index go into the new segment. The note doesn't cover them, so after a failed
+    /// sync they may sit in memory only. In doubt, that can be anything.
+    pub from: u64
+}
+
+/// Compares the log with the note. `slip` is `None` if there is no readable note.
+pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
+    let doubt = r.damaged
+    let moved = false
+    if slip is .Some(s) {
+        if s.start.at.index > r.start.at.index {
+            // The note was written first, because the log was about to be emptied.
+            moved = true
+            r.start = s.start
+            let i = s.start.at.index
+            let keeps = if i == r.base.index { r.base == s.start.at }
+                else { i > r.base.index && i <= r.end().index && r.entries[i - r.base.index - 1].pos == s.start.at }
+            if !keeps { r.wipe(s.start.at) }
+        }
+    }
+    if r.base.index > r.start.at.index {
+        // The entries in between are lost.
+        doubt = true
+        r.wipe(r.start.at)
+    }
+    let entries: Vec<base.Entry> = []
+    for e in move r.entries { if e.pos.index > r.start.at.index { entries.push(e) } }
+    let end = if entries.is_empty() { r.start.at } else { entries[entries.len() - 1].pos }
+    let hard = r.hard
+    let noted = end
+    let rewrite = moved || r.junk || r.segs.is_empty()
+    if slip is .Some(s) {
+        noted = s.note.last
+        let i = noted.index
+        let same = if i < r.start.at.index { true } else if i == r.start.at.index { noted == r.start.at }
+            else { i <= end.index && entries[i - r.start.at.index - 1].pos == noted }
+        if !same || !r.reached || s.note.doubt { doubt = true }
+        let n = s.note.hard
+        if n.term > hard.term || n.term == hard.term && n.vote != 0 && n.vote != base.NO_NODE { hard = n }
+        // In doubt, the claim differs from the log for good reason. The place still has to match.
+        let agrees = (doubt || noted == end) && s.note.hard == hard && r.hard == hard && s.start == r.start && s.synced == r.at
+        if !agrees || r.damaged || doubt != s.note.doubt { rewrite = true }
+    } else {
+        rewrite = true
+        // A first start that was cut short has nothing in its log either.
+        if hard.term != 0 || end.index != 0 { doubt = true }
+    }
+    let from = if doubt || noted.index < r.start.at.index { r.start.at.index } else { std.num.min(noted.index, end.index) }
+    if !doubt { noted = end }
+    Opening { found: base.Found { hard, start: r.start.at, checkpoint: r.start.checkpoint, entries: move entries, doubt, noted }, rewrite, from }
+}
