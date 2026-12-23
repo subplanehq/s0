@@ -1,0 +1,77 @@
+/// Who may be judged now. A change waits while an earlier one to the same thing is on its way through the
+/// log, because the leader reads only what is confirmed.
+///
+/// Every change takes its gates in the same order, bucket before key before part, so none can block another for ever.
+namespace meta
+
+pub struct Pass { pub gate: Vec<u8>, pub alone: bool }
+
+priv struct Queue { inside: u64, alone: bool, waiting: std.VecDeque<(u64, bool)> }
+pub struct Gates { all: Map<Vec<u8>, Queue> }
+pub fn Gates.new() -> Gates { Gates { all: Map.new() } }
+
+priv fn about(kind: u8, bucket: str, key: Vec<u8>) -> Vec<u8> {
+    let k: Vec<u8> = [kind]
+    k.push_str(bucket)
+    k.push(0)
+    k.push_bytes(key)
+    k
+}
+
+/// The gates of a change.
+pub fn passes(c: base.Change) -> Vec<Pass> {
+    let out: Vec<Pass> = []
+    match c {
+        .CreateBucket { name, .. } | .DropBucket { name } | .SetBucket { name, .. } => { out.push(Pass { gate: about('b', name, []), alone: true }); return out }
+        // Any document may decide who may do what, so their order is one line.
+        .PutDoc { .. } | .DropDoc { .. } => { out.push(Pass { gate: ['d'], alone: true }); return out }
+        .AckEvents { .. } => return out
+        _ => {}
+    }
+    let bucket = bucket_of(c)
+    out.push(Pass { gate: about('b', bucket, []), alone: false })
+    let key: Vec<u8> = match c {
+        .Put { key, .. } | .Delete { key, .. } | .SetTags { key, .. } | .SetLock { key, .. } | .StartUpload { key, .. } | .PutPart { key, .. }
+            | .Complete { key, .. } | .Abort { key, .. } | .SetRetention { key, .. } | .SetHold { key, .. } => key.clone(),
+        _ => [],
+    }
+    let k = about('k', bucket, key)
+    match c {
+        // Parts of one upload go side by side.
+        .PutPart { upload: id, part: p, .. } => {
+            out.push(Pass { gate: k.clone(), alone: false })
+            k[0] = 'p'
+            k.push(0)
+            k.push_str("$id/${p.n}")
+            out.push(Pass { gate: move k, alone: true })
+        }
+        _ => out.push(Pass { gate: move k, alone: true }),
+    }
+    out
+}
+
+/// Goes in, or gets in line. True if it is in.
+pub fn Gates.enter(mut g: Gates, p: Pass, who: u64) -> bool {
+    let q = g.all.remove(p.gate) ?? Queue { inside: 0, alone: false, waiting: std.VecDeque.new() }
+    let free = q.waiting.is_empty() && (q.inside == 0 || (!q.alone && !p.alone))
+    if free { q.inside += 1; q.alone = p.alone } else { q.waiting.push_back((who, p.alone)) }
+    g.all.insert(p.gate.clone(), move q)
+    free
+}
+
+/// Goes out. Gives those who are in now.
+pub fn Gates.leave(mut g: Gates, p: Pass) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(q) = g.all.remove(p.gate) else { return out }
+    q.inside -= 1
+    while q.waiting.front() is .Some(w) {
+        let (who, alone) = (w.0, w.1)
+        if q.inside > 0 && (alone || q.alone) { break }
+        let _ = q.waiting.pop_front()
+        q.inside += 1
+        q.alone = alone
+        out.push(who)
+    }
+    if q.inside > 0 { g.all.insert(p.gate.clone(), move q) }
+    out
+}
