@@ -2,13 +2,13 @@
 
 **Date:** 2026-12-23
 **Question:** How does metadata grow from 16 to 100 and 1,000 machines: more Raft groups, moving ranges, or sealed logs? What would designing for more machines from the start cost?
-**Status:** a model, not a measurement. Two of nine proposed pass marks are missed. The owner has not approved the marks or the decision below.
+**Status:** a model, not a measurement. Two of nine proposed pass marks are missed. The owner has not approved the marks. The direction was set by the owner on 2026-12-23 (see Decision).
 
 ## Answer
 
 1. **Grow by adding Raft groups, about 8 led by each machine.** Tables stay in the blob store, so adding a machine moves no metadata tables. The model reaches 1,000 machines at 94% or more of the 16-machine speed per machine, except for 4 KB GETs.
 2. **4 KB GETs miss the mark.** They keep 78% per machine, and the mark was 80%. With pessimistic CPU costs it is 70%.
-3. **One Raft group is too small well before 1,000 machines.** At 12 to 16 machines it allows about a tenth of the small PUTs the hardware could do. So several groups belong in the 1 to 16 machine design too.
+3. **One Raft group is too small well before 1,000 machines.** At 12 to 16 machines it allows about a tenth of the small PUTs the hardware could do. So the small-object limit arrives inside the 1 to 16 machine range, not after it.
 4. **Building for many groups from the start costs about 20% more storage code** (roughly 45,000 lines against 38,000, an estimate) and up to 1.8% more SSD writes. It costs no speed in the model.
 5. **Sealed logs aren't needed to reach 1,000.** They would add about 22% to 4 KB PUTs, for a second replication protocol.
 
@@ -36,7 +36,7 @@ python3 capacity.py; python3 spread.py; python3 control.py     # about 10 s
 
 ## Result
 
-Few logs, against each mark. All figures are derived from the model.
+Few logs, the design to grow into, against each mark. All figures are derived from the model.
 
 | Mark | Result | |
 |---|---|---|
@@ -108,17 +108,36 @@ If a group manages only 10,000 commits/s, 1,000 machines need about 6,300 groups
 
 ## Decision
 
-**Proposed, for the owner:** design and build for many Raft groups from the start, but tune and test at 1 to 16 machines first. Use one group on one machine and 8 led per machine from 3 up.
+The owner asked for "a system that it simple yet solid but architecture allow us to add or scale later" (med, 2026-12-23). Read as:
+
+**Build one Raft group first. Fix the formats and boundaries now so that groups can be added without rewriting data.**
+
+| Build now | Leave out until needed |
+|---|---|
+| One group for keys, small objects and cluster state | Moving, splitting and merging ranges |
+| The day-one rules below, tested in the format | Load balancing between groups |
+| Every key lookup goes through a range table, even with one range | Two voter sets, handing leadership by load |
+| | Sealed logs |
+
+**Accepted cost:** about 81,000 PUT/s and 1.3 million GET/s at 4 KB for the whole cluster, however many machines it has. Large objects are not affected up to at least 64 machines.
+
+**Before the disk format is fixed:** a model must show a range moving from one group to two on that format. Without it, "scale later" is only a claim.
+
+**Add groups when** the leader stays above about 70% of its network, CPU or ordered-log limit (a proposed trigger), or when users need more than about 64 machines.
+
+This spike first recommended many groups from the start, for small-object speed. The owner preferred simplicity.
 
 ## Rejected
 
-- **One group first, more later.** It saves about 7,000 lines and gives up about 90% of small PUT speed at 12 to 16 machines.
+- **Many groups from the start.** About 10 times the small PUT speed at 12 to 16 machines, for about 7,000 more lines and two more protocols. This is the growth path, not the first build.
 - **One group per machine**, the options page's current limit. When a machine dies, one survivor's load doubles (2.0x). With 8 groups it is 1.14x.
 - **One Raft group per range (README).** 156,000 groups at 1,000 machines, 44% of 4 KB GET speed, 280 GB copied per added machine, and a 2.7% chance that a group loses its majority when 1% of machines die.
 - **Sealed logs now.** Useful gain, but not needed for scale.
 - **Random voter sets.** They cut 4 KB GETs from 78% to 57% of the 16-machine rate.
 
 ## Architecture changes
+
+Item 4 applies now. The others apply when groups are added.
 
 1. Replace "at most one group per machine" with about 8 led per machine, sharing one physical log and one sync.
 2. Give each machine two fixed sets of voters instead of random ones.
