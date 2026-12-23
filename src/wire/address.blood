@@ -1,0 +1,43 @@
+/// Where machines are, and which addresses count as private.
+namespace wire
+
+@derive(Eq)
+pub struct Place { pub host: str, pub port: u16 }
+
+/// Reads `host:port` or `[IPv6]:port`.
+pub fn place_of(s: str) -> Place fails { std.Malformed } {
+    let cut: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == ':' { cut = i + 1 } }
+    if cut < 2 || cut == s.len() || s.len() - cut > 5 { fail std.Malformed { at: cut } }
+    let port: u64 = 0
+    for i in cut..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { fail std.Malformed { at: i } }
+        port = port * 10 + (s.byte(i) - '0').to_u64()
+    }
+    if port > 65535 { fail std.Malformed { at: cut } }
+    let host = s[0..cut - 1]
+    if host.starts_with("[") {
+        if host.len() < 4 || !host.ends_with("]") { fail std.Malformed { at: 0 } }
+        let inner = host[1..host.len() - 1]
+        let _ = std.sys.Ipv6Addr.parse(inner)?
+        return Place { host: inner.clone(), port: port.to_u16() }
+    }
+    if host.contains(":") { fail std.Malformed { at: 0 } }
+    Place { host: host.clone(), port: port.to_u16() }
+}
+
+/// This machine, a private network, or one that carriers and VPNs use for the same purpose.
+pub fn is_private(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => private_v4(a.bits()),
+        .V6(a) => {
+            // `::ffff:a.b.c.d` is an IPv4 address in disguise.
+            if a.hi == 0 && a.lo >> 32 == 0xffff { return private_v4((a.lo & 0xffffffff).to_u32()) }
+            (a.hi == 0 && a.lo == 1) || a.hi >> 57 == 0x7e || a.hi >> 54 == 0x3fa
+        }
+    }
+}
+
+priv fn private_v4(b: u32) -> bool {
+    b >> 24 == 127 || b >> 24 == 10 || b >> 20 == 0xac1 || b >> 16 == 0xc0a8 || b >> 16 == 0xa9fe || b >> 22 == 0x191
+}

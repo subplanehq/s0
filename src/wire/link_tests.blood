@@ -1,0 +1,237 @@
+/// The handshake, pieces and queues, without sockets.
+namespace wire
+
+priv fn seed_of(n: u8) -> [u8; 32] { [n; 32] }
+priv fn me_of(n: u8, secret: str) -> Me {
+    Me { seed: seed_of(n), key: std.crypto.ed25519_public(seed_of(n)), card: Card { cluster: std.bytes.of_str("cluster"), boot: n.to_u64(), release: "0.1.0", level: 1 }, secret: std.bytes.of_str(secret) }
+}
+
+/// Two links joined by hand. Every byte goes through `cross`.
+priv struct Pair { a: Link, b: Link, am: Me, bm: Me, ah: Vec<Heard>, bh: Vec<Heard> }
+priv fn pair_of(class: base.Class, mode: Mode, am: Me, bm: Me) -> Pair {
+    Pair { a: Link.dial(seed_of(101), class, mode), b: Link.listen(seed_of(102)), am: am.clone(), bm: bm.clone(), ah: [], bh: [] }
+}
+priv fn Pair.cross(mut p: Pair) -> bool fails { Bad } {
+    p.a.fill()
+    p.b.fill()
+    let moved = !p.a.tx.is_empty() || !p.b.tx.is_empty()
+    p.b.rx.push_bytes(p.a.tx)
+    p.a.tx.clear()
+    p.b.feed(p.bm, mut p.bh)?
+    p.a.rx.push_bytes(p.b.tx)
+    p.b.tx.clear()
+    p.a.feed(p.am, mut p.ah)?
+    moved
+}
+priv fn proved_by(heard: Vec<Heard>, me: Me) -> bool { for h in heard { if h is .Proved { who } { return who.key.view_of() == me.key && who.card == me.card } }; false }
+priv fn opened(p: Pair) -> Pair fails { Bad } {
+    let q = p.clone()
+    q.cross()?
+    q.a.welcome(q.am, mut q.ah)
+    q.cross()?
+    q.b.welcome(q.bm, mut q.bh)
+    q.cross()?
+    q
+}
+priv fn ready_pair() -> Pair fails { Bad } { opened(pair_of(.Read, .Member, me_of(1, ""), me_of(2, "")))? }
+
+priv fn mail(id: u64, size: u64) -> base.Mail {
+    let data: Vec<u8> = []
+    for i in 0..size { data.push(((i * 7 + id) & 255).to_u8()) }
+    base.Mail { from: base.at(0, .Blob), to: base.at(1, .S3), id, class: .Read, msg: .HttpEv { e: .Body { data: move data } } }
+}
+priv fn ids(heard: Vec<Heard>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in heard { if h is .Mail { m } { if base.encode(m) == base.encode(mail(m.id, body_len(m))) { out.push(m.id) } } }
+    out
+}
+priv fn body_len(m: base.Mail) -> u64 { if m.msg is .HttpEv { e } { if e is .Body { data } { return data.len() } }; 0 }
+
+test "both sides learn who the other is, and then mail flows both ways" {
+    let p = ready_pair()?
+    assert proved_by(p.ah, p.bm) && proved_by(p.bh, p.am)
+    assert p.a.is_open() && p.b.is_open()
+    p.a.post(base.encode(mail(1, 10)))
+    p.a.post(base.encode(mail(2, 300_000)))
+    p.b.post(base.encode(mail(3, 0)))
+    while p.cross()? {}
+    assert ids(p.bh) == [1, 2] && ids(p.ah) == [3]
+    assert p.a.queued() == 0 && p.b.queued() == 0
+}
+
+test "a listener that hasn't agreed yet gets no mail, and nobody hears it" {
+    let p = pair_of(.Upload, .Member, me_of(1, ""), me_of(2, ""))
+    p.a.post(base.encode(mail(1, 10)))
+    p.cross()?
+    p.a.welcome(p.am, mut p.ah)
+    while p.cross()? {}
+    assert !p.a.is_open() && !p.b.is_open() && ids(p.bh).is_empty()
+    p.b.refuse(p.bm, "not today")
+    p.cross()?
+    let told = false
+    for h in p.ah { if h is .Refused { why } { told = why == "not today" } }
+    assert told && p.a.is_closing()
+}
+
+test "a first start needs the same secret on both sides" {
+    let good = opened(pair_of(.Read, .Bootstrap, me_of(1, "sixteen bytes or more"), me_of(2, "sixteen bytes or more")))?
+    assert good.a.is_open()
+    for other in ["sixteen bytes, but others", "short", ""] {
+        let p = pair_of(.Read, .Bootstrap, me_of(1, "sixteen bytes or more"), me_of(2, other))
+        assert (try p.cross()).is_err()
+    }
+}
+
+/// Runs a handshake while `spoil` changes the bytes of one message. Says whether anyone was fooled.
+priv fn survives(step: u64, at: u64, by: u8) -> bool {
+    let p = pair_of(.Read, .Member, me_of(1, ""), me_of(2, ""))
+    let r = try {
+        for n in 0..4u64 {
+            let from_a = n % 2 == 0
+            let bytes = if from_a { p.a.tx.view_of().to_vec() } else { p.b.tx.view_of().to_vec() }
+            if from_a { p.a.tx.clear() } else { p.b.tx.clear() }
+            if n == step && !bytes.is_empty() { let i = at % bytes.len(); bytes[i] = bytes[i] ^ by }
+            if from_a { p.b.rx.push_bytes(bytes); p.b.feed(p.bm, mut p.bh)? } else { p.a.rx.push_bytes(bytes); p.a.feed(p.am, mut p.ah)? }
+            if proved_by(p.ah, p.bm) { p.a.welcome(p.am, mut p.ah) }
+            if proved_by(p.bh, p.am) { p.b.welcome(p.bm, mut p.bh) }
+        }
+    }
+    let _ = r.is_ok()
+    p.a.is_open()
+}
+
+test "one changed bit anywhere in the handshake stops it" {
+    assert survives(9, 0, 0)
+    verify.property(seed: 11, trials: 400) { mut t => !survives(t.pick(4), t.pick(400), 1 << t.pick(8).to_u32().to_u8()) }
+}
+
+test "random bytes never trap a link, whatever state it is in" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let p = try { if t.bool() { ready_pair()? } else { pair_of(.Read, .Member, me_of(1, ""), me_of(2, "")) } } catch { Bad { .. } => return false }
+        p.bh.clear()
+        let junk = t.bytes(300)
+        // Sometimes a good start, so that the junk gets past the first checks.
+        if t.bool() { p.b.rx.push_u32_le(MAGIC); p.b.rx.push_u16_le(t.pick(300).to_u16()) }
+        else if t.bool() { p.b.rx.push_u32_le(t.pick(200).to_u32()) }
+        p.b.rx.push_bytes(junk)
+        let _ = (try p.b.feed(p.bm, mut p.bh)).is_ok()
+        ids(p.bh).is_empty() && !proved_by(p.bh, p.am)
+    }
+}
+
+test "pieces that are changed, dropped, repeated or swapped end the link before their mail is heard" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let p = try { ready_pair()? } catch { Bad { .. } => return false }
+        let n = 2 + t.pick(4)
+        let pieces: Vec<Vec<u8>> = []
+        for i in 0..n {
+            p.a.post(base.encode(mail(i, t.pick(200))))
+            p.a.fill()
+            pieces.push(p.a.tx.view_of().to_vec())
+            p.a.tx.clear()
+        }
+        let hit = t.pick(n - 1)
+        match t.pick(4) {
+            0 => { let i = t.pick(pieces[hit].len()); pieces[hit][i] = pieces[hit][i] ^ (1 + t.pick(255)).to_u8() }
+            1 => { let _ = try pieces.remove(hit) }
+            2 => { let again = pieces[hit].clone(); let _ = try pieces.insert(hit, move again) }
+            _ => pieces.swap(hit, hit + 1),
+        }
+        for x in pieces { p.b.rx.push_bytes(x) }
+        let bad = (try p.b.feed(p.bm, mut p.bh)).is_err()
+        let got = ids(p.bh)
+        // A changed length can also make it wait for more. Then nothing more is heard either.
+        for i in 0..got.len() { if got[i] != i { return false } }
+        got.len() <= hit + 1 && (bad || got.len() == hit)
+    }
+}
+
+test "all mail arrives once and unchanged, however the bytes are cut" {
+    verify.property(seed: 14, trials: 60) { mut t =>
+        let p = try { ready_pair()? } catch { Bad { .. } => return false }
+        let n = 1 + t.pick(8)
+        for i in 0..n { p.a.post(base.encode(mail(i, if t.pick(3) == 0 { t.pick(200_000) } else { t.pick(300) }))) }
+        let turns: u64 = 0
+        while (p.a.has_work() || !p.b.rx.is_empty()) && turns < 100_000 {
+            turns += 1
+            p.a.fill()
+            let k = std.num.min(p.a.tx.len(), 1 + t.pick(90_000))
+            p.b.rx.push_bytes(p.a.tx.view_range(0, k))
+            p.a.tx.consume(k)
+            if (try p.b.feed(p.bm, mut p.bh)).is_err() { return false }
+        }
+        let got = ids(p.bh)
+        got.sort()
+        got.len() == n && got[n - 1] == n - 1
+    }
+}
+
+test "short mail waits for at most one piece of long mail, and long mail still moves" {
+    let p = ready_pair()?
+    p.a.post(base.encode(mail(1, 3_000_000)))
+    p.a.fill()
+    assert p.a.tx.len() < AHEAD + PIECE + 64
+    // Whatever was sealed is on its way. From here, the next thing sealed is the short one.
+    p.b.rx.push_bytes(p.a.tx)
+    p.a.tx.clear()
+    p.a.post(base.encode(mail(2, 5)))
+    p.a.fill()
+    p.b.rx.push_bytes(p.a.tx.view_range(0, 200))
+    p.a.tx.consume(200)
+    p.b.feed(p.bm, mut p.bh)?
+    assert ids(p.bh) == [2]
+    // A flood of short mail doesn't stop the long one.
+    for i in 0..400u64 { p.a.post(base.encode(mail(10 + i, 60_000))) }
+    while p.a.queued() > 0 { p.cross()? }
+    let got = ids(p.bh)
+    let long_at: u64 = 0
+    for i in 0..got.len() { if got[i] == 1 { long_at = i } }
+    assert got.len() == 402 && long_at < 100
+}
+
+test "keys change on the way without losing a piece" {
+    let s = Sealer.new(seed_of(7))
+    let o = Opener.new(seed_of(7))
+    s.way.rekey = 3
+    o.way.rekey = 3
+    let tx = std.bytes.Bytes.new()
+    for i in 0..20u64 { s.push(.Whole, std.bytes.of_str("piece $i"), mut tx) }
+    let at: u64 = 0
+    for i in 0..20u64 {
+        let into = std.bytes.Bytes.new()
+        let .Some(g) = o.pull(tx, at, mut into)? else { assert false; return }
+        at = g.1
+        assert into.to_str()? == "piece $i"
+    }
+    assert at == tx.len()
+    // Planted mistake: a side that forgets to change its key is noticed at the fourth piece.
+    let old = Opener.new(seed_of(7))
+    let heard: u64 = 0
+    at = 0
+    let bad = try { for _ in 0..20 { let into = std.bytes.Bytes.new(); if old.pull(tx, at, mut into)? is .Some(g) { at = g.1; heard += 1 } } }
+    assert bad.is_err() && heard == 3
+}
+
+test "a long mail can't grow past the limit" {
+    let p = ready_pair()?
+    p.b.mail_max = 100_000
+    p.a.post(base.encode(mail(1, 90_000)))
+    while p.cross()? {}
+    assert ids(p.bh) == [1]
+    p.a.post(base.encode(mail(2, 200_000)))
+    let r = try { while p.cross()? {} }
+    assert r.is_err() && ids(p.bh) == [1]
+}
+
+test "addresses" {
+    assert place_of("10.0.0.1:7000")? == Place { host: "10.0.0.1", port: 7000 }
+    assert place_of("s0-1:80")? == Place { host: "s0-1", port: 80 }
+    assert place_of("[fd00::1]:80")? == Place { host: "fd00::1", port: 80 }
+    for bad in ["", ":", ":80", "a:", "a", "a:b", "a:65536", "a:999999", "::1:80", "[::1:80", "[]:80", "[x]:80", "a:-1"] { assert (try place_of(bad)).is_err() }
+    for ip in ["127.0.0.1", "10.255.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "100.64.0.1", "100.127.255.255", "::1", "fd12::1", "fc00::1", "fe80::1", "::ffff:10.0.0.1"] { assert is_private(std.sys.IpAddr.parse(ip)?) }
+    for ip in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.63.0.1", "100.128.0.1", "0.0.0.0", "11.0.0.1", "2001:db8::1", "::", "fec0::1", "::ffff:8.8.8.8"] { assert !is_private(std.sys.IpAddr.parse(ip)?) }
+    verify.property(seed: 15, trials: 500) { mut t =>
+        let s = t.utf8(40)
+        try { place_of(s)?.host.len() < 41 } catch { std.Malformed { .. } => true }
+    }
+}
