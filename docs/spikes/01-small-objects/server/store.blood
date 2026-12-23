@@ -1,0 +1,271 @@
+/// One log, one writer that syncs for everyone waiting, and an index in memory. The log body is
+/// the object: a GET reads it straight from there. Disposable.
+///
+/// Log: frames padded to 4 KiB, each one batch. Frame header (32 bytes): magic, sequence, bytes of
+/// records, crc32c of the first 24 bytes. Record: crc32c of the rest, key length, body length,
+/// zero, MD5, key, body. The log file is written full of zeros in advance, so a sync has no block
+/// allocation to record. A frame counts only if every record in it checks out.
+namespace smallobj
+
+pub const REC: u64 = 32
+priv const PAGE: u64 = 4096
+priv const MAGIC: u64 = 0x31474f4c30533031
+pub const SEGMENT: u64 = 67108864
+priv const SHARDS: u64 = 16
+pub const MAX_KEY: u64 = 1024
+pub const MAX_BODY: u64 = 1048576
+
+/// Where a record starts in the log, and its size.
+@derive(Copy)
+pub struct Entry { off: u64, len: u32 }
+
+/// One PUT waiting for its sync: who asked, and where its record sits in the batch.
+@derive(Copy)
+pub struct Pend { reactor: u32, slot: u32, gen: u32, id: u64, at: u64, len: u32 }
+
+@derive(Copy, Eq)
+pub enum What { Stored, NewConn }
+
+/// A message to a reactor: a PUT is durable and visible, or a connection to adopt (`slot` is the fd).
+@derive(Copy)
+pub struct Done { what: What, slot: u32, gen: u32, id: u64, tag0: u64, tag1: u64 }
+
+pub struct Batch { buf: std.bytes.Bytes, pend: Vec<Pend> }
+
+pub fn Batch.new() -> Batch { Batch { buf: std.bytes.Bytes.with_capacity(1 << 20), pend: [] } }
+
+pub linear struct Store {
+    log: std.os.Fd,
+    log_len: u64,
+    dir: str,
+    queue: Mutex<Batch>,
+    bell: std.sync.Channel<u8>,
+    index: Vec<Mutex<std.SecureMap<Vec<u8>, Entry>>>,
+    flush: bool,
+    full_segments: std.sync.Channel<u64>,
+    syncs: Atomic<u64>,
+    puts: Atomic<u64>,
+}
+
+/// The mailboxes of a process's reactors, and what wakes each one.
+pub linear struct Hub { mail: Vec<Mutex<Vec<Done>>>, wakers: Vec<std.sys.Waker> }
+
+pub fn Hub.new(move wakers: Vec<std.sys.Waker>) -> Hub {
+    let mail = Vec.new_linear<Mutex<Vec<Done>>>()
+    for _ in 0..wakers.len() { mail.push_linear(Mutex.new<Vec<Done>>([])) }
+    Hub { mail: move mail, wakers: move wakers }
+}
+
+pub fn Hub.deliver(h: Hub, reactor: u64, d: [Done]) {
+    h.mail[reactor].with { mut m => for x in d { m.push(x) } }
+    h.wakers[reactor].wake()
+}
+
+pub fn Hub.collect(h: Hub, reactor: u64, mut into: Vec<Done>) {
+    h.mail[reactor].with { mut m => std.mem.swap(mut m, mut into) }
+}
+
+pub fn Hub.close(move h: Hub) {
+    let Hub { mail, wakers } = move h
+    for m in move mail { let _ = Mutex.into_inner(move m) }
+    for w in move wakers { std.sys.Waker.release(move w) }
+}
+
+/// Appends a record for `key` and `body` to `out`.
+pub fn push_record(mut out: std.bytes.Bytes, key: [u8], body: [u8], md5: [u8; 16]) {
+    let at = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(key.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(md5)
+    out.push_bytes(key)
+    out.push_bytes(body)
+    let crc = std.hash.crc32c(out.view_range(at + 4, out.len()))
+    out.put_u32_le(at, crc)
+}
+
+/// Whether `rec` is one whole, intact record.
+pub fn record_ok(rec: [u8]) -> bool {
+    if rec.len() < REC { return false }
+    let klen = std.bytes.load_u32_le(rec, 4).to_u64()
+    let blen = std.bytes.load_u32_le(rec, 8).to_u64()
+    klen <= MAX_KEY && blen <= MAX_BODY && rec.len() == REC + klen + blen && std.hash.crc32c(rec[4..]) == std.bytes.load_u32_le(rec, 0)
+}
+
+pub fn record_key(rec: [u8]) -> [u8] from { rec } { rec[REC..REC + std.bytes.load_u32_le(rec, 4).to_u64()] }
+
+/// Picks the index shard. It has to be keyed like the maps are, and need not be strong.
+priv fn shard_of(key: [u8]) -> u64 { std.hash.crc32c(key).to_u64() % SHARDS }
+
+pub fn Store.lookup(s: Store, key: [u8]) -> Option<Entry> {
+    s.index[shard_of(key)].with { mut m =>
+        match m.index_of_slice_opt(key) {
+            .Some(i) => .Some(m.values_view()[i]),
+            .None => .None,
+        }
+    }
+}
+
+/// Reads the record at `e` onto the end of `into`.
+pub fn Store.read(s: Store, e: Entry, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let want = e.len.to_u64()
+    let got: u64 = 0
+    while got < want {
+        let n = std.sys.Fs.read_at(s.log, e.off + got, want - got, mut into) ?? 0
+        if n == 0 { return false }
+        got += n
+    }
+    true
+}
+
+/// Hands a reactor's records to the log writer, leaving `b` empty.
+pub fn Store.submit(s: Store, mut b: Batch) {
+    if b.pend.is_empty() { return }
+    s.queue.with { mut q =>
+        if q.buf.is_empty() { q.buf.resize(REC, 0) }
+        let base = q.buf.len()
+        q.buf.push_bytes(b.buf)
+        for p in b.pend { q.pend.push(Pend { at: p.at + base, ..p }) }
+    }
+    b.buf.clear()
+    b.pend.clear()
+    let _ = s.bell.try_send(1)
+}
+
+/// The log writer. Whatever arrived during one sync goes out in the next. A failed write or sync
+/// ends the process: after that, nothing in memory can be trusted to match the disk.
+pub fn Store.run_writer(s: Store, h: Hub, start: u64, first_seq: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.sync.ChannelClosed } {
+    let off = start
+    let seq = first_seq
+    let work = Batch.new()
+    let out: Vec<Vec<Done>> = []
+    for _ in 0..h.mail.len() { out.push([]) }
+    while true {
+        s.queue.with { mut q => std.mem.swap(mut q, mut work) }
+        if work.pend.is_empty() {
+            let _ = s.bell.recv()?
+            continue
+        }
+        let used = work.buf.len()
+        work.buf.put_u64_le(0, MAGIC)
+        work.buf.put_u64_le(8, seq)
+        work.buf.put_u64_le(16, used - REC)
+        let crc = std.hash.crc32c(work.buf.view_range(0, 24))
+        work.buf.put_u32_le(24, crc)
+        let whole = (used + PAGE - 1) / PAGE * PAGE
+        work.buf.resize(whole, 0)
+        assert off + whole <= s.log_len
+        let sent: u64 = 0
+        while sent < whole { sent += std.sys.Fs.write_at(s.log, off + sent, work.buf.view_range(sent, whole))? }
+        std.sys.Fs.sync(s.log, .Ordered)?
+        let _ = s.syncs.fetch_add(1, .Relaxed)
+        let _ = s.puts.fetch_add(work.pend.len(), .Relaxed)
+        for p in work.pend {
+            let rec = work.buf.view_range(p.at, p.at + p.len.to_u64())
+            let key = record_key(rec)
+            let e = Entry { off: off + p.at, len: p.len }
+            s.index[shard_of(key)].with { mut m => m.insert(key.to_vec(), e) }
+            out[p.reactor.to_u64()].push(Done { what: .Stored, slot: p.slot, gen: p.gen, id: p.id, tag0: std.bytes.load_u64_be(rec, 16), tag1: std.bytes.load_u64_be(rec, 24) })
+        }
+        for r in 0..out.len() {
+            if !out[r].is_empty() {
+                h.deliver(r, out[r])
+                out[r].clear()
+            }
+        }
+        if s.flush && (off + whole) / SEGMENT > off / SEGMENT { let _ = s.full_segments.try_send(off / SEGMENT) }
+        off += whole
+        seq += 1
+        work.buf.clear()
+        work.pend.clear()
+    }
+}
+
+/// Copies each finished log segment to a file of its own and syncs it, standing in for the table
+/// and pack flush of the real design, so its disk and CPU cost is in the results.
+pub fn Store.run_flusher(s: Store) needs { std.sys.Fs } fails { std.sys.IoError, std.sync.ChannelClosed } {
+    let buf = std.bytes.Bytes.with_capacity(1 << 20)
+    while true {
+        let seg = s.full_segments.recv()?
+        let f = std.sys.Fs.open("${s.dir}/pack-$seg", .Truncate)?
+        defer std.sys.Fs.close_quiet(move f)
+        let at: u64 = 0
+        while at < SEGMENT {
+            buf.clear()
+            let n = std.sys.Fs.read_at(s.log, seg * SEGMENT + at, 1 << 20, mut buf)?
+            if n == 0 { break }
+            std.sys.Fs.write_all(f, buf)?
+            at += n
+        }
+        std.sys.Fs.sync(f, .Ordered)?
+    }
+}
+
+/// Where the log ends, after replay.
+@derive(Copy)
+pub struct Tail { off: u64, seq: u64, objects: u64 }
+
+/// Rebuilds the index. The first frame that is not whole, in sequence and intact ends the log.
+/// (The real design has to tell a torn tail from a damaged middle. This does not.)
+pub fn Store.replay(s: Store) -> Tail needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Tail { off: 0, seq: 1, objects: 0 }
+    let buf = std.bytes.Bytes.with_capacity(1 << 20)
+    while t.off + PAGE <= s.log_len {
+        buf.clear()
+        if std.sys.Fs.read_at(s.log, t.off, REC, mut buf)? < REC { break }
+        if std.bytes.load_u64_le(buf, 0) != MAGIC || std.bytes.load_u64_le(buf, 8) != t.seq { break }
+        if std.hash.crc32c(buf.view_range(0, 24)) != std.bytes.load_u32_le(buf, 24) { break }
+        let used = std.bytes.load_u64_le(buf, 16)
+        if used > s.log_len - t.off - REC { break }
+        while buf.len() < used + REC {
+            if std.sys.Fs.read_at(s.log, t.off + buf.len(), used + REC - buf.len(), mut buf)? == 0 { break }
+        }
+        if buf.len() < used + REC || !frame_ok(buf.view_range(REC, REC + used)) { break }
+        let at = REC
+        while at < used + REC {
+            let len = record_len(buf, at)
+            let key = record_key(buf.view_range(at, at + len))
+            let e = Entry { off: t.off + at, len: len.to_u32() }
+            s.index[shard_of(key)].with { mut m => m.insert(key.to_vec(), e) }
+            at += len
+            t.objects += 1
+        }
+        t.off += (used + REC + PAGE - 1) / PAGE * PAGE
+        t.seq += 1
+    }
+    t
+}
+
+priv fn record_len(b: [u8], at: u64) -> u64 {
+    REC + std.bytes.load_u32_le(b, at + 4).to_u64() + std.bytes.load_u32_le(b, at + 8).to_u64()
+}
+
+priv fn frame_ok(recs: [u8]) -> bool {
+    let at: u64 = 0
+    while at < recs.len() {
+        if recs.len() - at < REC { return false }
+        let len = record_len(recs, at)
+        if len > recs.len() - at || !record_ok(recs[at..at + len]) { return false }
+        at += len
+    }
+    true
+}
+
+/// Takes over an open, zero-filled log. `key` seeds the index maps, whose keys come from clients.
+pub fn Store.new(move log: std.os.Fd, log_len: u64, dir: str, flush: bool, key: std.crypto.SipKey) -> Store {
+    let index = Vec.new_linear<Mutex<std.SecureMap<Vec<u8>, Entry>>>()
+    for _ in 0..SHARDS { index.push_linear(Mutex.new(std.SecureMap.with_key<Vec<u8>, Entry>(key))) }
+    Store { log: move log, log_len, dir: dir.clone(), queue: Mutex.new(Batch.new()), bell: std.sync.Channel.new<u8>(1), index: move index,
+        flush, full_segments: std.sync.Channel.new<u64>(1024),
+        syncs: Atomic.new<u64>(0), puts: Atomic.new<u64>(0) }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { log, log_len: _, dir: _, queue, bell, index, flush: _, full_segments, syncs: _, puts: _ } = move s
+    std.sys.Fs.close_quiet(move log)
+    let _ = Mutex.into_inner(move queue)
+    std.sync.Channel.release(move bell)
+    std.sync.Channel.release(move full_segments)
+    for m in move index { let _ = Mutex.into_inner(move m) }
+}
