@@ -27,7 +27,7 @@ priv const STALLED: u64 = 60_000_000
 priv const SPACES: [str; 5] = ["user", "key", "group", "policy", "session"]
 
 @derive(Copy, Eq, Show)
-priv enum Stage { Start, Find, Body, Step, Missing, Upload, Copy, Commit, Send, Fresh }
+priv enum Stage { Start, Find, Body, Form, Step, Missing, Call, Confirm, Upload, Copy, Commit, Send, Fresh }
 
 /// One request.
 priv struct Op {
@@ -66,6 +66,14 @@ priv struct Op {
     ended: bool = false
     body: Vec<u8> = []
     check: Option<auth.Body> = .None
+    form: Option<auth.Form> = .None
+    /// The small body is all here.
+    whole: bool = false
+
+    /// A question to another actor, or 0. See `call_out`.
+    call: u64 = 0
+    /// The old server was asked for the key.
+    fetched: bool = false
 
     up: Up = no_up()
     down: Down = no_down()
@@ -79,6 +87,9 @@ priv struct Op {
 
 /// A question to the leader. `op` 0 means the actor's own.
 priv struct Ask { op: u64, slot: u64, q: base.MetaReq, first: u64, again: u64, stale: bool }
+
+/// The slot of the question how new the documents are. Smaller ones are `SPACES`, and 0 opens a session.
+priv const NEWEST: u64 = 99
 
 priv struct Loading { docs: Vec<base.Doc>, ver: u64, left: u64 }
 
@@ -105,6 +116,9 @@ pub struct S3 {
     asks: Map<u64, Ask>
     /// Blob work, and the request it belongs to.
     blobs: Map<u64, u64>
+    /// Questions to other actors, and the request they belong to.
+    calls: Map<u64, u64>
+    checked_at: u64
     stats_at: u64
     requests: u64
     errors: u64
@@ -115,7 +129,7 @@ pub struct S3 {
 /// `dir` is `Directory.empty()` in a server: the actor loads the documents itself.
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, ring: move ring, pool: std.crypto.sha256(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
-        leader: me.node, voters: [], session: 0, opening: false, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(),
+        leader: me.node, voters: [], session: 0, opening: false, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
 
@@ -180,6 +194,8 @@ priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: bas
     if slot == 0 {
         a.opening = false
         if rsp is .Session { n } { a.session = n }
+    } else if slot == NEWEST {
+        if rsp is .Docs { ver, .. } && ver > a.want_docs { a.want_docs = ver }
     } else if std.mem.replace(mut a.loading, .None) is .Some(l0) {
         let l = l0.clone()
         if rsp is .Docs { docs, ver } {
@@ -332,6 +348,7 @@ priv fn keep(mut a: S3, move o: Op, mut out: base.Out) {
         a.ops.insert(o.id, move o)
         return
     }
+    let _ = a.calls.remove(o.call)
     drop_blobs(mut a, mut o, mut out)
 }
 
@@ -366,7 +383,12 @@ priv fn begin(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
 
 priv fn authenticate(a: S3, mut o: Op) fails { base.Fault } {
     // As of its arrival: an upload may take longer than its signature is good for.
-    match auth.authenticate(a.dir, o.raw, o.at) { .Ok(who) => { o.r.who = who.clone() }, .Err(f) => fail f.clone() }
+    let who = if is_api(o.r.op) { auth.authenticate_body(a.dir, o.raw, o.body, o.at) }
+        else if o.form is .Some(f) {
+            let again = f.clone()
+            again.sign_in(a.dir, o.r.bucket, o.at)
+        } else { auth.authenticate(a.dir, o.raw, o.at) }
+    match who { .Ok(w) => { o.r.who = w.clone() }, .Err(f) => fail f.clone() }
 }
 
 /// The one place that decides whether a request may go on. It looks at all that is known so far.
@@ -392,13 +414,32 @@ priv fn may_list(a: S3, o: Op, name: str, key: Vec<u8>, settings: Option<base.Bu
 
 priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
     match o.r.op {
-        // Not built yet.
-        .Options | .PostObject | .Iam | .Sts | .Admin | .Console => fail refuse("NotImplemented", "")
+        // Waits for the `console` part.
+        .Console => fail refuse("NotImplemented", "")
+        .Options => {
+            if o.r.bucket.is_empty() { fail refuse("AccessForbidden", "CORSResponse: CORS is not enabled for this bucket.") }
+            return find(mut a, mut o, now, mut out)
+        }
+        .PostObject => {
+            o.form = .None
+            return find(mut a, mut o, now, mut out)
+        }
+        .Iam | .Sts => {
+            if !o.whole {
+                if o.raw.length is .Some(n) && n > SMALL { fail refuse("RequestEntityTooLarge", "The form is too long") }
+                if !o.ended {
+                    o.stage = .Body
+                    return take_more(mut o, 0, mut out)
+                }
+                o.whole = true
+            }
+            read_action(mut o)?
+        }
         _ => {}
     }
     authenticate(a, mut o)?
     match o.r.op {
-        .ListBuckets | .CreateBucket => {
+        .ListBuckets | .CreateBucket | .Iam | .Sts | .Admin => {
             judge(a, o)?
             o.judged = true
             allowed(mut a, mut o, now, mut out)?
@@ -467,7 +508,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
         _ => {
             // Parts can't be encrypted yet, and nobody may believe that they are.
             if (o.r.op is .CreateMultipartUpload) && o.settings is .Some(b) && crypt.begin(a.ring, b, o.r.head, draw(mut a))?.is_some() { fail refuse("NotImplemented", "Encrypted multipart uploads aren't supported here.") }
-            if o.ended || !has_body(o.r.op) { return step(mut a, mut o, now, mut out)? }
+            if o.whole || o.ended || !has_body(o.r.op) { return step(mut a, mut o, now, mut out)? }
             o.check = .Some(auth.Body.new(a.dir, o.raw, o.r.who)?)
             if o.r.head.length is .Some(n) && n > 2 * body_max(o.r.op) { fail too_big(o.r.op) }
             o.stage = .Body
@@ -476,7 +517,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
     }
 }
 
-priv fn body_max(op: base.S3Op) -> u64 { if op is .DeleteObjects { 2097152 } else { 1048576 } }
+priv fn body_max(op: base.S3Op) -> u64 { if is_api(op) || (op is .Admin) { SMALL } else if op is .DeleteObjects { 2097152 } else { 1048576 } }
 priv fn too_big(op: base.S3Op) -> base.Fault {
     if op is .DeleteObjects | .CompleteMultipartUpload { refuse("MalformedXML", "The document is too long") } else { refuse("EntityTooLarge", "The document is too long") }
 }
@@ -504,12 +545,14 @@ priv fn on_body(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base.O
     o.got += data.len()
     a.bytes_in += data.len()
     if o.ended || o.got > o.granted { fail base.s3("InternalError") }
+    if (o.r.op is .PostObject) && !o.judged { o.body.push_bytes(data) }
     match o.stage {
         .Body => {
-            feed(mut o, data)?
+            if is_api(o.r.op) { o.body.push_bytes(data) } else { feed(mut o, data)? }
             if o.body.len() > body_max(o.r.op) { fail too_big(o.r.op) }
             take_more(mut o, 0, mut out)
         }
+        .Form => open_file(mut a, mut o, data, now, mut out)?,
         .Upload => {
             feed(mut o, data)?
             let clean = std.mem.take(mut o.body)
@@ -523,6 +566,14 @@ priv fn on_body(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base.O
 
 /// Adds the clean bytes to `o.body`.
 priv fn feed(mut o: Op, data: [u8]) fails { base.Fault } {
+    if o.form.is_some() {
+        let .Some(f0) = std.mem.replace(mut o.form, .None) else { return }
+        let f = move f0
+        let bad = f.feed(data, mut o.body)
+        o.form = .Some(move f)
+        if bad is .Some(e) { fail e.clone() }
+        return
+    }
     let .Some(c0) = std.mem.replace(mut o.check, .None) else { fail base.s3("InternalError") }
     let c = move c0
     let bad = c.feed(data, mut o.body)
@@ -535,10 +586,13 @@ priv fn on_end(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { b
     o.ended = true
     match o.stage {
         .Body => {
+            o.whole = true
+            if is_api(o.r.op) { return start(mut a, mut o, now, mut out)? }
             let _ = finish_check(mut o)?
             if claimed_md5(o.r.head)? is .Some(want) && want != std.crypto.md5(o.body).to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
             step(mut a, mut o, now, mut out)?
         }
+        .Form => open_file(mut a, mut o, [], now, mut out)?,
         .Upload => {
             let sums = finish_check(mut o)?
             close_upload(mut o, move sums)?
@@ -549,15 +603,19 @@ priv fn on_end(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { b
 }
 
 priv fn finish_check(mut o: Op) -> Vec<base.Sum> fails { base.Fault } {
+    if o.form is .Some(f) { return f.clone().finish()? }
     let .Some(c) = std.mem.replace(mut o.check, .None) else { fail base.s3("InternalError") }
     c.finish()?
 }
 
 /// Runs a small operation until it needs the leader or has its answer.
 priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    // A command waits until the leader says that the operator's permissions are the newest.
+    if o.r.op is .Admin { return ask(mut a, mut o, .Confirm, [base.MetaReq.GetDoc { space: "key", name: "" }], now, mut out) }
     let s = match o.r.op {
         .ListBuckets | .CreateBucket | .DeleteBucket | .HeadBucket | .GetBucketLocation | .GetBucketSetting | .PutBucketSetting | .DeleteBucketSetting
             => bucket.answer(now, o.r, o.body, o.seen),
+        .Iam | .Sts => iam.answer(now, o.r, o.body, o.seen),
         _ => listing.answer(now, o.r, o.body, o.seen),
     }
     match s {
@@ -588,6 +646,12 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
             }
             if all[0] is .Bucket { bucket: b } {
                 o.settings = .Some(b.clone())
+                if o.r.op is .Options { return preflight(mut a, mut o, mut out)? }
+                if o.r.op is .PostObject {
+                    o.form = .Some(auth.Form.new(o.raw)?)
+                    o.stage = .Form
+                    return open_file(mut a, mut o, o.body.clone(), now, mut out)?
+                }
                 judge(a, o)?
                 o.judged = true
                 if o.r.op is .UploadPart { take_upload(mut a, mut o, all, 1)? }
@@ -605,7 +669,8 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
             o.settings = .Some(bucket_of(all[0])?)
             judge(a, o)?
             o.judged = true
-            if !may_list(a, o, o.r.bucket, o.r.key, o.settings) { fail refuse("AccessDenied", "Access Denied") }
+            if !may_list(a, o, o.r.bucket, o.r.key, o.settings) { o.refusal = .Some(refuse("AccessDenied", "Access Denied")) }
+            if fetch(mut a, mut o, o.settings, o.r.key, o.r.vid, now, mut out) { return }
             fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey")
         }
         .Step => {
@@ -615,6 +680,16 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
         .Commit => {
             let .Done { vid, obj, .. } = all[0] else { fail fault_of(all[0]) }
             if o.r.op is .DeleteObject { deleted(mut a, mut o, vid, obj, mut out) } else { uploaded(mut a, mut o, vid, mut out) }
+        }
+        .Confirm => {
+            if all[0] is .Docs { ver, .. } && ver > a.dir.ver && !a.dir.fixed() {
+                if ver > a.want_docs { a.want_docs = ver }
+                o.stage = .Start
+                o.judged = false
+                return prepare(mut a, now, mut out)
+            }
+            if !(all[0] is .Docs { .. }) { fail fault_of(all[0]) }
+            command(mut a, mut o, now, mut out)?
         }
         .Fresh => {
             let f = std.mem.replace(mut o.refusal, .None) ?? base.s3("AccessDenied")
@@ -645,8 +720,15 @@ priv fn deleted(mut a: S3, mut o: Op, vid: str, obj: Option<base.Object>, mut ou
 
 // ---- Answers
 
+/// Reports a refusal, or anything that has to do with users and operators.
+priv fn audit(a: S3, o: Op, status: u32, mut out: base.Out) {
+    let action = if is_api(o.r.op) { o.r.arg("Action") ?? "Iam" } else { op_name(o.r.op) }
+    out.send(base.at(a.me.node, .Observe), 0, .Background, .Audit { at_ms: o.at.wall, who: o.r.who.user.clone(), action, resource: o.raw.path.clone(), status, peer: o.raw.peer.clone() })
+}
+
 /// Sends a whole small answer. The request is over.
 priv fn reply(mut a: S3, mut o: Op, x: base.Answer, mut out: base.Out) {
+    if is_api(o.r.op) || (o.r.op is .Admin) { audit(a, o, x.status, mut out) }
     let body: Vec<u8> = if o.raw.method == "HEAD" { [] } else { x.body.clone() }
     a.bytes_out += body.len()
     let n = body.len()
@@ -684,9 +766,9 @@ priv fn refuse_op(mut a: S3, mut o: Op, f: base.Fault, now: base.Now, mut out: b
             o.refusal = .Some(f.clone())
             return ask(mut a, mut o, .Fresh, [base.MetaReq.GetDoc { space: "key", name: "" }], now, mut out)
         }
-        out.send(base.at(a.me.node, .Observe), 0, .Background, .Audit { at_ms: now.wall, who: o.r.who.user.clone(), action: op_name(o.r.op), resource: o.raw.path.clone(), status: base.s3_status(code), peer: o.raw.peer.clone() })
+        if !is_api(o.r.op) && !(o.r.op is .Admin) { audit(a, o, base.s3_status(code), mut out) }
     }
-    reply(mut a, mut o, base.error_answer(f, o.raw.path, o.r.token), mut out)
+    reply(mut a, mut o, if is_api(o.r.op) { iam.error_answer(f, o.r.token) } else { base.error_answer(f, o.raw.path, o.r.token) }, mut out)
 }
 
 priv fn on_http(mut a: S3, id: u64, e: base.HttpEv, now: base.Now, mut out: base.Out) {
@@ -780,6 +862,7 @@ priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
 
 priv fn waits_for_blob(o: Op) -> bool {
     match o.stage {
+        .Call => true,
         .Upload => o.up.cur != 0 && o.up.room == 0 && !o.up.buf.is_empty() || (o.up.closing && !o.blobs.is_empty()),
         .Send => o.down.coming > 0,
         .Copy => o.down.coming > 0 || !o.blobs.is_empty(),
@@ -793,6 +876,7 @@ impl base.Actor for S3 {
             .HttpEv { e } => { if e is .Head { head } { accept(mut a, m.id, m.from, head, now, mut out) } else { on_http(mut a, m.id, e, now, mut out) } }
             .MetaRsp { r } => on_answer(mut a, m.id, m.from.node, r, now, mut out),
             .BlobRsp { r } => on_blob(mut a, m.id, r, now, mut out),
+            .AdminRsp { .. } | .Fetched { .. } => on_call(mut a, m.id, m.msg, now, mut out),
             .State { s } => {
                 a.voters = []
                 for v in s.voters { a.voters.push(v.node) }
@@ -803,6 +887,12 @@ impl base.Actor for S3 {
     fn on_time(mut a: S3, now: base.Now, mut out: base.Out) {
         prepare(mut a, now, mut out)
         sweep(mut a, now, mut out)
+        // The leader itself refuses reads and writes of objects by old users. Bucket settings it hands out
+        // without asking, so nobody may stay old for long.
+        if !a.dir.fixed() && a.loading.is_none() && now.mono - a.checked_at >= RESEND {
+            a.checked_at = now.mono
+            send_ask(mut a, 0, NEWEST, .GetDoc { space: "key", name: "" }, now, mut out)
+        }
         if now.mono - a.stats_at >= 1_000_000 {
             a.stats_at = now.mono
             let s: Vec<(str, u64)> = [("s3_requests", a.requests), ("s3_errors", a.errors), ("s3_bytes_in", a.bytes_in), ("s3_bytes_out", a.bytes_out), ("s3_open", a.ops.len())]

@@ -1,0 +1,170 @@
+/// Requests that aren't about one object with a signed head: browser forms, CORS preflights, the user and
+/// token APIs, operators' commands, and keys that must first be fetched from the server s0 replaces.
+namespace s3
+
+/// Longest body of the user API and of a command. It is read before anybody is authenticated.
+priv const SMALL: u64 = 65536
+
+// ---- CORS
+
+/// Tells a browser whether a page from another site may send a request. Nobody is authenticated: the answer
+/// only repeats the bucket's rules.
+priv fn preflight(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault } {
+    let .Some(b) = o.settings else { fail base.s3("InternalError") }
+    let .Some(origin) = o.raw.header("origin") else { fail refuse("BadRequest", "Insufficient information. Origin request header needed.") }
+    let .Some(method) = o.raw.header("access-control-request-method") else { fail refuse("BadRequest", "Insufficient information. Access-Control-Request-Method request header needed.") }
+    let names: Vec<str> = []
+    for n in (o.raw.header("access-control-request-headers") ?? "").split(",") { if !n.trim().is_empty() { names.push(n.trim()) } }
+    let .Some(h) = bucket.cors(b, origin, method, names) else { fail refuse("AccessForbidden", "CORSResponse: This CORS request is not allowed. This is usually because the evaluation of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.") }
+    reply(mut a, mut o, base.Answer { status: 200, headers: h.clone(), body: [] }, mut out)
+}
+
+// ---- Users and tokens
+
+/// The form of the user API, `Action=CreateUser&UserName=ann`. Which operation it is stands only there.
+priv fn read_action(mut o: Op) fails { base.Fault } {
+    let args = split_query(std.text.from_utf8(o.body) ?? (fail refuse("MalformedInput", "The form isn't UTF-8"))) ?? (fail refuse("MalformedInput", "The form can't be read"))
+    for i in 0..args.len() { for j in 0..i { if args[i].0 == args[j].0 { fail refuse("MalformedInput", "The argument ${args[i].0} came twice") } } }
+    o.r.args = move args
+    let action = o.r.arg("Action") ?? (fail refuse("MissingAction", "The form has no Action"))
+    for i in 0..action.len() { if !((action.byte(i) | 32) >= 'a' && (action.byte(i) | 32) <= 'z') { fail refuse("InvalidAction", "The Action isn't a name") } }
+    o.r.op = if action is "GetCallerIdentity" | "GetSessionToken" | "GetFederationToken" | "GetAccessKeyInfo" || action.starts_with("AssumeRole") || action.starts_with("Decode") { .Sts } else { .Iam }
+}
+
+priv fn is_api(op: base.S3Op) -> bool { op is .Iam | .Sts }
+
+// ---- Commands
+
+/// The arguments of a command: a JSON object of strings, or nothing.
+priv fn command_args(body: [u8]) -> Vec<(str, str)> fails { base.Fault } {
+    if body.is_empty() { return [] }
+    let bad = refuse("InvalidArgument", "The body must be a JSON object of strings.")
+    let v = std.json.decode_value_bytes(body, 2) ?? (fail bad)
+    let .Object { keys, values } = v else { fail bad }
+    let out: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        for x in out { if x.0 == keys.get(i) { fail bad } }
+        out.push((keys.get(i).clone(), values.get(i).as_str() ?? (fail bad)))
+    }
+    out
+}
+
+/// Sends a permitted command to the leader. It is sent once: nobody knows whether doing it twice is harmless.
+priv fn command(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    let r = base.AdminReq { name: std.text.from_utf8_lossy(o.r.key), args: command_args(o.body)?, who: o.r.who.user.clone() }
+    call_out(mut a, mut o, base.at(a.leader, .Control), .AdminReq { r: move r }, now, mut out)
+}
+
+/// Waits for one answer from an actor other than the leader's metadata and the blob store.
+priv fn call_out(mut a: S3, mut o: Op, to: base.Addr, move m: base.Msg, now: base.Now, mut out: base.Out) {
+    let id = next_id(mut a)
+    a.calls.insert(id, o.id)
+    o.call = id
+    o.stage = .Call
+    o.moved = now.mono
+    out.send(to, id, .Read, move m)
+}
+
+/// The answer to `call_out`. A late one, or a second one, finds nobody waiting.
+priv fn on_call(mut a: S3, id: u64, m: base.Msg, now: base.Now, mut out: base.Out) {
+    let .Some(op) = a.calls.remove(id) else { return }
+    let .Some(o) = a.ops.remove(op) else { return }
+    o.call = 0
+    o.moved = now.mono
+    let went: Result<(), base.Fault> = try {
+        match m {
+            .AdminRsp { r } if o.r.op is .Admin => reply(mut a, mut o, base.Answer { status: r.status, headers: [("content-type", "application/json"), ("cache-control", "no-store")], body: std.bytes.of_str(r.json) }, mut out),
+            .Fetched { found, fault } if !(o.r.op is .Admin) => {
+                if fault is .Some(f) { fail f.clone() }
+                if found { find(mut a, mut o, now, mut out) } else { fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey") }
+            }
+            _ => fail base.s3("InternalError"),
+        }
+    }
+    if went is .Err(f) { refuse_op(mut a, mut o, f, now, mut out) }
+    keep(mut a, move o, mut out)
+}
+
+/// While a bucket moves here from another server, a missing key may still be over there. `true` if it is asked for.
+priv fn fetch(mut a: S3, mut o: Op, b: Option<base.Bucket>, key: Vec<u8>, vid: Option<str>, now: base.Now, mut out: base.Out) -> bool {
+    let .Some(x) = b else { return false }
+    if o.fetched || vid.is_some() || bucket.setting(x, "migrate").is_none() { return false }
+    o.fetched = true
+    call_out(mut a, mut o, base.at(a.me.node, .Migrate), .Fetch { bucket: x.name.clone(), key: key.clone() }, now, mut out)
+    true
+}
+
+// ---- Uploads from a browser's form
+
+/// Bytes of the form before its sender is known. They stay in `o.body` too, in case newer users must judge again.
+priv fn open_file(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base.Out) fails { base.Fault } {
+    let .Some(f0) = std.mem.replace(mut o.form, .None) else { fail base.s3("InternalError") }
+    let f = move f0
+    let file: Vec<u8> = []
+    if f.feed(data, mut file) is .Some(e) { fail e.clone() }
+    if !f.ready() {
+        o.form = .Some(move f)
+        if o.ended { fail refuse("InvalidArgument", "POST requires exactly one file upload per request.") }
+        return take_more(mut o, 0, mut out)
+    }
+    o.r.who = f.sign_in(a.dir, o.r.bucket, o.at)?
+    o.r.key = f.key()?
+    if o.r.key.len() > base.KEY_MAX { fail refuse("KeyTooLongError", "Your key is too long.") }
+    // From here on the fields are what headers are for `PutObject`.
+    let h: Vec<(str, str)> = []
+    for x in f.fields {
+        if x.0 == "acl" { h.push(("x-amz-acl", x.1.clone())) }
+        else if listed(" content-type cache-control content-disposition content-encoding expires ", x.0) || (x.0.starts_with("x-amz-") && !signing(x.0)) { h.push(x.clone()) }
+        else if x.0 == "tagging" { fail refuse("NotImplemented", "The field tagging isn't supported here. Use x-amz-tagging.") }
+    }
+    for x in h { for i in 0..x.1.len() { if x.1.byte(i) < ' ' || x.1.byte(i) == 127 { fail refuse("InvalidArgument", "The field ${x.0} has a control character.") } } }
+    o.r.head.headers = move h
+    if check_headers(.PutObject, o.r.head) is .Some(e) { fail e.clone() }
+    let _ = form_answer(o, f, "")?
+    o.form = .Some(move f)
+    judge(a, o)?
+    o.judged = true
+    o.body = []
+    prepare_upload(mut a, mut o, .None)?
+    o.stage = .Upload
+    write(mut o, move file)?
+    pump(mut a, mut o, now, mut out)?
+    if o.ended {
+        o.ended = false
+        return on_end(mut a, mut o, now, mut out)?
+    }
+    take_more(mut o, o.up.buf.len(), mut out)
+}
+
+/// What the form asked to be told after success. `etag` has no quotes.
+priv fn form_answer(o: Op, f: auth.Form, etag: str) -> base.Answer fails { base.Fault } {
+    let key = ""
+    std.enc.push_percent_bytes(mut key, o.r.key, .Path)
+    let whole = ""
+    std.enc.push_percent_bytes(mut whole, o.r.key, .Component)
+    let place = "${if o.raw.tls { "https" } else { "http" }}://${o.raw.header("host") ?? "localhost"}/${o.r.bucket}/$key"
+    let h: Vec<(str, str)> = [("etag", "\"$etag\""), ("location", place.clone())]
+    let to = f.field("success_action_redirect") ?? (f.field("redirect") ?? "")
+    if !to.is_empty() {
+        for i in 0..to.len() { if to.byte(i) <= ' ' || to.byte(i) >= 127 { fail refuse("InvalidArgument", "The redirect address isn't a URL.") } }
+        if !to.starts_with("http://") && !to.starts_with("https://") { fail refuse("InvalidArgument", "The redirect address isn't a URL.") }
+        h[1].1 = "$to${if to.contains("?") { "&" } else { "?" }}bucket=${o.r.bucket}&key=$whole&etag=%22$etag%22"
+        return base.Answer { status: 303, headers: move h, body: [] }
+    }
+    match f.field("success_action_status") ?? "204" {
+        "200" => base.Answer { status: 200, headers: move h, body: [] },
+        "201" => {
+            let x = base.Xml.new()
+            x.open("PostResponse")
+            x.leaf("Location", place)
+            x.leaf("Bucket", o.r.bucket)
+            x.leaf("Key", std.text.from_utf8_lossy(o.r.key))
+            x.leaf("ETag", "\"$etag\"")
+            x.close("PostResponse")
+            h.push(("content-type", "application/xml"))
+            base.Answer { status: 201, headers: move h, body: x.finish() }
+        }
+        // As in S3, any other number means 204.
+        _ => base.Answer { status: 204, headers: move h, body: [] },
+    }
+}
