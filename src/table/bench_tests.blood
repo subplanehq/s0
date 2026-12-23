@@ -1,0 +1,94 @@
+/// `blood bench -k table`. One step of each handles `N` rows of about 230 bytes.
+namespace table
+
+const N: u64 = 20000
+
+priv fn sample(i: u64) -> Row {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bucket-0001/photos/2026/12/")
+    b.push_hex(i, 16, .Lower)
+    Row { key: std.bytes.Bytes.into_vec(move b), pos: i, dead: false, val: Vec.filled(180, (i & 255).to_u8()) }
+}
+/// Every `of`th row, from `first` on.
+priv fn sampled(first: u64, of: u64) -> Vec<u8> {
+    let b = Builder.new()
+    for i in 0..N { if i % of == first { b.add(sample(i)) } }
+    b.finish()
+}
+
+pub fn bench_table_build(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    while b.step() { n = n ^ sampled(0, 1).len() }
+    n
+}
+
+pub fn bench_table_rows(mut b: std.perf.Bencher) -> u64 {
+    let t = sampled(0, 1)
+    let x = open(t) ?? { return 0 }
+    let n: u64 = 0
+    while b.step() {
+        for i in 0..x.blocks() {
+            let (at, len) = x.block(i)
+            n = n ^ (rows(t.view_of()[at..at + len]) ?? []).len()
+        }
+    }
+    n
+}
+
+/// Filter, index and block of one key each, all in memory.
+pub fn bench_table_find(mut b: std.perf.Bencher) -> u64 {
+    let t = sampled(0, 1)
+    let x = open(t) ?? { return 0 }
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..N { keys.push(sample(i * 7919 % N).key.clone()) }
+    let n: u64 = 0
+    while b.step() {
+        for k in keys {
+            if !x.may_have(k) { continue }
+            let (at, len) = x.block(x.seek(k) ?? 0)
+            if (find(t.view_of()[at..at + len], k) ?? .None) is .Some(r) { n = n ^ r.pos }
+        }
+    }
+    n
+}
+
+/// Filter alone, for keys that aren't there.
+pub fn bench_table_filter(mut b: std.perf.Bencher) -> u64 {
+    let x = open(sampled(0, 1)) ?? { return 0 }
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..N { keys.push(sample(i + N).key.clone()) }
+    let n: u64 = 0
+    while b.step() { for k in keys { if x.may_have(k) { n = n ^ 1 } } }
+    n
+}
+
+/// Four tables into one, bytes to bytes.
+pub fn bench_table_merge(mut b: std.perf.Bencher) -> u64 {
+    let from: Vec<Vec<u8>> = []
+    let xs: Vec<Index> = []
+    for i in 0..4 {
+        from.push(sampled(i, 4))
+        xs.push(open(from[i]) ?? { return 0 })
+    }
+    let n: u64 = 0
+    while b.step() {
+        let m = Merge.new(4, true)
+        let next: Vec<u64> = [0, 0, 0, 0]
+        let out = Builder.new()
+        loop {
+            match move m.pull() {
+                .Need { src } => {
+                    if next[src] == xs[src].blocks() { m.end(src); continue }
+                    let (at, len) = xs[src].block(next[src])
+                    next[src] += 1
+                    m.feed(src, rows(from[src].view_of()[at..at + len]) ?? [])
+                }
+                .Keep { row } => out.add(move row)
+                .Drop { row } => { n = n ^ row.pos }
+                .Done => break
+            }
+        }
+        n = n ^ out.finish().len()
+    }
+    n
+}
