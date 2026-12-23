@@ -15,8 +15,8 @@ priv fn sum_kind(name: str) -> Option<base.SumKind> {
     .None
 }
 
-priv fn Summer.new(kind: base.SumKind, move want: Vec<u8>) -> Summer { Summer { kind, crc: 0, sha1: std.crypto.Sha1.new(), sha256: std.crypto.Sha256.new(), want: move want } }
-priv fn Summer.add(mut s: Summer, d: [u8]) {
+priv fn sum_start(kind: base.SumKind, move want: Vec<u8>) -> Summer { Summer { kind, crc: 0, sha1: std.crypto.Sha1.new(), sha256: std.crypto.Sha256.new(), want: move want } }
+priv fn sum_add(mut s: Summer, d: [u8]) {
     match s.kind {
         .Crc32 => { s.crc = coding.crc32(s.crc.to_u32(), d).to_u64() }
         .Crc32c => { s.crc = coding.crc32c(s.crc.to_u32(), d).to_u64() }
@@ -26,7 +26,7 @@ priv fn Summer.add(mut s: Summer, d: [u8]) {
     }
 }
 /// Big-endian, as S3 shows them.
-priv fn Summer.value(mut s: Summer) -> Vec<u8> {
+priv fn sum_finish(mut s: Summer) -> Vec<u8> {
     if s.kind is .Sha1 { return s.sha1.finish().to_vec() }
     if s.kind is .Sha256 { return s.sha256.finish().to_vec() }
     let n = sum_len(s.kind)
@@ -106,9 +106,8 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails 
         b.at = .Line
         let .Some(n) = number(h.header("x-amz-decoded-content-length") ?? "") else { fail bad("MissingContentLength", "x-amz-decoded-content-length is missing") }
         b.want_len = .Some(n)
-    } else if (h.header("content-encoding") ?? "").contains("aws-chunked") {
-        fail bad("InvalidRequest", "aws-chunked needs a STREAMING- value in x-amz-content-sha256")
     }
+    // `content-encoding` alone doesn't make a body chunked: it stays as it came, and its hash covers it.
     if b.signed {
         if claim is .Some(c) {
             let holder = find_holder(d, c.access)?
@@ -128,14 +127,14 @@ priv fn claimed_sums(h: base.Head, trailing: bool, mut b: Body) fails { base.Fau
         if !x.0.starts_with("x-amz-checksum-") || x.0 == "x-amz-checksum-type" || x.0 == "x-amz-checksum-algorithm" || x.0 == "x-amz-checksum-mode" || elsewhere { continue }
         let .Some(k) = sum_kind(x.0) else { fail bad("InvalidRequest", "${x.0} isn't a checksum s0 knows") }
         if b.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.") }
-        b.sum = .Some(Summer.new(k, sum_value(k, x.1)?))
+        b.sum = .Some(sum_start(k, sum_value(k, x.1)?))
     }
     if h.header("x-amz-trailer") is .Some(t) {
         let .Some(k) = sum_kind(std.text.ascii_lower_str(t.trim())) else { fail bad("InvalidRequest", "The value specified in the x-amz-trailer header is not supported") }
         if !trailing { fail bad("InvalidRequest", "x-amz-trailer needs a -TRAILER value in x-amz-content-sha256") }
         if b.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- header") }
         b.trailer = .Some(k)
-        b.sum = .Some(Summer.new(k, []))
+        b.sum = .Some(sum_start(k, []))
     } else if trailing { fail bad("InvalidRequest", "x-amz-trailer is missing") }
     if h.header("x-amz-sdk-checksum-algorithm") is .Some(a) && !elsewhere {
         let named = "x-amz-checksum-${std.text.ascii_lower_str(a)}"
@@ -159,8 +158,8 @@ priv fn clean(mut b: Body, d: [u8], mut out: Vec<u8>) fails { base.Fault } {
     if b.want_len is .Some(n) && b.count > n { fail bad("IncompleteBody", "The body is longer than announced") }
     if b.signed || !b.want_sha.is_empty() { b.sha.update(d) }
     if b.sum.is_some() {
-        let s = std.mem.replace(mut b.sum, .None) ?? Summer.new(.Crc32, [])
-        s.add(d)
+        let s = std.mem.replace(mut b.sum, .None) ?? sum_start(.Crc32, [])
+        sum_add(mut s, d)
         b.sum = .Some(move s)
     }
     out.push_bytes(d)
@@ -259,7 +258,7 @@ priv fn trailer_line(mut b: Body, text: str) fails { base.Fault } {
     if name != sum_name(k) || b.trailers > 0 { fail bad("InvalidRequest", "The trailer isn't the one announced") }
     b.trailers += 1
     b.trailer_text = "$name:$value\n"
-    b.sum = .Some(Summer { want: sum_value(k, value)?, ..(std.mem.replace(mut b.sum, .None) ?? Summer.new(k, [])) })
+    b.sum = .Some(Summer { want: sum_value(k, value)?, ..(std.mem.replace(mut b.sum, .None) ?? sum_start(k, [])) })
 }
 
 /// The checksums to store. Fails unless everything the client claimed was right.
@@ -275,7 +274,7 @@ priv fn finish_body(move b: Body) -> Vec<base.Sum> fails { base.Fault } {
     if std.mem.replace(mut b.sum, .None) is .Some(s) {
         let kind = s.kind
         let h = s.clone()
-        let got = h.value()
+        let got = sum_finish(mut h)
         if got != s.want { fail bad("BadDigest", "The ${sum_name(kind)} you specified did not match the calculated checksum.") }
         out.push(base.Sum { kind, value: move got, full: true })
     }
