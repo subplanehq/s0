@@ -1,0 +1,111 @@
+/// Which blocks of `large` are in use: one bit each, 32 MB of memory per TB.
+namespace disk
+
+/// Words in a group. Full groups are skipped when looking for room.
+priv const GROUP: u64 = 64
+
+pub struct Space {
+    words: Vec<u64>
+    /// Used blocks in each group.
+    full: Vec<u32>
+    used: u64
+    /// Where the next search begins.
+    hand: u64
+}
+
+pub fn Space.new() -> Space { Space { words: [], full: [], used: 0, hand: 0 } }
+pub fn Space.used(s: Space) -> u64 { s.used }
+/// Blocks up to the last one in use.
+pub fn Space.top(s: Space) -> u64 {
+    let i = s.words.len()
+    while i > 0 { i -= 1; if s.words[i] != 0 { return i * 64 + 64 - s.words[i].leading_zeros() } }
+    0
+}
+
+priv fn bits(from: u64, n: u64) -> u64 { (if n == 64 { std.u64.MAX } else { (1 << n) - 1 }) << from }
+
+/// Whether any of `n` blocks from `at` is in use.
+pub fn Space.any(s: Space, at: u64, n: u64) -> bool {
+    let b = at
+    while b < at + n {
+        let k = std.num.min(64 - b % 64, at + n - b)
+        if b / 64 < s.words.len() && (s.words[b / 64] & bits(b % 64, k)) != 0 { return true }
+        b += k
+    }
+    false
+}
+
+/// Whether all of `n` blocks from `at` are in use.
+pub fn Space.all(s: Space, at: u64, n: u64) -> bool {
+    let b = at
+    while b < at + n {
+        let k = std.num.min(64 - b % 64, at + n - b)
+        if b / 64 >= s.words.len() || (s.words[b / 64] & bits(b % 64, k)) != bits(b % 64, k) { return false }
+        b += k
+    }
+    true
+}
+
+/// Marks `n` blocks from `at`. They must be free.
+pub fn Space.take(mut s: Space, at: u64, n: u64)
+    requires n > 0
+{
+    assert !s.any(at, n)
+    while s.words.len() * 64 < at + n { for _ in 0..GROUP { s.words.push(0) }; s.full.push(0) }
+    let b = at
+    while b < at + n {
+        let k = std.num.min(64 - b % 64, at + n - b)
+        s.words[b / 64] |= bits(b % 64, k)
+        s.full[b / 64 / GROUP] += k.to_u32()
+        b += k
+    }
+    s.used += n
+}
+
+/// Frees `n` blocks from `at`. They must be in use.
+pub fn Space.give(mut s: Space, at: u64, n: u64)
+    requires n > 0
+{
+    assert s.all(at, n)
+    let b = at
+    while b < at + n {
+        let k = std.num.min(64 - b % 64, at + n - b)
+        s.words[b / 64] &= ~bits(b % 64, k)
+        s.full[b / 64 / GROUP] -= k.to_u32()
+        b += k
+    }
+    s.used -= n
+}
+
+/// The first run of `n` free blocks at or after `from` that ends by `limit`.
+priv fn run_from(s: Space, from: u64, n: u64, limit: u64) -> Option<u64> {
+    let start = from
+    let at = from
+    while start + n <= limit {
+        if at >= start + n { return .Some(start) }
+        let w = at / 64
+        if w >= s.words.len() { return .Some(start) }
+        if at % (64 * GROUP) == 0 && s.full[w / GROUP] == (64 * GROUP).to_u32() { at += 64 * GROUP; start = at; continue }
+        let x = s.words[w] >> (at % 64)
+        if x == 0 { at = (w + 1) * 64; continue }
+        let zeros = x.trailing_zeros()
+        if at + zeros >= start + n { return .Some(start) }
+        at += zeros
+        let ones = (~(x >> zeros)).trailing_zeros()
+        at += ones
+        start = at
+    }
+    .None
+}
+
+/// Finds and marks `n` blocks in one piece, below block `limit`. Shards are never split.
+pub fn Space.find(mut s: Space, n: u64, limit: u64) -> Option<u64>
+    requires n > 0
+{
+    let r = run_from(s, if s.hand < limit { s.hand } else { 0 }, n, limit)
+    if r.is_none() { r = run_from(s, 0, n, limit) }
+    let .Some(at) = r else { return .None }
+    s.take(at, n)
+    s.hand = at + n
+    .Some(at)
+}
