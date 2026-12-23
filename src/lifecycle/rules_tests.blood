@@ -1,0 +1,69 @@
+namespace lifecycle
+
+const T0: u64 = 1_798_066_338_000
+
+/// A bucket with these rules, stored the way `bucket` stores them.
+priv fn with(inner: str) -> base.Bucket {
+    let b = base.Bucket { id: 1, name: "box", owner: "root", created_ms: 0, settings: [], versioning: .Never, locks: false }
+    match bucket.check("lifecycle", std.bytes.of_str("<LifecycleConfiguration>$inner</LifecycleConfiguration>"), b, "t") {
+        .Ok(doc) => b.settings.push(("lifecycle", doc.clone())),
+        .Err(f) => { dbg(f); assert false }
+    }
+    b
+}
+/// Stored without a check, as by a later release.
+priv fn raw(inner: str) -> base.Bucket {
+    base.Bucket { id: 1, name: "box", owner: "root", created_ms: 0, settings: [("lifecycle", std.bytes.of_str("<LifecycleConfiguration>$inner</LifecycleConfiguration>"))], versioning: .Never, locks: false }
+}
+priv fn object(size: u64, tags: Vec<(str, str)>) -> base.Object {
+    let o = base.Object.new(size, "e", [])
+    o.modified_ms = T0
+    o.tags = tags.clone()
+    o
+}
+priv fn one(id: str, filter: str, act: str) -> str { "<Rule><ID>$id</ID>$filter<Status>Enabled</Status>$act</Rule>" }
+priv fn when(b: base.Bucket, key: str, o: base.Object) -> Option<(u64, str)> { expires(rules(b), std.bytes.of_str(key), o, DAY_MS) }
+const DAYS1: str = "<Expiration><Days>1</Days></Expiration>"
+
+test "the header says when and why, rounded up to midnight" {
+    // T0 is 2026-12-23 22:52:18.
+    let b = with(one("rule 1\"é", "<Prefix>logs/</Prefix>", DAYS1))
+    assert expiration(b, std.bytes.of_str("logs/a"), object(3, [])) == .Some("expiry-date=\"Fri, 25 Dec 2026 00:00:00 GMT\", rule-id=\"rule%201%22%C3%A9\"")
+    assert expiration(b, std.bytes.of_str("log"), object(3, [])).is_none()
+    let o = object(3, [])
+    o.deleted = true
+    assert expiration(b, std.bytes.of_str("logs/a"), o).is_none()
+    assert after(DAY_MS * 5, 2, DAY_MS) == DAY_MS * 7 && after(DAY_MS * 5 + 1, 2, DAY_MS) == DAY_MS * 8 && after(5, 2, 10_000) == 20_005
+}
+
+test "the earliest rule counts, and disabled ones don't" {
+    let b = with("${one("late", "", "<Expiration><Days>9</Days></Expiration>")}${one("date", "", "<Expiration><Date>2026-12-26T00:00:00Z</Date></Expiration>")}<Rule><ID>off</ID><Prefix></Prefix><Status>Disabled</Status>$DAYS1</Rule>")
+    assert when(b, "x", object(1, [])) == .Some((1_798_243_200_000, "date"))
+    let none = with(one("r", "", "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>"))
+    assert when(none, "x", object(1, [])).is_none()
+    assert when(base.Bucket { settings: [], ..none }, "x", object(1, [])).is_none()
+}
+
+test "filters: every tag, and sizes that are strictly over and under" {
+    let tag = with(one("r", "<Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter>", DAYS1))
+    assert when(tag, "x", object(1, [("z", "1"), ("k", "v")])).is_some()
+    assert when(tag, "x", object(1, [("k", "w")])).is_none()
+    let and = with(one("r", "<Filter><And><Prefix>a</Prefix><Tag><Key>k</Key><Value>v</Value></Tag><Tag><Key>l</Key><Value>w</Value></Tag></And></Filter>", DAYS1))
+    assert when(and, "ab", object(1, [("k", "v"), ("l", "w")])).is_some()
+    assert when(and, "ab", object(1, [("k", "v"), ("l", "x")])).is_none()
+    assert when(and, "b", object(1, [("k", "v"), ("l", "w")])).is_none()
+    let size = with(one("r", "<Filter><And><ObjectSizeGreaterThan>10</ObjectSizeGreaterThan><ObjectSizeLessThan>20</ObjectSizeLessThan></And></Filter>", DAYS1))
+    for x in [(10u64, false), (11, true), (19, true), (20, false)] { assert when(size, "x", object(x.0, [])).is_some() == x.1 }
+}
+
+test "a rule that isn't understood completely does nothing" {
+    for bad in ["<Filter><Color>red</Color></Filter>$DAYS1", "<Filter><ObjectSizeGreaterThan>many</ObjectSizeGreaterThan></Filter>$DAYS1", "<When>later</When>$DAYS1",
+        "<Expiration><Days>x</Days></Expiration>", "<Expiration><Days>0</Days></Expiration>", "<Expiration><Days>1</Days><Hours>1</Hours></Expiration>",
+        "<Filter><Tag><Key>a</Key><Value>b</Value><Not/></Tag></Filter>$DAYS1", "<Filter><And><Prefix>a</Prefix></And><Prefix>b</Prefix></Filter>$DAYS1"] {
+        let b = raw("${one("bad", "", bad)}${one("good", "<Prefix>g</Prefix>", DAYS1)}")
+        assert when(b, "x", object(100, [])).is_none()
+        assert when(b, "g", object(100, [])) == .Some((1_798_156_800_000, "good"))
+    }
+    let broken = raw("<Rule>")
+    assert rules(broken).is_empty()
+}
