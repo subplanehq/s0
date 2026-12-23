@@ -31,22 +31,26 @@ priv struct Conn {
 priv fn rd(raw: i32, mut buf: [u8]) -> i64 needs { std.os.Libc } {
     let f = std.os.from_raw(raw)
     let r: i64 = try { std.os.recv(f, mut buf)?.to_i64() } catch {
-        std.os.Errno { code } => if code == std.os.EAGAIN { -1 } else { -2 },
+        std.os.Errno { code } => if code == std.os.EAGAIN { -1 } else { -1000 - code.to_i64() },
     }
     let _ = std.os.into_raw(move f)
     r
 }
 
-priv fn put(raw: i32, d: [u8], at: u64) -> bool needs { std.os.Libc } {
+priv fn put(raw: i32, d: [u8], at: u64) -> bool needs { std.os.Libc, std.sys.Stdio } {
     let f = std.os.from_raw(raw)
-    let ok = try { std.os.Fd.pwrite(f, d, at)? == d.len() } catch { std.os.Errno { .. } => false }
+    let ok = try {
+        let n = std.os.Fd.pwrite(f, d, at)?
+        if n != d.len() { std.sys.Stdio.eprintln("short pwrite ${n} of ${d.len()} at ${at}") }
+        n == d.len()
+    } catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("pwrite errno ${code} len ${d.len()} at ${at}"); false } }
     let _ = std.os.into_raw(move f)
     ok
 }
 
-priv fn dsync(raw: i32) -> bool needs { std.os.Libc } {
+priv fn dsync(raw: i32) -> bool needs { std.os.Libc, std.sys.Stdio } {
     let f = std.os.from_raw(raw)
-    let ok = try { std.os.sync_as(f, .Ordered)?; true } catch { std.os.Errno { .. } => false }
+    let ok = try { std.os.sync_as(f, .Ordered)?; true } catch { std.os.Errno { code } => { std.sys.Stdio.eprintln("fdatasync errno ${code}"); false } }
     let _ = std.os.into_raw(move f)
     ok
 }
@@ -90,7 +94,7 @@ priv fn drop(mut c: Conn) needs { std.os.Libc } {
     c.alive = false
 }
 
-priv fn flush_stripe(mut c: Conn, tbl: [u8], mut par: Vec<u8>, nodisk: bool) -> bool needs { std.os.Libc } {
+priv fn flush_stripe(mut c: Conn, tbl: [u8], mut par: Vec<u8>, nodisk: bool) -> bool needs { std.os.Libc, std.sys.Stdio } {
     let n = c.fill
     c.c64 = up.crc64nvme(c.c64, c.buf.view_of()[0..n])
     c.c32 = std.hash.crc32_from(c.c32, c.buf.view_of()[0..n])
@@ -105,7 +109,7 @@ priv fn flush_stripe(mut c: Conn, tbl: [u8], mut par: Vec<u8>, nodisk: bool) -> 
     true
 }
 
-priv fn finish(mut c: Conn, nodisk: bool) -> bool needs { std.os.Libc } {
+priv fn finish(mut c: Conn, nodisk: bool) -> bool needs { std.os.Libc, std.sys.Stdio } {
     if !nodisk && !dsync(c.file) { return false }
     close_raw(c.file)
     c.file = -1
@@ -168,23 +172,26 @@ priv fn begin(mut c: Conn, end: u64, dir: str) -> bool needs { std.os.Libc } {
 }
 
 /// Reads until the socket would block. False means drop the connection.
-priv fn on_read(mut c: Conn, tbl: [u8], mut par: Vec<u8>, mut scratch: Vec<u8>, dir: str, nodisk: bool) -> bool needs { std.os.Libc } {
+priv fn why(c: Conn, what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("drop fd ${c.raw} ${what} got ${c.got}/${c.len} fill ${c.fill} body ${c.body}") }
+
+priv fn on_read(mut c: Conn, tbl: [u8], mut par: Vec<u8>, mut scratch: Vec<u8>, dir: str, nodisk: bool) -> bool needs { std.os.Libc, std.sys.Stdio } {
     loop {
         if !c.body {
             let r = rd(c.raw, mut scratch)
-            if r == 0 || r == -2 { return false }
+            if r == 0 { if c.got != c.len || c.len != 0 { why(c, "eof-head") }; return false }
+            if r < -1 { why(c, "recv-head errno ${-1000 - r}"); return false }
             if r == -1 { return true }
             for k in 0..r.to_u64() { c.head.push(scratch[k]) }
             let end = find_end(c.head)
             if end == 0 {
-                if c.head.len() > 8192 { return false }
+                if c.head.len() > 8192 { why(c, "head-too-long"); return false }
                 continue
             }
-            if !begin(mut c, end, dir) { return false }
-            if c.fill == up.MB && !flush_stripe(mut c, tbl, mut par, nodisk) { return false }
+            if !begin(mut c, end, dir) { why(c, "begin"); return false }
+            if c.fill == up.MB && !flush_stripe(mut c, tbl, mut par, nodisk) { why(c, "flush"); return false }
             if c.got == c.len {
-                if c.fill > 0 && !flush_stripe(mut c, tbl, mut par, nodisk) { return false }
-                if !finish(mut c, nodisk) { return false }
+                if c.fill > 0 && !flush_stripe(mut c, tbl, mut par, nodisk) { why(c, "flush-last"); return false }
+                if !finish(mut c, nodisk) { why(c, "finish"); return false }
             }
             continue
         }
@@ -193,19 +200,20 @@ priv fn on_read(mut c: Conn, tbl: [u8], mut par: Vec<u8>, mut scratch: Vec<u8>, 
         let raw = c.raw
         let win = c.buf.slice_mut(from, from + want)
         let r = rd(raw, mut win)
-        if r == 0 || r == -2 { return false }
+        if r == 0 { why(c, "eof-body"); return false }
+        if r < -1 { why(c, "recv-body errno ${-1000 - r} want ${want}"); return false }
         if r == -1 { return true }
         c.fill += r.to_u64()
         c.got += r.to_u64()
-        if c.fill == up.MB && !flush_stripe(mut c, tbl, mut par, nodisk) { return false }
+        if c.fill == up.MB && !flush_stripe(mut c, tbl, mut par, nodisk) { why(c, "flush"); return false }
         if c.got == c.len {
-            if c.fill > 0 && !flush_stripe(mut c, tbl, mut par, nodisk) { return false }
-            if !finish(mut c, nodisk) { return false }
+            if c.fill > 0 && !flush_stripe(mut c, tbl, mut par, nodisk) { why(c, "flush-last"); return false }
+            if !finish(mut c, nodisk) { why(c, "finish"); return false }
         }
     }
 }
 
-priv fn reactor(port: u16, dir: str, nodisk: bool) needs { std.os.Libc, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+priv fn reactor(port: u16, dir: str, nodisk: bool) needs { std.os.Libc, std.sys.Poll, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
     let ls = std.os.tcp_listen_with(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_port: true, backlog: 4096 })?
     let lraw = std.os.into_raw(move ls)
     let lnb = std.os.from_raw(lraw)
