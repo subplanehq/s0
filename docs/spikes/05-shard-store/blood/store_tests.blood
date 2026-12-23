@@ -1,0 +1,139 @@
+namespace shardlog
+
+/// Reference model. `was` is the last confirmed blob, 0 for none. `later` is every state written since, 0 for a delete.
+priv struct Obj { was: u64, later: Vec<u64>, hint: u64 }
+
+priv fn Obj.now(o: Obj) -> u64 { if o.later.len() == 0 { o.was } else { o.later[o.later.len() - 1] } }
+
+priv fn body_of(id: u64, mut b: Vec<u8>) {
+    let o = b.items.slice_mut(0, b.len())
+    for i in 0..o.len / 8 { std.bytes.store_u64_le_slice(mut o, i * 8, id) }
+}
+
+priv fn tiny(bug: Bug) -> Config { Config { rec: 256, slots: 64, segs: 14, buckets: 128, ckpt_every: 300, batch: 4096, bug } }
+
+priv fn reads_right(mut s: Store, fd: std.os.Fd, id: u64, hint: Option<u64>, mut out: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try { let _ = s.get(fd, id, hint, mut out)?; out.len() == 192 && std.bytes.load_u64_le(out, 0) == id && std.bytes.load_u64_le(out, 184) == id }
+    catch { Broken { .. } => false, std.sys.IoError { .. } => false }
+}
+
+priv struct Run { objs: Vec<Obj>, next: u64, rnd: u64, cleans: u64, cut_in_op: u64, cut_in_recovery: u64, ops: u64, broke: Option<str> = Option.None }
+
+/// Legal after a cut: the confirmed state of each object or any later one, never two at once, and no deleted blob back.
+priv fn Run.verify(mut r: Run, mut s: Store, fd: std.os.Fd, mut out: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    let live: u64 = 0
+    for x in mut r.objs {
+        let found: u64 = 0
+        let may_be_gone = x.was == 0
+        if x.was != 0 && reads_right(mut s, fd, x.was, .None, mut out) { found = x.was; live += 1 }
+        for id in x.later {
+            if id == 0 { may_be_gone = true; continue }
+            if reads_right(mut s, fd, id, .None, mut out) {
+                if found != 0 { return .Some("two versions alive") }
+                found = id
+                live += 1
+            }
+        }
+        if found == 0 && !may_be_gone { return .Some("confirmed record lost") }
+        x.was = found
+        x.later.clear()
+    }
+    if s.entries() != live || s.live_total() != live { return .Some("index holds a deleted record") }
+    .None
+}
+
+/// Random overwrites, deletes and commits until a write or sync fails.
+priv fn Run.work(mut r: Run, mut s: Store, fd: std.os.Fd, mut out: Vec<u8>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let body = Vec.zeroed_u8(192)
+    for step in 0..1500 {
+        r.rnd = mix(r.rnd)
+        let o = (r.rnd >> 8) % r.objs.len()
+        let now = r.objs[o].now()
+        if r.rnd % 16 == 0 && now != 0 {
+            r.objs[o].later.push(0)
+            s.delete(fd, now)?
+        } else {
+            body_of(r.next, mut body)
+            r.objs[o].later.push(r.next)
+            r.next += 1
+            r.objs[o].hint = s.put(fd, r.next - 1, now, body)?
+        }
+        // The cleaner may also run at any other moment, with overwrites still in memory.
+        if (r.rnd >> 48) % 50 == 0 { s.clean(fd)? }
+        if (r.rnd >> 40) % 64 == 0 {
+            s.commit(fd)?
+            for x in mut r.objs { x.was = x.now(); x.later.clear() }
+            let p = (r.rnd >> 20) % r.objs.len()
+            if r.objs[p].was != 0 && !reads_right(mut s, fd, r.objs[p].was, .Some(r.objs[p].hint), mut out) { return .Some("confirmed record unreadable") }
+        }
+    }
+    .None
+}
+
+/// One life of the store: recover, check everything, work, lose power.
+priv fn Run.life(mut r: Run, first: bool, c: Config) needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    let fd = std.sys.Fs.open("/log", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<u8> = []
+    if first {
+        std.sys.Fs.truncate(fd, c.file_bytes())?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+    }
+    r.cut_in_recovery += 1
+    let s = if first { Store.create(fd, c)? } else { Store.recover(fd, c)? }
+    r.cut_in_recovery -= 1
+    let bad = r.verify(mut s, fd, mut out)
+    if bad.is_none() {
+        let why = try { r.work(mut s, fd, mut out)? } catch { std.sys.IoError { .. } => { r.cut_in_op += 1; .None }, Broken { what } => .Some(what) }
+        bad = why
+    }
+    r.cleans += s.n.cleans
+    r.ops += s.n.writes + s.n.syncs
+    r.broke = move bad
+}
+
+priv fn survives(seed: u64, bug: Bug, mut cuts: (u64, u64, u64)) -> Option<str> needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let r = Run { objs: [], next: 1, rnd: mix(seed), cleans: 0, cut_in_op: 0, cut_in_recovery: 0, ops: 0 }
+    for i in 0..560 { r.objs.push(Obj { was: 0, later: [], hint: 0 }) }
+    for life in 0..24 {
+        r.rnd = mix(r.rnd)
+        // Aim the cut: one life in four within the first 40 writes and syncs, which is mostly recovery, else within 500.
+        let at = r.ops + 1 + (r.rnd >> 8) % (if r.rnd % 4 == 0 { 40 } else { 500 })
+        if life > 0 { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }) }
+        let before = r.cut_in_op + r.cut_in_recovery
+        let why = try { r.life(life == 0, tiny(bug))?; Option<str>.None } catch { Broken { what } => Option<str>.Some(what), std.sys.IoError { .. } => .None }
+        if why.is_some() { return move why }
+        if r.broke is .Some(w) { return .Some(w.clone()) }
+        if r.cut_in_op + r.cut_in_recovery > before { r.ops = at }
+        std.sim.Disk.crash(mix(r.rnd))
+    }
+    cuts = (cuts.0 + r.cleans, cuts.1 + r.cut_in_op, cuts.2 + r.cut_in_recovery)
+    .None
+}
+
+/// Seeds in `from..to` on which a promise broke.
+priv fn failures(bug: Bug, from: u64, to: u64) -> u64 {
+    let bad: u64 = 0
+    let cuts: (u64, u64, u64) = (0, 0, 0)
+    for seed in from..to {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let why = try { survives(seed, bug, mut cuts)? } catch { std.sys.IoError { .. } => .Some("simulator error") }
+            if why is .Some(w) { bad += 1; let _ = dbg("seed $seed: $w") }
+        }
+    }
+    let _ = dbg("segments cleaned ${cuts.0}, cuts inside an operation ${cuts.1}, inside recovery ${cuts.2}, bad seeds $bad of ${to - from}")
+    bad
+}
+
+test "confirmed records survive power cuts, part 1" { assert failures(Bug.None, 0, 25) == 0 }
+test "confirmed records survive power cuts, part 2" { assert failures(Bug.None, 25, 50) == 0 }
+test "confirmed records survive power cuts, part 3" { assert failures(Bug.None, 50, 75) == 0 }
+test "confirmed records survive power cuts, part 4" { assert failures(Bug.None, 75, 100) == 0 }
+test "planted: freeing before the moved copies are synced is caught" { assert failures(Bug.FreeBeforeMovedSync, 0, 10) > 0 }
+test "planted: freeing before the overwrite is synced is caught" { assert failures(Bug.FreeBeforeOverwriteSync, 0, 25) > 0 }
+test "planted: cleaning past the checkpoint is caught" { assert failures(Bug.CleanPastCheckpoint, 0, 10) > 0 }
+test "planted: trusting a hint is caught" { assert failures(Bug.TrustHint, 0, 10) > 0 }
+test "planted: writing the footer before the records are synced is caught" { assert failures(Bug.FooterBeforeSync, 0, 25) > 0 }
+// Bug.ReuseSegmentNumber has no test: 275 seeds never caught it, so nothing here shows the rule against reuse is tested.
+test "planted: cleaning a segment sealed at the checkpoint is caught" { assert failures(Bug.CleanSealedAtCheckpoint, 0, 25) > 0 }
