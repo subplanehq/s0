@@ -22,7 +22,7 @@ Labels: **[source]** page opened, link given here or in section 7. **[measured]*
 | F6 | **Shard identity must be checked on read.** RustFS returned [HTTP 200 with wrong bytes](https://github.com/rustfs/rustfs/issues/9820) when a valid shard from another object was swapped in. Its fix is [off by default](https://github.com/rustfs/rustfs/blob/main/docs/operations/shard-integrity-rollout.md) [source]. | Serious | Bind object version, part and shard index into each shard checksum from format version 1 |
 | F7 | **"Passes as many Ceph tests as each rival" is undefined.** RustFS lists 458 tests implemented, 21 not, and 275 excluded [source]. | Minor | Publish a named list with a reason for every exclusion |
 | F8 | **S3 details are stale.** The checksum list lacks SHA-512, MD5, XXHASH64, XXHASH3 and XXHASH128. Maximum object size is now 48.8 TiB. [source] | Minor | Update the scope |
-| F9 | **A TLS proxy weakens "one binary, 10 minutes".** RustFS and Silo start from an unchanged MinIO compose file [source]. | Minor | Ship one image and compose file with the proxy preconfigured |
+| F9 | **A TLS proxy weakens "one binary, 10 minutes".** RustFS and Silo start from an unchanged MinIO compose file [source]. Measured later: true for one machine, but RustFS 1.1.0 fails on MinIO's own 4-machine file ([spike 08](../spikes/08-s3-compatibility.md)). | Minor | Ship one image and compose file with the proxy preconfigured |
 
 F1 caveat: with exactly 3 machines and one down, only four 4+2 shards can be placed, so new writes would have no parity. The design must pick a fallback, such as temporary mirroring on the two survivors.
 

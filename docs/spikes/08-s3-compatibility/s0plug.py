@@ -18,3 +18,11 @@ def pytest_collection_modifyitems(items):
     p = os.environ.get("MARKS_OUT")
     if p:
         json.dump({i.nodeid: sorted({m.name for m in i.iter_markers()}) for i in items}, open(p, "w"), indent=0)
+
+import pytest
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    """New bucket prefix per test, so one bucket a server can't delete doesn't
+    fail every later test on the same worker (seen on MinIO in the first attempt)."""
+    if getattr(f, "prefix", None):
+        f.prefix = f.choose_bucket_prefix(template=f.prefix.split("-")[0] + "-{random}-")

@@ -24,6 +24,12 @@ def uses_acl(name, seen=()):
         return False
     return bool(ACL.search(src[name])) or any(uses_acl(c, (*seen, name)) for c in calls[name])
 
+def signs_v2_form(name, seen=()):
+    """Browser POST tests in the suite sign with HMAC-SHA1, which is Signature V2."""
+    if name in seen or name not in src:
+        return False
+    return "sha1" in src[name] or any(signs_v2_form(c, (*seen, name)) for c in calls[name])
+
 def classify(nodeid, m):
     file, name = nodeid.split("/")[-1].split("::")
     name = name.split("[")[0]
@@ -35,7 +41,7 @@ def classify(nodeid, m):
     if has("cloud_transition", "cloud_restore", "target_by_bucket"): return "out", "Ceph cloud tiering"
     if has("s3website"): return "out", "static websites (not in README scope)"
     if has("sns", "s3control"): return "out", "SNS topic or S3 Control API"
-    if has("auth_aws2") or re.search(r"(presigned\w*_v2$|_aws2)", name): return "out", "Signature V2 (retired)"
+    if has("auth_aws2") or re.search(r"(presigned\w*_v2$|_aws2)", name) or signs_v2_form(name): return "out", "Signature V2 (retired)"
     if has("iam_tenant") or "tenant" in name: return "out", "Ceph tenants"
     if re.search(r"usage|unordered|torrent|account_usage|bucket_head_extended|appendobject", name) or has("appendobject"): return "out", "Ceph extension"
     if has("webidentity_test") or any(x.startswith("token_") for x in m): return "later", "web identity (needs Keycloak, not run)"
