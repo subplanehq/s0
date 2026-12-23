@@ -4,8 +4,11 @@
 /// value. Its `full` tells whether the whole object gets one checksum, or a checksum of the parts' ones.
 namespace listing
 
+priv const KINDS: [base.SumKind; 10] = [.Crc32, .Crc32c, .Crc64Nvme, .Sha1, .Sha256, .Md5, .Sha512, .Xxh64, .Xxh3, .Xxh128]
+
 pub fn kind_named(s: str) -> Option<base.SumKind> {
-    match s { "CRC32" => .Some(.Crc32), "CRC32C" => .Some(.Crc32c), "CRC64NVME" => .Some(.Crc64Nvme), "SHA1" => .Some(.Sha1), "SHA256" => .Some(.Sha256), _ => .None }
+    for k in KINDS { if kind_name(k) == s { return .Some(k) } }
+    .None
 }
 /// As S3 shows it: base64, and the number of parts behind a checksum of checksums.
 pub fn sum_text(s: base.Sum, parts: u64) -> str {
@@ -21,8 +24,8 @@ priv fn start_upload(now: base.Now, r: base.S3Req, seen: Vec<base.MetaRsp>) -> b
     if r.head.header("x-amz-checksum-algorithm") is .Some(a) {
         let .Some(kind) = kind_named(a) else { return bucket.refuse(r, bucket.fault("InvalidRequest", "Checksum algorithm provided is unsupported.")) }
         let full = if form is .Some(f) { f == "FULL_OBJECT" } else { kind is .Crc64Nvme }
-        // A SHA of the whole can't be made from the SHAs of the parts, and CRC64NVME is only ever whole.
-        let fits = match kind { .Sha1 | .Sha256 => !full, .Crc64Nvme => full, _ => true }
+        // Only a CRC of the whole can be made from those of the parts, and CRC64NVME is only ever whole.
+        let fits = match kind { .Crc32 | .Crc32c => true, .Crc64Nvme => full, _ => !full }
         if !fits || (form is .Some(f) && f != "FULL_OBJECT" && f != "COMPOSITE") { return bucket.refuse(r, bucket.fault("InvalidRequest", "This checksum type doesn't go with this algorithm")) }
         sum = .Some(base.Sum { kind, value: [], full })
     } else if form.is_some() { return bucket.refuse(r, bucket.fault("InvalidRequest", "A checksum type needs an algorithm")) }
@@ -116,7 +119,8 @@ priv fn claims(body: [u8]) -> Option<Vec<Claim>> {
     if root.name != "CompleteMultipartUpload" || !root.shaped([], ["Part"]) || root.kids.is_empty() || root.kids.len() > 10000 { return .None }
     let out: Vec<Claim> = []
     for p in root.kids {
-        if !p.shaped(["PartNumber", "ETag", "ChecksumCRC32", "ChecksumCRC32C", "ChecksumCRC64NVME", "ChecksumSHA1", "ChecksumSHA256"], []) { return .None }
+        if !p.shaped(["PartNumber", "ETag", "ChecksumCRC32", "ChecksumCRC32C", "ChecksumCRC64NVME", "ChecksumSHA1", "ChecksumSHA256",
+            "ChecksumMD5", "ChecksumSHA512", "ChecksumXXHASH64", "ChecksumXXHASH3", "ChecksumXXHASH128"], []) { return .None }
         let n = std.num.parse_u64(p.get_text("PartNumber") ?? "") ?? 0
         let .Some(e) = p.get_text("ETag") else { return .None }
         if n == 0 || n > 10000 { return .None }
@@ -163,13 +167,7 @@ priv fn combine(kind: base.SumKind, full: bool, parts: Vec<base.Part>) -> Option
         all.push_bytes(v)
     }
     if full { return .Some(base.Sum { kind, value: big_endian(crc, len), full }) }
-    let value: Vec<u8> = match kind {
-        .Crc32 => big_endian(coding.crc32(0, all).to_u64(), 4),
-        .Crc32c => big_endian(coding.crc32c(0, all).to_u64(), 4),
-        .Crc64Nvme => big_endian(coding.crc64nvme(0, all), 8),
-        .Sha1 => std.crypto.sha1(all).to_vec(),
-        .Sha256 => std.crypto.sha256(all).to_vec(),
-    }
+    let value = auth.sum_of(kind, all)
     .Some(base.Sum { kind, value, full })
 }
 
@@ -193,7 +191,8 @@ priv fn final_sums(r: base.S3Req, want: Vec<Claim>, obj: base.Object, parts: Vec
     if r.head.header("x-amz-mp-object-size") is .Some(t) && (std.num.parse_u64(t) ?? std.u64.MAX) != size { return .Err(bucket.fault("InvalidRequest", "The object has $size bytes, not $t")) }
     let sum: Option<base.Sum> = if obj.sums.is_empty() { combine(.Crc64Nvme, true, used) } else { combine(obj.sums[0].kind, obj.sums[0].full, used) }
     if sum.is_none() && !obj.sums.is_empty() { return .Err(bucket.fault("InvalidRequest", "The upload was started with a checksum, but a part has none")) }
-    for k in ["CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"] {
+    for kind in KINDS {
+        let k = kind_name(kind)
         let .Some(t) = r.head.header("x-amz-checksum-${bucket.lower(k)}") else { continue }
         let same = if sum is .Some(s) { kind_name(s.kind) == k && (sum_text(s, used.len()) == t || sum_text(s, 0) == t) } else { false }
         if !same { return .Err(bucket.fault("BadDigest", "The $k of the object doesn't match")) }
