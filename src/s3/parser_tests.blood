@@ -1,0 +1,92 @@
+/// Everything that reads text from strangers, with random and changed input. Each check has a planted
+/// mistake that it must catch.
+namespace s3
+
+/// `mistake` forgets that the last byte of a range counts.
+priv fn any_range(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "ranges", seed: 21, trials: 1000 }) { mut t =>
+        let size = t.uint_span(0, 12)
+        let a = t.uint_span(0, 14)
+        let b = t.uint_span(0, 14)
+        let form = t.pick(3)
+        // The simple way: look at every byte.
+        let want: Vec<u64> = []
+        for i in 0..size {
+            let hit = match form { 0 => i >= a && i <= b, 1 => i >= a, _ => i + b >= size }
+            if hit { want.push(i) }
+        }
+        let text = match form { 0 => "bytes=$a-$b", 1 => "bytes=$a-", _ => "bytes=-$b" }
+        match range(text, size) {
+            .Whole => form == 0 && b < a,
+            .Outside => want.is_empty(),
+            .Part { from, len } => !want.is_empty() && from == want[0] && len == want.len() - (if mistake { 1 } else { 0 }),
+        }
+    }
+}
+
+/// `mistake` sends the key as it is, as if no byte of it meant anything in a URL.
+priv fn sources(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "copy sources", seed: 22, trials: 1000 }) { mut t =>
+        let key = t.ascii(12)
+        if t.bool() { key.push("?versionId=x") }
+        if key.is_empty() { return true }
+        let text = "box/"
+        if mistake { text.push(key) } else { std.enc.push_percent(mut text, key, if t.bool() { .Path } else { .Component }) }
+        let vid = if t.bool() { "v${t.pick(100)}" } else { "" }
+        if !vid.is_empty() { text.push("?versionId=$vid") }
+        let r: Result<Source, base.Fault> = try read_source(text)
+        r is .Ok(s) && s.bucket == "box" && s.key == bytes(key) && (s.vid ?? "") == vid
+    }
+}
+
+/// `mistake` is a client that doesn't encode what it sends.
+priv fn queries(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "forms", seed: 23, trials: 500 }) { mut t =>
+        let want: Vec<(str, str)> = []
+        let text = ""
+        for i in 0..t.uint_span(1, 4) {
+            let v = t.utf8(4)
+            for _ in 0..t.pick(4) { v.push(["+", "%", "&", "=", " ", "%41"][t.pick(6)]) }
+            if i > 0 { text.push("&") }
+            text.push("a$i=")
+            if mistake { text.push(v) } else { std.enc.push_percent(mut text, v, .Form) }
+            want.push(("a$i", v))
+        }
+        let got: Result<Vec<(str, str)>, std.Malformed> = try split_query(text)
+        got is .Ok(g) && g == want
+    }
+}
+
+test "ranges, copy sources and forms are read right" {
+    any_range(false).assert_ok()
+    sources(false).assert_ok()
+    queries(false).assert_ok()
+    verify.breaks("last byte forgotten", any_range(true), .{}).assert_caught()
+    verify.breaks("not encoded", sources(true), .{}).assert_caught()
+    verify.breaks("not encoded", queries(true), .{}).assert_caught()
+}
+
+test "nonsense is no date" {
+    for x in ["", "Wed, 32 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 24:28:00 GMT", "Wed, 21 Okt 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 CET", "1445412480"] { assert parse_date(x).is_none() }
+}
+
+test "changed input never does more than fail" {
+    let good = ["{\"node\":\"2\",\"dry-run\":\"true\"}", "Action=GetUser&UserName=ann%20b", "/box/a%20b?versionId=v1", "bytes=0-10", "Wed, 21 Oct 2015 07:28:00 GMT", "\"abc\", W/\"def\"", "2026-12-23T22:52:31Z"]
+    verify.property(seed: 25, trials: 3000) { mut t =>
+        let b = bytes(good[t.pick(good.len())])
+        for _ in 0..t.uint_span(1, 4) {
+            let i = t.pick(b.len())
+            match t.pick(3) { 0 => { b[i] = t.pick(256).to_u8() }, 1 => b.truncate(i + 1), _ => b.push_bytes(b.slice(i, b.len())) }
+        }
+        let s = std.text.from_utf8_lossy(b)
+        let args: Result<Vec<(str, str)>, base.Fault> = try command_args(b)
+        let source: Result<Source, base.Fault> = try read_source(s)
+        let part: Result<(u64, u64), base.Fault> = try copy_range(s, 11)
+        let _ = (parse_date(s), names_tag(s, "abc"), bare_tag(s))
+        let h = head_of("PUT", "/b/k", [("if-match", s.clone()), ("x-amz-if-match-size", s.clone())], .Some(0), true)
+        let _ = (judge_read(h, "", "abc", 1), write_cond(h).is_ok())
+        (if args is .Ok(a) { a.len() < 40 } else { true }) && (if source is .Ok(x) { !x.key.is_empty() && plain_bucket(x.bucket) } else { true })
+            && (if part is .Ok(p) { p.1 > 0 && p.0 + p.1 <= 11 } else { true })
+            && (match range(s, 11) { .Part { from, len } => len > 0 && from + len <= 11, _ => true })
+    }
+}
