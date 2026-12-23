@@ -2,12 +2,362 @@
 namespace listing
 
 pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
-    let _ = (now.mono, body.len())
     match r.op {
         .ListObjects => list(r, .V1, seen),
         .ListObjectsV2 => list(r, .V2, seen),
         .ListObjectVersions => list(r, .Versions, seen),
         .ListMultipartUploads => list(r, .Uploads, seen),
+        .CreateMultipartUpload => start_upload(now, r, seen),
+        .CompleteMultipartUpload => complete(r, body, seen),
+        .AbortMultipartUpload => abort(r, seen),
+        .ListParts => list_parts(r, seen),
+        .DeleteObjects => delete_many(now, r, body, seen),
+        .GetObjectAttributes => attributes(r, seen),
+        .GetObjectTagging => get_tags(r, seen),
+        .PutObjectTagging | .DeleteObjectTagging => put_tags(r, body, seen),
+        .GetObjectRetention | .GetObjectLegalHold => get_lock(r, seen),
+        .PutObjectRetention => put_retention(now, r, body, seen),
+        .PutObjectLegalHold => put_hold(r, body, seen),
         _ => bucket.refuse(r, base.s3("NotImplemented")),
     }
+}
+
+priv fn malformed() -> base.Fault { base.s3("MalformedXML") }
+priv fn flag(b: bool) -> str { if b { "true" } else { "false" } }
+/// Whether a request header says `true`.
+priv fn says_true(r: base.S3Req, name: str) -> bool { bucket.lower(r.head.header(name) ?? "") == "true" }
+/// An ETag without its quotes.
+pub fn bare_etag(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..(t.len() - 1)].clone() } else { t }
+}
+
+/// The object a `Lookup` found, or the answer that says why there is none.
+priv fn found(r: base.S3Req, seen: Vec<base.MetaRsp>) -> Result<(base.Object, base.Bucket), base.Step> {
+    for s in seen {
+        if s is .Early { .. } { continue }
+        let .Found { obj, bucket: b, .. } = s else { break }
+        if !obj.deleted { return .Ok((obj.clone(), b.clone())) }
+        let a = base.error_answer(base.s3(if r.vid.is_some() { "MethodNotAllowed" } else { "NoSuchKey" }), r.head.path, r.token)
+        a.headers.push(("x-amz-delete-marker", "true"))
+        a.headers.push(("x-amz-version-id", obj.vid.clone()))
+        return .Err(.Reply { answer: move a })
+    }
+    .Err(bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")))
+}
+priv fn look(r: base.S3Req) -> base.Step { .Ask { asks: [base.MetaReq.Lookup { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), docs: 0 }] } }
+/// Headers that name the version, for buckets that have versions.
+priv fn version_header(o: base.Object, b: base.Bucket) -> Vec<(str, str)> {
+    if b.versioning is .Never { [] } else { [("x-amz-version-id", o.vid.clone())] }
+}
+/// The answer after one change to one version.
+priv fn changed(r: base.S3Req, seen: Vec<base.MetaRsp>, status: u32) -> base.Step {
+    if bucket.failed(r, seen) is .Some(s) { return s }
+    let .Done { vid, .. } = seen[seen.len() - 1] else { return bucket.refuse(r, base.s3("InternalError")) }
+    base.reply(status, if vid.is_empty() || vid == "null" { [] } else { [("x-amz-version-id", vid.clone())] }, [])
+}
+
+// ---- What a new object carries
+
+const KEPT: [str; 7] = ["content-type", "cache-control", "content-disposition", "content-language", "expires", "x-amz-website-redirect-location", "content-encoding"]
+
+/// An object without body, size and ETag, from the headers of a `PutObject`, `CreateMultipartUpload` or a
+/// copy that replaces them: stored headers, metadata, tags, lock and owner. Refuses what s0 can't honour.
+pub fn describe(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Object, base.Fault> {
+    if bucket.no_acl(r.head) is .Some(f) { return .Err(f) }
+    if r.head.header("x-amz-storage-class") is .Some(c) && c != "STANDARD" { return .Err(base.s3("InvalidStorageClass")) }
+    let o = base.Object.new(0, "", [])
+    o.owner = if r.who.user.is_empty() { b.owner.clone() } else { r.who.user.clone() }
+    let meta: u64 = 0
+    for h in r.head.headers {
+        if h.0.starts_with("x-amz-meta-") { meta += h.0.len() - 11 + h.1.len() } else if !bucket.one_of(KEPT, h.0) { continue }
+        let v = h.1.clone()
+        if h.0 == "content-encoding" {
+            // `aws-chunked` describes the upload, not the object.
+            let parts: Vec<str> = []
+            for p in h.1.split(",") { if p.trim() != "aws-chunked" && !p.trim().is_empty() { parts.push(p.trim()) } }
+            if parts.is_empty() { continue }
+            v = std.text.join(parts, ",")
+        }
+        o.headers.push((h.0.clone(), v))
+    }
+    if meta > 2048 { return .Err(base.s3("MetadataTooLarge")) }
+    if r.head.header("x-amz-tagging") is .Some(t) {
+        match header_tags(t) { .Ok(all) => o.tags = all.clone(), .Err(f) => return .Err(f) }
+    }
+    match new_lock(now, r, b) { .Ok(l) => o.lock = l, .Err(f) => return .Err(f) }
+    .Ok(o)
+}
+
+/// Reads the `x-amz-tagging` header, `a=1&b=2`.
+pub fn header_tags(t: str) -> Result<Vec<(str, str)>, base.Fault> {
+    let out: Vec<(str, str)> = []
+    for p in t.split("&") {
+        if p.is_empty() { continue }
+        let at = p.find("=") ?? p.len()
+        let k = ""
+        let v = ""
+        let ok = try {
+            std.enc.push_percent_decode_form(mut k, p[0..at])?
+            if at < p.len() { std.enc.push_percent_decode_form(mut v, p[(at + 1)..])? }
+            true
+        } catch { std.Malformed { .. } => false }
+        if !ok { return .Err(bucket.fault("InvalidArgument", "The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded URL query parameters")) }
+        out.push((k, v))
+    }
+    if bucket.tags_fault(out, 10) is .Some(f) { return .Err(f) }
+    .Ok(out)
+}
+
+/// The lock headers win over the bucket's default retention.
+priv fn new_lock(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Lock, base.Fault> {
+    let mode = r.head.header("x-amz-object-lock-mode")
+    let until = r.head.header("x-amz-object-lock-retain-until-date")
+    let hold = r.head.header("x-amz-object-lock-legal-hold")
+    let lock = bucket.default_lock(b, now.wall)
+    if mode.is_none() && until.is_none() && hold.is_none() { return .Ok(lock) }
+    if !b.locks { return .Err(bucket.fault("InvalidRequest", "Bucket is missing Object Lock Configuration")) }
+    if mode.is_some() != until.is_some() { return .Err(bucket.fault("InvalidArgument", "The lock mode and the retain-until date must come together")) }
+    if mode is .Some(m) {
+        let .Some(k) = bucket.mode_of(m) else { return .Err(bucket.fault("InvalidArgument", "Unknown wormMode directive.")) }
+        let ms = bucket.parse_time(until ?? "") ?? 0
+        if ms <= now.wall { return .Err(bucket.fault("InvalidArgument", "The retain until date must be in the future!")) }
+        lock = base.Lock { mode: k, until_ms: ms, hold: false }
+    }
+    if hold is .Some(h) {
+        if h != "ON" && h != "OFF" { return .Err(bucket.fault("InvalidArgument", "Legal Hold must be either of 'ON' or 'OFF'")) }
+        lock.hold = h == "ON"
+    }
+    .Ok(lock)
+}
+
+// ---- Tags
+
+priv fn get_tags(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    if seen.is_empty() { return look(r) }
+    match found(r, seen) {
+        .Err(s) => s.clone(),
+        .Ok(f) => {
+            let x = base.Xml.new()
+            x.open("Tagging ${bucket.XMLNS}")
+            x.open("TagSet")
+            for t in f.0.tags {
+                x.open("Tag")
+                x.leaf("Key", t.0)
+                x.leaf("Value", t.1)
+                x.close("Tag")
+            }
+            x.close("TagSet")
+            x.close("Tagging")
+            let h = version_header(f.0, f.1)
+            h.push(("content-type", "application/xml"))
+            base.reply(200, h, x.finish())
+        }
+    }
+}
+priv fn put_tags(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    let drop = r.op is .DeleteObjectTagging
+    if !seen.is_empty() { return changed(r, seen, if drop { 204 } else { 200 }) }
+    let tags: Vec<(str, str)> = []
+    if !drop {
+        let n = try { bucket.read(body)? } catch { std.Malformed { .. } => return bucket.refuse(r, malformed()) }
+        match bucket.tags(n, 10) { .Ok(all) => tags = all.clone(), .Err(f) => return bucket.refuse(r, f) }
+    }
+    bucket.commit(.SetTags { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), tags })
+}
+
+// ---- Locks
+
+priv fn get_lock(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    if seen.is_empty() { return look(r) }
+    match found(r, seen) {
+        .Err(s) => s.clone(),
+        .Ok(f) => {
+            if !f.1.locks { return bucket.refuse(r, bucket.fault("InvalidRequest", "Bucket is missing Object Lock Configuration")) }
+            let l = f.0.lock
+            let x = base.Xml.new()
+            if r.op is .GetObjectLegalHold {
+                x.open("LegalHold ${bucket.XMLNS}")
+                x.leaf("Status", if l.hold { "ON" } else { "OFF" })
+                x.close("LegalHold")
+                return bucket.xml_reply(move x)
+            }
+            if l.mode is .None { return bucket.refuse(r, bucket.fault("NoSuchObjectLockConfiguration", "The specified object does not have a ObjectLock configuration")) }
+            x.open("Retention ${bucket.XMLNS}")
+            x.leaf("Mode", if l.mode is .Compliance { "COMPLIANCE" } else { "GOVERNANCE" })
+            x.leaf("RetainUntilDate", bucket.iso(l.until_ms))
+            x.close("Retention")
+            bucket.xml_reply(move x)
+        }
+    }
+}
+priv fn put_retention(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    if !seen.is_empty() { return changed(r, seen, 200) }
+    let n = try { bucket.read(body)? } catch { std.Malformed { .. } => return bucket.refuse(r, malformed()) }
+    if n.name != "Retention" || !n.shaped(["Mode", "RetainUntilDate"], []) { return bucket.refuse(r, malformed()) }
+    let mode: base.LockMode = .None
+    let until: u64 = 0
+    // An empty document removes the retention, if the leader allows it.
+    if !n.kids.is_empty() {
+        let .Some(m) = bucket.mode_of(n.get_text("Mode") ?? "") else { return bucket.refuse(r, malformed()) }
+        let .Some(t) = bucket.parse_time(n.get_text("RetainUntilDate") ?? "") else { return bucket.refuse(r, malformed()) }
+        if t <= now.wall { return bucket.refuse(r, bucket.fault("InvalidArgument", "The retain until date must be in the future!")) }
+        mode = m
+        until = t
+    }
+    let bypass = says_true(r, "x-amz-bypass-governance-retention")
+    bucket.commit(.SetRetention { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), mode, until_ms: until, bypass })
+}
+priv fn put_hold(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    if !seen.is_empty() { return changed(r, seen, 200) }
+    let n = try { bucket.read(body)? } catch { std.Malformed { .. } => return bucket.refuse(r, malformed()) }
+    let s = n.get_text("Status") ?? ""
+    if n.name != "LegalHold" || !n.shaped(["Status"], []) || (s != "ON" && s != "OFF") { return bucket.refuse(r, malformed()) }
+    bucket.commit(.SetHold { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), hold: s == "ON" })
+}
+
+// ---- Deleting many
+
+priv struct Doomed { key: str, vid: Option<str>, cond: base.Cond }
+
+priv fn doomed(body: [u8]) -> Option<(Vec<Doomed>, bool)> {
+    let n = try { bucket.read(body)? } catch { std.Malformed { .. } => return .None }
+    if n.name != "Delete" || !n.shaped(["Quiet"], ["Object"]) { return .None }
+    let quiet = n.get_text("Quiet") ?? "false"
+    if quiet != "true" && quiet != "false" { return .None }
+    let out: Vec<Doomed> = []
+    for o in n.kids {
+        if o.name != "Object" { continue }
+        if !o.shaped(["Key", "VersionId", "ETag", "LastModifiedTime", "Size"], []) || out.len() == 1000 { return .None }
+        let .Some(key) = o.get_text("Key") else { return .None }
+        if key.is_empty() { return .None }
+        let c = base.Cond.none()
+        if o.get_text("ETag") is .Some(e) { c.if_match = bare_etag(e) }
+        // A condition that can't be read must not turn into "no condition".
+        if o.get_text("Size") is .Some(s) { c.if_size = .Some(std.num.parse_u64(s) ?? std.u64.MAX) }
+        if o.get_text("LastModifiedTime") is .Some(t) {
+            let ms = bucket.parse_http_date(t)
+            if ms.is_none() { ms = bucket.parse_time(t) }
+            if ms.is_none() { return .None }
+            c.if_modified_ms = ms
+        }
+        let v = o.get_text("VersionId") ?? ""
+        out.push(Doomed { key, vid: if v.is_empty() { .None } else { .Some(v) }, cond: c })
+    }
+    if out.is_empty() { return .None }
+    .Some((out, quiet == "true"))
+}
+
+priv fn may(now: base.Now, r: base.S3Req, b: base.Bucket, d: Doomed, action: str) -> bool {
+    auth.allow(auth.Directory.empty(), r.who, auth.Ask { action: action.clone(), bucket: r.bucket.clone(), key: std.bytes.of_str(d.key), settings: .Some(b.clone()), context: context_of(now, r) })
+}
+
+priv fn barred(now: base.Now, r: base.S3Req, b: base.Bucket, d: Doomed) -> bool {
+    d.key.len() > base.KEY_MAX || !may(now, r, b, d, if d.vid.is_some() { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" })
+}
+
+priv fn delete_many(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    let .Some(want) = doomed(body) else { return bucket.refuse(r, malformed()) }
+    if seen.is_empty() { return bucket.find(r) }
+    let .Bucket { bucket: b } = seen[0] else { return bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")) }
+    if seen.len() == 1 {
+        let asks: Vec<base.MetaReq> = []
+        let force = says_true(r, "x-amz-bypass-governance-retention")
+        for d in want.0 {
+            // A key that may not be deleted asks for the bucket instead. That keeps answers and keys in step,
+            // and the verdict is given once: a policy with a date could judge differently a moment later.
+            if barred(now, r, b, d) { asks.push(.GetBucket { name: r.bucket.clone() }); continue }
+            // Without the permission the header counts for nothing, and a locked version stays.
+            let bypass = force && may(now, r, b, d, "s3:BypassGovernanceRetention")
+            asks.push(bucket.change(.Delete { bucket: r.bucket.clone(), key: std.bytes.of_str(d.key), vid: d.vid.clone(), cond: d.cond.clone(), bypass }))
+        }
+        return .Ask { asks: move asks }
+    }
+    let x = base.Xml.new()
+    x.open("DeleteResult ${bucket.XMLNS}")
+    for i in 0..want.0.len() {
+        let key = want.0[i].key.clone()
+        let vid = want.0[i].vid.clone()
+        let f: Option<base.Fault> = .None
+        let o: Option<base.Object> = .None
+        if i + 1 >= seen.len() { f = .Some(.Unknown) } else {
+            match seen[i + 1] {
+                .Done { obj, .. } => o = obj.clone(),
+                .Failed { fault } => f = .Some(fault.clone()),
+                .Bucket { .. } => f = .Some(base.s3(if key.len() > base.KEY_MAX { "KeyTooLongError" } else { "AccessDenied" })),
+                _ => f = .Some(.Unknown),
+            }
+        }
+        if f is .Some(e) {
+            x.open("Error")
+            x.leaf("Key", key)
+            if vid is .Some(v) { x.leaf("VersionId", v) }
+            x.leaf("Code", e.code())
+            x.leaf("Message", e.code())
+            x.close("Error")
+            continue
+        }
+        if want.1 { continue }
+        x.open("Deleted")
+        x.leaf("Key", key)
+        if vid is .Some(v) { x.leaf("VersionId", v) }
+        if o is .Some(gone) && gone.deleted {
+            // Either a mark that was just made, or one that was removed by its version.
+            x.leaf("DeleteMarker", "true")
+            x.leaf("DeleteMarkerVersionId", gone.vid)
+        }
+        x.close("Deleted")
+    }
+    x.close("DeleteResult")
+    bucket.xml_reply(move x)
+}
+
+// ---- Attributes
+
+priv fn attributes(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    let want: Vec<str> = []
+    for h in r.head.headers {
+        if h.0 != "x-amz-object-attributes" { continue }
+        for p in h.1.split(",") {
+            let a = p.trim()
+            if !bucket.one_of(["ETag", "Checksum", "ObjectParts", "StorageClass", "ObjectSize"], a) { return bucket.refuse(r, bucket.fault("InvalidArgument", "Invalid attribute name specified.")) }
+            want.push(a)
+        }
+    }
+    if want.is_empty() { return bucket.refuse(r, bucket.fault("InvalidArgument", "The header x-amz-object-attributes is missing")) }
+    let max = std.num.parse_u64(r.head.header("x-amz-max-parts") ?? "1000") ?? std.u64.MAX
+    let after = std.num.parse_u64(r.head.header("x-amz-part-number-marker") ?? "0") ?? std.u64.MAX
+    if max > 0x7fffffff || after > 0x7fffffff { return bucket.refuse(r, base.s3("InvalidArgument")) }
+    if seen.is_empty() { return look(r) }
+    match found(r, seen) {
+        .Err(s) => s.clone(),
+        .Ok(f) => {
+            let o = f.0.clone()
+            let x = base.Xml.new()
+            x.open("GetObjectAttributesResponse ${bucket.XMLNS}")
+            if want.contains("ETag") { x.leaf("ETag", o.etag) }
+            if want.contains("Checksum") && !o.sums.is_empty() {
+                x.open("Checksum")
+                for s in o.sums { x.leaf("Checksum${kind_name(s.kind)}", sum_text(s, o.parts.len())) }
+                x.leaf("ChecksumType", if o.sums[0].full { "FULL_OBJECT" } else { "COMPOSITE" })
+                x.close("Checksum")
+            }
+            if want.contains("ObjectParts") && !o.parts.is_empty() {
+                x.open("ObjectParts")
+                part_page(mut x, o.parts, after, std.num.min(max, 1000), true)
+                x.close("ObjectParts")
+            }
+            if want.contains("StorageClass") { x.leaf("StorageClass", "STANDARD") }
+            if want.contains("ObjectSize") { x.leaf("ObjectSize", "${o.size}") }
+            x.close("GetObjectAttributesResponse")
+            let h = version_header(o, f.1)
+            h.push(("last-modified", bucket.http_date(o.modified_ms)))
+            h.push(("content-type", "application/xml"))
+            base.reply(200, h, x.finish())
+        }
+    }
+}
+priv fn context_of(now: base.Now, r: base.S3Req) -> Vec<(str, str)> {
+    let _ = now.wall
+    [("aws:SourceIp", r.head.peer.clone()), ("aws:SecureTransport", flag(r.head.tls))]
 }
