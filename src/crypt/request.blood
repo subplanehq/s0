@@ -123,11 +123,16 @@ priv fn unlock(ring: Ring, envelope: [u8], h: base.Head) -> Option<[u8; 32]> fai
     }
     if c.is_some() { fail refuse("InvalidRequest", "The encryption parameters are not applicable to this object.") }
     if e.kind is .Plain { return .None }
-    // The operator's mistake, not damage: the data is fine once the right key is back.
-    let .Some(k) = find_key(ring, e.name, e.version) else { fail refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't loaded.") }
-    let .Some(key) = unwrap(e, k.secret)? else { fail refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't the one this object was encrypted with.") }
-    .Some(key)
+    .Some(unwrap(e, server_secret(ring, e)?)? ?? (fail wrong_key(e)))
 }
+
+// A missing or wrong server key is the operator's mistake, not damage: the data is fine once the right
+// key is back.
+priv fn server_secret(ring: Ring, e: Envelope) -> [u8; 32] fails { base.Fault } {
+    let .Some(k) = find_key(ring, e.name, e.version) else { fail refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't loaded.") }
+    k.secret
+}
+priv fn wrong_key(e: Envelope) -> base.Fault { refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't the one that was used.") }
 
 /// Reads don't choose an encryption, so S3 refuses requests that name one.
 priv fn unlock_read(ring: Ring, envelope: [u8], h: base.Head) -> Option<[u8; 32]> fails { base.Fault } {
