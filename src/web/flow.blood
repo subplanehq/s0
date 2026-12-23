@@ -1,0 +1,436 @@
+/// One connection's side of HTTP/1.1: bytes in and `HttpAct` in, `HttpEv` and bytes out. It holds no
+/// socket and asks no clock, so tests drive it directly.
+namespace web
+
+/// Most bytes read at once, and most in one `Body`.
+pub const READ_MAX: u64 = 262144
+/// What a client may send ahead while its request is being answered.
+priv const AHEAD_MAX: u64 = 16384
+/// After an early answer, a rest of the body up to this size is read and dropped. For a longer one the
+/// connection is closed.
+priv const DRAIN_MAX: u64 = 262144
+
+/// Limits in microseconds. A client that is slower is cut off.
+pub const IDLE_US: u64 = 75_000_000
+pub const HEAD_US: u64 = 30_000_000
+/// While a body moves, `MOVE_MIN` bytes have to pass in every `MOVE_US`.
+pub const MOVE_US: u64 = 30_000_000
+pub const MOVE_MIN: u64 = 1024
+/// After the last answer, how long the client has to close its side.
+pub const LINGER_US: u64 = 3_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Waiting for a head, or in the middle of one.
+    Head
+    /// The body is arriving.
+    Body
+    /// The whole request is here.
+    Full
+    /// Everything is said. Reading on for a moment, so that the client gets to see the answer.
+    Linger
+    Dead
+}
+
+/// What the connection waits for, for the time limits.
+@derive(Copy, Eq, Show)
+priv enum Wait { Nothing, Idle, Head, Client, Linger }
+
+/// Bytes on their way to the client.
+pub struct Seg {
+    pub data: Vec<u8>
+    pub at: u64
+    /// Counts for `Sent`: body, not framing.
+    pub counts: bool
+}
+
+pub struct Flow {
+    pub stage: Stage = .Head
+    /// The open or last request.
+    pub id: u64
+    pub origin: Origin
+    pub tx: std.VecDeque<Seg> = std.VecDeque.new<Seg>()
+    /// News for the S3 actor, each with its request's ID.
+    pub news: Vec<(u64, base.HttpEv)> = []
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv scan: Scan = Scan {}
+    // ---- The request
+    /// The S3 actor knows the request, and hasn't finished with it.
+    priv open: bool = false
+    priv chunked: bool = false
+    priv chunks: Chunks = Chunks {}
+    /// Body bytes still to come, if not chunked.
+    priv left: u64 = 0
+    /// Body bytes the S3 actor will take.
+    priv credit: u64 = 0
+    priv expect: bool = false
+    priv keep: bool = true
+    priv old: bool = false
+    priv no_body: bool = false
+    // ---- The answer
+    priv answered: bool = false
+    priv owed: Option<u64> = .None
+    /// The answer's body goes out in chunks.
+    priv framed: bool = false
+    // ---- Time
+    priv wait: Wait = .Nothing
+    priv since: u64 = 0
+    priv moved: u64 = 0
+}
+
+/// `id` plus `ID_STEP` is the first request's ID.
+pub fn Flow.new(id: u64, move origin: Origin) -> Flow { Flow { id, origin: move origin } }
+
+/// Low bits of an ID name the connection's slot. The 40 bits from here on count.
+pub const ID_STEP: u64 = 65536
+
+priv fn next_id(id: u64) -> u64 {
+    let n = (id >> 16) + 1 & 0xff_ffff_ffff
+    id & 0xff00_0000_0000_ffff | n << 16
+}
+
+/// How many bytes to read now. 0 means: leave them in the socket.
+pub fn Flow.wants(f: Flow) -> u64 {
+    let have = f.rx.len()
+    match f.stage {
+        .Head => std.num.min(HEAD_MAX + 1 - std.num.min(have, HEAD_MAX + 1), READ_MAX),
+        .Body => {
+            if f.discards() { return if f.chunked { READ_MAX } else { std.num.min(f.left, READ_MAX) } }
+            // Chunk sizes can be read without any grant. They are small, so little piles up.
+            let room = if f.chunked { std.num.max(f.credit, 4096) } else { std.num.min(f.credit, f.left) }
+            let cap = std.num.min(room, READ_MAX)
+            if cap > have { cap - have } else { 0 }
+        }
+        .Full => if have < AHEAD_MAX { AHEAD_MAX - have } else { 0 },
+        .Linger => 65536,
+        .Dead => 0,
+    }
+}
+
+/// Nobody wants the body any more.
+priv fn Flow.discards(f: Flow) -> bool { !f.open }
+
+/// Takes bytes from the socket, at most as many as `wants` said.
+pub fn Flow.feed(mut f: Flow, move data: Vec<u8>) {
+    f.moved += data.len()
+    let whole = f.open && !f.chunked && f.rx.is_empty() && data.len() <= std.num.min(f.left, f.credit)
+    match f.stage {
+        .Linger | .Dead => {}
+        .Body if whole => {
+            // The usual case for uploads: no copy.
+            f.left -= data.len()
+            f.credit -= data.len()
+            if !data.is_empty() { f.tell(.Body { data: move data }) }
+            f.step()
+        }
+        _ => { f.rx.push_bytes(data); f.step() }
+    }
+}
+
+priv fn Flow.tell(mut f: Flow, move e: base.HttpEv) { if f.open { f.news.push((f.id, move e)) } }
+
+/// Goes as far as the bytes and grants at hand allow.
+pub fn Flow.step(mut f: Flow) {
+    while true {
+        let went = match f.stage {
+            .Head => f.step_head(),
+            .Body => f.step_body(),
+            .Full => f.step_full(),
+            .Linger | .Dead => false,
+        }
+        if !went { return }
+    }
+}
+
+priv fn Flow.step_head(mut f: Flow) -> bool {
+    // One empty line before a request is allowed.
+    if f.scan.at == 0 && f.rx.len() >= 2 && f.rx.byte(0) == '\r' && f.rx.byte(1) == '\n' { f.rx.consume(2) }
+    if f.rx.is_empty() || f.rx.len() == 1 && f.rx.byte(0) == '\r' { return false }
+    let got: Result<Option<(Request, u64)>, Refusal> = try {
+        match head_end(f.rx.view_of(), mut f.scan)? {
+            .None => { if f.rx.len() > HEAD_MAX { fail Refusal.HeadTooLong }; .None }
+            .Some(end) => {
+                if end > HEAD_MAX { fail Refusal.HeadTooLong }
+                .Some((read_head(f.rx.view_range(0, end), f.origin)?, end))
+            }
+        }
+    }
+    match move got {
+        .Err(r) => { f.refuse(r); false }
+        .Ok(.None) => false,
+        .Ok(.Some((r, end))) => {
+            if end == f.rx.len() { f.rx = std.bytes.Bytes.new() } else { f.rx.consume(end) }
+            f.scan = Scan {}
+            f.id = next_id(f.id)
+            f.open = true
+            f.chunked = r.chunked
+            f.chunks = Chunks {}
+            f.left = r.head.length ?? 0
+            f.credit = 0
+            f.expect = r.expect
+            f.keep = r.keep
+            f.old = r.old
+            f.no_body = r.head.method == "HEAD"
+            f.answered = false
+            f.framed = false
+            f.owed = .None
+            f.wait = .Nothing
+            f.tell(.Head { head: r.head.clone() })
+            f.stage = .Body
+            true
+        }
+    }
+}
+
+priv fn Flow.step_body(mut f: Flow) -> bool {
+    if f.chunked {
+        while !f.chunks.over() {
+            let room = if f.open { f.credit } else { std.u64.MAX }
+            let p = try { f.chunks.next(f.rx.view_of(), room)? } catch { r => { f.refuse(r); return false } }
+            match p {
+                .More => return false,
+                .Skip { bytes } => f.rx.consume(bytes),
+                .Data { bytes } => {
+                    if f.open {
+                        f.credit -= bytes
+                        let data = std.slice.to_vec(f.rx.view_range(0, bytes))
+                        f.tell(.Body { data: move data })
+                    }
+                    f.rx.consume(bytes)
+                }
+            }
+        }
+    } else {
+        let n = std.num.min(f.rx.len(), f.left)
+        if f.open { n = std.num.min(n, f.credit) }
+        if n > 0 {
+            f.left -= n
+            if f.open {
+                f.credit -= n
+                let data = std.slice.to_vec(f.rx.view_range(0, n))
+                f.tell(.Body { data: move data })
+            }
+            f.rx.consume(n)
+        }
+        if f.left > 0 { return false }
+    }
+    f.tell(.End)
+    f.expect = false
+    f.stage = .Full
+    f.wait = .Nothing
+    true
+}
+
+/// Moves on to the next request, once the answer is out.
+priv fn Flow.step_full(mut f: Flow) -> bool {
+    if f.open || !f.tx.is_empty() { return false }
+    f.wait = .Nothing
+    if f.keep { f.stage = .Head; return true }
+    // Closing with unread bytes would make the system take the answer back.
+    f.stage = if f.rx.is_empty() { .Dead } else { .Linger }
+    f.rx = std.bytes.Bytes.new()
+    false
+}
+
+/// `n` bytes of `tx` have left.
+pub fn Flow.wrote(mut f: Flow, n: u64) {
+    f.moved += n
+    let rest = n
+    let body: u64 = 0
+    while rest > 0 {
+        let .Some(s) = f.tx.pop_front() else { break }
+        let take = std.num.min(rest, s.data.len() - s.at)
+        s.at += take
+        rest -= take
+        if s.counts { body += take }
+        if s.at < s.data.len() { f.tx.push_front(move s) }
+    }
+    if body > 0 { f.tell(.Sent { bytes: body }) }
+    if f.tx.is_empty() && !f.open {
+        // Answered early, and the body is too long to wait for.
+        if f.stage == Stage.Body && !f.keep { f.stage = .Linger; f.wait = .Nothing; f.rx = std.bytes.Bytes.new() }
+        f.step()
+    }
+}
+
+priv fn Flow.put(mut f: Flow, move data: Vec<u8>, counts: bool) { if !data.is_empty() { f.tx.push_back(Seg { data: move data, at: 0, counts }) } }
+
+/// The client closed its side.
+pub fn Flow.ended(mut f: Flow) {
+    if f.open || f.tx.is_empty() || f.stage == Stage.Linger { f.cut() } else { f.keep = false; f.stage = .Full }
+}
+
+/// The connection is of no more use.
+pub fn Flow.cut(mut f: Flow) {
+    f.tell(.Gone)
+    f.open = false
+    f.stage = .Dead
+    f.tx.clear()
+    f.rx = std.bytes.Bytes.new()
+}
+
+/// Answers a request that can't be read, and gives up on the connection.
+priv fn Flow.refuse(mut f: Flow, r: Refusal) {
+    let begun = f.stage == Stage.Body && (f.answered || !f.open)
+    f.tell(.Gone)
+    f.open = false
+    // Half an answer is on its way, and nothing sensible can follow it.
+    if begun { f.cut(); return }
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>${r.code()}</Code><Message>${r.text()}</Message></Error>"
+    let o = std.bytes.Bytes.with_capacity(512)
+    push_line(mut o, r.status())
+    o.push_str("Server: s0\r\nContent-Type: application/xml\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    f.keep = false
+    f.expect = false
+    f.chunked = false
+    f.left = std.u64.MAX
+    f.stage = .Body
+    f.wait = .Nothing
+    f.rx = std.bytes.Bytes.new()
+    f.put(std.bytes.Bytes.into_vec(move o), false)
+}
+
+/// Does what the S3 actor asks. `date` is a whole `Date:` line. Requests that are over are ignored.
+pub fn Flow.act(mut f: Flow, id: u64, move a: base.HttpAct, date: [u8]) {
+    if !f.open || id != f.id { return }
+    match move a {
+        .Take { bytes } => {
+            f.credit = if std.u64.MAX - f.credit < bytes { std.u64.MAX } else { f.credit + bytes }
+            if f.expect && bytes > 0 {
+                f.expect = false
+                if f.rx.is_empty() && !f.answered { f.put(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), false) }
+            }
+            f.step()
+        }
+        .Abort => f.cut(),
+        .Answer { status, headers, length, body, last } => {
+            if f.answered || status < 200 || status > 999 || !clean(headers) { f.cut(); return }
+            f.answered = true
+            if f.stage == Stage.Body && (f.expect || f.chunked || f.left > DRAIN_MAX) { f.keep = false }
+            let bare = f.no_body || status == 204 || status == 304
+            f.framed = !bare && length.is_none() && !f.old
+            if !bare && length.is_none() && f.old { f.keep = false }
+            f.owed = if bare { .Some(0) } else { length }
+            let o = std.bytes.Bytes.with_capacity(512)
+            push_line(mut o, status)
+            o.push_str("Server: s0\r\n")
+            o.push_bytes(date)
+            for h in headers {
+                if ours(h.0) { continue }
+                o.push_str(h.0)
+                o.push_str(": ")
+                o.push_str(h.1)
+                o.push_str("\r\n")
+            }
+            if f.framed { o.push_str("Transfer-Encoding: chunked\r\n") }
+            else if status != 204 && status != 304 { if length is .Some(n) { o.push_str("Content-Length: "); o.push_u64(n); o.push_str("\r\n") } }
+            if !f.keep { o.push_str("Connection: close\r\n") } else if f.old { o.push_str("Connection: keep-alive\r\n") }
+            o.push_str("\r\n")
+            f.put(std.bytes.Bytes.into_vec(move o), false)
+            f.more(if bare { [] } else { move body }, last)
+        }
+        .Body { data, last } => { if f.answered { f.more(move data, last) } else { f.cut() } }
+    }
+}
+
+/// Sends a piece of the answer's body.
+priv fn Flow.more(mut f: Flow, move data: Vec<u8>, last: bool) {
+    let n = data.len()
+    if f.owed is .Some(owed) {
+        // More or less than promised would shift every later answer on this connection.
+        if n > owed || last && n < owed { f.cut(); return }
+        f.owed = .Some(owed - n)
+    }
+    if f.framed && n > 0 {
+        let o = std.bytes.Bytes.new()
+        o.push_hex(n, hex_digits(n), .Lower)
+        o.push_str("\r\n")
+        f.put(std.bytes.Bytes.into_vec(move o), false)
+    }
+    f.put(move data, true)
+    if f.framed { f.put(std.bytes.of_str(if last && n > 0 { "\r\n0\r\n\r\n" } else if last { "0\r\n\r\n" } else if n > 0 { "\r\n" } else { "" }), false) }
+    if last {
+        f.open = false
+        f.wait = .Nothing
+        f.step()
+    }
+}
+
+priv fn hex_digits(n: u64) -> u64 { (67 - std.num.min(n.leading_zeros(), 63)) / 4 }
+
+/// Headers that only this part writes.
+priv fn ours(name: str) -> bool {
+    for x in ["date", "server", "connection", "content-length", "transfer-encoding", "keep-alive"] { if std.text.eq_ignore_ascii_case(name, x) { return true } }
+    false
+}
+
+/// No header can end its line early, wherever its text came from.
+priv fn clean(headers: [(str, str)]) -> bool {
+    for h in headers {
+        let name: [u8] = h.0
+        let value: [u8] = h.1
+        if !all_token(name) || !value_ok(value) { return false }
+    }
+    true
+}
+
+/// Called now and then. Cuts off clients that take too long.
+pub fn Flow.tick(mut f: Flow, now: u64) {
+    let w: Wait = match f.stage {
+        .Dead => return,
+        .Linger => .Linger,
+        _ if !f.tx.is_empty() => .Client,
+        .Head => if f.rx.is_empty() { .Idle } else { .Head },
+        .Body => if !f.open || f.wants() > 0 && !f.expect { .Client } else { .Nothing },
+        .Full => .Nothing,
+    }
+    if w != f.wait || w == Wait.Nothing { f.wait = w; f.since = now; f.moved = 0; return }
+    let limit = match w { .Idle => IDLE_US, .Head => HEAD_US, .Linger => LINGER_US, _ => MOVE_US }
+    if now < f.since + limit { return }
+    if w == Wait.Client && f.moved >= MOVE_MIN { f.since = now; f.moved = 0; return }
+    if w == Wait.Head || w == Wait.Client && f.tx.is_empty() && f.open { f.refuse(.TimedOut) } else { f.cut() }
+}
+
+/// Nothing is going on, so closing hurts nobody.
+pub fn Flow.idle(f: Flow) -> bool { f.stage == Stage.Head && f.rx.is_empty() && f.tx.is_empty() }
+
+/// This request is the last one.
+pub fn Flow.finish(mut f: Flow) { if f.idle() { f.cut() } else { f.keep = false } }
+
+priv fn push_line(mut o: std.bytes.Bytes, status: u32) {
+    o.push_str("HTTP/1.1 ")
+    o.push_u64(status.to_u64())
+    o.push_byte(' ')
+    o.push_str(reason(status))
+    o.push_str("\r\n")
+}
+
+priv fn reason(status: u32) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        507 => "Insufficient Storage",
+        _ => "Status",
+    }
+}

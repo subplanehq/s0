@@ -1,0 +1,316 @@
+/// Random and changed input for everything here that reads what strangers send.
+/// Each check also runs against a planted mistake, which it must notice.
+namespace auth
+
+priv enum Mistake { None, SkipsQuery, SkipsHeaders, SkipsBody, LastRuleWins, StarStopsAtSlash, IgnoresUnreadable, NoCrc }
+
+priv const ODD: [str; 24] = ["", "a", "=", "&", "%", "%2", "%zz", "%00", "%2F", "..", "/", "\"", "\\", "{", "}", "[", ",", ":", "ü", " ", "\r\n", "0", "18446744073709551616", "-1"]
+
+/// Changes a text: drops, doubles or replaces a stretch, or puts something odd in.
+priv fn spoil(mut t: std.Tape, d: [u8]) -> Vec<u8> {
+    let out = d.to_vec()
+    for _ in 0..t.uint_span(1, 3) {
+        let from = t.pick(out.len() + 1)
+        let to = from + t.pick(std.num.min(out.len() - from, 40) + 1)
+        let next = out.slice(0, from)
+        match t.pick(4) {
+            0 => {}
+            1 => { next.push_bytes(out[from..to]); next.push_bytes(out[from..to]) }
+            2 => { next.push_str(ODD[t.pick(ODD.len())]) }
+            _ => { next.push(t.pick(256).to_u8()) }
+        }
+        next.push_bytes(out[to..])
+        out = move next
+    }
+    out
+}
+priv fn spoil_text(mut t: std.Tape, s: str) -> str { std.text.from_utf8_lossy(spoil(mut t, std.bytes.of_str(s))) }
+priv fn some_name(mut t: std.Tape) -> str {
+    let s = ""
+    for _ in 0..t.uint_span(1, 6) { s.push(["a", "B", "7", " ", "+", "/", "ü", "*", "~", "?", "%", "&", "=", "-", "."][t.pick(15)]) }
+    s
+}
+priv fn escaped(s: str, slash: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    escape(mut b, s, slash)
+    b.to_str() ?? ""
+}
+
+/// What a wrong server would look at.
+priv fn blind(h: base.Head, m: Mistake) -> base.Head {
+    match m {
+        .SkipsQuery => base.Head { query: "", ..h.clone() },
+        .SkipsHeaders => {
+            let x = h.clone()
+            x.headers.retain { a => a.0 != "x-amz-meta-n" }
+            x
+        }
+        _ => h.clone(),
+    }
+}
+
+/// Signed requests get in. The same with one thing changed doesn't, whatever that thing is.
+priv fn signatures_bind(m: Mistake) -> verify.Proof<()> {
+    let d = example_directory()
+    verify.check(.{ name: "signatures bind", seed: 71, trials: 400 }) { mut t =>
+        let query = ""
+        for _ in 0..t.pick(3) {
+            if !query.is_empty() { query.push("&") }
+            query.push("${escaped(some_name(mut t), true)}=${escaped(some_name(mut t), true)}")
+        }
+        let h = request(["GET", "PUT"][t.pick(2)], "/b/${escaped(some_name(mut t), false)}", query, [("host", "h"), ("x-amz-meta-n", some_name(mut t).trim().clone())], 0)
+        let seen = blind(h, m)
+        sign(mut seen, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }, EMPTY_SHA, at_time(THEN))
+        if !(authenticate(d, seen, at_time(THEN)) is .Ok(_)) { return false }
+        let auth_line = seen.header("authorization") ?? ""
+        let full = h.clone()
+        full.headers.retain { a => a.0 == "x-amz-meta-n" }
+        for a in seen.headers { if a.0 != "x-amz-meta-n" { full.headers.push(a.clone()) } }
+        let bad = full.clone()
+        match t.pick(6) {
+            0 => { bad.path.push("x") }
+            1 => { bad.query.push(if bad.query.is_empty() { "acl" } else { "&acl" }) }
+            2 => { for i in 0..bad.headers.len() { if bad.headers[i].0 == "x-amz-meta-n" { bad.headers[i].1.push("x") } } }
+            3 => { bad.method = "DELETE" }
+            4 => { bad.headers.push(("x-amz-acl", "public-read")) }
+            _ => {
+                // One digit of the signature.
+                let at = auth_line.len() - 1 - t.pick(64)
+                let digit = if auth_line.byte(at) == '0' { "1" } else { "0" }
+                for i in 0..bad.headers.len() { if bad.headers[i].0 == "authorization" { bad.headers[i].1 = "${auth_line[..at]}$digit${auth_line[at + 1..]}" } }
+            }
+        }
+        authenticate(d, blind(bad, m), at_time(THEN)) is .Err(_)
+    }
+}
+test "one change anywhere breaks a signature" {
+    signatures_bind(.None).assert_ok()
+    verify.breaks("query not signed", signatures_bind(.SkipsQuery), .{}).assert_caught()
+    verify.breaks("extra headers not signed", signatures_bind(.SkipsHeaders), .{}).assert_caught()
+}
+
+test "spoiled requests get an answer, and never another name" {
+    let d = example_directory()
+    let signed = request("GET", "/b/k", "a=1", [("host", "h")], 0)
+    sign(mut signed, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }, EMPTY_SHA, at_time(THEN))
+    let linked = request("GET", "/b/k", "", [("host", "h")], 0)
+    linked.query = presign(linked, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }, 60, at_time(THEN))
+    verify.property(seed: 72, trials: 3000) { mut t =>
+        let h = if t.bool() { signed.clone() } else { linked.clone() }
+        match t.pick(3) {
+            0 => { h.query = spoil_text(mut t, h.query) }
+            1 => { h.path = spoil_text(mut t, h.path) }
+            _ => {
+                let i = t.pick(h.headers.len())
+                h.headers[i].1 = spoil_text(mut t, h.headers[i].1)
+            }
+        }
+        // A change of spelling may be harmless. It must never give anyone else's rights.
+        if authenticate(d, h, at_time(THEN)) is .Ok(who) { (who.user == "ann" || who.user.is_empty()) && !who.root } else { true }
+    }
+}
+
+/// A chunked upload that was spoiled either fails, or gives the very bytes that were signed.
+priv fn chunks_bind(m: Mistake) -> verify.Proof<()> {
+    let d = example_directory()
+    // Smaller than the published example, and signed with the same code that it proves right.
+    let h = request("PUT", "/b/k", "", [("host", "h"), ("x-amz-decoded-content-length", "20")], 0)
+    sign(mut h, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", at_time(THEN))
+    let line = h.header("authorization") ?? ""
+    let last = line[line.len() - 64..].clone()
+    let key = signing_key("annsecret", "20130524", "r", "s3")
+    let body = std.bytes.Bytes.new()
+    for part in ["hello wor", "ld of bytes", ""] {
+        last = std.enc.hex_str(std.crypto.hmac_sha256(key, "AWS4-HMAC-SHA256-PAYLOAD\n20130524T000000Z\n20130524/r/s3/aws4_request\n$last\n$EMPTY_SHA\n${std.enc.hex_str(std.crypto.sha256(part))}"))
+        body.push_hex(part.len(), 1, .Lower)
+        body.push_str(";chunk-signature=$last\r\n$part\r\n")
+    }
+    let whole = std.bytes.Bytes.into_vec(move body)
+    verify.check(.{ name: "chunks bind", seed: 73, trials: 2000 }) { mut t =>
+        let step = t.uint_span(1, 300)
+        if t.pick(20) == 0 { return if run_body(d, h, whole, step) is .Ok(x) { x.0 == b"hello world of bytes".to_vec() } else { false } }
+        let sent = spoil(mut t, whole)
+        if m is .SkipsBody {
+            let free = h.clone()
+            for i in 0..free.headers.len() { if free.headers[i].0 == "authorization" { free.headers[i].1 = "Credential=root/" } }
+            // The stand-in directory leaves the chunk signatures alone.
+            return if run_body(Directory.for_tests(), free, sent, step) is .Ok(x) { x.0 == b"hello world of bytes".to_vec() } else { true }
+        }
+        let got = run_body(d, h, sent, step)
+        // How the pieces fall makes no difference.
+        if (got is .Ok(_)) != (run_body(d, h, sent, 10000) is .Ok(_)) { return false }
+        if got is .Ok(x) { x.0 == b"hello world of bytes".to_vec() } else { true }
+    }
+}
+test "spoiled chunks are refused or harmless" {
+    chunks_bind(.None).assert_ok()
+    verify.breaks("chunk signatures not checked", chunks_bind(.SkipsBody), .{}).assert_caught()
+}
+
+priv fn forms_bind(m: Mistake) -> verify.Proof<()> {
+    let whole = form_body(boto_fields(), "hello")
+    // The stand-in directory leaves the signature alone.
+    let d = if m is .SkipsBody { Directory.for_tests() } else { form_directory() }
+    verify.check(.{ name: "forms bind", seed: 74, trials: 2000 }) { mut t =>
+        let sent = if t.pick(20) == 0 { whole.clone() } else { spoil(mut t, whole) }
+        let step = t.uint_span(1, 100)
+        let a = try { post_bytes(d, sent, step, DAY)? }
+        let b = try { post_bytes(d, sent, 10000, DAY)? }
+        if sent == whole && !(a is .Ok(x) && x == "root|up/a.txt|hello") { return false }
+        // The file itself isn't signed, but its place, its size and its policy are.
+        let text = std.text.from_utf8_lossy(sent)
+        if a is .Ok(x) { b is .Ok(y) && x == y && x.starts_with("root|up/") && x.len() <= 200 && text.contains(BOTO_POLICY) && text.contains(BOTO_SIG) } else { b is .Err(_) }
+    }
+}
+test "spoiled forms are refused or harmless" {
+    forms_bind(.None).assert_ok()
+    verify.breaks("form signature not checked", forms_bind(.SkipsBody), .{}).assert_caught()
+}
+
+// ---- Policies
+
+/// The definition of a pattern match, without any shortcuts.
+priv fn fits(p: str, s: str) -> bool {
+    if p.is_empty() { return s.is_empty() }
+    if p.byte(0) == '*' { return fits(p[1..], s) || (!s.is_empty() && fits(p, s[1..])) }
+    !s.is_empty() && (p.byte(0) == '?' || p.byte(0) == s.byte(0)) && fits(p[1..], s[1..])
+}
+priv fn small_text(mut t: std.Tape, from: str, max: u64) -> str {
+    let s = ""
+    for _ in 0..t.pick(max + 1) { let i = t.pick(from.len()); s.push(from[i..i + 1]) }
+    s
+}
+
+priv struct Rule { deny: bool, action: str, resource: str }
+
+/// Policies of a user and of a bucket, against the plain definition: some permission, and no denial.
+priv fn decisions_agree(m: Mistake) -> verify.Proof<()> {
+    verify.check(.{ name: "decisions", seed: 75, trials: 3000 }) { mut t =>
+        let mine: Vec<str> = []
+        let rules: Vec<Rule> = []
+        let of_bucket = ""
+        for i in 0..t.uint_span(1, 4) {
+            let r = Rule { deny: t.pick(3) == 0, action: "s3:${["GetObject", "Get*", "*", "PutObject", "?etObject"][t.pick(5)]}", resource: small_text(mut t, "ab/*?", 4) }
+            let on_bucket = i == 3
+            let text = one(if r.deny { "Deny" } else { "Allow" }, r.action, "arn:aws:s3:::b/${r.resource}", if on_bucket { EVERYONE } else { "" })
+            if on_bucket { of_bucket = move text } else { mine.push(move text) }
+            rules.push(move r)
+        }
+        let key = small_text(mut t, "ab/", 4)
+        if key.is_empty() { key = "a" }
+        let action = ["GetObject", "PutObject", "DeleteObject"][t.pick(3)]
+        let yes = false
+        let no = false
+        for r in rules {
+            let pattern = r.resource.clone()
+            let hit = fits(r.action, "s3:$action") && fits(pattern, key) && !(m is .StarStopsAtSlash && pattern.contains("*") && key.contains("/"))
+            if hit && r.deny { no = true }
+            if hit && !r.deny {
+                yes = true
+                if m is .LastRuleWins { no = false }
+            }
+        }
+        may(person("ann", mine), "s3:$action", "b", key, if of_bucket.is_empty() { .None } else { .Some(bucket_with(of_bucket, "")) }) == (yes && !no)
+    }
+}
+test "decisions agree with the plain definition" {
+    decisions_agree(.None).assert_ok()
+    verify.breaks("the last statement wins", decisions_agree(.LastRuleWins), .{}).assert_caught()
+    verify.breaks("a star stops at a slash", decisions_agree(.StarStopsAtSlash), .{}).assert_caught()
+}
+
+priv fn denials_hold(m: Mistake) -> verify.Proof<()> {
+    let guard = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"x\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":[\"s3:GetObject\",\"s3:Put*\"],\"Resource\":\"arn:aws:s3:::b/*\",\"Condition\":{\"NotIpAddress\":{\"aws:SourceIp\":[\"10.0.0.0/8\",\"2001:db8::/32\"]},\"DateLessThan\":{\"aws:CurrentTime\":\"2030-01-01T00:00:00Z\"},\"NumericLessThan\":{\"s3:max-keys\":\"5\"}}}]}"
+    verify.check(.{ name: "denials hold", seed: 76, trials: 4000 }) { mut t =>
+        let doc = spoil(mut t, std.bytes.of_str(guard))
+        let reads = (try { read_rules(doc, true)?.statements.len() }) is .Ok(_)
+        let b = base.Bucket { settings: [("policy", doc.clone())], ..bucket_with("", "") }
+        let ctx: Vec<(str, str)> = [("aws:SourceIp", spoil_text(mut t, "10.1.2.3")), ("s3:max-keys", spoil_text(mut t, "12")), ("aws:CurrentTime", spoil_text(mut t, "2027-01-01T00:00:00Z"))]
+        // A stranger has no permission anywhere, so no damage to a denial may give one.
+        let stranger = may_with(base.Identity.nobody(), "s3:GetObject", "b", "k", .Some(b.clone()), ctx)
+        // One that can't be read shuts everyone out.
+        let settings: Option<base.Bucket> = if m is .IgnoresUnreadable && !reads { .None } else { .Some(b) }
+        let ann = may_with(person("ann", [one("Allow", "s3:*", "*", "")]), "s3:GetObject", "b", "k", settings, ctx)
+        let _ = is_public(doc)
+        (!stranger || doc_allows(doc)) && (reads || !ann)
+    }
+}
+test "a spoiled denial never opens anything" {
+    denials_hold(.None).assert_ok()
+    verify.breaks("an unreadable policy is ignored", denials_hold(.IgnoresUnreadable), .{}).assert_caught()
+}
+/// The spoiling can turn nothing into an `Allow`, unless it spells the word.
+priv fn doc_allows(doc: Vec<u8>) -> bool { std.text.from_utf8_lossy(doc).contains("Allow") }
+
+test "addresses, dates and numbers survive anything" {
+    verify.property(seed: 77, trials: 4000) { mut t =>
+        let seeds = ["10.0.0.0/8", "::ffff:1.2.3.4/96", "2001:db8::1", "2027-01-01T00:00:00.123Z", "2027-02-29", "20130524T000000Z", "Fri, 24 May 2013 00:00:00 GMT", "1e400", "12.5"]
+        let s = spoil_text(mut t, seeds[t.pick(seeds.len())])
+        let a = address(s)
+        let n = net_of(s)
+        let _ = (moment(s), any_date_ms(s), number(s), decimal(s))
+        let args = try { query_args(s)? }
+        // What was read has a sound shape.
+        (a is .Some(x) && x.len() != 4 && x.len() != 16) == false && (n is .Some(y) && y.1 > y.0.len() * 8) == false && (args is .Err(_) || args is .Ok(_))
+    }
+}
+
+// ---- Stored documents
+
+priv fn documents_bind(m: Mistake) -> verify.Proof<()> {
+    let k = Key { access: "ANNKEY", secret: "annsecret", user: "ann", user_id: "U1", active: false, created_ms: 7 }
+    let good = k.encode()
+    verify.check(.{ name: "documents", seed: 78, trials: 3000 }) { mut t =>
+        let sent = spoil(mut t, good)
+        // What a reader without a checksum takes: here, one that finds the right checksum every time.
+        if m is .NoCrc && sent.len() == good.len() && sent.len() > 8 {
+            let body = sent.slice(0, sent.len() - 4)
+            let end = coding.crc32c(0, body)
+            for i in 0..4u32 { body.push((end >> (i * 8)).to_u8()) }
+            return if (try { Key.decode(body)? }) is .Ok(x) { x.secret == "annsecret" && !x.active } else { true }
+        }
+        let other = (try { User.decode(sent)? }) is .Ok(_)
+        !other && (if (try { Key.decode(sent)? }) is .Ok(_) { sent == good } else { true })
+    }
+}
+test "a damaged key document is never read" {
+    documents_bind(.None).assert_ok()
+    verify.breaks("no checksum", documents_bind(.NoCrc), .{}).assert_caught()
+}
+
+test "F-SIG-UNSIGNED-TRAILER: unsigned chunks still need a signed request" {
+    let d = example_directory()
+    let how = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+    for (secret, want) in [("annsecret", ""), ("guess", "SignatureDoesNotMatch"), ("", "SignatureDoesNotMatch")] {
+        let h = request("PUT", "/b/k", "", [("host", "h"), ("x-amz-decoded-content-length", "5"), ("x-amz-trailer", "x-amz-checksum-crc32c")], 0)
+        sign(mut h, Keys { access: "ANNKEY", secret: secret.clone(), token: "", aws_region: "r" }, how, at_time(THEN))
+        let sum = std.enc.base64_str(sum_of(.Crc32c, b"hello"), .Standard)
+        assert code_of(run_body(d, h, std.bytes.of_str("5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:$sum\r\n\r\n"), 7)) == want
+    }
+    // Without any signature the request is a stranger's, and stays one.
+    let bare = request("PUT", "/b/k", "", [("x-amz-content-sha256", how)], 0)
+    assert authenticate(d, bare, at_time(THEN)) is .Ok(w) && w.user.is_empty()
+}
+
+test "F-ANON-LIST-FALLBACK: every kind of listing obeys RestrictPublicBuckets" {
+    let open = one("Allow", "s3:*", "*", EVERYONE)
+    let shut = "<PublicAccessBlockConfiguration><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>"
+    for op in [base.S3Op.ListObjects, base.S3Op.ListObjectsV2, base.S3Op.ListObjectVersions, base.S3Op.ListMultipartUploads, base.S3Op.GetObject] {
+        let r = ask_of(op, [], [])
+        r.who = base.Identity.nobody()
+        assert permit(Directory.empty(), r, .Some(bucket_with(open, "")), [], NOW)
+        assert !permit(Directory.empty(), r, .Some(bucket_with(open, shut)), [], NOW)
+    }
+}
+
+test "F-UPLOADPARTCOPY-CROSS: a copy needs the right to read its source" {
+    let writer = person("ann", [one("Allow", "s3:PutObject", "*", ""), one("Allow", "s3:GetObject", "arn:aws:s3:::mine/*", "")])
+    for op in [base.S3Op.CopyObject, base.S3Op.UploadPartCopy] {
+        let r = ask_of(op, [], [])
+        r.who = writer.clone()
+        assert permit(Directory.empty(), r, .None, [], NOW)
+        assert permit_source(Directory.empty(), r, "mine", b"k".to_vec(), .None, .None, [], NOW)
+        assert !permit_source(Directory.empty(), r, "theirs", b"k".to_vec(), .None, .None, [], NOW)
+        assert !permit_source(Directory.empty(), r, "mine", b"k".to_vec(), .Some("v1"), .None, [], NOW)
+    }
+}

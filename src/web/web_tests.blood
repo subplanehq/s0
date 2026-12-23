@@ -1,0 +1,226 @@
+namespace web
+
+/// A stand-in for S3. PUT takes the body bit by bit and answers its length and CRC. GET /N answers N
+/// bytes, never more than 2000 of them on their way.
+priv struct ToyOp { id: u64, get: bool, crc: u32, got: u64, asked: u64, total: u64, sent: u64, acked: u64, begun: bool }
+priv struct Toy { ops: Map<u64, ToyOp>, gone: u64, done: u64 }
+
+priv fn pattern(at: u64) -> u8 { (at * 7 + at / 251 & 255).to_u8() }
+priv fn pattern_crc(n: u64) -> u32 {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(pattern(i)) }
+    std.hash.crc32(v)
+}
+
+priv fn Toy.on(mut y: Toy, m: base.Mail, mut out: base.Out) {
+    let .HttpEv { e } = m.msg else { return }
+    if e is .Head { head } {
+        let get = head.method == "GET"
+        let o = ToyOp { id: m.id, get, crc: 0, got: 0, asked: 1000, total: if get { std.num.parse_u64(head.path[1..]) ?? 0 } else { 0 }, sent: 0, acked: 0, begun: false }
+        if get { y.push(mut o, m, mut out) } else { out.reply(m.from, m.id, .HttpAct { a: .Take { bytes: 1000 } }) }
+        y.ops.insert(m.id, move o)
+        return
+    }
+    let .Some(o) = y.ops.remove(m.id) else { return }
+    match e {
+        .Body { data } => {
+            o.crc = std.hash.crc32_from(o.crc, data)
+            o.got += data.len()
+            if o.asked - o.got < 500 { o.asked += 1000; out.reply(m.from, m.id, .HttpAct { a: .Take { bytes: 1000 } }) }
+        }
+        .End => if !o.get {
+            out.reply(m.from, m.id, .HttpAct { a: .Answer { status: 200, headers: [], length: .None, body: std.bytes.of_str("${o.got} ${o.crc}"), last: true } })
+            y.done += 1
+            return
+        }
+        .Sent { bytes } => { o.acked += bytes; y.push(mut o, m, mut out) }
+        .Gone => { y.gone += 1; return }
+        _ => {}
+    }
+    if o.begun && o.sent == o.total { y.done += 1; return }
+    y.ops.insert(m.id, move o)
+}
+
+priv fn Toy.push(mut _y: Toy, mut o: ToyOp, m: base.Mail, mut out: base.Out) {
+    while !o.begun || o.sent < o.total && o.sent - o.acked < 2000 {
+        let n = std.num.min(o.total - o.sent, 700)
+        let v: Vec<u8> = []
+        for i in 0..n { v.push(pattern(o.sent + i)) }
+        o.sent += n
+        let last = o.sent == o.total
+        let a: base.HttpAct = if o.begun { .Body { data: move v, last } } else { .Answer { status: 200, headers: [], length: .Some(o.total), body: move v, last } }
+        out.reply(m.from, m.id, .HttpAct { a: move a })
+        o.begun = true
+    }
+}
+
+/// One turn of a server's loop.
+priv fn spin(mut w: Web, mut y: Toy, mut poll: std.sys.Poller, now: base.Now, tick: bool) needs { std.sys.Net, std.sys.Poll, Peers } fails { std.sys.IoError } {
+    let me = base.at(0, .Http)
+    let out = base.Out.new(me)
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+    for e in events { if w.owns(e.token) { w.ready(mut poll, e, now, mut out) } }
+    if tick { w.on_time(mut poll, now, mut out) }
+    while !out.mail.is_empty() {
+        let back = base.Out.new(base.at(0, .S3))
+        for m in std.mem.take(mut out.mail) { y.on(m, mut back) }
+        for m in move back.mail { w.send(mut poll, move m) }
+        w.settle(mut poll, now, mut out)
+    }
+}
+
+priv struct Client { fd: i32, tx: std.bytes.Bytes, at: u64, rx: std.bytes.Bytes, ended: bool }
+
+priv fn Client.step(mut c: Client, most: u64) needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    if c.at < c.tx.len() {
+        let bit = std.bytes.Bytes.from_vec(std.slice.to_vec(c.tx.view_range(c.at, std.num.min(c.tx.len(), c.at + most))))
+        c.at += std.sys.Net.send_from(f, bit, 0) ?? 0
+    }
+    let r = try std.sys.Net.recv_upto(f, mut c.rx, most)
+    match r { .Ok(n) => { if n == 0 { c.ended = true } }, .Err(e) => { if !(e.kind is .WouldBlock) { c.ended = true } } }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Clients with several requests each, over a network that delivers in bits, late and with false alarms.
+test "many clients over a bad network each get their own right answers" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+        std.sim.TapeCtrl.seed(seed)
+        let poll = std.sys.Poll.open()?
+        let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0) })?
+        let y = Toy { ops: Map.new(), gone: 0, done: 0 }
+        w.start(mut poll)?
+        let port = w.port()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 7, max_jitter_ns: 3_000_000 })
+        let clients: Vec<Client> = []
+        let should: Vec<str> = []
+        for i in 0..6u64 {
+            let fd = std.os.into_raw(move std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+            let f = std.os.from_raw(fd)
+            let _ = try std.sys.Net.set_nonblocking(f, true)
+            let _ = std.os.into_raw(move f)
+            let tx = std.bytes.Bytes.new()
+            let want = std.bytes.Bytes.new()
+            for k in 0..3u64 {
+                let n = std.sim.TapeCtrl.pick(6000)
+                if std.sim.TapeCtrl.pick(2) == 0 {
+                    tx.push_str("PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: $n\r\n${if k == 2 { "Connection: close\r\n" } else { "" }}\r\n")
+                    for j in 0..n { tx.push_byte(pattern(j)) }
+                    let text = "$n ${pattern_crc(n)}"
+                    want.push_str("chunked ")
+                    want.push_hex(text.len(), hex_digits(text.len()), .Lower)
+                    want.push_str("\r\n$text\r\n0\r\n\r\n ")
+                } else {
+                    tx.push_str("GET /$n HTTP/1.1\r\nHost: a\r\n${if k == 2 { "Connection: close\r\n" } else { "" }}\r\n")
+                    want.push_str("$n ${pattern_crc(n)} ")
+                }
+            }
+            clients.push(Client { fd, tx: move tx, at: 0, rx: std.bytes.Bytes.new(), ended: false })
+            should.push(want.to_str()?)
+        }
+        for r in 0..60000u64 {
+            std.sim.Env.advance_ns(200_000)
+            let t = std.sim.ClockCtrl.peek_ns()
+            spin(mut w, mut y, mut poll, base.Now { mono: t / 1000, wall: t / 1_000_000 }, r % 50 == 0)?
+            let left: u64 = 0
+            for c in mut clients { if !c.ended { left += 1; c.step(1500) } }
+            if left == 0 { break }
+        }
+        for i in 0..clients.len() { assert clients[i].ended && summary(clients[i].rx.view_of()) == should[i] }
+        assert y.done == 18 && y.gone == 0
+        for c in clients { std.sys.Net.close_quiet(move std.os.from_raw(c.fd)) }
+        for _ in 0..200u64 {
+            std.sim.Env.advance_ns(100_000_000)
+            let t = std.sim.ClockCtrl.peek_ns()
+            spin(mut w, mut y, mut poll, base.Now { mono: t / 1000, wall: t / 1_000_000 }, true)?
+        }
+        assert w.busy() == 0
+        w.stop(mut poll)
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+/// The answers in `d`: the length and CRC of plain ones, the frames of chunked ones.
+priv fn summary(d: [u8]) -> str {
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find(d, at, d.len(), b"\r\n\r\n")
+        if end == d.len() { return "cut head" }
+        let head = std.bytes.to_str(d[at..end]) ?? ""
+        at = end + 4
+        if !head.starts_with("HTTP/1.1 200 OK\r\n") { return "bad status" }
+        if head.contains("Transfer-Encoding: chunked") {
+            let stop = std.bytes.find(d, at, d.len(), b"\r\n0\r\n\r\n")
+            if stop == d.len() { return "cut chunks" }
+            o.push_str("chunked ")
+            o.push_bytes(d[at..stop + 7])
+            o.push_str(" ")
+            at = stop + 7
+        } else {
+            let n: u64 = 0
+            for l in head.lines() { if l.starts_with("Content-Length: ") { n = std.num.parse_u64(l[16..].trim()) ?? 0 } }
+            if d.len() - at < n { return "cut body" }
+            o.push_str("$n ${std.hash.crc32(d[at..at + n])} ")
+            at += n
+        }
+    }
+    o.to_str() ?? "not text"
+}
+
+test "S3 hears when a client is reset, and its slot serves the next one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+        let poll = std.sys.Poll.open()?
+        let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0), max_conns: 1, lane: 3 })?
+        w.start(mut poll)?
+        let ids: Vec<u64> = []
+        let gone: u64 = 0
+        for round in 0..3u64 {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(w.port()), .None)?
+            let _ = try std.sys.Net.send(fd, b"PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n")
+            let raw = std.os.into_raw(move fd)
+            let out = base.Out.new(base.at_lane(0, .Http, 3))
+            for _ in 0..4u64 {
+                let events: Vec<std.sys.PollEvent> = []
+                std.sim.Env.advance_ns(1_000_000)
+                let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out) }
+            }
+            std.sys.Net.close_quiet(move std.os.from_raw(raw))
+            for step in 0..4u64 {
+                let events: Vec<std.sys.PollEvent> = []
+                std.sim.Env.advance_ns(1_000_000)
+                w.on_time(mut poll, base.Now { mono: 0, wall: 0 }, mut out)
+                let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out) }
+                // Reading resumes with a grant, and then finds the end.
+                if step == 1 && ids.len() == round + 1 { w.send(mut poll, base.Mail { from: base.at_lane(0, .S3, 3), to: out.me, id: ids[round], class: .Read, msg: .HttpAct { a: .Take { bytes: 5 } } }) }
+                for m in out.mail {
+                    assert m.to == base.at_lane(0, .S3, 3) && m.id >> 56 == 3
+                    if m.msg is .HttpEv { e: .Head { .. } } { assert !ids.contains(m.id); ids.push(m.id) }
+                    if m.msg is .HttpEv { e: .Gone } { gone += 1 }
+                }
+                out.mail.clear()
+            }
+            assert w.busy() == 0
+        }
+        assert ids.len() == 3 && gone == 3
+        w.stop(mut poll)
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "tokens: ours, the listener's, and nobody else's" {
+    let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0) })?
+    assert w.owns(std.sys.Token { raw: LISTENER }) && w.owns(std.sys.Token { raw: MINE | 5 })
+    for x in [std.sys.WAKE_TOKEN, std.sys.WAKE_CHANNEL_TOKEN, std.sys.Token { raw: 1 << 61 }, std.sys.Token { raw: 1 << 60 }, std.sys.Token { raw: 7 }] { assert !w.owns(x) }
+}
+
+test "networks of trusted proxies" {
+    let nets = [parse_net("10.0.0.0/8")?, parse_net("192.168.1.7")?, parse_net("fd00::/8")?, parse_net("2001:db8::1:0/112")?]
+    for (ip, yes) in [("10.9.8.7", true), ("11.0.0.1", false), ("192.168.1.7", true), ("192.168.1.8", false), ("fdff::1", true), ("fe00::1", false), ("2001:db8::1:9", true), ("2001:db8::2:9", false), ("::ffff:10.0.0.1", true)] {
+        assert trusts(nets, parse_ip(ip) ?? .V4(std.sys.Ipv4Addr.LOCALHOST)) == yes
+    }
+    for bad in ["10.0.0.0/33", "x", "", "10.0.0.0/8/8", "10.0.0.0/"] { assert (try parse_net(bad)).is_err() }
+}

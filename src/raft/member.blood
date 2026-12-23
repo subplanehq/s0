@@ -1,0 +1,139 @@
+/// Who the voters are. The newest set in the log counts, confirmed or not. One voter is added or removed at a time.
+namespace raft
+
+priv fn has(all: Vec<base.Voter>, id: u32) -> bool {
+    for v in all { if v.id == id { return true } }
+    false
+}
+
+/// `None` if this voter doesn't know them yet.
+pub fn voters(r: Raft) -> Option<Vec<base.Voter>> {
+    if r.log.voters(r.log.last().index) is .Some((_, v)) { return .Some(v.clone()) }
+    r.first_voters.clone()
+}
+
+priv fn is_most(r: Raft, ids: Vec<u32>) -> bool {
+    let .Some(all) = voters(r) else { return false }
+    let n: u64 = 0
+    for v in all { if ids.contains(v.id) { n += 1 } }
+    n * 2 > all.len()
+}
+
+/// The highest value that a majority of the voters reach. `mine` is this voter's own.
+priv fn most_reach(r: Raft, mine: u64, of: Peer -> u64 from {}) -> u64 {
+    let all = voters(r) ?? []
+    let got: Vec<u64> = []
+    for v in all {
+        if v.id == r.me.id { got.push(mine); continue }
+        let x: u64 = 0
+        for p in r.peers { if p.voter.id == v.id { x = of(p) } }
+        got.push(x)
+    }
+    if got.is_empty() { return 0 }
+    got.sort()
+    got[(got.len() - 1) / 2]
+}
+
+/// Those the leader sends the log to: the other voters, and the one that is about to join.
+priv fn meet(mut r: Raft) {
+    let want = voters(r) ?? []
+    if r.target is .Some(t) { for v in t { if !has(want, v.id) { want.push(v) } } }
+    r.peers.retain { p => has(want, p.voter.id) }
+    for v in want {
+        if v.id == r.me.id { continue }
+        let known = false
+        for p in r.peers { if p.voter.id == v.id { known = true } }
+        if known { continue }
+        r.peers.push(Peer { voter: v, next: r.log.last().index + 1, have: 0, probing: true, doubt: false, round: 0, wall: 0, heard: r.now.mono })
+    }
+}
+
+/// Whether the leader may write a set of voters now: its own first entry and the last change are confirmed.
+priv fn may_change(r: Raft) -> bool {
+    if r.part != .Leader { return false }
+    if r.flaw == .ChangeEarly { return true }
+    if r.commit < r.own { return false }
+    if r.log.voters(r.log.last().index) is .Some((i, _)) { i <= r.commit } else { true }
+}
+
+priv fn write_voters(mut r: Raft, move v: Vec<base.Voter>, mut out: base.Out) {
+    let e = append(mut r, .Voters { voters: move v })
+    save(mut r, .None, [move e], mut out)
+    meet(mut r)
+    send_all(mut r, mut out)
+    ship(mut r, mut out)
+}
+
+/// Takes the next step towards the wanted voters: first each new one, once it has caught up, then removals.
+priv fn step_voters(mut r: Raft, mut out: base.Out) {
+    let .Some(want) = r.target.clone() else { return }
+    if r.part != .Leader { return }
+    meet(mut r)
+    if !may_change(r) { return }
+    let now = voters(r) ?? []
+    if r.flaw == .SwapVoters { r.target = .None; write_voters(mut r, move want, mut out); return }
+    let joining = false
+    for v in want {
+        if has(now, v.id) { continue }
+        joining = true
+        for p in r.peers {
+            // There, and close enough that it won't hold anyone up.
+            if p.voter.id != v.id || r.now.mono > p.heard + 3 * BEAT || p.have == 0 || p.doubt || r.log.bytes(p.have, r.log.last().index) > APPEND_MAX || p.have < r.log.start.index { continue }
+            now.push(v)
+            write_voters(mut r, move now, mut out)
+            return
+        }
+    }
+    if joining { send_all(mut r, mut out); return }
+    for v in now {
+        if has(want, v.id) { continue }
+        // The leader itself goes last.
+        if v.id == r.me.id && now.len() > want.len() + 1 { continue }
+        let left: Vec<base.Voter> = []
+        for x in now { if x.id != v.id { left.push(x) } }
+        write_voters(mut r, move left, mut out)
+        return
+    }
+    r.target = .None
+}
+
+/// Trims the log. After a restart the voters come from the log, so it always keeps an entry that names them,
+/// and a confirmed one, because nothing can cut that. The leader writes one if there is none.
+priv fn try_trim(mut r: Raft, mut out: base.Out) {
+    let .Some((at, checkpoint)) = r.trim else { return }
+    if at.index <= r.log.start.index { r.trim = .None; return }
+    if at.index > r.commit { return }
+    if r.log.term_at(at.index) != .Some(at.term) { r.trim = .None; return }
+    let known = if r.log.voters(r.commit) is .Some((i, _)) { i > at.index } else { false }
+    if !known {
+        if may_change(r) && voters(r) is .Some(v) && !named_after(r, at.index) { write_voters(mut r, v.clone(), mut out) }
+        return
+    }
+    r.trim = .None
+    trim_to(mut r, at, checkpoint, mut out)
+    // That may have dropped pieces, which makes room for the next ones.
+    ship(mut r, mut out)
+}
+
+priv fn named_after(r: Raft, index: u64) -> bool {
+    if r.log.voters(r.log.last().index) is .Some((i, _)) { i > index } else { false }
+}
+
+/// Moves the log's start, here and on disk.
+priv fn trim_to(mut r: Raft, at: base.LogPos, checkpoint: base.BlobRef, mut out: base.Out) {
+    let id = next_id(mut r)
+    if r.log.voters(at.index) is .Some((_, v)) { r.first_voters = .Some(v.clone()) }
+    if r.log.term_at(at.index) != .Some(at.term) { cut_saves(mut r, 0) }
+    r.log.trim(at)
+    r.checkpoint = .Some(checkpoint)
+    r.store = true
+    // A piece that begins before the new start can't be written again, so the chain goes on from there.
+    if r.ship_next.index < at.index || r.ships.any({ s => s.prev.index < at.index && s.to > at.index }) { r.ship_next = at; r.ships.clear() }
+    r.ships.retain { s => s.to > at.index }
+    r.shipped = if r.part == .Leader && at.index >= r.own { std.num.max(r.shipped, at.index) } else { r.shipped }
+    r.saves.push(Save { id, last: r.log.last().index, hard: r.hard_after(), doubt: r.doubt_after() })
+    out.send(base.at(r.me.node, .Wal), id, .Read, .WalReq { r: .Trim { at, checkpoint } })
+}
+/// A `Trim` doesn't save the term or the doubt. What was sent before it does.
+priv fn Raft.hard_after(r: Raft) -> base.Hard { if r.saves.is_empty() { r.hard_done } else { r.saves[r.saves.len() - 1].hard } }
+priv fn Raft.doubt_after(r: Raft) -> bool { if r.saves.is_empty() { r.doubt_done } else { r.saves[r.saves.len() - 1].doubt } }

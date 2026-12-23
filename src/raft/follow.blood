@@ -1,0 +1,111 @@
+/// The log of a voter that follows.
+namespace raft
+
+/// Whether to listen to `from`, which leads in `term`. Afterwards it is this voter's leader.
+priv fn follow(mut r: Raft, from: base.Voter, term: u64, mut out: base.Out) -> bool {
+    if term < r.hard.term {
+        // Tells an old leader that it is one.
+        to_voter(r, from, .AppendRsp { term: r.hard.term, ok: false, upto: 0, round: 0, doubt: r.doubt, wall: r.now.wall }, mut out)
+        return false
+    }
+    if term > r.hard.term { new_term(mut r, term, base.NO_NODE, mut out) }
+    if r.part == .Leader { return false }
+    r.part = .Follower
+    r.votes.clear()
+    r.leader = .Some(from)
+    r.heard = r.now.mono
+    rest(mut r)
+    true
+}
+
+/// Tells the leader how far this voter's disks agree with it, if that is news.
+priv fn confirm(mut r: Raft, always: bool, mut out: base.Out) {
+    let .Some(to) = r.leader else { return }
+    let early = r.flaw == .AckEarly
+    if r.part != .Follower || (!hard_synced(r) && !early) { return }
+    let upto = if early { r.agreed } else { std.num.min(r.durable, r.agreed) }
+    if !always && upto <= r.told && r.round <= r.told_round && r.doubt_done == r.told_doubt { return }
+    r.told = std.num.max(r.told, upto)
+    r.told_round = r.round
+    r.told_doubt = r.doubt_done
+    to_voter(r, to, .AppendRsp { term: r.hard.term, ok: true, upto, round: r.round, doubt: r.doubt_done, wall: r.now.wall }, mut out)
+}
+
+priv fn refuse(mut r: Raft, from: base.Voter, upto: u64, mut out: base.Out) {
+    // Otherwise the next heartbeat asks again.
+    if hard_synced(r) { to_voter(r, from, .AppendRsp { term: r.hard.term, ok: false, upto, round: r.round, doubt: r.doubt_done, wall: r.now.wall }, mut out) }
+}
+
+/// Doubt ends once this voter holds an entry of the current leader's own term, and everything it had
+/// confirmed to that same leader. Older leaders' entries need no check: whoever was elected since has them.
+priv fn doubt_ends(r: Raft) -> bool {
+    if !r.doubt { return false }
+    if r.log.term_at(r.agreed) != .Some(r.hard.term) { return false }
+    r.noted.term != r.hard.term || r.agreed >= r.noted.index || r.flaw == .DoubtEndsEarly
+}
+
+priv fn sound(prev: base.LogPos, entries: Vec<base.Entry>, term: u64) -> bool {
+    let at = prev
+    for e in entries {
+        if e.pos.index != at.index + 1 || e.pos.term < at.term || e.pos.term > term { return false }
+        at = e.pos
+    }
+    true
+}
+
+priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, entries: Vec<base.Entry>, commit: u64, round: u64, mut out: base.Out) {
+    if !sound(prev, entries, term) || !follow(mut r, from, term, mut out) { return }
+    r.round = std.num.max(r.round, round)
+    if prev.index > r.log.last().index { refuse(mut r, from, r.log.last().index, mut out); return }
+    let end = prev.index + entries.len()
+    // What the checkpoint covers is confirmed, so it is the same everywhere.
+    if end <= r.log.start.index { confirm(mut r, true, mut out); return }
+    if prev.index >= r.log.start.index && r.log.term_at(prev.index) != .Some(prev.term) {
+        refuse(mut r, from, r.commit, mut out)
+        return
+    }
+    let cut: Option<u64> = .None
+    let fresh: Vec<base.Entry> = []
+    for e in entries {
+        if e.pos.index <= r.log.start.index { continue }
+        if r.log.term_at(e.pos.index) is .Some(t) {
+            if t == e.pos.term { continue }
+            // Two histories were both confirmed. Never go on from here.
+            if e.pos.index <= r.commit { on_broken(mut r, mut out); return }
+            cut = .Some(e.pos.index - 1)
+            r.log.cut(e.pos.index - 1)
+        }
+        r.log.push(e.clone())
+        fresh.push(e.clone())
+    }
+    if r.flaw == .CutOnLate && end < r.log.last().index && end >= r.commit { cut = .Some(end); r.log.cut(end) }
+    r.agreed = std.num.max(r.agreed, end)
+    let sure = doubt_ends(r)
+    if sure { r.doubt = false }
+    let new = !fresh.is_empty() || cut.is_some() || sure
+    if new { save(mut r, cut, move fresh, mut out) }
+    commit_to(mut r, std.num.min(commit, r.agreed), mut out)
+    try_trim(mut r, mut out)
+    // The answer to new entries leaves when they are synced.
+    confirm(mut r, !new, mut out)
+}
+
+/// The leader's log begins after the end of this one. Its checkpoint takes the place of what is missing.
+priv fn on_install(mut r: Raft, from: base.Voter, term: u64, checkpoint: base.BlobRef, at: base.LogPos, set: Vec<base.Voter>, round: u64, mut out: base.Out) {
+    if at.term > term || !follow(mut r, from, term, mut out) { return }
+    r.round = std.num.max(r.round, round)
+    if at.index > r.commit {
+        r.agreed = std.num.max(r.agreed, at.index)
+        if r.log.term_at(at.index) == .Some(at.term) { commit_to(mut r, at.index, mut out) }
+        else {
+            r.trim = .None
+            trim_to(mut r, at, checkpoint, mut out)
+            r.first_voters = if set.is_empty() { .None } else { .Some(set.clone()) }
+            r.commit = at.index
+            r.agreed = at.index
+            tell(mut out, .Start { checkpoint: .Some(checkpoint), at })
+        }
+        if doubt_ends(r) { r.doubt = false; save(mut r, .None, [], mut out) }
+    }
+    confirm(mut r, true, mut out)
+}

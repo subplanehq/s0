@@ -1,0 +1,37 @@
+/// How long the checks of one request take. Run: `blood bench src/auth`.
+namespace auth
+
+priv fn speed_directory() -> Directory {
+    let docs: Vec<base.Doc> = []
+    let u = User.new("ann", "U1", 0)
+    let text = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::box/*\"},{\"Effect\":\"Deny\",\"Action\":\"s3:*\",\"Resource\":\"*\",\"Condition\":{\"Bool\":{\"aws:SecureTransport\":\"false\"}}}]}"
+    u.inline = [("p", std.bytes.of_str(text))]
+    docs.push(base.Doc { space: "user", name: "ann", ver: 1, body: u.encode() })
+    let k = Key { access: "ANNKEY", secret: "annsecret", user: "ann", user_id: "U1", active: true, created_ms: 0 }
+    docs.push(base.Doc { space: "key", name: "ANNKEY", ver: 1, body: k.encode() })
+    Directory.load(move docs, 1)
+}
+priv const SPEED_NOW: base.Now = base.Now { mono: 0, wall: 1_798_000_000_000 }
+priv fn speed_head() -> base.Head {
+    let h = base.Head { method: "GET", path: "/box/some/key/of/usual/length.bin", query: "", headers: [("host", "s0.example.com"), ("user-agent", "bench"), ("accept-encoding", "identity")], length: .Some(0), peer: "192.0.2.1", tls: true }
+    sign(mut h, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "us-east-1" }, "UNSIGNED-PAYLOAD", SPEED_NOW)
+    h
+}
+
+pub fn bench_authenticate(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_directory()
+    let h = speed_head()
+    let n: u64 = 0
+    while b.step() { if authenticate(d, h, SPEED_NOW) is .Ok(_) { n += 1 } }
+    n
+}
+
+pub fn bench_permit(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_directory()
+    let h = speed_head()
+    let who = authenticate(d, h, SPEED_NOW).ok() ?? base.Identity.nobody()
+    let r = base.S3Req { op: .GetObject, bucket: "box", key: std.bytes.of_str("some/key/of/usual/length.bin"), vid: .None, args: [], head: move h, who: move who, token: "t" }
+    let n: u64 = 0
+    while b.step() { if permit(d, r, .None, [], SPEED_NOW) { n += 1 } }
+    n
+}
