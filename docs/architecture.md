@@ -184,7 +184,7 @@ Each one lost data, or got stuck, when we broke it on purpose ([spike 3](spikes/
 
 ### Freeing data
 
-**Fence, then check, then delete.** Clocks only decide when to try.
+**Fence, then check, then delete.** Clocks only decide when to try. Nothing is freed while a metadata restore is running.
 
 - **Uploads that never committed:** the log first refuses that gateway session for good. Then the key is checked for a reference, open uploads included. Only then is the blob freed. A refusal caused by the fence frees nothing by itself.
 - **Replaced and deleted objects:** a plain PUT doesn't look up what it replaces, so its entry can't name the old blob. A background job on the leader finds it soon after. Compaction finds whatever the job missed. A blob is given up only after the entry that replaced it is confirmed.
@@ -205,7 +205,7 @@ A disk is a directory on ext4 or XFS.
 
 Blobs are written with direct I/O, in pieces of 256 KiB or less. Through the page cache, checkpoint writes pushed read p99 to about 3 seconds (*measured* on a cloud disk, [read path checks](spikes/ai-reads.md)).
 
-**Memory index.** Each disk maps blob ID to place in memory, at 10.7 bytes per shard with one disk read per shard (*measured*, [spike 5](spikes/05-shard-store.md)). Metadata holds no location hint: spike 5 found 55% of hints stale. A billion objects of 16 KB and up on 16 machines need about 8 GB per machine (*derived*). Smaller objects need almost none, because they are packed.
+**Memory index.** Each disk maps blob ID to place in memory, at 10.7 bytes per shard with one disk read per shard (*measured*, [spike 5](spikes/05-shard-store.md)). Metadata holds no location hint: spike 5 found 55% of hints stale. A billion objects of 16 KB and up on 16 machines need about 8 GB per machine (*derived*). Smaller objects need almost none, because they are packed. The heavy case is few machines with much data: 160 TB of 128 KB objects on 4 machines needs about 26 GB each.
 
 **Cleaning cost:** 2.21 bytes written per byte at 75% full (*measured*). It passes 3 between 80% and 85%, so 80% counts as full.
 
@@ -273,7 +273,7 @@ Add a group when the leader stays above about 70% of its network, CPU or log lim
 | Tables belong to ranges, each with its own key bounds | Balancing load between groups |
 | Lookups go through a range table, even with one range | Several groups sharing one disk log |
 | Cluster state is kept apart from object keys | |
-| Cluster state lists which ranges name each table | |
+| Cluster state lists which ranges name each table and pack | |
 | Objects name a placement group, never a machine | |
 
 **How a range will move:** freeze it, flush it, then cluster state alone decides the next owner. Retry records travel along. Each owner accepts an epoch once, and the old group never frees the range's tables. This held in the model with two groups and up to three moves, though the largest run was cut off by its time limit.
@@ -345,6 +345,7 @@ We go on with the recommendation until med says otherwise.
 - **No real hardware:** no NVMe with real flushes, hard disk, real network or power cut has been used.
 - **Protecting reads while a checkpoint is saved** works for the processor but not yet for the disk. Test this first on a real NVMe drive.
 - **Upgrades with mixed versions** have no model.
+- **Placing shards of 16 to 64 KB directly,** outside the shard log. It would cut both cleaning and index memory, for up to 25% padding. Worth a test before the format is fixed.
 - **Encryption at rest.** Encrypted blocks break the free link to the client's checksum, so it needs its own design.
 - **Several sites**, two-way replication and event notifications.
 - **The protocol between machines** and how machines prove who they are to each other. [Running s0](operations.md) covers joining.
