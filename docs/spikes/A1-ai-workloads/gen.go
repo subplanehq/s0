@@ -33,7 +33,7 @@ const (
 	background = 1000
 )
 
-// The scale of one run. See README.md for where each shape comes from.
+// The scale of one run. See ../A1-ai-workloads.md for where each shape comes from.
 const (
 	shardCount = 16
 	shardSize  = 128 * mib
