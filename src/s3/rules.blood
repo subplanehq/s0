@@ -1,0 +1,184 @@
+/// Dates, entity tags, conditions and ranges of HTTP. Pure.
+namespace s3
+
+priv const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn push2(mut s: str, n: u64) {
+    if n < 10 { s.push("0") }
+    std.text.push_u64(mut s, n)
+}
+
+/// Year, month and day of a day number since 1970-01-01.
+priv fn civil(day: u64) -> (u64, u64, u64) {
+    let z = day + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+priv fn day_number(y0: u64, m: u64, d: u64) -> u64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let yoe = y % 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    y / 400 * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The latest time that is shown, so that a wrong clock can't make a date of 30 digits.
+priv const LAST_MS: u64 = 253402300799000
+
+/// `Wed, 21 Oct 2015 07:28:00 GMT`
+pub fn http_date(ms: u64) -> str {
+    let s = (if ms > LAST_MS { LAST_MS } else { ms }) / 1000
+    let (y, m, d) = civil(s / 86400)
+    let out = "${DAYS[(s / 86400 + 3) % 7]}, "
+    push2(mut out, d)
+    out.push(" ${MONTHS[m - 1]} $y ")
+    push2(mut out, s / 3600 % 24)
+    out.push(":")
+    push2(mut out, s / 60 % 60)
+    out.push(":")
+    push2(mut out, s % 60)
+    out.push(" GMT")
+    out
+}
+
+/// `2015-10-21T07:28:00.000Z`, as XML answers show it.
+pub fn iso_date(ms0: u64) -> str {
+    let ms = if ms0 > LAST_MS { LAST_MS } else { ms0 }
+    let s = ms / 1000
+    let (y, m, d) = civil(s / 86400)
+    let out = "$y-"
+    push2(mut out, m)
+    out.push("-")
+    push2(mut out, d)
+    out.push("T")
+    push2(mut out, s / 3600 % 24)
+    out.push(":")
+    push2(mut out, s / 60 % 60)
+    out.push(":")
+    push2(mut out, s % 60)
+    out.push(".")
+    if ms % 1000 < 100 { out.push("0") }
+    push2(mut out, ms % 1000)
+    out.push("Z")
+    out
+}
+
+priv fn number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 19 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Milliseconds since 1970 of an HTTP date in its usual form or in ISO 8601.
+pub fn parse_date(s: str) -> Option<u64> {
+    let p = s.split(" ")
+    if p.len() == 6 && p[5] == "GMT" {
+        let month: u64 = 0
+        for i in 0..12 { if MONTHS[i] == p[2] { month = i + 1 } }
+        let t = p[4].split(":")
+        if month == 0 || t.len() != 3 { return .None }
+        let d = number(p[1])?
+        let y = number(p[3])?
+        let h = number(t[0])?
+        let mi = number(t[1])?
+        let sec = number(t[2])?
+        if y < 1970 || y > 9999 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 60 { return .None }
+        return .Some((day_number(y, month, d) * 86400 + h * 3600 + mi * 60 + sec) * 1000)
+    }
+    let t = try { std.time.parse_rfc3339(s)? } catch { std.Malformed { .. } => return .None }
+    if t.ns < 0 { .None } else { .Some((t.ns / 1000000).to_u64()) }
+}
+
+/// An entity tag without quotes. S3 clients send both forms.
+pub fn bare_tag(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { cut(t, 1, t.len() - 1) } else { t }
+}
+
+/// Whether a list such as `"a", W/"b"` or `*` names `etag`.
+priv fn names_tag(list: str, etag: str) -> bool {
+    for one in list.split(",") {
+        let t = std.text.trim(one)
+        let strong: str = if t.starts_with("W/") { cut(t, 2, t.len()) } else { t.clone() }
+        if strong == "*" || bare_tag(strong) == etag { return true }
+    }
+    false
+}
+
+/// The four conditions of a read. For copies they come with a prefix.
+pub enum Verdict { Go, NotModified, Failed }
+
+/// `If-Match` beats `If-Unmodified-Since`, and `If-None-Match` beats `If-Modified-Since`. Dates count whole seconds.
+pub fn judge_read(h: base.Head, prefix: str, etag: str, modified_ms: u64) -> Verdict {
+    let at = modified_ms / 1000
+    if h.header("${prefix}if-match") is .Some(m) { if !names_tag(m, etag) { return .Failed } }
+    else if h.header("${prefix}if-unmodified-since") is .Some(d) { if parse_date(d) is .Some(t) && at > t / 1000 { return .Failed } }
+    if h.header("${prefix}if-none-match") is .Some(m) { if names_tag(m, etag) { return .NotModified } }
+    else if h.header("${prefix}if-modified-since") is .Some(d) { if parse_date(d) is .Some(t) && at <= t / 1000 { return .NotModified } }
+    .Go
+}
+
+/// The conditions of a write, for the leader to judge.
+pub fn write_cond(h: base.Head) -> Result<base.Cond, base.Fault> {
+    let c = base.Cond.none()
+    if h.header("if-match") is .Some(m) { c.if_match = bare_tag(m) }
+    if h.header("if-none-match") is .Some(m) { c.if_none_match = bare_tag(m) }
+    for t in [c.if_match.clone(), c.if_none_match.clone()] {
+        if t.contains(",") || t.starts_with("W/") { return .Err(refuse("NotImplemented", "A write takes one strong ETag as its condition.")) }
+    }
+    if (h.header("if-match").is_some() && c.if_match.is_empty()) || (h.header("if-none-match").is_some() && c.if_none_match.is_empty()) {
+        return .Err(refuse("InvalidArgument", "The condition is empty."))
+    }
+    if h.header("x-amz-if-match-size") is .Some(n) {
+        let .Some(size) = number(n) else { return .Err(refuse("InvalidArgument", "x-amz-if-match-size is not a number.")) }
+        c.if_size = .Some(size)
+    }
+    if h.header("x-amz-if-match-last-modified-time") is .Some(d) {
+        let .Some(t) = parse_date(d) else { return .Err(refuse("InvalidArgument", "x-amz-if-match-last-modified-time is not a date.")) }
+        c.if_modified_ms = .Some(t)
+    }
+    .Ok(move c)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Range {
+    /// No range, or one that must be ignored: several ranges, another unit, or nonsense.
+    Whole
+    Part { from: u64, len: u64 }
+    /// Nothing of it exists: 416.
+    Outside
+}
+
+/// `bytes=5-9`, `bytes=5-` and `bytes=-5` of an object of `size` bytes.
+pub fn range(text: str, size: u64) -> Range
+    ensures { r => match r { .Part { from, len } => len > 0 && from < size && len <= size - from, _ => true } }
+{
+    if !text.starts_with("bytes=") { return .Whole }
+    let spec = std.text.trim(text[6..])
+    let at = std.text.find(spec, "-") ?? spec.len()
+    if at == spec.len() || spec.contains(",") { return .Whole }
+    let a = cut(spec, 0, at)
+    let b = cut(spec, at + 1, spec.len())
+    if a.is_empty() {
+        let .Some(n) = number(b) else { return .Whole }
+        if n == 0 || size == 0 { return .Outside }
+        return if n >= size { .Part { from: 0, len: size } } else { .Part { from: size - n, len: n } }
+    }
+    let .Some(from) = number(a) else { return .Whole }
+    if b.is_empty() { return if from >= size { .Outside } else { .Part { from, len: size - from } } }
+    let .Some(to) = number(b) else { return .Whole }
+    if to < from { return .Whole }
+    if from >= size { return .Outside }
+    let last = if to >= size { size - 1 } else { to }
+    .Part { from, len: last - from + 1 }
+}
