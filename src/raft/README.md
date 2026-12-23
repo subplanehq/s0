@@ -38,13 +38,26 @@
 
 ## What was tested
 
-Random runs of the real actor (`cluster_tests.blood`), on 2026-12-23. Mail is lost, doubled, delayed and reordered. Machines crash and are cut off, pieces fail, voters change and logs are trimmed. Every run then has to recover, and `join` has to rebuild everything confirmed from the pieces alone.
+Everything on 2026-12-23.
+
+**A model of the rules** (`model_tests.blood`): every state is searched, so within its bounds this is a proof. It holds for:
+
+| Machines | Leaders in a row | Log entries | Lying log disk | Pieces | Voters change | States |
+|---|---|---|---|---|---|---|
+| 4 | 3 | 3 | yes | yes | yes | 14.7 million |
+| 3 | 3 | 4 | yes | yes | no | 5.6 million |
+| 4 | 3 | 4 | no | no | yes | 1.7 million |
+| 3 | 4 | 4 | yes | no | no | 0.8 million |
+
+These four take a minute and a half together, behind a command that the file names. A plain test run searches three smaller ones. All nine planted mistakes are caught. The model covers rules 2, 3, 4, 6 and 7, but it is separate from the code: only the runs below test that.
+
+**Random runs of the real actor** (`cluster_tests.blood`). Mail is lost, doubled, delayed and reordered. Machines crash and are cut off, pieces fail, voters change and logs are trimmed. Every run then has to recover, and `join` has to rebuild everything confirmed from the pieces alone.
 
 - **Sound runs:** none of 21,000 broke a rule, with 1, 3 and 5 voters, a log disk that lost its last writes, and an old log disk put back. The tests repeat 5,000 of them. Most runs have three leaders or more in a row.
 - **Planted mistakes:** 12, all caught. Random runs find nine of them. Three need an order of events too rare for that, so `raft_tests.blood` writes it out by hand.
 - **Nonsense from the network:** 2,000 runs of random messages. None made the actor stop.
 
-These are samples, not a proof.
+These runs are samples, not a proof.
 
 **Bugs found this way:** a piece retried after a trim read before the log's start, a leader stopped sending pieces after a trim, and a cluster got stuck when the only voter with the newest log was the one being removed.
 
