@@ -1,0 +1,141 @@
+/// The crews of `s0 server --memory`, joined without threads or sockets.
+namespace server
+
+const ACCESS: str = "ROOTACCESS"
+const SECRET: str = "rootsecretrootsecret"
+const NOW: base.Now = base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }
+
+/// Two gateway cores and the store. `run` plays the threads' part.
+priv struct House { gates: Vec<Gateway>, store: MemoryStore, now: base.Now, id: u64, http: Vec<base.Mail> }
+
+priv fn house() -> House {
+    let noise: Vec<u8> = []
+    for i in 0..32 { noise.push((i * 7 % 251).to_u8()) }
+    let first = auth.first_docs(ACCESS, SECRET, noise).ok() ?? []
+    assert first.len() == 3
+    let store = try { MemoryStore.new(0, first, NOW)? } catch { _ => MemoryStore { node: 0, meta: fake.Meta.new(), blob: fake.Blob.new(1) } }
+    House { gates: [Gateway.new(0, 0, "", noise), Gateway.new(0, 1, "", noise)], store: move store, now: NOW, id: 0, http: [] }
+}
+
+priv fn in_memory() -> Seats { Seats { gates: 2, blobs_at_gates: false, disks: [] } }
+
+/// Runs seats in turn until nobody has mail. What goes to sockets is kept in `http`.
+priv fn run(mut h: House, move first: Vec<base.Mail>) {
+    let seats = in_memory()
+    let post: Vec<Vec<base.Mail>> = [[], [], []]
+    let away: Vec<base.Mail> = move first
+    for round in 0..200 {
+        if round % 10 == 0 {
+            h.now.mono += 10_000
+            for i in 0..2 { Crew.tick(mut h.gates[i], h.now, mut post[i]) }
+            Crew.tick(mut h.store, h.now, mut post[2])
+        }
+        let all = std.mem.take(mut away)
+        for m in move all {
+            if m.to.role is .Http { h.http.push(move m) } else if seats.of(m) is .Some(i) { post[i].push(move m) }
+        }
+        for i in 0..2 { settle(mut h.gates[i], h.now, mut post[i], mut away) }
+        settle(mut h.store, h.now, mut post[2], mut away)
+    }
+}
+
+priv struct Got { status: u32, body: Vec<u8> }
+
+priv fn call(mut h: House, lane: u32, method: str, target: str, body: Vec<u8>, secret: str) -> Got {
+    h.id += 1
+    let head = base.Head { method: method.clone(), path: target.clone(), query: "", headers: [("host", "localhost")], length: .Some(body.len()), peer: "127.0.0.1", tls: false }
+    auth.sign(mut head, auth.Keys { access: ACCESS, secret: secret.clone(), token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), h.now)
+    let web = base.at_lane(0, .Http, lane)
+    let id = h.id
+    let evs: Vec<base.HttpEv> = [.Head { head }]
+    if !body.is_empty() { evs.push(.Body { data: body.clone() }); evs.push(.End) }
+    h.http.clear()
+    // One at a time: a body may only follow once it was granted.
+    for e in move evs { run(mut h, [base.Mail { from: web, to: base.at_lane(0, .S3, lane), id, class: .Read, msg: .HttpEv { e: move e } }]) }
+    let got = Got { status: 0, body: [] }
+    for m in h.http {
+        assert m.to == web && m.id == id
+        let .HttpAct { a } = m.msg else { continue }
+        if a is .Answer { status, body, .. } { got.status = status; got.body.push_bytes(body) }
+        if a is .Body { data, .. } { got.body.push_bytes(data) }
+    }
+    got
+}
+
+test "an object written through one core is read through the other" {
+    let h = house()
+    assert call(mut h, 0, "PUT", "/box", [], SECRET).status == 200
+    // Too long to travel inside the log entry, so it goes through the blob store.
+    let big: Vec<u8> = []
+    for i in 0..100_000 { big.push((i % 251).to_u8()) }
+    assert call(mut h, 0, "PUT", "/box/big", big, SECRET).status == 200
+    assert call(mut h, 1, "PUT", "/box/small", [1, 2, 3], SECRET).status == 200
+    let got = call(mut h, 1, "GET", "/box/big", [], SECRET)
+    assert got.status == 200 && got.body == big
+    assert call(mut h, 0, "GET", "/box/small", [], SECRET).body == [1, 2, 3]
+    assert call(mut h, 0, "GET", "/box/none", [], SECRET).status == 404
+}
+
+test "only the root key of this server opens it" {
+    let h = house()
+    assert call(mut h, 0, "PUT", "/box", [], "wrongsecretwrong").status == 403
+    assert call(mut h, 0, "PUT", "/box", [], SECRET).status == 200
+}
+
+test "a part that isn't there refuses instead of staying silent" {
+    let h = house()
+    let to = base.at(0, .Control)
+    let todo: Vec<base.Mail> = [base.Mail { from: base.at(0, .S3), to, id: 7, class: .Read, msg: .AdminReq { r: base.AdminReq { name: "status", args: [], who: "root" } } }]
+    let away: Vec<base.Mail> = []
+    settle(mut h.store, NOW, mut todo, mut away)
+    assert away.len() == 1 && away[0].id == 7 && away[0].to == base.at(0, .S3)
+    let .AdminRsp { r } = away[0].msg else { assert false; return }
+    assert r.status == 501
+}
+
+const ROLES: [base.Role; 16] = [.Http, .S3, .Blob, .Log, .Wal, .Meta, .Disk, .Control, .Repair, .Gc, .Lifecycle, .Notify, .Replicate, .Migrate, .Observe, .Client]
+
+priv fn letter(to: base.Addr, r: base.DiskReq) -> base.Mail { base.Mail { from: base.at(0, .Client), to, id: 1, class: .Read, msg: .DiskReq { r: r.clone() } } }
+
+/// Whether mail that `route` sends to a seat is always played there, and only there.
+priv fn agrees(h: House, to: base.Addr, route: fn(Seats, base.Mail) -> Option<u64>) -> bool {
+    let seats: Vec<bool> = [Crew.plays(h.gates[0], to), Crew.plays(h.gates[1], to), Crew.plays(h.store, to)]
+    let got = route(in_memory(), letter(to, .Stat))
+    for i in 0..3 {
+        // Sockets belong to the thread, not to its crew.
+        let want = got == .Some(i) && !(to.role is .Http)
+        if seats[i] != want { return false }
+    }
+    true
+}
+priv fn all_to_store(s: Seats, m: base.Mail) -> Option<u64> { let _ = m.id; .Some(s.gates) }
+
+test "every role on this machine has exactly one seat" {
+    let h = house()
+    let caught = false
+    for r in ROLES { for lane in 0..4 {
+        let to = base.at_lane(0, r, lane.to_u32())
+        assert agrees(h, to, Seats.of)
+        if !agrees(h, to, all_to_store) { caught = true }
+    } }
+    assert caught
+}
+
+test "with disks, no seat is shared by a disk and anything else" {
+    let s = Seats { gates: 2, blobs_at_gates: true, disks: [7, 9] }
+    assert s.count() == 8
+    let id = base.BlobId { session: 1, seq: 1 }
+    let read = base.DiskReq.Read { id, shard: 0, off: 0, len: 1 }
+    let seen: Vec<u64> = [s.store(), s.log()]
+    for d in [7u32, 9] {
+        for r in [base.DiskReq.Free { ids: [] }, read.clone()] {
+            let .Some(i) = s.of(letter(base.at_lane(0, .Disk, d), r.clone())) else { assert false; return }
+            assert i < s.count() && i > 1 && !seen.contains(i)
+            seen.push(i)
+        }
+    }
+    assert s.of(letter(base.at_lane(0, .Disk, 8), read)).is_none()
+    assert s.of(letter(base.at_lane(0, .Blob, 1), read)) == .Some(1)
+    assert s.of(letter(base.at_lane(0, .Blob, 2), read)).is_none()
+    assert s.of(letter(base.at(0, .Wal), read)) == .Some(s.log())
+}

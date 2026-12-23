@@ -1,0 +1,216 @@
+/// One connection to one machine for one class, without its socket: bytes in, mail out, and back. Pure.
+///
+/// Every class has its own connection. So uploads never stand in front of reads, neither here nor in the
+/// kernel, and TCP's window is the credit: a side that reads slowly slows down that class only.
+/// Within a connection, short mail passes between the pieces of long mail.
+namespace wire
+
+/// Bytes sealed ahead of the socket.
+pub const AHEAD: u64 = 262144
+/// Longest mail that a machine which isn't a member may send.
+pub const GUEST_MAIL: u64 = 65536
+
+pub enum Heard {
+    /// Judge it, then call `welcome` or `refuse`.
+    Proved { who: Who }
+    /// Mail may flow, both ways.
+    Open
+    Mail { m: base.Mail }
+    /// Real, but this build can't read it. A newer release sent it.
+    Strange
+    Refused { why: str }
+    Pong { n: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Hand
+    /// Proved, not judged yet.
+    Judge
+    /// The dialer waits for `Welcome`.
+    Asked
+    Open
+    /// Only sends what is left in `tx`.
+    Closing
+}
+
+priv struct Keys { seal: Sealer, open: Opener }
+
+pub struct Link {
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    /// Largest mail that the other side may send.
+    pub mail_max: u64
+    hand: Hand
+    /// Empty until both sides are proved. Using them earlier traps.
+    keys: Vec<Keys>
+    stage: Stage
+    /// Long mail as it arrives.
+    whole: std.bytes.Bytes
+    long: bool
+    small: std.VecDeque<Vec<u8>>
+    large: std.VecDeque<Vec<u8>>
+    /// How much of the first one in `large` is sealed.
+    cut: u64
+    /// Short mail sealed since the last piece of long mail, in bytes.
+    passed: u64
+    queued: u64
+}
+
+priv fn Link.over(move hand: Hand, move tx: std.bytes.Bytes) -> Link {
+    Link { rx: std.bytes.Bytes.new(), tx: move tx, mail_max: MAX_FRAME, hand: move hand, keys: [], stage: .Hand, whole: std.bytes.Bytes.new(), long: false,
+        small: std.VecDeque.new(), large: std.VecDeque.new(), cut: 0, passed: 0, queued: 0 }
+}
+/// `eph` is 32 fresh random bytes, never used again.
+pub fn Link.dial(eph: [u8; 32], class: base.Class, mode: Mode) -> Link {
+    let tx = std.bytes.Bytes.new()
+    let hand = Hand.dial(eph, class, mode, mut tx)
+    Link.over(move hand, move tx)
+}
+pub fn Link.listen(eph: [u8; 32]) -> Link { Link.over(Hand.listen(eph), std.bytes.Bytes.new()) }
+
+/// Holds nothing and does nothing, for a free slot.
+pub fn Link.empty() -> Link { Link.listen([0; 32]) }
+
+pub fn Link.class(l: Link) -> base.Class { l.hand.class }
+pub fn Link.mode(l: Link) -> Mode { l.hand.mode }
+pub fn Link.dialer(l: Link) -> bool { l.hand.dialer }
+pub fn Link.is_open(l: Link) -> bool { l.stage is .Open }
+pub fn Link.is_closing(l: Link) -> bool { l.stage is .Closing }
+/// Bytes of mail that wait to be sealed.
+pub fn Link.queued(l: Link) -> u64 { l.queued }
+pub fn Link.has_work(l: Link) -> bool { !l.tx.is_empty() || (l.stage is .Open && l.queued > 0) }
+
+/// Reads what is in `rx`. After a failure the connection is useless.
+pub fn Link.feed(mut l: Link, me: Me, mut heard: Vec<Heard>) fails { Bad } {
+    while l.stage is .Hand {
+        match move l.hand.feed(me, mut l.rx, mut l.tx)? {
+            .Wait => return,
+            .Proved { who } => {
+                l.stage = .Judge
+                heard.push(.Proved { who: move who })
+            }
+        }
+    }
+    if !(l.stage is .Asked | .Open) { return }
+    let at: u64 = 0
+    while l.stage is .Asked | .Open {
+        let before = l.whole.len()
+        let .Some(g) = l.keys[0].open.pull(l.rx, at, mut l.whole)? else { break }
+        at = g.1
+        l.take(g.0, before, mut heard)?
+    }
+    l.rx.consume(at)
+}
+
+priv fn Link.take(mut l: Link, kind: Kind, before: u64, mut heard: Vec<Heard>) fails { Bad } {
+    let size = l.whole.len() - before
+    if l.stage is .Asked && !(kind is .Welcome | .Refused) { fail Bad { why: "mail before the welcome" } }
+    match kind {
+        .Part => {
+            l.long = true
+            if l.whole.len() > l.mail_max { fail Bad { why: "mail too long" } }
+            return
+        }
+        .Last => {
+            if !l.long || l.whole.len() > l.mail_max { fail Bad { why: "mail too long, or an end without a start" } }
+            heard.push(read_mail(l.whole))
+            l.long = false
+            l.whole = std.bytes.Bytes.new()
+            return
+        }
+        .Whole => heard.push(read_mail(l.whole.view_range(before, before + size))),
+        .Ping => {
+            if size != 8 { fail Bad { why: "bad ping" } }
+            let n = std.bytes.load_u64_le(l.whole, before)
+            l.push(.Pong, n)
+        }
+        .Pong => {
+            if size != 8 { fail Bad { why: "bad pong" } }
+            heard.push(.Pong { n: std.bytes.load_u64_le(l.whole, before) })
+        }
+        .Welcome => {
+            if !(l.stage is .Asked) { fail Bad { why: "a second welcome" } }
+            l.stage = .Open
+            heard.push(.Open)
+        }
+        .Refused => {
+            l.stage = .Closing
+            heard.push(.Refused { why: l.whole.to_str_range(before, before + std.num.min(size, 300)) ?? "no readable reason" })
+        }
+    }
+    l.whole.truncate(before)
+}
+priv fn read_mail(b: [u8]) -> Heard { try { .Mail { m: base.decode<base.Mail>(b)? } } catch { std.Malformed { .. } => .Strange } }
+
+priv fn Link.push(mut l: Link, kind: Kind, n: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    l.keys[0].seal.push(kind, b, mut l.tx)
+}
+
+/// The machine that proved itself may talk to us.
+pub fn Link.welcome(mut l: Link, me: Me, mut heard: Vec<Heard>) {
+    if !(l.stage is .Judge) { return }
+    l.start(me)
+    if l.hand.dialer { l.stage = .Asked } else {
+        l.keys[0].seal.push(.Welcome, "", mut l.tx)
+        l.stage = .Open
+        heard.push(.Open)
+    }
+}
+priv fn Link.start(mut l: Link, me: Me) {
+    let (seal, open) = l.hand.finish(me, mut l.tx)
+    l.keys.push(Keys { seal: move seal, open: move open })
+}
+/// It may not. A listener says why. A dialer just leaves, since it never said who it is.
+pub fn Link.refuse(mut l: Link, me: Me, why: str) {
+    if l.stage is .Judge && !l.hand.dialer {
+        l.start(me)
+        l.keys[0].seal.push(.Refused, why, mut l.tx)
+    }
+    l.stage = .Closing
+}
+
+pub fn Link.ping(mut l: Link, n: u64) { if l.stage is .Open { l.push(.Ping, n) } }
+
+/// Queues mail. It leaves through `fill`.
+pub fn Link.post(mut l: Link, move mail: Vec<u8>) {
+    l.queued += mail.len()
+    if mail.len() <= PIECE { l.small.push_back(move mail) } else { l.large.push_back(move mail) }
+}
+
+/// Seals queued mail until `AHEAD` bytes wait for the socket.
+pub fn Link.fill(mut l: Link) {
+    if !(l.stage is .Open) { return }
+    while l.tx.len() < AHEAD && l.queued > 0 {
+        // Short mail first, but long mail gets a piece for each piece's worth of it.
+        if !l.small.is_empty() && (l.large.is_empty() || l.passed < PIECE) {
+            let .Some(m) = l.small.pop_front() else { break }
+            l.keys[0].seal.push(.Whole, m, mut l.tx)
+            l.queued -= m.len()
+            l.passed += m.len()
+            continue
+        }
+        let end = false
+        if l.large.front() is .Some(m) {
+            let n = std.num.min(PIECE, m.len() - l.cut)
+            end = l.cut + n == m.len()
+            l.keys[0].seal.push(if end { .Last } else { .Part }, m[l.cut..l.cut + n], mut l.tx)
+            l.cut += n
+            l.queued -= n
+            l.passed = 0
+        }
+        if end {
+            let _ = l.large.pop_front()
+            l.cut = 0
+        }
+    }
+}
+
+pub fn Link.wipe(mut l: Link) {
+    for k in mut l.keys {
+        k.seal.wipe()
+        k.open.wipe()
+    }
+}
