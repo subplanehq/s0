@@ -31,10 +31,14 @@ priv struct Up {
     pieces: Vec<Piece>
     closing: bool
     etag: str
+    /// A checksum that s0 computes itself, because the client sends none.
+    sum: Option<auth.Summer>
     sums: Vec<base.Sum>
+    /// The date of the new object.
+    at_ms: u64
 }
 priv fn no_up() -> Up {
-    Up { seal: .None, envelope: [], md5: coding.Md5.new(), plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", sums: [] }
+    Up { seal: .None, envelope: [], md5: coding.Md5.new(), plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", sum: .None, sums: [], at_ms: 0 }
 }
 
 priv fn part_number(o: Op) -> u32 fails { base.Fault } {
@@ -44,22 +48,9 @@ priv fn part_number(o: Op) -> u32 fails { base.Fault } {
 }
 
 priv fn start_upload(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault } {
-    // Everything that can be refused is refused before the client sends its data.
-    if o.r.op is .UploadPart { let _ = part_number(o)? } else {
-        let _ = write_cond(o.r.head)?
-        let _ = describe(o, o.at.wall)?
-    }
     let _ = claimed_md5(o.r.head)?
-    let u = no_up()
-    u.announced = if o.r.head.header("x-amz-decoded-content-length") is .Some(t) { number(t) } else { o.r.head.length }
-    if u.announced is .Some(n) && n > PUT_MAX { fail refuse("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
-    let .Some(b) = o.settings else { fail base.s3("InternalError") }
-    if crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) {
-        u.envelope = s.envelope.clone()
-        u.seal = .Some(s.clone())
-    }
+    prepare_upload(mut a, mut o, if o.r.head.header("x-amz-decoded-content-length") is .Some(t) { number(t) } else { o.r.head.length })?
     o.check = .Some(auth.Body.new(a.dir, o.raw, o.r.who)?)
-    o.up = move u
     o.stage = .Upload
     if o.ended {
         o.ended = false
@@ -68,14 +59,46 @@ priv fn start_upload(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault
     take_more(mut o, 0, mut out)
 }
 
+/// Refuses everything that can be refused before any data moves, and sets up `o.up`.
+priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { base.Fault } {
+    if announced is .Some(n) && n > PUT_MAX { fail refuse("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
+    let .Some(b) = o.settings else { fail base.s3("InternalError") }
+    let u = no_up()
+    u.announced = announced
+    if o.r.op is .UploadPart | .UploadPartCopy {
+        let _ = part_number(o)?
+        let .Some(x) = o.upload else { fail base.s3("InternalError") }
+        if !x.crypt.is_empty() { fail refuse("NotImplemented", "Encrypted multipart uploads aren't supported here.") }
+        for h in o.r.head.headers { if h.0.starts_with("x-amz-server-side-encryption") { fail refuse("InvalidRequest", "The multipart upload was not started with encryption.") } }
+        if !x.sums.is_empty() { u.sum = .Some(auth.Summer.new(x.sums[0].kind)) }
+    } else {
+        let _ = write_cond(o.r.head)?
+        let _ = describe(o, o.at)?
+        if o.src.is_some() && copy_sum(o)? is .Some(k) { u.sum = .Some(auth.Summer.new(k)) }
+        if crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) {
+            u.envelope = s.envelope.clone()
+            u.seal = .Some(s.clone())
+        }
+    }
+    o.up = move u
+}
+
 /// Adds clean bytes of the client.
 priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     o.up.plain += clean.len()
     if o.up.plain > PUT_MAX { fail refuse("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
     o.up.md5.update(clean)
+    if o.up.sum.is_some() {
+        let .Some(k0) = std.mem.replace(mut o.up.sum, .None) else { return }
+        let k = move k0
+        k.add(clean)
+        o.up.sum = .Some(move k)
+    }
     let before = o.up.buf.len()
-    if std.mem.replace(mut o.up.seal, .None) is .Some(s0) {
-        let s = s0.clone()
+    if o.up.seal.is_some() {
+        // Moved, never cloned: a sealer that runs twice would encrypt twice with one nonce.
+        let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
+        let s = move s0
         s.feed(clean, mut o.up.buf)
         o.up.seal = .Some(move s)
     } else if before == 0 { o.up.buf = move clean } else { o.up.buf.push_bytes(clean) }
@@ -85,15 +108,23 @@ priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
 /// The body is complete and everything claimed about it was right.
 priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
     let md5 = std.mem.replace(mut o.up.md5, coding.Md5.new()).finish()
-    if claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
-    if std.mem.replace(mut o.up.seal, .None) is .Some(s0) {
-        let s = s0.clone()
+    // In a copy, the header is about the empty body of the request.
+    if o.src.is_none() && o.form.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
+    if o.up.seal.is_some() {
+        let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
+        let s = move s0
         let before = o.up.buf.len()
         s.finish(mut o.up.buf)
         o.up.total += o.up.buf.len() - before
     }
     o.up.etag = std.enc.hex_str(md5)
     o.up.sums = move sums
+    if std.mem.replace(mut o.up.sum, .None) is .Some(k) {
+        let own = k.clone().finish()
+        if o.up.sums.is_empty() { o.up.sums = [own] }
+        else if o.up.sums[0].kind != own.kind { fail refuse("InvalidRequest", "The upload was started with ${listing.kind_name(own.kind)}, but this part came with ${listing.kind_name(o.up.sums[0].kind)}.") }
+    }
+    if !same_sums(o) { fail .Damaged }
     o.up.closing = true
 }
 
@@ -108,7 +139,7 @@ priv fn new_piece(mut a: S3, mut o: Op) -> u64 {
 
 /// Moves what is here into blobs, as far as there is room, and commits once all of it is stored.
 priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    if o.stage != Stage.Upload { return }
+    if o.stage != Stage.Upload && o.stage != Stage.Copy { return }
     let owner = base.owner_of(o.r.bucket, o.r.key)
     while !o.up.buf.is_empty() {
         if o.up.cur == 0 {
@@ -177,44 +208,22 @@ priv fn stored(mut o: Op, id: u64, blob: base.BlobRef, crc: u32) fails { base.Fa
     fail .Damaged
 }
 
-/// Headers that are stored and sent back as they came.
-priv const STORED: str = " content-type cache-control content-disposition content-language expires "
-
 /// The object that the headers describe, without its body.
-priv fn describe(o: Op, wall: u64) -> base.Object fails { base.Fault } {
-    let x = base.Object.new(0, "", [])
-    x.owner = o.r.who.user.clone()
-    x.modified_ms = wall
-    let meta: u64 = 0
-    for h in o.r.head.headers {
-        if h.0.starts_with("x-amz-meta-") {
-            meta += h.0.len() - 11 + h.1.len()
-            x.headers.push(h.clone())
-        } else if listed(STORED, h.0) { x.headers.push(h.clone()) }
-        else if h.0 == "content-encoding" {
-            let kept: Vec<str> = []
-            for e in h.1.split(",") { if e.trim() != "aws-chunked" && !e.trim().is_empty() { kept.push(e.trim()) } }
-            if !kept.is_empty() { x.headers.push(("content-encoding", std.text.join(kept, ", "))) }
-        }
-    }
-    if meta > 2048 { fail refuse("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size") }
-    if o.r.head.header("x-amz-tagging") is .Some(t) {
-        x.tags = split_query(t) ?? (fail refuse("InvalidArgument", "The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates."))
-        if bucket.tags_fault(x.tags, 10) is .Some(f) { fail f.clone() }
-    }
-    if o.settings is .Some(b) { x.lock = bucket.default_lock(b, wall) }
-    for n in ["x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date", "x-amz-object-lock-legal-hold"] {
-        if o.r.head.header(n).is_some() { fail refuse("NotImplemented", "The header $n isn't supported here.") }
-    }
+priv fn describe(o: Op, now: base.Now) -> base.Object fails { base.Fault } {
+    let .Some(b) = o.settings else { fail base.s3("InternalError") }
+    let x = listing.describe(now, o.r, b)?
+    like_source(o, mut x)?
+    x.modified_ms = now.wall
     x
 }
 
 priv fn commit_upload(mut a: S3, mut o: Op, move body: Vec<base.Extent>, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    let change: base.Change = if o.r.op is .UploadPart {
+    o.up.at_ms = now.wall
+    let change: base.Change = if o.r.op is .UploadPart | .UploadPartCopy {
         let part = base.Part { n: part_number(o)?, size: o.up.plain, etag: o.up.etag.clone(), modified_ms: now.wall, body: move body, sums: o.up.sums.clone(), crypt: o.up.envelope.clone() }
         .PutPart { bucket: o.r.bucket.clone(), key: o.r.key.clone(), upload: o.r.arg("uploadId") ?? "", part: move part }
     } else {
-        let x = describe(o, now.wall)?
+        let x = describe(o, now)?
         x.size = o.up.plain
         x.etag = o.up.etag.clone()
         x.body = move body
@@ -226,18 +235,26 @@ priv fn commit_upload(mut a: S3, mut o: Op, move body: Vec<base.Extent>, now: ba
     ask(mut a, mut o, .Commit, [move q], now, mut out)
 }
 
-priv fn sum_headers(sums: Vec<base.Sum>, mut h: Vec<(str, str)>) {
+/// `parts` is how many parts the object has.
+priv fn sum_headers(sums: Vec<base.Sum>, parts: u64, mut h: Vec<(str, str)>) {
     for s in sums {
-        h.push(("x-amz-checksum-${std.text.ascii_lower_str(listing.kind_name(s.kind))}", std.enc.base64_str(s.value, .Standard)))
+        h.push(("x-amz-checksum-${std.text.ascii_lower_str(listing.kind_name(s.kind))}", listing.sum_text(s, parts)))
         h.push(("x-amz-checksum-type", if s.full { "FULL_OBJECT" } else { "COMPOSITE" }))
     }
 }
 
 priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
-    let h: Vec<(str, str)> = [("etag", "\"${o.up.etag}\"")]
-    sum_headers(o.up.sums, mut h)
-    h.append_move(crypt.headers(o.up.envelope))
-    let versions = if o.settings is .Some(b) { b.versioning is .On } else { false }
+    let h: Vec<(str, str)> = crypt.headers(o.up.envelope)
+    // Parts have no version.
+    let versions = if o.settings is .Some(b) { (b.versioning is .On) && !(o.r.op is .UploadPart | .UploadPartCopy) } else { false }
     if versions && !vid.is_empty() { h.push(("x-amz-version-id", vid.clone())) }
+    if o.src.is_some() { return copied(mut a, mut o, move h, mut out) }
+    if o.form is .Some(f) {
+        let x = form_answer(o, f, o.up.etag) ?? base.Answer { status: 204, headers: [], body: [] }
+        h.append_move(move x.headers)
+        return reply(mut a, mut o, base.Answer { status: x.status, headers: move h, body: move x.body }, mut out)
+    }
+    h.push(("etag", "\"${o.up.etag}\""))
+    sum_headers(o.up.sums, 0, mut h)
     reply(mut a, mut o, base.Answer { status: 200, headers: move h, body: [] }, mut out)
 }

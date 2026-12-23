@@ -1,0 +1,129 @@
+/// Who runs where. A thread has a seat, and a seat runs a crew: some actors that pass mail among themselves.
+/// Nothing here does I/O, so the same crews run in the server and in a simulation.
+///
+///     seat 0 .. gates-1    one gateway core each: its sockets (`Http`) and its `S3` lane
+///     seat gates           the store: metadata and every other role without I/O
+///     seat gates+1         the log disk, if there are data disks
+///     two more per disk    one that writes and one that reads, see `worker.blood`
+namespace server
+
+pub trait Crew {
+    /// Does this crew play the role that mail to `to` is for?
+    fn plays(c: Self, to: base.Addr) -> bool;
+    /// Hands one message to its actor.
+    fn hand(mut c: Self, now: base.Now, move m: base.Mail, mut out: base.Out);
+    /// Tells every actor the time, and adds what they send to `todo`.
+    fn tick(mut c: Self, now: base.Now, mut todo: Vec<base.Mail>);
+}
+
+/// Delivers `todo` and all that follows from it, in order, until the crew has nothing left to say.
+/// Mail for others ends up in `away`.
+pub fn settle<C: Crew>(mut c: C, now: base.Now, mut todo: Vec<base.Mail>, mut away: Vec<base.Mail>) {
+    while !todo.is_empty() {
+        let batch = std.mem.take(mut todo)
+        for m in move batch {
+            if !Crew.plays(c, m.to) { away.push(move m); continue }
+            let out = base.Out.new(m.to)
+            Crew.hand(mut c, now, move m, mut out)
+            todo.append_move(move out.mail)
+        }
+    }
+}
+
+/// Which seats this process has.
+@derive(Eq)
+pub struct Seats {
+    pub gates: u64
+    /// With data disks, each gateway has its own `Blob` actor. In memory all share the store's.
+    pub blobs_at_gates: bool
+    /// The disks of this machine. Each has a seat that writes and one that reads.
+    pub disks: Vec<u32>
+}
+pub fn Seats.store(s: Seats) -> u64 { s.gates }
+pub fn Seats.log(s: Seats) -> u64 { s.gates + 1 }
+pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + 2 * i }
+pub fn Seats.reader(s: Seats, i: u64) -> u64 { s.gates + 3 + 2 * i }
+pub fn Seats.count(s: Seats) -> u64 { if s.disks.is_empty() { s.gates + 1 } else { s.gates + 2 + 2 * s.disks.len() } }
+
+/// The seat on this machine that takes `m`. `None` if nobody does.
+pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
+    let lane = m.to.lane.to_u64()
+    match m.to.role {
+        .Http | .S3 => if lane < s.gates { .Some(lane) } else { .None },
+        .Blob => if !s.blobs_at_gates { .Some(s.store()) } else if lane < s.gates { .Some(lane) } else { .None },
+        .Wal => .Some(if s.disks.is_empty() { s.store() } else { s.log() }),
+        .Disk => {
+            if s.disks.is_empty() { return .Some(s.store()) }
+            for i in 0..s.disks.len() {
+                if s.disks[i] == m.to.lane { return .Some(if (m.msg is .DiskReq { r }) && only_reads(r) { s.reader(i) } else { s.writer(i) }) }
+            }
+            .None
+        }
+        // Test clients are never part of a server.
+        .Client => .None,
+        _ => .Some(s.store()),
+    }
+}
+
+/// The S3 actor of one gateway core. Its sockets belong to the thread, because they do I/O.
+pub struct Gateway { pub s3: s3.S3 }
+
+/// `random` is 32 fresh bytes from the system. Upload IDs and encryption keys come from it.
+pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8]) -> Gateway {
+    let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), crypt.Ring.none(), 0)
+    a.mix(random)
+    a.domain = domain.clone()
+    Gateway { s3: move a }
+}
+
+impl Crew for Gateway {
+    fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me }
+    fn hand(mut c: Gateway, now: base.Now, move m: base.Mail, mut out: base.Out) { base.Actor.on_mail(mut c.s3, now, move m, mut out) }
+    fn tick(mut c: Gateway, now: base.Now, mut todo: Vec<base.Mail>) {
+        let out = base.Out.new(c.s3.me)
+        base.Actor.on_time(mut c.s3, now, mut out)
+        todo.append_move(move out.mail)
+    }
+}
+
+/// `s0 server --memory`: metadata and blobs in memory, gone when the process ends.
+pub struct MemoryStore { node: u32, meta: fake.Meta, blob: fake.Blob }
+
+/// `first` are the changes that make the root user, see `auth.first_docs`.
+pub fn MemoryStore.new(node: u32, first: Vec<base.Change>, now: base.Now) -> MemoryStore fails { base.Fault } {
+    let meta = fake.Meta.new()
+    for i in 0..first.len() {
+        let req = base.ReqId { session: 0, seq: i + 1, client: (0, 0) }
+        if meta.answer(now, .Commit { req, docs: 0, change: first[i].clone() }) is .Failed { fault } { fail fault.clone() }
+    }
+    MemoryStore { node, meta: move meta, blob: fake.Blob.new(1) }
+}
+
+impl Crew for MemoryStore {
+    /// Everything that isn't the gateway's comes here, so that a question nobody can answer yet gets a refusal.
+    fn plays(c: MemoryStore, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Client) }
+    fn hand(mut c: MemoryStore, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        match m.to.role {
+            .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
+            .Blob => base.Actor.on_mail(mut c.blob, now, move m, mut out),
+            _ => refuse(move m, mut out),
+        }
+    }
+    fn tick(mut c: MemoryStore, now: base.Now, mut todo: Vec<base.Mail>) {
+        let out = base.Out.new(base.at(c.node, .Meta))
+        base.Actor.on_time(mut c.meta, now, mut out)
+        todo.append_move(move out.mail)
+        let out = base.Out.new(base.at(c.node, .Blob))
+        base.Actor.on_time(mut c.blob, now, mut out)
+        todo.append_move(move out.mail)
+    }
+}
+
+/// For roles whose part isn't in this server. Whoever waits for an answer gets one.
+priv fn refuse(move m: base.Mail, mut out: base.Out) {
+    match m.msg {
+        .AdminReq { .. } => out.reply(m.from, m.id, .AdminRsp { r: base.AdminRsp { status: 501, json: "{\"error\":\"This server can't do that yet.\"}" } }),
+        .Fetch { .. } => out.reply(m.from, m.id, .Fetched { found: false, fault: .None }),
+        _ => {}
+    }
+}

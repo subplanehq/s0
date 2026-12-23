@@ -130,7 +130,7 @@ priv fn upload(mut b: fake.Bench, headers: Vec<(str, str)>, parts: Vec<Vec<u8>>)
     for i in 0..parts.len() {
         let p = parts[i].clone()
         let sums: Vec<base.Sum> = [base.Sum { kind: .Crc64Nvme, value: big_endian(coding.crc64nvme(0, p), 8), full: true }, base.Sum { kind: .Crc32c, value: big_endian(coding.crc32c(0, p).to_u64(), 4), full: true },
-            base.Sum { kind: .Sha256, value: std.crypto.sha256(p).to_vec(), full: true }]
+            base.Sum { kind: .Sha256, value: std.crypto.sha256(p).to_vec(), full: true }, base.Sum { kind: .Md5, value: std.crypto.md5(p).to_vec(), full: true }]
         let part = base.Part { n: (i + 1).to_u32(), size: p.len(), etag: std.enc.hex_str(std.crypto.md5(p)), modified_ms: 0, body: [base.Extent.Inline { data: p.clone() }], sums, crypt: [] }
         assert b.change(.PutPart { bucket: "box", key: [107], upload: id.clone(), part }) is .Done { .. }
     }
@@ -174,6 +174,16 @@ test "a multipart upload from start to end" {
     assert is_error(b.small(one, [], answer), 404, "NoSuchUpload")
 }
 
+test "a kind of checksum that only exists for parts" {
+    let b = box([], false)
+    let parts: Vec<Vec<u8>> = [std.bytes.of_str("only")]
+    let id = upload(mut b, [("x-amz-checksum-algorithm", "MD5")], parts)
+    let want = "${std.enc.base64_str(std.crypto.md5(std.crypto.md5(parts[0])), .Standard)}-1"
+    let done = doc(finish(mut b, id, [("x-amz-checksum-md5", want.clone())], listed(parts)))
+    assert done.get_text("ChecksumMD5") == .Some(want) && done.get_text("ChecksumType") == .Some("COMPOSITE")
+    assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "XXHASH3"), ("x-amz-checksum-type", "FULL_OBJECT")], ""), 400, "InvalidRequest")
+}
+
 test "checksums of checksums, conditions and giving up" {
     let b = box([], false)
     let parts: Vec<Vec<u8>> = [std.bytes.of_str("only")]
@@ -197,7 +207,7 @@ test "checksums of checksums, conditions and giving up" {
     assert b.small(stop, [], answer).status == 204
     assert is_error(b.small(stop, [], answer), 404, "NoSuchUpload")
     assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "SHA1"), ("x-amz-checksum-type", "FULL_OBJECT")], ""), 400, "InvalidRequest")
-    assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "MD5")], ""), 400, "InvalidRequest")
+    assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "MD4")], ""), 400, "InvalidRequest")
 }
 
 /// `mistake` joins with the length of the wrong part.

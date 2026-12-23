@@ -24,8 +24,9 @@ pub fn User.new(name: str, id: str, created_ms: u64) -> User {
     User { name: name.clone(), id: id.clone(), path: "/", root: false, created_ms, groups: [], attached: [], inline: [], tags: [] }
 }
 
+/// `user_id` keeps a key from coming back to life with a new user of the same name.
 @derive(Eq, std.Draw, bind.Pack)
-pub struct Key { pub access: str, pub secret: str, pub user: str, pub active: bool, pub created_ms: u64 }
+pub struct Key { pub access: str, pub secret: str, pub user: str, pub user_id: str, pub active: bool, pub created_ms: u64 }
 
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Group { pub name: str, pub id: str, pub path: str, pub created_ms: u64, pub attached: Vec<str>, pub inline: Vec<(str, Vec<u8>)> }
@@ -35,7 +36,7 @@ pub struct Policy { pub name: str, pub id: str, pub path: str, pub note: str, pu
 
 /// Temporary credentials. They can do what `user` can, narrowed by `policy` unless that is empty.
 @derive(Eq, std.Draw, bind.Pack)
-pub struct Session { pub access: str, pub secret: str, pub token: str, pub user: str, pub name: str, pub until_ms: u64, pub policy: Vec<u8> }
+pub struct Session { pub access: str, pub secret: str, pub token: str, pub user: str, pub user_id: str, pub name: str, pub until_ms: u64, pub policy: Vec<u8> }
 
 priv const MAGIC: [u8; 4] = b"s0id"
 priv const VERSION: u8 = 1
@@ -135,7 +136,7 @@ pub fn first_docs(access: str, secret: str, random: [u8]) -> Result<Vec<base.Cha
     if secret.len() < 8 { return .Err(bad("InvalidArgument", "The root secret key needs at least 8 characters")) }
     if random.len() < 32 { return .Err(bad("InvalidArgument", "The seed needs 32 random bytes")) }
     let root = User { root: true, ..User.new(ROOT, ROOT, 0) }
-    let key = Key { access: access.clone(), secret: secret.clone(), user: ROOT, active: true, created_ms: 0 }
+    let key = Key { access: access.clone(), secret: secret.clone(), user: ROOT, user_id: ROOT, active: true, created_ms: 0 }
     .Ok([
         base.Change.PutDoc { space: "user", name: ROOT, body: root.encode(), if_ver: .Some(0) },
         base.Change.PutDoc { space: "setting", name: SEED, body: random.to_vec(), if_ver: .Some(0) },
@@ -155,11 +156,11 @@ pub fn plain_name(s: str) -> bool {
 priv fn bad(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
 
 /// A secret, and to which user and session it belongs.
-priv struct Holder { secret: str, user: str, session: Option<Session> }
+priv struct Holder { secret: str, user: str, user_id: str, session: Option<Session> }
 
 priv fn find_holder(d: Directory, access: str) -> Holder fails { base.Fault } {
-    if d.keys.get_view(access) is .Some(k) && k.active { return Holder { secret: k.secret.clone(), user: k.user.clone(), session: .None } }
-    if d.sessions.get_view(access) is .Some(s) { return Holder { secret: s.secret.clone(), user: s.user.clone(), session: .Some(s.to_owned()) } }
+    if d.keys.get_view(access) is .Some(k) && k.active { return Holder { secret: k.secret.clone(), user: k.user.clone(), user_id: k.user_id.clone(), session: .None } }
+    if d.sessions.get_view(access) is .Some(s) { return Holder { secret: s.secret.clone(), user: s.user.clone(), user_id: s.user_id.clone(), session: .Some(s.to_owned()) } }
     fail base.s3("InvalidAccessKeyId")
 }
 
@@ -167,6 +168,7 @@ priv fn find_holder(d: Directory, access: str) -> Holder fails { base.Fault } {
 /// empty document, which `allow` can't read and therefore denies: it may have held a denial.
 priv fn identity_of(d: Directory, access: str, h: Holder) -> base.Identity fails { base.Fault } {
     let .Some(u) = d.users.get_view(h.user) else { fail base.s3("InvalidAccessKeyId") }
+    if u.id != h.user_id { fail base.s3("InvalidAccessKeyId") }
     let policies: Vec<Vec<u8>> = []
     collect(d, u.attached, u.inline, mut policies)
     for g in u.groups {

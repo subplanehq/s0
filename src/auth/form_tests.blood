@@ -1,0 +1,115 @@
+namespace auth
+
+/// A form made by botocore 1.4x, `generate_presigned_post`, with the key pair of the AWS examples.
+priv const BOTO_POLICY: str = "eyJleHBpcmF0aW9uIjogIjIwMTMtMDUtMjRUMDA6MTA6MDBaIiwgImNvbmRpdGlvbnMiOiBbeyJ4LWFtei1tZXRhLWEiOiAiMSJ9LCBbImNvbnRlbnQtbGVuZ3RoLXJhbmdlIiwgMiwgOF0sIHsiYnVja2V0IjogImIifSwgWyJzdGFydHMtd2l0aCIsICIka2V5IiwgInVwLyJdLCB7IngtYW16LWFsZ29yaXRobSI6ICJBV1M0LUhNQUMtU0hBMjU2In0sIHsieC1hbXotY3JlZGVudGlhbCI6ICJBS0lBSU9TRk9ETk43RVhBTVBMRS8yMDEzMDUyNC91cy1lYXN0LTEvczMvYXdzNF9yZXF1ZXN0In0sIHsieC1hbXotZGF0ZSI6ICIyMDEzMDUyNFQwMDAwMDBaIn1dfQ=="
+priv const BOTO_SIG: str = "5595a4178c7138df297668ce32c8a8a15f1bcd9e71ee599d69199827b27397ce"
+priv const EXAMPLE_ID: str = "AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request"
+priv const EXAMPLE_SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+
+priv fn boto_fields() -> Vec<(str, str)> {
+    [("x-amz-meta-a", "1"), ("key", "up/$${filename}"), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", EXAMPLE_ID), ("x-amz-date", "20130524T000000Z"),
+        ("policy", BOTO_POLICY), ("x-amz-signature", BOTO_SIG)]
+}
+
+/// The same fields with another policy, signed properly. `'` stands for `"`.
+priv fn fields_with(conditions: str) -> Vec<(str, str)> {
+    let text = "{'expiration':'2013-05-24T00:10:00Z','conditions':[{'bucket':'b'},['starts-with','$$x-amz-credential',''],['starts-with','$$x-amz-date',''],['starts-with','$$x-amz-algorithm','']$conditions]}".replace("'", "\"")
+    signed_form(text)
+}
+priv fn signed_form(text: str) -> Vec<(str, str)> {
+    let policy = std.enc.base64_str(std.bytes.of_str(text), .Standard)
+    let sig = std.enc.hex_str(std.crypto.hmac_sha256(signing_key(EXAMPLE_SECRET, "20130524", "us-east-1", "s3"), policy))
+    [("key", "up/$${filename}"), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", EXAMPLE_ID), ("x-amz-date", "20130524T000000Z"), ("policy", move policy), ("x-amz-signature", move sig)]
+}
+
+priv fn form_body(fields: Vec<(str, str)>, file: str) -> Vec<u8> {
+    let b = ""
+    for f in fields { b.push("--XX\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n") }
+    b.push("--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"C:\\\\dir\\\\a.txt\"\r\nContent-Type: text/plain\r\n\r\n$file\r\n--XX--\r\n")
+    std.bytes.of_str(b)
+}
+
+/// The user, the key and the file that a form gives, or the code of the first fault.
+priv fn post(fields: Vec<(str, str)>, file: str, step: u64, wall: u64) -> str {
+    let body = form_body(fields, file)
+    let r = try { post_bytes(form_directory(), body, step, wall)? }
+    match r { .Ok(s) => s.clone(), .Err(f) => f.code() }
+}
+priv fn post_bytes(dir: Directory, body: [u8], step: u64, wall: u64) -> str fails { base.Fault } {
+    let h = base.Head { method: "POST", path: "/b", query: "", headers: [("content-type", "multipart/form-data; charset=x; boundary=\"XX\"")], length: .None, peer: "", tls: true }
+    let f = open_form(h)?
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let who = ""
+    while at < body.len() {
+        let end = if at + step < body.len() { at + step } else { body.len() }
+        if f.feed(body[at..end], mut out) is .Some(e) { fail e.clone() }
+        if f.ready() && who.is_empty() { who = "${form_identity(mut f, dir, "b", base.Now { mono: 0, wall })?.user}|" }
+        at = end
+    }
+    let key = if f.key() is .Ok(k) { std.text.from_utf8_lossy(k) } else { "" }
+    let _ = finish_form(move f)?
+    "$who$key|${std.text.from_utf8_lossy(out)}"
+}
+priv fn form_directory() -> Directory {
+    let docs: Vec<base.Doc> = []
+    for c in first_docs("AKIAIOSFODNN7EXAMPLE", EXAMPLE_SECRET, b"0123456789abcdef0123456789abcdef").ok() ?? [] {
+        if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) }
+    }
+    Directory.load(move docs, 1)
+}
+priv const DAY: u64 = 1_369_353_600_000
+
+test "a form made by botocore, in any pieces" {
+    for step in [1u64, 7, 64, 100000] { assert post(boto_fields(), "12345678", step, DAY) == "root|up/a.txt|12345678" }
+    // A file that looks almost like the end of the form.
+    assert post(boto_fields(), "\r\n--X\r\n", 1, DAY) == "root|up/a.txt|\r\n--X\r\n"
+}
+
+test "F-POST-POLICY: size, dates, signature, and every field must fit the policy" {
+    assert post(boto_fields(), "123456789", 5, DAY) == "EntityTooLarge"
+    assert post(boto_fields(), "1", 5, DAY) == "EntityTooSmall"
+    assert post(boto_fields(), "123", 5, DAY + 600_000) == "AccessDenied"
+    assert post(boto_fields(), "123", 5, DAY - 900_001) == "AccessDenied"
+    for (name, value, want) in [("key", "other/a", "AccessDenied"), ("x-amz-meta-a", "2", "AccessDenied"), ("policy", "e30=", "SignatureDoesNotMatch"), ("policy", "", "InvalidArgument"), ("x-amz-signature", "", "InvalidArgument"),
+        ("x-amz-algorithm", "none", "InvalidArgument"), ("x-amz-credential", "AKIAIOSFODNN7EXAMPLE/20130525/us-east-1/s3/aws4_request", "AuthorizationHeaderMalformed")] {
+        let fields: Vec<(str, str)> = []
+        for f in boto_fields() { fields.push(if f.0 == name { (name.clone(), value.clone()) } else { f.clone() }) }
+        assert (name.clone(), post(fields, "123", 50, DAY)) == (name.clone(), want.clone())
+    }
+    for extra in ["x-amz-storage-class", "x-amz-tagging", "content-type", "bucket2"] {
+        let fields = boto_fields()
+        fields.push((extra.clone(), "x"))
+        assert post(fields, "123", 50, DAY) == "AccessDenied"
+    }
+    let more = boto_fields()
+    more.push(("x-ignore-me", "x"))
+    assert post(more, "123", 50, DAY) == "root|up/a.txt|123"
+    more.push(("key", "up/twice"))
+    assert post(more, "123", 50, DAY) == "InvalidArgument"
+}
+
+test "conditions of a form's policy" {
+    let key = ",['starts-with','$$key','up/']"
+    for (c, want) in [(key.clone(), "root|up/a.txt|123"), (",['StArTs-WiTh','$$KeY','up/']", "root|up/a.txt|123"), ("", "AccessDenied"), (",{'key':'up/a.txt'}", "root|up/a.txt|123"), (",['eq','$$key','up/']", "AccessDenied"),
+        ("$key,['starts-with','key','up/']", "InvalidPolicyDocument"), ("$key,['content-length-range',1]", "InvalidPolicyDocument"), ("$key,['content-length-range',-1,5]", "InvalidPolicyDocument"),
+        ("$key,['content-length-range',0,9],['content-length-range',0,2]", "EntityTooLarge"), ("$key,{}", "InvalidPolicyDocument"), ("$key,'x'", "InvalidPolicyDocument"), ("$key,['like','$$key','x']", "InvalidPolicyDocument")] {
+        assert (c.clone(), post(fields_with(c), "123", 50, DAY)) == (c.clone(), want.clone())
+    }
+    for text in ["{}", "{\"conditions\":[]}", "{\"expiration\":\"2013-05-24T00:10:00Z\"}", "{\"expiration\":\"soon\",\"conditions\":[]}", "{\"EXPIRATION\":\"2013-05-24T00:10:00Z\",\"conditions\":[]}", "x"] {
+        assert post(signed_form(text), "123", 50, DAY) == "InvalidPolicyDocument"
+    }
+}
+
+test "forms that nobody signed, and broken ones" {
+    assert post([("key", "k")], "123", 50, DAY) == "|k|123"
+    assert post([("key", "k"), ("awsaccesskeyid", "a"), ("signature", "b")], "123", 50, DAY) == "InvalidRequest"
+    let whole = form_body([("key", "k")], "123")
+    for cut in [1u64, 30, 60, whole.len() - 12] {
+        assert (try { post_bytes(form_directory(), whole.view_of()[..cut], 9, DAY)? }).is_err()
+    }
+    let many: Vec<(str, str)> = []
+    for i in 0..201 { many.push(("f$i", "")) }
+    assert post(many, "", 5000, DAY) == "MaxPostPreDataLengthExceeded"
+    assert post([("a", "x".repeat(70000))], "", 1000, DAY) == "MaxPostPreDataLengthExceeded"
+}

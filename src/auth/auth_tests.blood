@@ -14,10 +14,10 @@ priv fn example_directory() -> Directory {
     let ann = User.new("ann", "U1", 0)
     docs.push(base.Doc { space: "user", name: "ann", ver: 1, body: ann.encode() })
     for (access, active) in [("ANNKEY", true), ("OLDKEY", false)] {
-        let k = Key { access: access.clone(), secret: "annsecret", user: "ann", active, created_ms: 0 }
+        let k = Key { access: access.clone(), secret: "annsecret", user: "ann", user_id: "U1", active, created_ms: 0 }
         docs.push(base.Doc { space: "key", name: access.clone(), ver: 1, body: k.encode() })
     }
-    let s = Session { access: "TEMP", secret: "tempsecret", token: "tok/en+1=", user: "ann", name: "job", until_ms: THEN + 60_000, policy: [] }
+    let s = Session { access: "TEMP", secret: "tempsecret", token: "tok/en+1=", user: "ann", user_id: "U1", name: "job", until_ms: THEN + 60_000, policy: [] }
     docs.push(base.Doc { space: "session", name: "TEMP", ver: 1, body: s.encode() })
     Directory.load(move docs, 1)
 }
@@ -177,4 +177,27 @@ test "the stand-in refuses everyone but root" {
     let h = request("GET", "/", "", [("authorization", "AWS4-HMAC-SHA256 Credential=root/x")], 0)
     assert authenticate(Directory.empty(), h, at_time(0)) is .Err(_)
     assert authenticate(Directory.for_tests(), h, at_time(0)) is .Ok(_)
+}
+
+test "every checksum kind: right, wrong, and too short" {
+    let d = Directory.for_tests()
+    let text = b"hello, checksums"
+    // Made with Python's hashlib and xxhash. The CRCs have published examples above.
+    let known: Vec<(str, str)> = [
+        ("md5", "peQkv8F5MrJbcsQLQfdojg=="),
+        ("sha512", "Atu9qzgH8am8C0rbBlt/u74/zXEUvjX3wZliT6n7kgWz3ac/uFFYC0mmwaVAYvLlKRLZ9pk68AkfEXpMrEh1ZQ=="),
+        ("xxhash64", "6O7CPu9wpEM="),
+        ("xxhash3", "OraFtXh4c7I="),
+        ("xxhash128", "oANRxgVu3AqONc2HOejZSg=="),
+    ]
+    for k in known {
+        let h = request("PUT", "/b/k", "", [("x-amz-checksum-${k.0}", k.1.clone()), ("x-amz-sdk-checksum-algorithm", std.text.ascii_upper_str(k.0))], 16)
+        for step in [1u64, 5, 16] { assert code_of(run_body(d, h, text, step)) == "" }
+        assert code_of(run_body(d, h, b"hello, checksumz", 16)) == "BadDigest"
+    }
+    for kind in KINDS {
+        assert sum_kind(sum_name(kind)) == .Some(kind)
+        assert sum_of(kind, text).len() == sum_len(kind)
+        assert code_of(run_body(d, request("PUT", "/b/k", "", [(sum_name(kind).clone(), "AAAA")], 16), text, 16)) == "InvalidRequest"
+    }
 }

@@ -1,0 +1,205 @@
+/// XXH3, with 64 or 128 bits: the checksums S3 calls XXHASH3 and XXHASH128. Seed 0, standard secret.
+///
+/// Fast, and no protection against someone who wants two inputs to agree.
+namespace auth
+
+priv const P32_1: u64 = 0x9E3779B1
+priv const P32_2: u64 = 0x85EBCA77
+priv const P32_3: u64 = 0xC2B2AE3D
+priv const P64_1: u64 = 0x9E3779B185EBCA87
+priv const P64_2: u64 = 0xC2B2AE3D27D4EB4F
+priv const P64_3: u64 = 0x165667B19E3779F9
+priv const P64_4: u64 = 0x85EBCA77C2B2AE63
+priv const P64_5: u64 = 0x27D4EB2F165667C5
+priv const MIX_1: u64 = 0x165667919E3779F9
+priv const MIX_2: u64 = 0x9FB21C651E98DF25
+priv const XXH3_SECRET: [u8; 192] = [
+    0xb8u8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e
+]
+
+/// A stream. Input of up to 240 bytes has formulas of its own, so the start is held back until it is longer.
+priv struct Xxh3 { acc: [u64; 8], stripe: u64, total: u64, buf: [u8; 256], fill: u64, tail: [u8; 64] }
+
+priv fn xxh_start() -> Xxh3 {
+    Xxh3 { acc: [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1], stripe: 0, total: 0, buf: [0; 256], fill: 0, tail: [0; 64] }
+}
+
+@inline(always) priv fn sec(at: u64) -> u64 { std.bytes.load_u64_le(XXH3_SECRET, at) }
+@inline(always) priv fn word(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+@inline(always) priv fn half(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+@inline(always) @overflow(wrap) priv fn fold(a: u64, b: u64) -> u64 { (a * b) ^ std.u64.mul_hi(a, b) }
+@overflow(wrap) priv fn settle(x: u64) -> u64 { let h = (x ^ (x >> 37)) * MIX_1; h ^ (h >> 32) }
+@overflow(wrap) priv fn settle_old(x: u64) -> u64 {
+    let h = (x ^ (x >> 33)) * P64_2
+    h = (h ^ (h >> 29)) * P64_3
+    h ^ (h >> 32)
+}
+
+/// Takes in whole stripes of 64 bytes. At least one byte must follow them.
+@overflow(wrap)
+priv fn stripes(mut s: Xxh3, d: [u8])
+    requires d.len() % 64 == 0
+{
+    let at: u64 = 0
+    while at < d.len() {
+        stripe_in(mut s.acc, d, at, s.stripe * 8)
+        at += 64
+        s.stripe += 1
+        if s.stripe == 16 {
+            for i in 0..8 { s.acc[i] = (s.acc[i] ^ (s.acc[i] >> 47) ^ sec(128 + i * 8)) * P32_1 }
+            s.stripe = 0
+        }
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn stripe_in(mut acc: [u64; 8], d: [u8], at: u64, key: u64) {
+    for i in 0..8 {
+        let v = word(d, at + i * 8)
+        let k = v ^ sec(key + i * 8)
+        acc[i ^ 1] += v
+        acc[i] += (k & 0xffff_ffff) * (k >> 32)
+    }
+}
+
+priv fn xxh_add(mut s: Xxh3, d: [u8]) {
+    s.total += d.len()
+    let i: u64 = 0
+    if s.fill + d.len() > 256 {
+        if s.fill > 0 {
+            i = 256 - s.fill
+            for j in 0..i { s.buf[s.fill + j] = d[j] }
+            let full = s.buf
+            stripes(mut s, full)
+            for j in 0..64 { s.tail[j] = full[192 + j] }
+            s.fill = 0
+        }
+        // One byte at least stays back: the last stripe is mixed in another way.
+        let n = (d.len() - i - 1) & ~63u64
+        if n > 0 {
+            stripes(mut s, d[i..i + n])
+            i += n
+            for j in 0..64 { s.tail[j] = if i + j >= 64 { d[i + j - 64] } else { 0u8 } }
+        }
+    }
+    for j in i..d.len() { s.buf[s.fill] = d[j]; s.fill += 1 }
+}
+
+/// What is left of a long stream, mixed in.
+priv fn close_stream(s: Xxh3) -> [u64; 8] {
+    let e = s.clone()
+    let n = (s.fill - 1) & ~63u64
+    if n > 0 { stripes(mut e, s.buf[..n]) }
+    let last: [u8; 64] = [0; 64]
+    for j in 0..64 { last[j] = if s.fill + j >= 64 { s.buf[s.fill + j - 64] } else { s.tail[s.fill + j] } }
+    stripe_in(mut e.acc, last, 0, 121)
+    e.acc
+}
+@overflow(wrap)
+priv fn join_up(acc: [u64; 8], key: u64, start: u64) -> u64 {
+    let r = start
+    for i in 0..4 { r += fold(acc[i * 2] ^ sec(key + i * 16), acc[i * 2 + 1] ^ sec(key + i * 16 + 8)) }
+    settle(r)
+}
+
+@inline(always) @overflow(wrap)
+priv fn mix(d: [u8], at: u64, key: u64) -> u64 { fold(word(d, at) ^ sec(key), word(d, at + 8) ^ sec(key + 8)) }
+@overflow(wrap)
+priv fn strong(x: u64, len: u64) -> u64 {
+    let h = (x ^ x.rotate_left(49) ^ x.rotate_left(24)) * MIX_2
+    h = (h ^ ((h >> 35) + len)) * MIX_2
+    h ^ (h >> 28)
+}
+@overflow(wrap)
+priv fn tiny(d: [u8]) -> u64 {
+    let n = d.len()
+    (d[0].to_u64() << 16) | (d[n >> 1].to_u64() << 24) | d[n - 1].to_u64() | (n << 8)
+}
+
+@overflow(wrap)
+priv fn xxh_64(s: Xxh3) -> u64 {
+    let n = s.total
+    if n > 240 { return join_up(close_stream(s), 11, n * P64_1) }
+    let d = s.buf[..n]
+    if n == 0 { return settle_old(sec(56) ^ sec(64)) }
+    if n <= 3 { return settle_old(tiny(d) ^ half(XXH3_SECRET, 0) ^ half(XXH3_SECRET, 4)) }
+    if n <= 8 { return strong((half(d, n - 4) + (half(d, 0) << 32)) ^ sec(8) ^ sec(16), n) }
+    if n <= 16 {
+        let lo = word(d, 0) ^ sec(24) ^ sec(32)
+        let hi = word(d, n - 8) ^ sec(40) ^ sec(48)
+        return settle(n + lo.swap_bytes() + hi + fold(lo, hi))
+    }
+    let acc = n * P64_1
+    if n <= 128 {
+        for i in 0..(n - 1) / 32 + 1 { acc += mix(d, i * 16, i * 32) + mix(d, n - 16 - i * 16, i * 32 + 16) }
+        return settle(acc)
+    }
+    for i in 0..8 { acc += mix(d, i * 16, i * 16) }
+    acc = settle(acc)
+    for i in 8..n / 16 { acc += mix(d, i * 16, (i - 8) * 16 + 3) }
+    settle(acc + mix(d, n - 16, 119))
+}
+
+@overflow(wrap)
+priv fn mix_both(mut lo: u64, mut hi: u64, d: [u8], a: u64, b: u64, key: u64) {
+    lo = (lo + mix(d, a, key)) ^ (word(d, b) + word(d, b + 8))
+    hi = (hi + mix(d, b, key + 16)) ^ (word(d, a) + word(d, a + 8))
+}
+
+/// The upper and the lower half.
+@overflow(wrap)
+priv fn xxh_128(s: Xxh3) -> (u64, u64) {
+    let n = s.total
+    if n > 240 {
+        let acc = close_stream(s)
+        return (join_up(acc, 117, ~(n * P64_2)), join_up(acc, 11, n * P64_1))
+    }
+    let d = s.buf[..n]
+    if n == 0 { return (settle_old(sec(80) ^ sec(88)), settle_old(sec(64) ^ sec(72))) }
+    if n <= 3 {
+        let a = tiny(d)
+        let b = a.to_u32().swap_bytes().rotate_left(13).to_u64()
+        return (settle_old(b ^ half(XXH3_SECRET, 8) ^ half(XXH3_SECRET, 12)), settle_old(a ^ half(XXH3_SECRET, 0) ^ half(XXH3_SECRET, 4)))
+    }
+    if n <= 8 {
+        let k = (half(d, 0) + (half(d, n - 4) << 32)) ^ sec(16) ^ sec(24)
+        let m = P64_1 + (n << 2)
+        let lo = k * m
+        let hi = std.u64.mul_hi(k, m) + (lo << 1)
+        lo ^= hi >> 3
+        lo = (lo ^ (lo >> 35)) * MIX_2
+        return (settle(hi), lo ^ (lo >> 28))
+    }
+    if n <= 16 {
+        let b = word(d, n - 8)
+        let k = word(d, 0) ^ b ^ sec(32) ^ sec(40)
+        let lo = k * P64_1 + ((n - 1) << 54)
+        b ^= sec(48) ^ sec(56)
+        let hi = std.u64.mul_hi(k, P64_1) + b + (b & 0xffff_ffff) * (P32_2 - 1)
+        lo ^= hi.swap_bytes()
+        return (settle(std.u64.mul_hi(lo, P64_2) + hi * P64_2), settle(lo * P64_2))
+    }
+    let lo = n * P64_1
+    let hi: u64 = 0
+    if n <= 128 {
+        let i = (n - 1) / 32 + 1
+        while i > 0 { i -= 1; mix_both(mut lo, mut hi, d, i * 16, n - 16 - i * 16, i * 32) }
+    } else {
+        for i in 0..4 { mix_both(mut lo, mut hi, d, i * 32, i * 32 + 16, i * 32) }
+        lo = settle(lo)
+        hi = settle(hi)
+        for i in 4..n / 32 { mix_both(mut lo, mut hi, d, i * 32, i * 32 + 16, (i - 4) * 32 + 3) }
+        mix_both(mut lo, mut hi, d, n - 16, n - 32, 103)
+    }
+    (0 - settle(lo * P64_1 + hi * P64_4 + n * P64_2), settle(lo + hi))
+}

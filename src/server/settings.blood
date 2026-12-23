@@ -1,0 +1,71 @@
+/// What the operator typed. Pure: `main` reads the arguments and the environment.
+namespace server
+
+pub struct Settings {
+    pub memory: bool
+    pub listen: std.sys.SocketAddr
+    /// Gateway cores.
+    pub gates: u64
+    /// Buckets may be named in `Host` under this domain. Empty for none.
+    pub domain: str
+}
+
+@derive(Eq, Show)
+pub struct BadSetting { pub why: str }
+
+pub const USAGE: str = """
+usage: s0 server --memory [--listen 127.0.0.1:9000] [--domain NAME] [--gateways N]
+
+  --memory      keep everything in memory. All data is gone when the server stops.
+  --listen      the address for S3 clients. Only addresses of this machine itself for now.
+  --domain      also accept bucket names in the host name, as in BUCKET.NAME
+  --gateways    threads for client connections (default: one per core, at most 64)
+
+The root key comes from MINIO_ROOT_USER and MINIO_ROOT_PASSWORD.
+Without them, s0 makes a random one and prints it once.
+"""
+
+/// `args` come after `s0 server`. `cores` is what this machine has.
+pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
+    let s = Settings { memory: false, listen: std.sys.SocketAddr.localhost(9000), gates: if cores == 0 { 1 } else if cores > 64 { 64 } else { cores }, domain: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--memory" { s.memory = true; continue }
+        if name != "--listen" && name != "--domain" && name != "--gateways" { fail BadSetting { why: "unknown option $name" } }
+        if i == args.len() { fail BadSetting { why: "$name needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        if name == "--listen" {
+            s.listen = try { std.sys.SocketAddr.parse(v)? } catch { std.Malformed { .. } => fail BadSetting { why: "--listen needs an address and a port, such as 127.0.0.1:9000" } }
+            if s.listen.port() == 0 { fail BadSetting { why: "--listen needs a port above 0" } }
+            if !is_local(s.listen) { fail BadSetting { why: "--listen only takes addresses of this machine itself for now, such as 127.0.0.1:9000" } }
+        } else if name == "--domain" { s.domain = std.text.ascii_lower_str(v) } else {
+            s.gates = std.num.parse_u64(v) ?? 0
+            if s.gates == 0 || s.gates > 64 { fail BadSetting { why: "--gateways needs a number from 1 to 64" } }
+        }
+    }
+    if !s.memory { fail BadSetting { why: "only --memory works so far" } }
+    s
+}
+
+priv fn is_local(a: std.sys.SocketAddr) -> bool {
+    let t = a.text()
+    t.starts_with("127.") || t.starts_with("[::1]:")
+}
+
+/// The root key, and whether it was made up here and must be shown to the operator.
+pub struct RootKey { pub access: str, pub secret: str, pub made: bool }
+
+/// `random` is 32 fresh bytes.
+pub fn root_key(access: Option<str>, secret: Option<str>, random: [u8]) -> RootKey fails { BadSetting } {
+    let a = access ?? ""
+    let s = secret ?? ""
+    if a.is_empty() && s.is_empty() {
+        return RootKey { access: "S0${std.text.ascii_upper_str(std.enc.hex_str(random[0..9]))}", secret: std.enc.hex_str(random[9..29]), made: true }
+    }
+    if a.is_empty() || s.is_empty() { fail BadSetting { why: "set both MINIO_ROOT_USER and MINIO_ROOT_PASSWORD, or neither" } }
+    if a == "minioadmin" || s == "minioadmin" { fail BadSetting { why: "everybody knows the key minioadmin. Choose another one, or set none to get a random one" } }
+    RootKey { access: a.clone(), secret: s.clone(), made: false }
+}

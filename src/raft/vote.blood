@@ -1,0 +1,106 @@
+/// Elections. A voter first asks whether it could win, so that one that was cut off doesn't disturb the others.
+namespace raft
+
+priv fn step_down(mut r: Raft, mut out: base.Out) {
+    if r.part == .Leader {
+        r.leader = .None
+        for w in r.waits { out.reply(w.from, w.id, .LogEv { e: .ReadFailed { hint: hint(r) } }) }
+        r.waits.clear()
+        for s in r.ships { if s.open != 0 { out.send(base.at(r.me.node, .Blob), s.open, .Read, .BlobReq { r: .Cancel }) } }
+        r.ships.clear()
+        r.peers.clear()
+        r.target = .None
+        r.handing = false
+        if r.led { tell(mut out, .Lost { term: r.hard.term, hint: base.NO_NODE }) }
+        r.led = false
+        rest(mut r)
+    }
+    r.part = .Follower
+    r.votes.clear()
+}
+
+/// Someone has a newer term. The change is saved before anything that relies on it leaves.
+priv fn new_term(mut r: Raft, term: u64, vote: u32, mut out: base.Out) {
+    step_down(mut r, mut out)
+    r.hard = base.Hard { term, vote }
+    r.leader = .None
+    r.agreed = r.commit
+    r.told = 0
+    r.told_round = 0
+    r.round = 0
+    if r.flaw == .ForgetVote { r.hard_done = r.hard } else { save(mut r, .None, [], mut out) }
+}
+
+/// A voter in doubt neither stands nor votes. One whose removal is confirmed doesn't stand. While it isn't, this
+/// may be the only one with the newest log, and the others can't win without it.
+priv fn may_stand(r: Raft) -> bool {
+    if r.doubt || r.broken { return false }
+    let .Some(v) = voters(r) else { return false }
+    if has(v, r.me.id) { return true }
+    if r.log.voters(r.log.last().index) is .Some((i, _)) { i > r.commit } else { false }
+}
+
+/// Would the others vote for this one? Changes nothing.
+priv fn ask(mut r: Raft, mut out: base.Out) {
+    rest(mut r)
+    if !may_stand(r) { return }
+    let all = voters(r) ?? []
+    if all.len() == 1 { stand(mut r, mut out); return }
+    r.part = .Asking
+    r.leader = .None
+    r.votes = [r.me.id]
+    for v in all { if v.id != r.me.id { to_voter(r, v, .Vote { term: r.hard.term + 1, last: r.log.last(), pre: true }, mut out) } }
+}
+
+priv fn stand(mut r: Raft, mut out: base.Out) {
+    let term = r.hard.term + 1
+    new_term(mut r, term, r.me.id, mut out)
+    r.part = .Candidate
+    r.votes = [r.me.id]
+    rest(mut r)
+    for v in voters(r) ?? [] { if v.id != r.me.id { after_save(mut r, v, .Vote { term, last: r.log.last(), pre: false }, mut out) } }
+    count_votes(mut r, mut out)
+}
+
+priv fn count_votes(mut r: Raft, mut out: base.Out) {
+    // Its own vote counts once it is synced.
+    if r.part != .Candidate || !hard_synced(r) { return }
+    if is_most(r, r.votes) { lead(mut r, mut out) }
+}
+
+priv fn on_vote(mut r: Raft, from: base.Voter, term: u64, last: base.LogPos, pre: bool, mut out: base.Out) {
+    let mine = r.log.last()
+    let newer = last.term > mine.term || (last.term == mine.term && last.index >= mine.index)
+    let sure = !r.doubt
+    if pre {
+        // Whoever heard from a leader recently doesn't help to replace it.
+        let quiet = r.part != .Leader && (r.leader.is_none() || r.now.mono > r.heard + PATIENCE)
+        let yes = term > r.hard.term && newer && quiet && sure
+        to_voter(r, from, .VoteRsp { term: if yes { term } else { r.hard.term }, pre: true, yes }, mut out)
+        return
+    }
+    let yes = sure && newer && (term > r.hard.term || (term == r.hard.term && r.part != .Leader && (r.hard.vote == from.id || none(r.hard.vote))))
+    if term > r.hard.term { new_term(mut r, term, if yes { from.id } else { base.NO_NODE }, mut out) }
+    else if yes && r.hard.vote != from.id {
+        r.hard.vote = from.id
+        if r.flaw == .ForgetVote { r.hard_done = r.hard } else { save(mut r, .None, [], mut out) }
+    }
+    if yes { rest(mut r); after_save(mut r, from, .VoteRsp { term, pre: false, yes }, mut out) }
+    else { to_voter(r, from, .VoteRsp { term: r.hard.term, pre: false, yes }, mut out) }
+}
+
+/// The write-ahead log takes 0 for "nobody" too.
+priv fn none(vote: u32) -> bool { vote == 0 || vote == base.NO_NODE }
+
+priv fn on_vote_rsp(mut r: Raft, from: base.Voter, term: u64, pre: bool, yes: bool, mut out: base.Out) {
+    if pre && yes {
+        if r.part != .Asking || term != r.hard.term + 1 { return }
+        if !r.votes.contains(from.id) { r.votes.push(from.id) }
+        if is_most(r, r.votes) && may_stand(r) { stand(mut r, mut out) }
+        return
+    }
+    if term > r.hard.term { new_term(mut r, term, base.NO_NODE, mut out); return }
+    if r.part != .Candidate || pre || !yes || term != r.hard.term { return }
+    if !r.votes.contains(from.id) { r.votes.push(from.id) }
+    count_votes(mut r, mut out)
+}

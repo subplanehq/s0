@@ -1,0 +1,183 @@
+/// `CopyObject` and `UploadPartCopy`: data flows from a source object straight into a new one.
+///
+/// Both halves are the ones of a download and an upload. `give` hands the bytes to `write` instead of the
+/// client, and the source is read only as fast as the blob store takes them.
+namespace s3
+
+/// Where a copy comes from.
+priv struct Source { bucket: str, key: Vec<u8>, vid: Option<str>, settings: Option<base.Bucket>, tags: Vec<(str, str)>, obj: Option<base.Object> }
+
+/// Reads `x-amz-copy-source`: `bucket/key`, percent-encoded, perhaps with `/` in front and `?versionId=` behind.
+priv fn read_source(text: str) -> Source fails { base.Fault } {
+    let bad = refuse("InvalidArgument", "Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
+    let mark = "?versionId="
+    let end = std.text.find(text, "?") ?? text.len()
+    let vid: Option<str> = .None
+    if end < text.len() {
+        let tail = cut(text, end, text.len())
+        if !tail.starts_with(mark) || tail.len() == mark.len() { fail bad }
+        let v = ""
+        try { std.enc.push_percent_decode(mut v, tail[mark.len()..])? } catch { std.Malformed { .. } => fail bad }
+        vid = .Some(v)
+    }
+    // Encoded slashes count: some clients encode the whole value.
+    let raw = try { std.enc.percent_decode_bytes(text[..end])? } catch { std.Malformed { .. } => fail bad }
+    let from: u64 = if raw.len() > 0 && raw[0] == '/' { 1 } else { 0 }
+    let slash = from
+    while slash < raw.len() && raw[slash] != '/' { slash += 1 }
+    if slash + 1 >= raw.len() { fail bad }
+    let name = std.text.from_utf8_lossy(raw.slice(from, slash))
+    if !plain_bucket(name) { fail refuse("InvalidBucketName", "The source bucket is not valid.") }
+    let key = raw.slice(slash + 1, raw.len())
+    if key.len() > base.KEY_MAX { fail refuse("KeyTooLongError", "The source key is too long.") }
+    Source { bucket: name, key: move key, vid, settings: .None, tags: [], obj: .None }
+}
+
+/// `x-amz-copy-source-range`. Unlike `Range`, whatever isn't exactly `bytes=first-last` is refused.
+priv fn copy_range(text: str, size: u64) -> (u64, u64) fails { base.Fault } {
+    let bad = refuse("InvalidArgument", "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy")
+    if !text.starts_with("bytes=") { fail bad }
+    let spec = cut(text, 6, text.len())
+    let at = std.text.find(spec, "-") ?? (fail bad)
+    let from = number(spec[..at]) ?? (fail bad)
+    let to = number(spec[at + 1..]) ?? (fail bad)
+    if to < from { fail bad }
+    if to >= size { fail refuse("InvalidRange", "Range specified is not valid for source object of size: $size") }
+    (from, to - from + 1)
+}
+
+/// `true` for `REPLACE`. The other value is `COPY`, which is also the default.
+priv fn replaces(h: base.Head, name: str) -> bool fails { base.Fault } {
+    match h.header(name) ?? "COPY" {
+        "COPY" => false,
+        "REPLACE" => true,
+        _ => fail refuse("InvalidArgument", "Unknown directive in $name."),
+    }
+}
+
+/// The customer key of the source, under the names that `crypt.open` reads.
+priv fn source_head(h: base.Head) -> base.Head {
+    let out: Vec<(str, str)> = []
+    for x in h.headers {
+        if x.0.starts_with("x-amz-server-side-encryption") { continue }
+        if x.0.starts_with("x-amz-copy-source-server-side-encryption") { out.push(("x-amz-${cut(x.0, 18, x.0.len())}", x.1.clone())) } else { out.push(x.clone()) }
+    }
+    base.Head { method: h.method.clone(), path: h.path.clone(), query: h.query.clone(), headers: move out, length: h.length, peer: h.peer.clone(), tls: h.tls }
+}
+
+/// Whether a copy onto itself would change anything.
+priv fn changes_something(h: base.Head) -> bool fails { base.Fault } {
+    if replaces(h, "x-amz-metadata-directive")? || replaces(h, "x-amz-tagging-directive")? { return true }
+    for x in h.headers {
+        if x.0.starts_with("x-amz-server-side-encryption") || x.0 == "x-amz-storage-class" || x.0.starts_with("x-amz-object-lock-") || x.0 == "x-amz-checksum-algorithm" { return true }
+    }
+    false
+}
+
+/// Target bucket, source object, source bucket, and for parts the upload are here.
+priv fn start_copy(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    o.settings = .Some(bucket_of(all[0])?)
+    let .Some(s0) = std.mem.replace(mut o.src, .None) else { fail base.s3("InternalError") }
+    let s = s0.clone()
+    // Until the caller proves otherwise, a source that is missing and one that is secret look the same.
+    s.tags = []
+    s.obj = .None
+    let latest = false
+    if all[1] is .Found { obj, latest: l, .. } {
+        s.tags = tag_keys(obj)
+        s.obj = .Some(obj.clone())
+        latest = l
+    }
+    s.settings = .Some(match all[2] {
+        .Bucket { bucket: b } => b.clone(),
+        _ => { o.src = .None; judge(a, o)?; fail fault_of(all[2]) }
+    })
+    o.src = .Some(s.clone())
+    judge(a, o)?
+    o.judged = true
+    let gone = if s.obj is .Some(x) { x.deleted && s.vid.is_none() } else { true }
+    if gone {
+        let f = if s.obj.is_some() { base.s3("NoSuchKey") } else { fault_of(all[1]) }
+        if s.obj.is_none() && f.code() != "NoSuchKey" && f.code() != "NoSuchVersion" { fail f }
+        if !may_list(a, o, s.bucket, s.key, s.settings) { f = refuse("AccessDenied", "Access Denied") }
+        o.refusal = .Some(f.clone())
+        if s.obj.is_none() && fetch(mut a, mut o, s.settings, s.key, s.vid, now, mut out) { return }
+        fail f
+    }
+    let .Some(x) = s.obj else { fail base.s3("InternalError") }
+    if x.deleted { fail refuse("InvalidRequest", "The source of a copy request may not specifically refer to a delete marker by version id.") }
+    if !(judge_read(o.r.head, "x-amz-copy-source-", x.etag, x.modified_ms) is .Go) { fail refuse("PreconditionFailed", "At least one of the pre-conditions you specified did not hold") }
+
+    let from: u64 = 0
+    let len = x.size
+    if o.r.op is .UploadPartCopy {
+        take_upload(mut a, mut o, all, 3)?
+        if o.r.head.header("x-amz-copy-source-range") is .Some(t) {
+            let (f, n) = copy_range(t, x.size)?
+            from = f
+            len = n
+        }
+    } else if s.bucket == o.r.bucket && s.key == o.r.key && (s.vid.is_none() || latest) && !changes_something(o.r.head)? {
+        fail refuse("InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.")
+    }
+    if len > PUT_MAX { fail refuse("InvalidRequest", "The specified copy source is larger than the maximum allowable size for a copy source: $PUT_MAX") }
+
+    prepare_upload(mut a, mut o, .Some(len))?
+    let d = no_down()
+    d.length = len
+    let opener = crypt.open(a.ring, x.crypt, source_head(o.r.head), x.size, from, len)?
+    if len > 0 {
+        let (s_from, s_len) = opener.span()
+        d.fetch = plan(x.body, s_from, s_len)
+        d.open = .Some(move opener)
+        if d.fetch.is_empty() { fail .Damaged }
+    }
+    o.down = move d
+    o.stage = .Copy
+    if len == 0 { return give(mut a, mut o, [], true, now, mut out)? }
+    fetch_next(mut a, mut o, now, mut out)?
+}
+
+/// The new object of a `CopyObject`. Headers and tags come from the source unless the request replaces them.
+/// The lock never does, as in S3.
+priv fn like_source(o: Op, mut x: base.Object) fails { base.Fault } {
+    let .Some(s) = o.src else { return }
+    let .Some(old) = s.obj else { return }
+    if !replaces(o.r.head, "x-amz-metadata-directive")? { x.headers = old.headers.clone() }
+    if !replaces(o.r.head, "x-amz-tagging-directive")? { x.tags = old.tags.clone() }
+}
+
+/// The checksum that a copy gets: the one asked for, or of the kind the source has.
+priv fn copy_sum(o: Op) -> Option<base.SumKind> fails { base.Fault } {
+    if o.r.head.header("x-amz-checksum-algorithm") is .Some(t) {
+        return .Some(listing.kind_named(t) ?? (fail refuse("InvalidRequest", "Checksum algorithm provided is unsupported.")))
+    }
+    let s = o.src?
+    let x = s.obj?
+    if x.sums.is_empty() { .None } else { .Some(x.sums[0].kind) }
+}
+
+/// The source had a checksum of all its bytes. The copy must have the same.
+priv fn same_sums(o: Op) -> bool {
+    let .Some(s) = o.src else { return true }
+    let .Some(x) = s.obj else { return true }
+    if !(o.r.op is .CopyObject) { return true }
+    for old in x.sums { for new in o.up.sums { if old.full && old.kind == new.kind && old.value != new.value { return false } } }
+    true
+}
+
+priv fn copied(mut a: S3, mut o: Op, move h: Vec<(str, str)>, mut out: base.Out) {
+    let tag = if o.r.op is .CopyObject { "CopyObjectResult" } else { "CopyPartResult" }
+    let x = base.Xml.new()
+    x.open("$tag ${bucket.XMLNS}")
+    x.leaf("LastModified", bucket.iso(o.up.at_ms))
+    x.leaf("ETag", "\"${o.up.etag}\"")
+    for s in o.up.sums {
+        x.leaf("Checksum${listing.kind_name(s.kind)}", listing.sum_text(s, 0))
+        if o.r.op is .CopyObject { x.leaf("ChecksumType", "FULL_OBJECT") }
+    }
+    x.close(tag)
+    h.push(("content-type", "application/xml"))
+    if o.src is .Some(s) && s.settings is .Some(b) && !(b.versioning is .Never) && s.obj is .Some(old) { h.push(("x-amz-copy-source-version-id", old.vid.clone())) }
+    reply(mut a, mut o, base.Answer { status: 200, headers: move h, body: x.finish() }, mut out)
+}

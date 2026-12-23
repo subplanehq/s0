@@ -1,0 +1,402 @@
+/// Uploads. A blob of one stripe is sent as whole shards. A longer one goes out stripe by stripe as it
+/// arrives, one piece at a time for each shard, and is sealed at the end.
+namespace blob
+
+@derive(Copy, Eq)
+priv enum Step { New, Opened, Synced, Lost }
+
+@derive(Copy)
+priv struct Lane {
+    disk: u32
+    node: u32
+    step: Step
+    /// Bytes that the disk has.
+    upto: u64
+    /// The open question, or 0.
+    ask: u64
+    /// Something was sent, so there may be something to clean up.
+    touched: bool
+}
+
+priv struct Write {
+    name: Name
+    class: base.Class
+    session: u64
+    kind: base.BlobKind
+    owner: Vec<u8>
+    /// `seq` is 0 while there is no session.
+    id: base.BlobId
+    group: u32
+    code: base.Code
+    /// The map version under which every confirmation so far was given.
+    ver: u64
+    /// A disk knows a newer map than we do. Since when we wait for it.
+    behind: Option<u64>
+    stream: bool
+    size: u64
+    /// Came from the client but isn't coded yet: `buf[done..]`.
+    buf: Vec<u8>
+    done: u64
+    /// Bytes received, granted, and the length of each shard so far.
+    len: u64
+    granted: u64
+    cut: u64
+    closed: bool
+    /// Data was sent to someone who might be told about it: `Stored` is out.
+    told: bool
+    stripes: Vec<Stripe>
+    sums: Sums
+    lanes: Vec<Lane>
+    tries: u64
+    full: bool
+    moved: u64
+}
+
+priv fn kept(w: Write) -> u64 {
+    let n = w.buf.len() - w.done
+    for s in w.stripes { n += s.real }
+    n
+}
+priv fn over(w: Write) -> bool { w.closed && w.done == w.buf.len() }
+priv fn equal(w: Write) -> bool { !w.stream && (w.kind is .Data) && w.len <= 1048576 && w.code.data() > 1 }
+priv fn ref_of(w: Write) -> base.BlobRef {
+    base.BlobRef { id: w.id, group: w.group, code: w.code, unit: if equal(w) { 0 } else { 131072 }, len: w.len }
+}
+priv fn head_of(w: Write, shard: u8) -> base.ShardHead {
+    base.ShardHead { blob: ref_of(w), shard, kind: w.kind, owner: w.owner.clone(), map_ver: w.ver, own: w.sums.own[shard.to_u64()].clone(), all: w.sums.all.clone() }
+}
+/// Longest blob that is sent as whole shards. Whether it is one is only known at the end, or once it is longer.
+priv fn whole_max(kind: base.BlobKind, code: base.Code) -> u64 {
+    if code.data() == 1 { PIECE } else if kind is .Data { 1048576 } else { stripe_len(code) }
+}
+
+priv enum Push {
+    Whole { data: Vec<u8> }
+    Chunk { data: Vec<u8> }
+    Close
+    Cancel
+    Freed
+    /// The cluster state changed.
+    Moved
+    Answer { id: u64, k: Ask, r: base.DiskRsp }
+    Late { id: u64, shard: u8, given_up: bool }
+    Tick
+}
+
+priv fn start_write(mut a: Blob, name: Name, class: base.Class, session: u64, kind: base.BlobKind, owner: Vec<u8>, size: u64, whole: bool, now: base.Now, mut out: base.Out) -> u64 {
+    let t = next(mut a)
+    let w = Write { name, class, session, kind, owner: owner.clone(), id: base.BlobId { session, seq: 0 }, group: 0, code: .C44, ver: 0, behind: .None, stream: false,
+        size, buf: [], done: 0, len: 0, granted: if whole { std.u64.MAX } else { 0 }, cut: 0, closed: false, told: false, stripes: [], sums: Sums.new(0), lanes: [], tries: 0,
+        full: false, moved: now.mono }
+    if !place_write(mut a, mut w, now) { say(name, .Failed { fault: .Unprotected }, mut out); a.failed += 1; return 0 }
+    a.names.insert(name, t)
+    a.writes.insert(t, move w)
+    with_write(mut a, t, now, mut out, .Tick)
+    t
+}
+
+/// Gives a write a group and an ID. False if no group can keep the promise now.
+priv fn place_write(mut a: Blob, mut w: Write, now: base.Now) -> bool {
+    let .Some(g) = pick_group(mut a, w.kind, now) else { return false }
+    w.group = g.id
+    w.code = g.code
+    w.ver = a.state.map_ver
+    w.behind = .None
+    w.id = base.BlobId { session: w.session, seq: 0 }
+    w.stream = w.size > whole_max(w.kind, w.code)
+    w.sums = Sums.new(g.code.total())
+    w.stripes = []
+    w.cut = 0
+    w.lanes = []
+    for d in g.disks { w.lanes.push(Lane { disk: d, node: node_of(a, d), step: .New, upto: 0, ask: 0, touched: false }) }
+    true
+}
+
+/// Takes a write out, tells it what happened, moves it on, and puts it back unless it is over.
+priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, p: Push) {
+    let .Some(w) = a.writes.remove(t) else { return }
+    let keep = match p {
+        .Whole { data } => { w.len = data.len(); w.buf = data.clone(); w.closed = true; w.len <= base.BLOB_MAX || refuse(mut a, mut w, .Damaged, mut out) }
+        .Chunk { data } => {
+            if w.closed { true }
+            else if w.len + data.len() > w.granted { refuse(mut a, mut w, .Busy, mut out) }
+            else {
+                w.len += data.len()
+                if w.done > 0 { w.buf = part_of(w.buf, w.done, w.buf.len()); w.done = 0 }
+                w.buf.append_copy(data)
+                true
+            }
+        }
+        .Close => { w.closed = true; true }
+        .Cancel => if w.told { true } else { undo(mut a, mut w, mut out); false },
+        .Freed => { for l in w.lanes { let _ = a.asks.remove(l.ask) }; false }
+        .Moved => { on_moved(mut a, mut w, mut out); true }
+        .Answer { id, k, r } => { on_answer(mut a, mut w, id, k.shard, k.what, r, now, mut out); true }
+        .Late { id, shard, given_up } => { on_late(mut a, mut w, id, shard, given_up, now, mut out); true }
+        .Tick => true,
+    }
+    if keep && go_on(mut a, mut w, t, now, mut out) { a.writes.insert(t, move w) }
+    else if !w.told { let _ = a.names.remove(w.name) }
+}
+
+/// Everything that can be done now. False once the write is over.
+priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Out) -> bool {
+    if w.id.seq == 0 {
+        if w.session == 0 && a.session == 0 { if a.session_ask == 0 { ask_session(mut a, now, mut out) } }
+        else {
+            a.seq += 1
+            w.id = base.BlobId { session: if w.session == 0 { a.session } else { w.session }, seq: a.seq }
+        }
+    }
+    if !code_more(mut w) { return refuse(mut a, mut w, .Damaged, mut out) }
+    grant(mut w, mut out)
+    if w.id.seq == 0 {
+        if now.mono - w.moved > READ_LIMIT { return refuse(mut a, mut w, .Busy, mut out) }
+        return true
+    }
+    if w.behind is .Some(since) && now.mono - since > READ_LIMIT { return refuse(mut a, mut w, .Unprotected, mut out) }
+    if w.behind is .None {
+        for i in 0..w.lanes.len() {
+            let .Some(what) = next_step(w, i) else { continue }
+            let l = w.lanes[i]
+            if l.ask != 0 { continue }
+            let (disk, class) = (l.disk, w.class)
+            let .Some(r) = request(w, i.to_u8(), what) else { continue }
+            let id = new_ask(mut a, t, i.to_u8(), disk, what, class, now)
+            w.lanes[i].ask = id
+            w.lanes[i].touched = true
+            tell_disk(a, disk, id, class, r.clone(), mut out)
+        }
+        drop_stripes(mut w)
+        // Stripes that everyone has make room for more.
+        if w.stripes.len() < 4 && ready_to_cut(w) { return go_on(mut a, mut w, t, now, mut out) }
+        grant(mut w, mut out)
+    }
+    if w.told {
+        // The confirmed blob is on its own from here. What is still missing is for `Repair`.
+        for l in w.lanes { if !(l.step is .Synced) && !(l.step is .Lost) { return true } }
+        for i in 0..w.lanes.len() { if w.lanes[i].step is .Lost { hand_over(mut a, ref_of(w), i.to_u8(), mut out) } }
+        return false
+    }
+    if over(w) && w.behind is .None && protected(a, w, true) {
+        w.told = true
+        a.stored += 1
+        a.bytes_in += w.len
+        let _ = a.names.remove(w.name)
+        say(w.name, .Stored { blob: ref_of(w), crc: w.sums.crc }, mut out)
+        return go_on(mut a, mut w, t, now, mut out)
+    }
+    if !protected(a, w, false) {
+        // Everything is still here, so it can go to another group, under another ID.
+        if !w.stream && w.tries < 3 {
+            w.tries += 1
+            clean(mut a, mut w, mut out)
+            w.done = 0
+            if place_write(mut a, mut w, now) { return go_on(mut a, mut w, t, now, mut out) }
+        }
+        let fault: base.Fault = if w.full { .Full } else { .Unprotected }
+        return refuse(mut a, mut w, fault, mut out)
+    }
+    true
+}
+
+/// Whether the shards keep the promise: those that are synced, or all that aren't lost.
+priv fn protected(a: Blob, w: Write, synced: bool) -> bool {
+    let nodes: Vec<u32> = []
+    let there: Vec<bool> = []
+    let apart: u64 = 0
+    let could: u64 = 0
+    for l in w.lanes {
+        let ok = usable(a.homes, l.disk) && if synced { l.step is .Synced } else { !(l.step is .Lost) }
+        nodes.push(l.node)
+        there.push(ok)
+        if !a.voter_disks.contains(l.disk) { could += 1; if ok { apart += 1 } }
+    }
+    // A log piece must also outlive every voter's disks, if its group can do that.
+    if (w.kind is .Piece) && could >= w.code.data() && apart < w.code.data() { return false }
+    enough(w.code, nodes, there, a.state.promise)
+}
+
+// ---- coding ----
+
+priv fn ready_to_cut(w: Write) -> bool {
+    let left = w.buf.len() - w.done
+    if !w.stream && !w.closed { return left > whole_max(w.kind, w.code) }
+    left > 0 && (w.closed || left >= stripe_len(w.code))
+}
+
+/// Codes what can be coded. False if this machine made a mistake.
+priv fn code_more(mut w: Write) -> bool {
+    if !w.stream && w.buf.len() - w.done > whole_max(w.kind, w.code) { w.stream = true }
+    while w.stripes.len() < 4 && ready_to_cut(w) {
+        let left = w.buf.len() - w.done
+        let n = if w.stream { std.num.min(left, stripe_len(w.code)) } else { left }
+        let .Some(s) = Stripe.make(w.code, equal(w), w.cut, w.buf.view_of()[w.done..w.done + n], mut w.sums) else { return false }
+        w.cut += s.size
+        w.stripes.push(move s)
+        w.done += n
+    }
+    // Small blobs stay in `buf` too, in case they have to move to another group.
+    if w.stream && w.done == w.buf.len() { w.buf = []; w.done = 0 }
+    true
+}
+
+/// Forgets stripes that every shard has.
+priv fn drop_stripes(mut w: Write) {
+    if !w.stream { return }
+    let least = w.cut
+    for l in w.lanes { if !(l.step is .Lost) && !(l.step is .Synced) && l.upto < least { least = l.upto } }
+    w.stripes.retain { s => s.off + s.size > least }
+}
+
+priv fn grant(mut w: Write, mut out: base.Out) {
+    if w.closed { return }
+    let most = std.num.min(w.len - kept(w) + WINDOW, base.BLOB_MAX)
+    if w.granted >= most { return }
+    let n = most - w.granted
+    if n < WINDOW / 8 && most < base.BLOB_MAX { return }
+    w.granted = most
+    say(w.name, .Room { bytes: n }, mut out)
+}
+
+// ---- one shard ----
+
+/// What to ask the disk of shard `i` next.
+priv fn next_step(w: Write, i: u64) -> Option<What> {
+    let l = w.lanes[i]
+    match l.step {
+        .Synced | .Lost => .None,
+        .New => if w.stream { .Some(.Open) } else if over(w) { .Some(.Put) } else { .None },
+        .Opened => {
+            if l.upto < w.cut { .Some(.Append { off: l.upto }) }
+            else if over(w) { .Some(.Seal) }
+            else { .None }
+        }
+    }
+}
+
+priv fn request(w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
+    let i = shard.to_u64()
+    match what {
+        .Open => {
+            // An unknown size is announced as the largest one.
+            let len = if w.size == 0 { base.BLOB_MAX } else { std.num.min(w.size, base.BLOB_MAX) }
+            .Some(.Open { id: w.id, shard, size: coding.shard_size(base.BlobRef { len, ..ref_of(w) }), map_ver: w.ver })
+        }
+        .Append { off } => {
+            for s in w.stripes { if s.off == off { return .Some(.Append { id: w.id, shard, off, data: s.shard(w.code, i) }) } }
+            .None
+        }
+        .Seal => .Some(.Seal { head: head_of(w, shard) }),
+        .Put => .Some(.Put { head: head_of(w, shard), data: if w.stripes.is_empty() { [] } else { w.stripes[0].shard(w.code, i) } }),
+        _ => .None,
+    }
+}
+
+priv fn lose(mut a: Blob, mut w: Write, i: u64, mut out: base.Out) {
+    let _ = a.asks.remove(w.lanes[i].ask)
+    w.lanes[i].ask = 0
+    w.lanes[i].step = .Lost
+    if w.stream && w.lanes[i].touched { let id = next(mut a); tell_disk(a, w.lanes[i].disk, id, .Background, .Drop { id: w.id, shard: i.to_u8() }, mut out) }
+}
+
+priv fn on_answer(mut a: Blob, mut w: Write, id: u64, shard: u8, what: What, r: base.DiskRsp, now: base.Now, mut out: base.Out) {
+    let i = shard.to_u64()
+    if i >= w.lanes.len() || w.lanes[i].ask != id { return }
+    w.lanes[i].ask = 0
+    match (what, r) {
+        (.Open, .Got { .. }) => { w.lanes[i].step = .Opened; w.lanes[i].upto = 0 }
+        (.Append { off }, .Got { upto }) => {
+            let end = off
+            for s in w.stripes { if s.off == off { end = off + s.size } }
+            if upto >= end { w.lanes[i].upto = end }
+            // Fewer than it had: it restarted and lost them.
+            else if upto < off { lose(mut a, mut w, i, mut out) }
+        }
+        (.Seal | .Put, .Stored) => { w.lanes[i].step = .Synced }
+        (_, .OldMap { ver }) => {
+            if w.told { lose(mut a, mut w, i, mut out) }
+            else if a.state.map_ver >= ver && a.state.map_ver > w.ver { again_under(mut a, mut w, mut out) }
+            else if w.behind is .None { w.behind = .Some(now.mono) }
+        }
+        (_, .Full) => { w.full = true; lose(mut a, mut w, i, mut out) }
+        _ => lose(mut a, mut w, i, mut out),
+    }
+}
+
+/// A disk takes long. It is given up if it holds up others that are enough, and in any case in the end.
+priv fn on_late(mut a: Blob, mut w: Write, id: u64, shard: u8, given_up: bool, now: base.Now, mut out: base.Out) {
+    let i = shard.to_u64()
+    if i >= w.lanes.len() || w.lanes[i].ask != id { return }
+    let step = w.lanes[i].step
+    let drop = given_up
+    if !drop && !w.told && w.stream && w.stripes.len() >= 4 {
+        w.lanes[i].step = .Lost
+        drop = protected(a, w, false)
+        w.lanes[i].step = step
+    }
+    if !drop { return }
+    doubt(mut a, w.lanes[i].disk, now)
+    lose(mut a, mut w, i, mut out)
+}
+
+// ---- a newer group map ----
+
+priv fn on_moved(mut a: Blob, mut w: Write, mut out: base.Out) {
+    if w.told || a.state.map_ver <= w.ver { return }
+    if w.behind is .None && a.state.group_at(w.group) is .Some(g) {
+        // Nothing changed for this group, and no disk has refused the old version.
+        let same = a.state.groups[g].code == w.code
+        for i in 0..w.lanes.len() { same = same && a.state.groups[g].disks.get_view(i) == .Some(w.lanes[i].disk) }
+        if same { return }
+    }
+    again_under(mut a, mut w, mut out)
+}
+
+/// Goes on under the newest map. No confirmation given under the old one counts any more: repair may
+/// already have listed what those disks hold, or may not have.
+priv fn again_under(mut a: Blob, mut w: Write, mut out: base.Out) {
+    w.ver = a.state.map_ver
+    w.behind = .None
+    let disks: Vec<u32> = []
+    if a.state.group_at(w.group) is .Some(g) && a.state.groups[g].code == w.code { disks = a.state.groups[g].disks.clone() }
+    for i in 0..w.lanes.len() {
+        let _ = a.asks.remove(w.lanes[i].ask)
+        w.lanes[i].ask = 0
+        if w.lanes[i].step is .Lost { continue }
+        let .Some(d) = disks.get_cloned(i) else { lose(mut a, mut w, i, mut out); continue }
+        let kept = d == w.lanes[i].disk
+        if w.stream {
+            // What an earlier disk got is gone from here, so only a shard that hadn't begun can start over.
+            let begun = w.lanes[i].upto > 0 || w.lanes[i].step is .Synced
+            if !kept && begun { lose(mut a, mut w, i, mut out); continue }
+            if !kept { w.lanes[i].step = .New }
+            if w.lanes[i].step is .Synced { w.lanes[i].step = .Opened }
+        } else { w.lanes[i].step = .New }
+        w.lanes[i].disk = d
+        w.lanes[i].node = node_of(a, d)
+    }
+}
+
+// ---- the end ----
+
+/// Removes what an unconfirmed write left behind. Nobody was told its ID, so nothing can refer to it.
+priv fn clean(mut a: Blob, mut w: Write, mut out: base.Out) {
+    for i in 0..w.lanes.len() {
+        let _ = a.asks.remove(w.lanes[i].ask)
+        w.lanes[i].ask = 0
+        if !w.lanes[i].touched { continue }
+        let disk = w.lanes[i].disk
+        if w.stream && !(w.lanes[i].step is .Synced) { let id = next(mut a); tell_disk(a, disk, id, .Background, .Drop { id: w.id, shard: i.to_u8() }, mut out) }
+        if !w.stream || over(w) { let id = next(mut a); tell_disk(a, disk, id, .Background, .Free { ids: [w.id] }, mut out) }
+    }
+}
+priv fn undo(mut a: Blob, mut w: Write, mut out: base.Out) { clean(mut a, mut w, mut out) }
+
+/// Always false, for "the write is over".
+priv fn refuse(mut a: Blob, mut w: Write, fault: base.Fault, mut out: base.Out) -> bool {
+    a.failed += 1
+    clean(mut a, mut w, mut out)
+    say(w.name, .Failed { fault: fault.clone() }, mut out)
+    false
+}
