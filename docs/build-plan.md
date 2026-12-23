@@ -80,7 +80,7 @@ Say which result you got: only `Proved` means every state was tried. `Sampled` a
 ### Limits of Blood 0.0.19
 
 - **Contracts are not allowed** on trait, `impl`, service or layer functions, only on free ones. Their clauses must be pure.
-- **Layer names** can't be `Drives.Memory` style with a clean owner across packages here, so the foundation writes `DrivesMemory`. A layer's `let` needs its type written out.
+- **A layer's `let` needs its type written out**, as in `src/fake/io.blood`.
 - **`explore` covers small models only.** It gives up folding symmetries after 32,768 states. Keep to one or two keys and few requests, as the spikes did.
 - **`Bounded`, `Sampled` and "no trial ran" are not proofs.** Assert the verdict, because `try_*`, `simulate` and `campaign` assert nothing themselves.
 - **Tests that take a tape or use fibers** run on the slower VM engine. `verify.property` inside a plain test runs natively.
@@ -93,7 +93,13 @@ Say which result you got: only `Proved` means every state was tried. `Sampled` a
 2. **`src/base` is shared.** You may *add* a function, or a variant at the *end* of an enum, in a small pull request of its own that you merge at once. Changing or removing anything needs the coordinator, because it breaks others.
 3. **`src/fake` and `src/proof`** follow the same rule. If a stand-in is wrong, fix it, and say so to the coordinator.
 4. **`package.lock` and `workspace.blood`:** every outside package is already in place (`http`, `xml`, `verify`). Don't add others.
-5. **Merge early and often.** Push to your own branch, merge main into it, run `./check.sh`, then merge your pull request yourself. Main must always build. Put the *first slice* below on main as soon as it works.
+5. **Merge early and often. There is no CI**, on med's decision: every thread checks on its own machine, then merges directly. Commit, then run this one command:
+
+   ```sh
+   ./check.sh --main && git push -u origin HEAD
+   ```
+
+   It brings in the latest main, checks types, runs all tests and builds the binary, in about 20 seconds today. If it passes, merge your pull request yourself, right away. If main moved meanwhile in a part you use, run it again first. If it fails, don't merge. Whoever finds main broken tells the thread that broke it. Put the *first slice* below on main as soon as it works.
 6. **Tests:** at least one for each rule of the design that your part keeps, written as described above. Keep a full run of your folder under a minute. Longer runs go behind a command, and stay under 10 minutes.
 7. **Formats on disk and on the wire** start with a magic number and a version, and carry a checksum. Bad input is refused, never trapped on. Never allocate a size that input claims without checking it.
 8. **Report honestly:** say what was measured, on what, and what wasn't tested.
@@ -113,9 +119,9 @@ All of these can start at once, except the last one. "Needs" lists parts whose r
 | Part | Builds | Must export | Done when |
 |---|---|---|---|
 | **coding** `src/coding` | Fast 8+4, 4+4, CRC32, CRC32C, CRC64NVME, MD5 for one and for several streams, block checksums. A §3, §4 "layout", §7 "lie", §11. P "checkpoints" | The present names, plus `Md5Many` | Same results as the stand-in on random input. At least the speeds of spike 2, on one core |
-| **wal** `src/wal` | The Raft log's files, the voter's note, recovery. A §7 "voter's note" | `open(log_dir, note_dir) -> (Wal, base.Found)`, and `layer LogStoreLive(move w: Wal): base.LogStore` | Power cuts and lying disks at every write in `std.sim`: nothing confirmed is lost, and damage gives "doubt", never "absent" |
+| **wal** `src/wal` | The Raft log's files, the voter's note, recovery. A §7 "voter's note" | `open(log_dir, note_dir) -> (Wal, base.Found)`, and `layer LogStore.Live(move w: Wal): base.LogStore` | Power cuts and lying disks at every write in `std.sim`: nothing confirmed is lost, and damage gives "doubt", never "absent" |
 | **raft** `src/raft` | The Raft actor: elections with a pre-vote, confirmed reads, log pieces, doubt, handoff, changing voters, catching up. A §4 "log piece", §5, §7, §8 | `Raft.new(me: base.Voter, found: base.Found, state: base.Cluster, seed: u64)`, an `Actor` for `Role.Log` | Spike 4's faults and bugs, spike 11's `Voter` and `Members` rules and spike 7's `Ship` rules hold in seeded runs of 3 and 5 voters, with three leaders in a row |
-| **disk** `src/disk` | One data disk: shard log, large shards, memory index, cleaning, direct I/O, priorities, checking. Then: landing on SSD and moving to hard disk. A §7, P "checkpoints" | `open(dir, id: u32) -> Disk`, and `layer DrivesLive(move disks: Vec<Disk>): base.Drives` | Spike 5's crash tests and spike 6's faults pass on the real code. Cleaning under 3x at 75% full |
+| **disk** `src/disk` | One data disk: shard log, large shards, memory index, cleaning, direct I/O, priorities, checking. Then: landing on SSD and moving to hard disk. A §7, P "checkpoints" | `open(dir, id: u32) -> Disk`, and `layer Drives.Live(move disks: Vec<Disk>): base.Drives` | Spike 5's crash tests and spike 6's faults pass on the real code. Cleaning under 3x at 75% full |
 | **blob** `src/blob` | Writing and reading coded blobs: groups, streaming, "safe" by surviving shards, late shards, repair on read, moved groups. A §3, §4 "larger", §5 | `Blob.new(me: base.Addr, state: base.Cluster, seed: u64)`, an `Actor` for `Role.Blob` | Against `fake.Disks`: any `m` machines lost, hung or lying never gives wrong bytes or a false `Stored`. Memory per upload is fixed |
 | **table** `src/table` | Sorted tables: blocks, index, filter, merging, packs. A §6 | The present names, plus a merge that keeps delete marks unless the oldest table is included | Random tables agree with a sorted list. Every flipped byte is noticed |
 
@@ -139,7 +145,7 @@ All of these can start at once, except the last one. "Needs" lists parts whose r
 | **s3** `src/s3` | Routing, the one call to `auth`, uploads, downloads, ranges, copies, checksums, ETags, conditions, error answers, sessions, finding the leader, retrying | `S3.new(me: base.Addr, dir: auth.Directory, ring: crypt.Ring, seed: u64)`, an `Actor` for `Role.S3`. `route(h: base.Head, domain: str) -> base.S3Req` | Every operation in `base.S3Op` goes somewhere, and unknown headers and queries that change meaning are refused. Object tests of the required list pass in the suite |
 | **buckets** `src/bucket`, `src/listing` | Buckets and all their settings. Listings, multi-delete, multipart control, tags, retention, legal hold, attributes | The present `answer` functions | Those tests of the required list pass in the suite. No access lists: only `private` is accepted |
 | **crypt** `src/crypt` | Encryption at rest: a short design first (`docs/encryption.md`), then server, customer and external keys. The CRC of stored bytes stays the blob's | The present names | Ranges, parts and copies decrypt right. Changed bytes fail. Encryption tests of the required list, except those that need Vault |
-| **events** `src/notify`, `src/replicate` | Event notifications (webhook first). One-way copy to another cluster, with `docs/replication.md` | An `Actor` each on the leader. `jobs(mut a) -> Vec<Job>`, `work(j: Job) -> Done needs { base.Outbound }`, `finished(mut a, now, d: Done, mut out)`. Also `layer notify.OutboundLive: base.Outbound`, which `migrate`, `crypt` and `cli` use too | Each event arrives at least once across failures. A copied lock is never weaker. Both sides agree once connected |
+| **events** `src/notify`, `src/replicate` | Event notifications (webhook first). One-way copy to another cluster, with `docs/replication.md` | An `Actor` each on the leader. `jobs(mut a) -> Vec<Job>`, `work(j: Job) -> Done needs { base.Outbound }`, `finished(mut a, now, d: Done, mut out)`. Also `layer notify.Outbound.Live: base.Outbound`, which `migrate`, `crypt` and `cli` use too | Each event arrives at least once across failures. A copied lock is never weaker. Both sides agree once connected |
 
 ### Around it
 
