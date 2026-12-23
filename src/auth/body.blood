@@ -1,0 +1,283 @@
+/// The body of a request: undoes `aws-chunked`, and checks everything the client claimed about its bytes.
+namespace auth
+
+priv const MAX_LINE: u64 = 1024
+priv const MAX_TRAILERS: u64 = 16
+
+priv struct Summer { kind: base.SumKind, crc: u64, sha1: std.crypto.Sha1, sha256: std.crypto.Sha256, want: Vec<u8> }
+
+priv fn sum_name(k: base.SumKind) -> str {
+    match k { .Crc32 => "x-amz-checksum-crc32", .Crc32c => "x-amz-checksum-crc32c", .Crc64Nvme => "x-amz-checksum-crc64nvme", .Sha1 => "x-amz-checksum-sha1", .Sha256 => "x-amz-checksum-sha256" }
+}
+priv fn sum_len(k: base.SumKind) -> u64 { match k { .Crc32 => 4, .Crc32c => 4, .Crc64Nvme => 8, .Sha1 => 20, .Sha256 => 32 } }
+priv fn sum_kind(name: str) -> Option<base.SumKind> {
+    for k in [base.SumKind.Crc32, base.SumKind.Crc32c, base.SumKind.Crc64Nvme, base.SumKind.Sha1, base.SumKind.Sha256] { if sum_name(k) == name { return .Some(k) } }
+    .None
+}
+
+priv fn Summer.new(kind: base.SumKind, move want: Vec<u8>) -> Summer { Summer { kind, crc: 0, sha1: std.crypto.Sha1.new(), sha256: std.crypto.Sha256.new(), want: move want } }
+priv fn Summer.add(mut s: Summer, d: [u8]) {
+    match s.kind {
+        .Crc32 => { s.crc = coding.crc32(s.crc.to_u32(), d).to_u64() }
+        .Crc32c => { s.crc = coding.crc32c(s.crc.to_u32(), d).to_u64() }
+        .Crc64Nvme => { s.crc = coding.crc64nvme(s.crc, d) }
+        .Sha1 => s.sha1.update(d),
+        .Sha256 => s.sha256.update(d),
+    }
+}
+/// Big-endian, as S3 shows them.
+priv fn Summer.value(mut s: Summer) -> Vec<u8> {
+    if s.kind is .Sha1 { return s.sha1.finish().to_vec() }
+    if s.kind is .Sha256 { return s.sha256.finish().to_vec() }
+    let n = sum_len(s.kind)
+    let out: Vec<u8> = []
+    for i in 0..n { out.push((s.crc >> ((n - 1 - i) * 8)).to_u8()) }
+    out
+}
+
+priv fn sum_value(k: base.SumKind, text: str) -> Vec<u8> fails { base.Fault } {
+    let v = std.enc.base64_decode_vec(text, .Standard) ?? []
+    if v.len() != sum_len(k) { fail bad("InvalidRequest", "Value for ${sum_name(k)} header is invalid.") }
+    v
+}
+
+priv enum Reading { Plain, Line, Data { left: u64 }, DataEnd, Trailer, Done, Broken }
+
+/// Follows an upload's body: undoes `aws-chunked`, checks chunk signatures, and compares the hash and
+/// checksums the client claimed, in headers or trailers, with what came.
+///
+/// `Content-MD5` is left to the caller, which needs the MD5 for the ETag anyway.
+/// Bytes come out before they are proven. Keep them invisible until `finish` succeeds.
+pub struct Body {
+    at: Reading
+    line: Vec<u8>
+    count: u64
+    want_len: Option<u64>
+    /// Hash of the whole body, for a plain body with a claimed hash.
+    want_sha: str
+    sha: std.crypto.Sha256
+    sum: Option<Summer>
+    // Chunk signatures.
+    signed: bool
+    key: [u8; 32]
+    prefix: str
+    last: str
+    said: str
+    // Trailers.
+    trailer: Option<base.SumKind>
+    trailer_text: str
+    trailer_sig: str
+    trailers: u64
+}
+
+/// Whether the checksum headers of this request are about an object that already exists in parts,
+/// instead of about the body: `CompleteMultipartUpload`.
+priv fn sums_are_elsewhere(h: base.Head) -> bool {
+    if h.method != "POST" { return false }
+    for piece in h.query.split("&") { if piece.starts_with("uploadId=") { return true } }
+    false
+}
+
+/// `h` and `who` as they went into and came out of `authenticate`.
+pub fn Body.new(d: Directory, h: base.Head, who: base.Identity) -> Result<Body, base.Fault> { try open_body(d, h, who) }
+
+priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails { base.Fault } {
+    let claim: Option<Claim> = if d.testing { .None } else { read_claim(h)? }
+    if !d.testing && (if claim is .Some(c) { c.access != who.access } else { !who.access.is_empty() }) { fail base.s3("AccessDenied") }
+    let said: str = if claim is .Some(c) { c.payload.clone() } else { h.header("x-amz-content-sha256") ?? "" }
+    let b = Body { at: .Plain, line: [], count: 0, want_len: h.length, want_sha: "", sha: std.crypto.Sha256.new(), sum: .None,
+        signed: false, key: [0; 32], prefix: "", last: "", said: "", trailer: .None, trailer_text: "", trailer_sig: "", trailers: 0 }
+    let chunked = false
+    let trailing = false
+    match said {
+        "" | "UNSIGNED-PAYLOAD" => {}
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => { chunked = true; b.signed = true }
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => { chunked = true; b.signed = true; trailing = true }
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => { chunked = true; trailing = true }
+        _ => {
+            if said.starts_with("STREAMING-") { fail base.s3("NotImplemented") }
+            if said.len() != 64 || !std.enc.is_lower_hex(said) {
+                fail bad("InvalidArgument", "x-amz-content-sha256 must be UNSIGNED-PAYLOAD, STREAMING-UNSIGNED-PAYLOAD-TRAILER, STREAMING-AWS4-HMAC-SHA256-PAYLOAD, STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER or a valid sha256 value.")
+            }
+            b.want_sha = said.clone()
+        }
+    }
+    if chunked {
+        b.at = .Line
+        let .Some(n) = number(h.header("x-amz-decoded-content-length") ?? "") else { fail bad("MissingContentLength", "x-amz-decoded-content-length is missing") }
+        b.want_len = .Some(n)
+    } else if (h.header("content-encoding") ?? "").contains("aws-chunked") {
+        fail bad("InvalidRequest", "aws-chunked needs a STREAMING- value in x-amz-content-sha256")
+    }
+    if b.signed {
+        if claim is .Some(c) {
+            let holder = find_holder(d, c.access)?
+            b.key = signing_key(holder.secret, c.date, c.aws_region, c.service)
+            b.prefix = "${c.stamp}\n${c.scope}\n"
+            b.last = c.sig.clone()
+        } else if d.testing { b.signed = false } else { fail bad("InvalidRequest", "Signed chunks need a signed request") }
+    }
+    claimed_sums(h, trailing, mut b)?
+    b
+}
+
+/// At most one checksum, either in a header or announced as a trailer.
+priv fn claimed_sums(h: base.Head, trailing: bool, mut b: Body) fails { base.Fault } {
+    let elsewhere = sums_are_elsewhere(h)
+    for x in h.headers {
+        if !x.0.starts_with("x-amz-checksum-") || x.0 == "x-amz-checksum-type" || x.0 == "x-amz-checksum-algorithm" || x.0 == "x-amz-checksum-mode" || elsewhere { continue }
+        let .Some(k) = sum_kind(x.0) else { fail bad("InvalidRequest", "${x.0} isn't a checksum s0 knows") }
+        if b.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.") }
+        b.sum = .Some(Summer.new(k, sum_value(k, x.1)?))
+    }
+    if h.header("x-amz-trailer") is .Some(t) {
+        let .Some(k) = sum_kind(std.text.ascii_lower_str(t.trim())) else { fail bad("InvalidRequest", "The value specified in the x-amz-trailer header is not supported") }
+        if !trailing { fail bad("InvalidRequest", "x-amz-trailer needs a -TRAILER value in x-amz-content-sha256") }
+        if b.sum.is_some() { fail bad("InvalidRequest", "Expecting a single x-amz-checksum- header") }
+        b.trailer = .Some(k)
+        b.sum = .Some(Summer.new(k, []))
+    } else if trailing { fail bad("InvalidRequest", "x-amz-trailer is missing") }
+    if h.header("x-amz-sdk-checksum-algorithm") is .Some(a) && !elsewhere {
+        let named = "x-amz-checksum-${std.text.ascii_lower_str(a)}"
+        let same = if b.sum is .Some(s) { sum_name(s.kind) == named } else { false }
+        if !same { fail bad("InvalidRequest", "x-amz-sdk-checksum-algorithm specified, but no corresponding x-amz-checksum-* or x-amz-trailer headers were found.") }
+    }
+}
+
+/// Adds the clean bytes to `out`. After a fault, every further call fails too.
+pub fn Body.feed(mut b: Body, data: [u8], mut out: Vec<u8>) -> Option<base.Fault> {
+    let r: Result<(), base.Fault> = try feed_body(mut b, data, mut out)
+    if r is .Err(f) {
+        b.at = .Broken
+        return .Some(f.clone())
+    }
+    .None
+}
+
+priv fn clean(mut b: Body, d: [u8], mut out: Vec<u8>) fails { base.Fault } {
+    b.count += d.len()
+    if b.want_len is .Some(n) && b.count > n { fail bad("IncompleteBody", "The body is longer than announced") }
+    if b.signed || !b.want_sha.is_empty() { b.sha.update(d) }
+    if b.sum.is_some() {
+        let s = std.mem.replace(mut b.sum, .None) ?? Summer.new(.Crc32, [])
+        s.add(d)
+        b.sum = .Some(move s)
+    }
+    out.push_bytes(d)
+}
+
+priv fn feed_body(mut b: Body, data: [u8], mut out: Vec<u8>) fails { base.Fault } {
+    let i: u64 = 0
+    while i < data.len() {
+        match b.at {
+            .Plain => { clean(mut b, data[i..], mut out)?; return }
+            .Broken => fail bad("InvalidRequest", "The body already failed"),
+            .Done => fail bad("InvalidRequest", "Bytes after the last chunk"),
+            .Data { left } => {
+                let n = if left < data.len() - i { left } else { data.len() - i }
+                clean(mut b, data[i..i + n], mut out)?
+                i += n
+                b.at = if n == left { Reading.DataEnd } else { Reading.Data { left: left - n } }
+            }
+            .Line | .DataEnd | .Trailer => {
+                let end = std.bytes.find_byte(data, i, data.len(), '\n')
+                if b.line.len() + (end - i) > MAX_LINE { fail bad("InvalidRequest", "A chunk header is too long") }
+                b.line.push_bytes(data[i..end])
+                if end == data.len() { return }
+                i = end + 1
+                let line = std.mem.take(mut b.line)
+                if !line.is_empty() && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+                let text = std.text.from_utf8(line) ?? (fail bad("InvalidRequest", "A chunk header isn't text"))
+                next_line(mut b, text)?
+            }
+        }
+    }
+}
+
+priv fn next_line(mut b: Body, text: str) fails { base.Fault } {
+    if b.at is .DataEnd {
+        if !text.is_empty() { fail bad("InvalidRequest", "A chunk doesn't end where it should") }
+        end_chunk(mut b)?
+        b.at = .Line
+        return
+    }
+    if b.at is .Trailer { return trailer_line(mut b, text)? }
+    let semi = text.find(";") ?? text.len()
+    let size = hex_size(text[..semi]) ?? (fail bad("InvalidRequest", "A chunk has a bad size"))
+    b.said = ""
+    if semi < text.len() {
+        let rest = text[semi + 1..]
+        if rest.starts_with("chunk-signature=") { b.said = rest["chunk-signature=".len()..].clone() }
+    }
+    if b.signed && b.said.len() != 64 { fail bad("InvalidRequest", "A chunk has no signature") }
+    if size > 0 {
+        b.at = .Data { left: size }
+        return
+    }
+    end_chunk(mut b)?
+    b.at = .Trailer
+}
+
+priv fn hex_size(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 12 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() { n = n * 16 + std.enc.hex_nibble(s.byte(i))?.to_u64() }
+    .Some(n)
+}
+
+/// Checks the signature of the chunk that just ended. Each one signs the one before.
+priv fn end_chunk(mut b: Body) fails { base.Fault } {
+    if !b.signed { return }
+    let h = std.mem.replace(mut b.sha, std.crypto.Sha256.new())
+    let text = "AWS4-HMAC-SHA256-PAYLOAD\n${b.prefix}${b.last}\n$EMPTY_SHA\n${std.enc.hex_str(h.finish())}"
+    let want = std.enc.hex_str(std.crypto.hmac_sha256(b.key, text))
+    if !std.crypto.ct_eq(want, b.said) { fail bad("SignatureDoesNotMatch", "The signature of a chunk doesn't match") }
+    b.last = move want
+}
+
+priv fn trailer_line(mut b: Body, text: str) fails { base.Fault } {
+    if text.is_empty() {
+        if b.trailer.is_some() {
+            if b.trailers == 0 { fail bad("InvalidRequest", "The announced trailer is missing") }
+            if b.signed {
+                let hash = std.enc.hex_str(std.crypto.sha256(b.trailer_text))
+                let want = std.enc.hex_str(std.crypto.hmac_sha256(b.key, "AWS4-HMAC-SHA256-TRAILER\n${b.prefix}${b.last}\n$hash"))
+                if !std.crypto.ct_eq(want, b.trailer_sig) { fail bad("SignatureDoesNotMatch", "The signature of the trailer doesn't match") }
+            }
+        }
+        b.at = .Done
+        return
+    }
+    let colon = text.find(":") ?? (fail bad("InvalidRequest", "A trailer needs a colon"))
+    let name = std.text.ascii_lower_str(text[..colon].trim())
+    let value = text[colon + 1..].trim()
+    if name == "x-amz-trailer-signature" && b.signed && b.trailer.is_some() && b.trailer_sig.is_empty() {
+        b.trailer_sig = move value
+        return
+    }
+    let .Some(k) = b.trailer else { fail bad("InvalidRequest", "A trailer wasn't announced") }
+    if name != sum_name(k) || b.trailers > 0 { fail bad("InvalidRequest", "The trailer isn't the one announced") }
+    b.trailers += 1
+    b.trailer_text = "$name:$value\n"
+    b.sum = .Some(Summer { want: sum_value(k, value)?, ..(std.mem.replace(mut b.sum, .None) ?? Summer.new(k, [])) })
+}
+
+/// The checksums to store. Fails unless everything the client claimed was right.
+pub fn Body.finish(move b: Body) -> Result<Vec<base.Sum>, base.Fault> { try finish_body(move b) }
+
+priv fn finish_body(move b: Body) -> Vec<base.Sum> fails { base.Fault } {
+    if !(b.at is .Plain | .Done) { fail bad("IncompleteBody", "The body ended too early") }
+    if b.want_len is .Some(n) && n != b.count { fail bad("IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header") }
+    if !b.want_sha.is_empty() && std.enc.hex_str(b.sha.finish()) != b.want_sha {
+        fail bad("XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.")
+    }
+    let out: Vec<base.Sum> = []
+    if std.mem.replace(mut b.sum, .None) is .Some(s) {
+        let kind = s.kind
+        let h = s.clone()
+        let got = h.value()
+        if got != s.want { fail bad("BadDigest", "The ${sum_name(kind)} you specified did not match the calculated checksum.") }
+        out.push(base.Sum { kind, value: move got, full: true })
+    }
+    out
+}
