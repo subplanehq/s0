@@ -84,6 +84,23 @@ test "deleting many" {
     for bad in ["<Delete>$much</Delete>", "<Delete></Delete>", "<Delete><Object><Key>b</Key><IfNothing/></Object></Delete>", "junk"] { assert is_error(kill(mut b, .None, [], bad), 400, "MalformedXML") }
 }
 
+/// A bucket policy that lets `ann` delete, but not under `safe/`, and not past a lock.
+test "each key of a multi-delete is judged by the policy" {
+    let b = box(["free", "safe/x", "k"], true)
+    let v = latest(mut b).vid.clone()
+    let until = b.now.wall + 100000
+    let _ = b.change(.SetRetention { bucket: "box", key: [107], vid: .None, mode: .Governance, until_ms: until, bypass: false })
+    let rules = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":[\"s3:DeleteObject\",\"s3:DeleteObjectVersion\"],\"Resource\":\"arn:aws:s3:::box/*\"},{\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:DeleteObject*\",\"Resource\":\"arn:aws:s3:::box/safe/*\"}]}"
+    assert b.change(.SetBucket { name: "box", setting: "policy", doc: std.bytes.of_str(rules) }) is .Done { .. }
+    let ann = base.Identity.nobody()
+    ann.user = "ann"
+    ann.access = "ann-key"
+    let n = doc(kill(mut b, .Some(ann), [BYPASS], "<Delete><Object><Key>free</Key></Object><Object><Key>safe/x</Key></Object><Object><Key>k</Key><VersionId>$v</VersionId></Object></Delete>"))
+    assert n.all("Deleted").len() == 1 && n.kids[0].get_text("Key") == .Some("free")
+    assert n.kids[1].get_text("Code") == .Some("AccessDenied") && n.kids[2].get_text("Code") == .Some("AccessDenied")
+    assert latest(mut b).vid == v
+}
+
 test "what a new object carries" {
     let b = box([], true)
     let k = b.meta.buckets[0].clone()
