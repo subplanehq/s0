@@ -78,3 +78,35 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
         p.deliver(mut away)
     }
 }
+
+/// One seat of `worker.blood`. It has no timers, and ends after the store.
+@derive(Copy)
+pub enum Work { Log, Write { disk: u32 }, Read { disk: u32 } }
+
+pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs { std.sys.Poll, base.Drives, base.LogStore } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let todo: Vec<base.Mail> = []
+    let away: Vec<base.Mail> = []
+    let more = false
+    while true {
+        // Tidying goes on only while there is nothing better to do.
+        let _ = std.sys.Poll.wait(mut poll, mut events, if more { .Some(0) } else { .None })?
+        p.collect(seat, mut todo)
+        if todo.is_empty() {
+            if !p.is_store_open() { return }
+            if w is .Write { disk } { more = base.Drives.idle(disk) }
+            continue
+        }
+        let mail = by_class(std.mem.take(mut todo))
+        match w {
+            .Log => write_log(move mail, mut away),
+            .Write { disk } => { write_disk(disk, move mail, mut away); more = true }
+            .Read { disk } => for m in move mail {
+                read_disk(disk, move m, mut away)
+                // Whoever waits for this one needn't wait for the rest.
+                p.deliver(mut away)
+            }
+        }
+        p.deliver(mut away)
+    }
+}

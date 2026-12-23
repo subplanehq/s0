@@ -2,7 +2,9 @@
 /// Nothing here does I/O, so the same crews run in the server and in a simulation.
 ///
 ///     seat 0 .. gates-1    one gateway core each: its sockets (`Http`) and its `S3` lane
-///     seat gates           the store: metadata and blobs, and later every other role
+///     seat gates           the store: metadata and every other role without I/O
+///     seat gates+1         the log disk, if there are data disks
+///     two more per disk    one that writes and one that reads, see `worker.blood`
 namespace server
 
 pub trait Crew {
@@ -28,13 +30,38 @@ pub fn settle<C: Crew>(mut c: C, now: base.Now, mut todo: Vec<base.Mail>, mut aw
     }
 }
 
-/// The seat that runs `to` on this machine. `None` if nobody does.
-pub fn seat_of(to: base.Addr, gates: u64) -> Option<u64> {
-    match to.role {
-        .Http | .S3 => if to.lane.to_u64() < gates { .Some(to.lane.to_u64()) } else { .None },
+/// Which seats this process has.
+@derive(Eq)
+pub struct Seats {
+    pub gates: u64
+    /// With data disks, each gateway has its own `Blob` actor. In memory all share the store's.
+    pub blobs_at_gates: bool
+    /// The disks of this machine. Each has a seat that writes and one that reads.
+    pub disks: Vec<u32>
+}
+pub fn Seats.store(s: Seats) -> u64 { s.gates }
+pub fn Seats.log(s: Seats) -> u64 { s.gates + 1 }
+pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + 2 * i }
+pub fn Seats.reader(s: Seats, i: u64) -> u64 { s.gates + 3 + 2 * i }
+pub fn Seats.count(s: Seats) -> u64 { if s.disks.is_empty() { s.gates + 1 } else { s.gates + 2 + 2 * s.disks.len() } }
+
+/// The seat on this machine that takes `m`. `None` if nobody does.
+pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
+    let lane = m.to.lane.to_u64()
+    match m.to.role {
+        .Http | .S3 => if lane < s.gates { .Some(lane) } else { .None },
+        .Blob => if !s.blobs_at_gates { .Some(s.store()) } else if lane < s.gates { .Some(lane) } else { .None },
+        .Wal => .Some(if s.disks.is_empty() { s.store() } else { s.log() }),
+        .Disk => {
+            if s.disks.is_empty() { return .Some(s.store()) }
+            for i in 0..s.disks.len() {
+                if s.disks[i] == m.to.lane { return .Some(if (m.msg is .DiskReq { r }) && only_reads(r) { s.reader(i) } else { s.writer(i) }) }
+            }
+            .None
+        }
         // Test clients are never part of a server.
         .Client => .None,
-        _ => .Some(gates),
+        _ => .Some(s.store()),
     }
 }
 

@@ -17,8 +17,11 @@ priv fn house() -> House {
     House { gates: [Gateway.new(0, 0, "", noise), Gateway.new(0, 1, "", noise)], store: move store, now: NOW, id: 0, http: [] }
 }
 
+priv fn in_memory() -> Seats { Seats { gates: 2, blobs_at_gates: false, disks: [] } }
+
 /// Runs seats in turn until nobody has mail. What goes to sockets is kept in `http`.
 priv fn run(mut h: House, move first: Vec<base.Mail>) {
+    let seats = in_memory()
     let post: Vec<Vec<base.Mail>> = [[], [], []]
     let away: Vec<base.Mail> = move first
     for round in 0..200 {
@@ -29,7 +32,7 @@ priv fn run(mut h: House, move first: Vec<base.Mail>) {
         }
         let all = std.mem.take(mut away)
         for m in move all {
-            if m.to.role is .Http { h.http.push(move m) } else if seat_of(m.to, 2) is .Some(i) { post[i].push(move m) }
+            if m.to.role is .Http { h.http.push(move m) } else if seats.of(m) is .Some(i) { post[i].push(move m) }
         }
         for i in 0..2 { settle(mut h.gates[i], h.now, mut post[i], mut away) }
         settle(mut h.store, h.now, mut post[2], mut away)
@@ -90,26 +93,49 @@ test "a part that isn't there refuses instead of staying silent" {
     assert r.status == 501
 }
 
+const ROLES: [base.Role; 16] = [.Http, .S3, .Blob, .Log, .Wal, .Meta, .Disk, .Control, .Repair, .Gc, .Lifecycle, .Notify, .Replicate, .Migrate, .Observe, .Client]
+
+priv fn letter(to: base.Addr, r: base.DiskReq) -> base.Mail { base.Mail { from: base.at(0, .Client), to, id: 1, class: .Read, msg: .DiskReq { r: r.clone() } } }
+
 /// Whether mail that `route` sends to a seat is always played there, and only there.
-priv fn agrees(h: House, to: base.Addr, route: fn(base.Addr, u64) -> Option<u64>) -> bool {
+priv fn agrees(h: House, to: base.Addr, route: fn(Seats, base.Mail) -> Option<u64>) -> bool {
     let seats: Vec<bool> = [Crew.plays(h.gates[0], to), Crew.plays(h.gates[1], to), Crew.plays(h.store, to)]
+    let got = route(in_memory(), letter(to, .Stat))
     for i in 0..3 {
         // Sockets belong to the thread, not to its crew.
-        let want = route(to, 2) == .Some(i) && !(to.role is .Http)
+        let want = got == .Some(i) && !(to.role is .Http)
         if seats[i] != want { return false }
     }
     true
 }
-priv fn all_to_store(to: base.Addr, gates: u64) -> Option<u64> { let _ = to.lane; .Some(gates) }
+priv fn all_to_store(s: Seats, m: base.Mail) -> Option<u64> { let _ = m.id; .Some(s.gates) }
 
 test "every role on this machine has exactly one seat" {
     let h = house()
-    let roles: [base.Role; 16] = [.Http, .S3, .Blob, .Log, .Wal, .Meta, .Disk, .Control, .Repair, .Gc, .Lifecycle, .Notify, .Replicate, .Migrate, .Observe, .Client]
     let caught = false
-    for r in roles { for lane in 0..4 {
+    for r in ROLES { for lane in 0..4 {
         let to = base.at_lane(0, r, lane.to_u32())
-        assert agrees(h, to, seat_of)
+        assert agrees(h, to, Seats.of)
         if !agrees(h, to, all_to_store) { caught = true }
     } }
     assert caught
+}
+
+test "with disks, no seat is shared by a disk and anything else" {
+    let s = Seats { gates: 2, blobs_at_gates: true, disks: [7, 9] }
+    assert s.count() == 8
+    let id = base.BlobId { session: 1, seq: 1 }
+    let read = base.DiskReq.Read { id, shard: 0, off: 0, len: 1 }
+    let seen: Vec<u64> = [s.store(), s.log()]
+    for d in [7u32, 9] {
+        for r in [base.DiskReq.Free { ids: [] }, read.clone()] {
+            let .Some(i) = s.of(letter(base.at_lane(0, .Disk, d), r.clone())) else { assert false; return }
+            assert i < s.count() && i > 1 && !seen.contains(i)
+            seen.push(i)
+        }
+    }
+    assert s.of(letter(base.at_lane(0, .Disk, 8), read)).is_none()
+    assert s.of(letter(base.at_lane(0, .Blob, 1), read)) == .Some(1)
+    assert s.of(letter(base.at_lane(0, .Blob, 2), read)).is_none()
+    assert s.of(letter(base.at(0, .Wal), read)) == .Some(s.log())
 }
