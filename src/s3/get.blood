@@ -1,0 +1,254 @@
+/// Object data on its way out: `GetObject` and `HeadObject`.
+namespace s3
+
+/// A stretch of stored bytes to fetch.
+@derive(Eq)
+priv enum Fetch {
+    Here { data: Vec<u8> }
+    /// With `crc`, the whole stretch has this CRC32.
+    Blob { blob: base.BlobRef, off: u64, len: u64, crc: Option<u32> }
+}
+
+/// The part of `body` from byte `from`, `len` bytes long.
+priv fn plan(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
+    let out: Vec<Fetch> = []
+    let at: u64 = 0
+    let left = len
+    let skip = from
+    for e in body {
+        let n = e.len()
+        at += n
+        if skip >= n { skip -= n; continue }
+        let take = std.num.min(n - skip, left)
+        if take == 0 { break }
+        match e {
+            .Inline { data } => out.push(.Here { data: data.slice(skip, skip + take) }),
+            .Packed { pack, off, crc, .. } => out.push(.Blob { blob: pack, off: off + skip, len: take, crc: if take == n { .Some(crc) } else { .None } }),
+            .Whole { blob } => out.push(.Blob { blob, off: skip, len: take, crc: .None }),
+        }
+        skip = 0
+        left -= take
+    }
+    out
+}
+
+/// An answer in progress.
+priv struct Down {
+    fetch: Vec<Fetch>
+    next: u64
+    /// The blob being read, or 0.
+    cur: u64
+    /// Stored bytes of it: allowed but not here yet, and not allowed yet.
+    coming: u64
+    later: u64
+    crc: u32
+    /// Bytes the client hasn't taken yet.
+    unsent: u64
+    open: Option<crypt.Opener>
+    status: u32
+    headers: Vec<(str, str)>
+    length: u64
+    given: u64
+}
+priv fn no_down() -> Down {
+    Down { fetch: [], next: 0, cur: 0, coming: 0, later: 0, crc: 0, unsent: 0, open: .None, status: 200, headers: [], length: 0, given: 0 }
+}
+
+/// Headers that say what an object is.
+priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [("etag", "\"${x.etag}\""), ("last-modified", http_date(x.modified_ms)), ("accept-ranges", "bytes")]
+    let typed = false
+    for s in x.headers {
+        // A signed request may choose how a browser shows the object. `overrides` was checked before.
+        if o.r.arg("response-${s.0}").is_some() { continue }
+        if s.0 == "content-type" { typed = true }
+        h.push(s.clone())
+    }
+    for q in o.r.args {
+        if q.0.starts_with("response-") {
+            if q.0 == "response-content-type" { typed = true }
+            h.push((cut(q.0, 9, q.0.len()), q.1.clone()))
+        }
+    }
+    if !typed { h.push(("content-type", "binary/octet-stream")) }
+    if o.settings is .Some(b) && !(b.versioning is .Never) { h.push(("x-amz-version-id", x.vid.clone())) }
+    if !x.tags.is_empty() { h.push(("x-amz-tagging-count", "${x.tags.len()}")) }
+    if !(x.lock.mode is .None) {
+        h.push(("x-amz-object-lock-mode", if x.lock.mode is .Governance { "GOVERNANCE" } else { "COMPLIANCE" }))
+        h.push(("x-amz-object-lock-retain-until-date", bucket.iso(x.lock.until_ms)))
+    }
+    if x.lock.hold { h.push(("x-amz-object-lock-legal-hold", "ON")) }
+    h.append_move(crypt.headers(x.crypt))
+    h
+}
+
+/// The leader confirmed the object and the caller may read it.
+priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    if x.deleted {
+        let h: Vec<(str, str)> = [("x-amz-delete-marker", "true"), ("x-amz-version-id", x.vid.clone())]
+        if o.r.vid.is_some() { h.push(("last-modified", http_date(x.modified_ms))) }
+        let e = base.error_answer(if o.r.vid.is_some() { base.s3("MethodNotAllowed") } else { base.s3("NoSuchKey") }, o.raw.path, o.r.token)
+        h.append_move(move e.headers)
+        return reply(mut a, mut o, base.Answer { status: e.status, headers: move h, body: move e.body }, mut out)
+    }
+    for q in o.r.args {
+        if !q.0.starts_with("response-") { continue }
+        if o.r.who.user.is_empty() { fail refuse("InvalidRequest", "Request specific response headers cannot be used for anonymous GET requests.") }
+        for i in 0..q.1.len() { if q.1.byte(i) < ' ' || q.1.byte(i) == 127 { fail refuse("InvalidArgument", "Header value cannot be represented") } }
+    }
+    let h = object_headers(o, x)
+    match judge_read(o.r.head, "", x.etag, x.modified_ms) {
+        .Failed => fail refuse("PreconditionFailed", "At least one of the pre-conditions you specified did not hold"),
+        .NotModified => return reply(mut a, mut o, base.Answer { status: 304, headers: move h, body: [] }, mut out),
+        .Go => {}
+    }
+    let from: u64 = 0
+    let len = x.size
+    let status: u32 = 200
+    if o.r.arg("partNumber") is .Some(_) {
+        if o.r.head.header("range").is_some() { fail refuse("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
+        let n = part_number(o)?.to_u64()
+        if x.parts.is_empty() {
+            if n > 1 { fail refuse("InvalidPart", "The requested partnumber is not satisfiable") }
+            if x.size > 0 { status = 206 }
+        } else {
+            let found = false
+            let at: u64 = 0
+            // Parts keep the numbers they were uploaded with, but are counted from 1 here, as in S3.
+            for i in 0..x.parts.len() {
+                if i + 1 == n { from = at; len = x.parts[i].size; found = true }
+                at += x.parts[i].size
+            }
+            if !found { fail refuse("InvalidPart", "The requested partnumber is not satisfiable") }
+            status = 206
+            h.push(("x-amz-mp-parts-count", "${x.parts.len()}"))
+        }
+    } else if o.r.head.header("range") is .Some(t) && same_version(o.r.head, x) {
+        match range(t, x.size) {
+            .Whole => {}
+            .Part { from: f, len: n } => { from = f; len = n; status = 206 }
+            .Outside => {
+                let e = base.error_answer(refuse("InvalidRange", "The requested range is not satisfiable"), o.raw.path, o.r.token)
+                e.headers.push(("content-range", "bytes */${x.size}"))
+                return reply(mut a, mut o, e, mut out)
+            }
+        }
+    }
+    if status == 206 && len > 0 { h.push(("content-range", "bytes $from-${from + len - 1}/${x.size}")) }
+    if (o.r.head.header("x-amz-checksum-mode") ?? "") == "ENABLED" && len == x.size { sum_headers(x.sums, mut h) }
+
+    let d = no_down()
+    d.status = status
+    d.headers = move h
+    d.length = len
+    let opener = crypt.open(a.ring, x.crypt, o.r.head, x.size, from, len)?
+    if o.r.op is .HeadObject {
+        out.reply(o.http, o.id, .HttpAct { a: .Answer { status, headers: all_headers(o, d.headers), length: .Some(len), body: [], last: true } })
+        o.done = true
+        return
+    }
+    if len > 0 {
+        let (s_from, s_len) = opener.span()
+        d.fetch = plan(x.body, s_from, s_len)
+        d.open = .Some(move opener)
+    }
+    o.down = move d
+    o.stage = .Send
+    if len == 0 { return give(mut a, mut o, [], true, mut out)? }
+    if o.down.fetch.is_empty() { fail .Damaged }
+    fetch_next(mut a, mut o, now, mut out)?
+}
+
+/// `If-Range`: the range only counts if the object is still the one the client knows.
+priv fn same_version(h: base.Head, x: base.Object) -> bool {
+    let .Some(t) = h.header("if-range") else { return true }
+    if parse_date(t) is .Some(d) { return d / 1000 == x.modified_ms / 1000 }
+    !t.starts_with("W/") && bare_tag(t) == x.etag
+}
+
+/// Starts the next stretch if none is running and the client keeps up.
+priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && o.down.unsent < WINDOW {
+        let i = o.down.next
+        match o.down.fetch[i].clone() {
+            .Here { data } => {
+                o.down.next += 1
+                opened(mut a, mut o, data, mut out)?
+            }
+            .Blob { blob, off, len, .. } => {
+                let id = new_piece(mut a, mut o)
+                let room = std.num.min(WINDOW - o.down.unsent, len)
+                o.down.cur = id
+                o.down.coming = room
+                o.down.later = len - room
+                o.down.crc = 0
+                o.moved = now.mono
+                out.send(blob_actor(a), id, .Read, .BlobReq { r: .Read { blob, off, len, room } })
+            }
+        }
+    }
+}
+
+priv fn on_data(mut a: S3, mut o: Op, id: u64, data: Vec<u8>, last: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    if o.stage != Stage.Send || o.down.cur != id { return }
+    if data.len() > o.down.coming || (last && (data.len() != o.down.coming || o.down.later != 0)) { fail .Damaged }
+    o.down.coming -= data.len()
+    o.down.crc = coding.crc32(o.down.crc, data)
+    if last {
+        let _ = a.blobs.remove(id)
+        o.blobs.retain { b => b != id }
+        o.down.cur = 0
+        if o.down.fetch[o.down.next] is .Blob { crc, .. } && crc is .Some(want) && want != o.down.crc { fail .Damaged }
+        o.down.next += 1
+    }
+    opened(mut a, mut o, data, mut out)?
+    fetch_next(mut a, mut o, now, mut out)?
+    allow_more(a, mut o, now, mut out)
+}
+
+/// Turns stored bytes into the client's bytes and sends them.
+priv fn opened(mut a: S3, mut o: Op, data: Vec<u8>, mut out: base.Out) fails { base.Fault } {
+    let last = o.down.next == o.down.fetch.len()
+    let plain: Vec<u8> = []
+    let .Some(k0) = std.mem.replace(mut o.down.open, .None) else { fail base.s3("InternalError") }
+    let k = k0.clone()
+    let bad = k.feed(data, last, mut plain)
+    o.down.open = .Some(move k)
+    if bad is .Some(f) { fail f.clone() }
+    give(mut a, mut o, move plain, last, mut out)?
+}
+
+/// Sends bytes to the client. The status line waits for the first of them, so that a blob that
+/// can't be read at all still gives a proper error.
+priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, mut out: base.Out) fails { base.Fault } {
+    if plain.is_empty() && !last { return }
+    let n = plain.len()
+    o.down.given += n
+    if o.down.given > o.down.length || (last && o.down.given != o.down.length) { fail .Damaged }
+    o.down.unsent += n
+    a.bytes_out += n
+    if o.started { out.reply(o.http, o.id, .HttpAct { a: .Body { data: move plain, last } }) }
+    else {
+        o.started = true
+        out.reply(o.http, o.id, .HttpAct { a: .Answer { status: o.down.status, headers: all_headers(o, o.down.headers), length: .Some(o.down.length), body: move plain, last } })
+    }
+    if last { o.done = true }
+}
+
+priv fn allow_more(a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
+    let busy = o.down.unsent + o.down.coming
+    if o.down.cur == 0 || o.down.later == 0 || busy >= WINDOW { return }
+    let n = std.num.min(WINDOW - busy, o.down.later)
+    if n < o.down.later && n < WINDOW / 4 { return }
+    if o.down.coming == 0 { o.moved = now.mono }
+    o.down.coming += n
+    o.down.later -= n
+    out.send(blob_actor(a), o.down.cur, .Read, .BlobReq { r: .More { bytes: n } })
+}
+
+priv fn on_sent(mut a: S3, mut o: Op, bytes: u64, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    if o.stage != Stage.Send { return }
+    o.down.unsent -= std.num.min(bytes, o.down.unsent)
+    fetch_next(mut a, mut o, now, mut out)?
+    allow_more(a, mut o, now, mut out)
+}

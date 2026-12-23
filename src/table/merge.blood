@@ -1,0 +1,90 @@
+/// Several sorted sources as one, for merging tables and for listing across tables and recent writes.
+///
+/// `pull` says what to do next. On `Need`, give that source its next block with `feed`, or `end` it:
+///
+/// ```blood
+/// let m = table.Merge.new(2, false)
+/// loop {
+///     match m.pull() {
+///         .Need { src } => { if next_block(src) is .Some(b) { m.feed(src, table.rows(b)?) } else { m.end(src) } }
+///         .Keep { row } => out.add(row.clone())
+///         .Drop { row } => note_dead_body(row)
+///         .Done => break
+///     }
+/// }
+/// ```
+namespace table
+
+pub enum Step {
+    /// The newest row of its key.
+    Keep { row: Row }
+    /// An older row of a key, or a delete mark that has done its work. Nothing keeps what it names, as far as these sources go.
+    Drop { row: Row }
+    /// Source `src` has no rows left here.
+    Need { src: u64 }
+    Done
+}
+
+/// Holds one block per source.
+pub struct Merge {
+    /// What is left of each source's block, last row first.
+    left: Vec<Vec<Row>>
+    ended: Vec<bool>
+    forget: bool
+    any: bool
+    /// The last row taken.
+    key: Vec<u8>
+    pos: u64
+}
+
+/// `forget` drops delete marks. It is safe only if **no table outside the merge can hold an older row of
+/// these keys**: the merge includes the oldest table and every one up to the newest it takes, or no other table
+/// overlaps its keys. Otherwise a deleted object comes back. Pass false when merging for a reader too, if it wants to see the marks.
+pub fn Merge.new(sources: u64, forget: bool) -> Merge {
+    let m = Merge { left: [], ended: [], forget, any: false, key: [], pos: 0 }
+    for _ in 0..sources {
+        m.left.push([])
+        m.ended.push(false)
+    }
+    move m
+}
+
+/// The next rows of a source, in order and after all it had before. They may be empty.
+pub fn Merge.feed(mut m: Merge, src: u64, move rows: Vec<Row>)
+    requires src < m.left.len() && m.left[src].is_empty() && !m.ended[src]
+{
+    rows.reverse()
+    m.left[src] = move rows
+}
+
+/// The source has no more.
+pub fn Merge.end(mut m: Merge, src: u64)
+    requires src < m.left.len() && m.left[src].is_empty()
+{ m.ended[src] = true }
+
+pub fn Merge.pull(mut m: Merge) -> Step {
+    loop {
+        let best: Option<u64> = .None
+        for i in 0..m.left.len() {
+            let n = m.left[i].len()
+            if n == 0 {
+                if !m.ended[i] { return .Need { src: i } }
+                continue
+            }
+            if best is .Some(b) && !before(m.left[i][n - 1], m.left[b][m.left[b].len() - 1]) { continue }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { return .Done }
+        let row = m.left[b].pop() catch { NotFound => return .Done }
+        let same = m.any && std.bytes.eq(m.key, row.key)
+        // One write in two sources. Never a `Drop`: the row that stays names the same blobs.
+        if same && m.pos == row.pos { continue }
+        m.pos = row.pos
+        if same { return .Drop { row: move row } }
+        m.any = true
+        m.key.clear()
+        m.key.push_bytes(row.key)
+        if row.dead && m.forget { return .Drop { row: move row } }
+        return .Keep { row: move row }
+    }
+}
