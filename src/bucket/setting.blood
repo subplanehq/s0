@@ -32,7 +32,7 @@ priv fn get_setting(r: base.S3Req, b: base.Bucket) -> base.Step {
         }
         "policy-status" => {
             x.open("PolicyStatus $XMLNS")
-            x.leaf("IsPublic", if setting(b, "policy") is .Some(p) && public(p) { "true" } else { "false" })
+            x.leaf("IsPublic", if setting(b, "policy") is .Some(p) && auth.is_public(p) { "true" } else { "false" })
             x.close("PolicyStatus")
         }
         "versioning" => {
@@ -96,8 +96,9 @@ priv fn invalid(why: str) -> base.Fault { fault("InvalidArgument", why) }
 /// The document to store, or why it is refused.
 pub fn check(name: str, body: [u8], b: base.Bucket, token: str) -> Result<Vec<u8>, base.Fault> {
     if name == "policy" {
-        if policy_fault(body, b.name) is .Some(f) { return .Err(f) }
-        if public(body) && stored(b, "public-access") is .Some(n) && n.get_text("BlockPublicPolicy") == .Some("true") { return .Err(base.s3("AccessDenied")) }
+        if body.len() > 20480 { return .Err(fault("MalformedPolicy", "A bucket policy has at most 20480 bytes")) }
+        if auth.check_policy(body, b.name) is .Some(f) { return .Err(f) }
+        if auth.is_public(body) && stored(b, "public-access") is .Some(n) && n.get_text("BlockPublicPolicy") == .Some("true") { return .Err(base.s3("AccessDenied")) }
         return .Ok(body.to_vec())
     }
     let n = try { read(body)? } catch { std.Malformed { .. } => return .Err(base.s3("MalformedXML")) }
@@ -378,15 +379,6 @@ priv fn ownership(n: Node) -> Option<base.Fault> {
     if r.get_text("ObjectOwnership") != .Some("BucketOwnerEnforced") { return .Some(fault("AccessControlListNotSupported", "This server has no access lists, so buckets own their objects")) }
     .None
 }
-
-/// Until `auth.check_policy` and `auth.is_public` are there: a JSON object, and public if in doubt.
-priv fn policy_fault(doc: [u8], bucket: str) -> Option<base.Fault> {
-    let _ = bucket
-    let text = std.text.from_utf8_slice(doc) ?? ""
-    if doc.len() > 20480 || !text.trim().starts_with("{") || !text.contains("Statement") { return .Some(base.s3("MalformedPolicy")) }
-    try { let _v = std.json.Value.parse(text)?; .None } catch { std.json.Bad { .. } => .Some(base.s3("MalformedPolicy")) }
-}
-priv fn public(doc: [u8]) -> bool { std.text.from_utf8_lossy(doc).contains("\"*\"") }
 
 // ---- Cross-origin requests
 

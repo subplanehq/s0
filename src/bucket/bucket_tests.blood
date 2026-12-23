@@ -212,14 +212,47 @@ priv fn some_tree(mut t: std.Tape, depth: u64) -> Node {
     else { for _ in 0..t.pick(6) { n.text.push(["<", "&", "\"", "]]>", "x", " ", "\r", "\u{e9}", "&lt;"][t.pick(9)]) } }
     n
 }
-test "a document read back is the same, and random input never traps" {
-    verify.property(seed: 11, trials: 400) { mut t =>
+/// Writes a tree without escaping: the planted mistake.
+priv fn careless(n: Node) -> str {
+    let inner = n.text.clone()
+    for k in n.kids { inner.push(careless(k)) }
+    "<${n.name}>$inner</${n.name}>"
+}
+priv fn survives(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "documents read back", seed: 11, trials: 400 }) { mut t =>
         let n = some_tree(mut t, 4)
-        let doc = n.write()
+        let doc = if mistake { std.bytes.of_str(careless(n)) } else { n.write() }
         let same = try { read(doc)? == n } catch { std.Malformed { .. } => false }
         for _ in 0..3 { doc[t.pick(doc.len())] = t.draw<u8>() }
         // Whatever still reads must also survive being stored.
         let safe = try { let m = read(doc)?; m.kids.len() > 0 || read(m.write())? == m } catch { std.Malformed { .. } => true }
         same && safe
+    }
+}
+test "a document read back is the same, and random input never traps" {
+    survives(false).assert_ok()
+    verify.breaks("no escaping", survives(true), .{}).assert_caught()
+}
+
+test "what is stored passes the same check again, however damaged it came" {
+    verify.property(seed: 12, trials: 600) { mut t =>
+        let b = with_box().meta.buckets[0].clone()
+        b.versioning = .On
+        let docs = [("lifecycle", wrap("LifecycleConfiguration Rule", "<Status>Enabled</Status><Filter><Prefix>a</Prefix></Filter><Expiration><Days>12</Days></Expiration>")),
+            ("object-lock", wrap("ObjectLockConfiguration", "<ObjectLockEnabled>Enabled</ObjectLockEnabled>${wrap("Rule DefaultRetention", "<Mode>GOVERNANCE</Mode><Years>12</Years>")}")),
+            ("cors", wrap("CORSConfiguration CORSRule", "<AllowedMethod>GET</AllowedMethod><AllowedOrigin>http://*</AllowedOrigin><MaxAgeSeconds>12</MaxAgeSeconds>")),
+            ("tagging", wrap("Tagging TagSet Tag", "<Key>k</Key><Value>v</Value>")), ("versioning", ON)]
+        let (name, text) = docs[t.pick(5)].clone()
+        let doc = std.bytes.of_str(text)
+        for _ in 0..t.pick(3) { doc[t.pick(doc.len())] = t.uint_span(32, 126).to_u8() }
+        match check(name, doc, b, "id") {
+            .Err(f) => base.s3_status(f.code()) < 500 || f.code() == "NotImplemented",
+            .Ok(first) => {
+                b.settings = [(name.clone(), first.clone())]
+                b.locks = true
+                let l = default_lock(b, 1_800_000_000_000)
+                check(name, first, b, "id") == .Ok(first) && l.until_ms < 9_000_000_000_000 && (cors(b, "http://a", "GET", []) ?? []).len() < 9
+            }
+        }
     }
 }

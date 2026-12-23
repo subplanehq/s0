@@ -1,0 +1,428 @@
+namespace wal
+
+/// What a log should hold, kept the simple way.
+priv struct Truth { hard: base.Hard, start: Start, entries: Vec<base.Entry> }
+
+priv fn Truth.end(t: Truth) -> base.LogPos { if t.entries.is_empty() { t.start.at } else { t.entries[t.entries.len() - 1].pos } }
+
+priv fn Truth.apply(mut t: Truth, r: base.WalReq) {
+    match r {
+        .Save { hard, cut, entries, .. } => {
+            t.hard = hard
+            if cut is .Some(c) { t.entries = t.entries.filter { e => e.pos.index <= c } }
+            for e in entries { t.entries.push(e.clone()) }
+        }
+        .Trim { at, checkpoint } => {
+            if at.index <= t.start.at.index { return }
+            let has = t.entries.any({ e => e.pos == at })
+            t.entries = if has { t.entries.filter { e => e.pos.index > at.index } } else { [] }
+            t.start = Start { at, checkpoint: .Some(checkpoint) }
+        }
+    }
+}
+
+priv fn Truth.same_log(t: Truth, f: base.Found) -> bool {
+    f.start == t.start.at && f.checkpoint == t.start.checkpoint && base.encode(f.entries) == base.encode(t.entries)
+}
+
+priv fn mix(x: u64) -> u64 { std.hash.mix64(x.wrapping_add(0x9e3779b97f4a7c15)) }
+
+/// A voter that is told random but legal things. `past` is every state since the last answer, that one first.
+priv struct Voter { rnd: u64, past: Vec<Truth>, stamp: u64, sent: Set<str>, claims: Vec<base.LogPos> }
+
+priv fn Voter.new(seed: u64) -> Voter {
+    let t = Truth { hard: base.Hard { term: 0, vote: base.NO_NODE }, start: Start { at: NIL, checkpoint: .None }, entries: [] }
+    Voter { rnd: mix(seed), past: [move t], stamp: 0, sent: Set.new(), claims: [NIL] }
+}
+priv fn Voter.pick(mut v: Voter, n: u64) -> u64 { v.rnd = mix(v.rnd); (v.rnd >> 8) % n }
+
+priv fn Voter.entries(mut v: Voter, after: base.LogPos, term: u64, n: u64) -> Vec<base.Entry> {
+    let out: Vec<base.Entry> = []
+    for i in 0..n {
+        v.stamp += 1
+        let op: base.Op = if v.pick(4) == 0 { .Freed { blobs: [base.BlobId { session: v.stamp, seq: 0 }, base.BlobId { session: 1, seq: v.stamp }] } } else { .Fence { n: v.stamp } }
+        let e = base.Entry { pos: base.LogPos { term, index: after.index + 1 + i }, tag: base.FIRST_TAG, op: move op }
+        let _ = v.sent.insert(print(e))
+        out.push(move e)
+    }
+    out
+}
+
+priv fn print(e: base.Entry) -> str { "${base.encode(e)}" }
+priv fn some_blob(n: u64) -> base.BlobRef { base.BlobRef { id: base.BlobId { session: 7, seq: n }, group: 1, code: .C44, unit: 0, len: n } }
+
+priv fn Voter.request(mut v: Voter, now: Truth) -> base.WalReq {
+    let hard = now.hard
+    if hard.term == 0 { hard = base.Hard { term: 1, vote: 1 } }
+    let end = now.end()
+    match v.pick(12) {
+        // A vote or a new term, and nothing else.
+        0 | 1 => .Save { hard: base.Hard { term: hard.term + 1, vote: if v.pick(2) == 0 { base.NO_NODE } else { v.pick(3).to_u32() + 1 } }, cut: .None, entries: [], doubt: false },
+        // A new leader overrules the end of the log.
+        2 | 3 => {
+            let c = now.start.at.index + v.pick(end.index - now.start.at.index + 1)
+            let term = hard.term + 1
+            let n = v.pick(3)
+            .Save { hard: base.Hard { term, vote: base.NO_NODE }, cut: .Some(c), entries: v.entries(base.LogPos { term, index: c }, term, n), doubt: false }
+        }
+        4 | 5 => {
+            if now.entries.is_empty() { return .Trim { at: now.start.at, checkpoint: some_blob(0) } }
+            let i = v.pick(now.entries.len())
+            .Trim { at: now.entries[i].pos, checkpoint: some_blob(v.pick(1000)) }
+        }
+        // Too far behind: begin again from a checkpoint.
+        6 => {
+            if v.pick(3) != 0 { return .Trim { at: now.start.at, checkpoint: some_blob(0) } }
+            .Trim { at: base.LogPos { term: std.num.max(hard.term, 1), index: end.index + v.pick(4) + 1 }, checkpoint: some_blob(v.pick(1000)) }
+        }
+        _ => { let n = 1 + v.pick(3); .Save { hard, cut: .None, entries: v.entries(end, hard.term, n), doubt: false } }
+    }
+}
+
+priv fn Voter.now(v: Voter) -> Truth { v.past[v.past.len() - 1] .clone() }
+
+/// Sends batches until something breaks. Returns a broken promise, if any.
+priv fn Voter.work(mut v: Voter, mut w: Wal, batches: u64) -> Option<str> needs { std.sys.Fs } {
+    for _ in 0..batches {
+        let reqs: Vec<base.WalReq> = []
+        let ends: Vec<base.LogPos> = []
+        for _ in 0..1 + v.pick(3) {
+            let t = v.now()
+            let r = v.request(t)
+            t.apply(r)
+            ends.push(t.end())
+            v.claims.push(t.end())
+            if r is .Save { cut: .Some(_), .. } { for e in t.entries { v.claims.push(e.pos) } }
+            v.past.push(move t)
+            reqs.push(move r)
+        }
+        let got = w.save(reqs)
+        if got.len() != reqs.len() { return .Some("one answer for each request") }
+        for i in 0..got.len() {
+            match got[i] {
+                .Broken { .. } => return .None,
+                .Saved { last } => if last != ends[i] { return .Some("wrong end in an answer") }
+            }
+        }
+        let t = v.now()
+        v.past = [move t]
+    }
+    .None
+}
+
+/// Whether a start found something the voter may have. `lied`: a disk lied, so doubt is an answer too.
+priv fn Voter.judge(mut v: Voter, f: base.Found, lied: bool) -> Option<str> {
+    let sure = v.past[0].hard
+    let hard = v.past.any({ t => t.hard == f.hard })
+    if !hard || f.hard.term < sure.term { return .Some("vote or term lost: ${f.hard}, was $sure") }
+    if f.doubt {
+        if !lied { return .Some("doubt without cause") }
+        // The claim may be an old one if the note's disk lied, but never one the voter hadn't made.
+        if !v.claims.contains(f.noted) { return .Some("strange claim ${f.noted}") }
+        for e in f.entries { if !v.sent.contains(print(e)) { return .Some("damaged entry passed on") } }
+        return .None
+    }
+    let at: Option<Truth> = .None
+    for t in v.past { if t.same_log(f) { at = .Some(t.clone()) } }
+    let end = if f.entries.is_empty() { f.start } else { f.entries[f.entries.len() - 1].pos }
+    if f.noted != end { return .Some("sure, but the note claims ${f.noted}") }
+    let .Some(t) = at else { return .Some("confirmed entries lost, or strange ones found: end ${v.past[0].end()}, found ${f.entries.len()} after ${f.start}") }
+    v.past = [Truth { hard: f.hard, ..t }]
+    .None
+}
+
+const TINY: u64 = 500
+
+/// Many lives of one voter, each ended by a power cut at a random write or sync, starts included.
+priv fn lives(seed: u64, count: u64) -> Option<str> needs { std.sim.Disk, std.sys.Fs } {
+    if (try wipe_disk()).is_err() { return .Some("no disk") }
+    let v = Voter.new(seed)
+    for life in 0..count {
+        let far: u64 = if v.pick(3) == 0 { 12 } else { 150 }
+        let at = 1 + v.pick(far)
+        let before = v.pick(2) == 0
+        let _ = try { std.sim.Disk.run(.Cut { at, before })?; true } catch { std.sys.IoError { .. } => false }
+        let opened = try { Option<(Wal, base.Found)>.Some(open_sized("/log", "/note", TINY)?) } catch { std.sys.IoError { .. } => .None }
+        if move opened is .Some((w, f)) {
+            if v.judge(f, false) is .Some(why) { return .Some("life $life: $why") }
+            let batches = v.pick(40)
+            if v.work(mut w, batches) is .Some(why) { return .Some("life $life: $why") }
+        }
+        let cut = v.pick(1000000)
+        std.sim.Disk.crash(cut)
+        let _ = try { std.sim.Disk.run(.Cut { at: 0, before: false })?; true } catch { std.sys.IoError { .. } => false }
+    }
+    .None
+}
+
+test "power cuts at random writes lose nothing confirmed and cause no doubt, part 1" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { assert cut_seeds(0, 50) == 0 }
+}
+test "power cuts at random writes lose nothing confirmed and cause no doubt, part 2" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { assert cut_seeds(50, 100) == 0 }
+}
+test "power cuts at random writes lose nothing confirmed and cause no doubt, part 3" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { assert cut_seeds(100, 150) == 0 }
+}
+test "power cuts at random writes lose nothing confirmed and cause no doubt, part 4" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { assert cut_seeds(150, 200) == 0 }
+}
+
+priv fn cut_seeds(from: u64, to: u64) -> u64 needs { std.sim.Disk, std.sys.Fs } {
+    let bad: u64 = 0
+    for seed in from..to { if lives(seed, 25) is .Some(w) { bad += 1; let _ = dbg("seed $seed: $w") } }
+    bad
+}
+
+/// An empty disk that behaves.
+priv fn wipe_disk() needs { std.sim.Disk } fails { std.sys.IoError } { let _ = std.sim.Disk.run(.Reset)? }
+
+/// One voter, three lives. The disk lies once: in the second life, or while the third one starts.
+priv fn lie(seed: u64, l: Lie, nth: u64, late: bool, mut n: (u64, u64, u64, u64)) -> Option<str> needs { std.sim.Disk, std.sys.Fs, Lies } fails { std.sys.IoError } {
+    wipe_disk()?
+    Lies.arm(.Honest, 0)
+    let v = Voter.new(seed)
+    let first = open_sized("/log", "/note", TINY)?
+    if v.judge(first.1, false) is .Some(w) { return .Some(w) }
+    if v.work(mut first.0, 6) is .Some(w) { return .Some(w) }
+
+    Lies.arm(if late { .Honest } else { l }, nth)
+    let told = false
+    let opened = try { Option<(Wal, base.Found)>.Some(open_sized("/log", "/note", TINY)?) } catch { std.sys.IoError { .. } => .None }
+    if move opened is .Some((w, f)) {
+        told = Lies.told()
+        if v.judge(f, told) is .Some(why) { return .Some("second start: $why") }
+        if !f.doubt && v.work(mut w, 8) is .Some(why) { return .Some(why) }
+    }
+    // Only the process restarts. What a failed sync left in memory can still be read, but isn't on the disk.
+    let again = try { Option<(Wal, base.Found)>.Some(open_sized("/log", "/note", TINY)?) } catch { std.sys.IoError { .. } => .None }
+    told = Lies.told()
+    if again is .Some(o) { if v.judge(o.1, told) is .Some(why) { return .Some("restart: $why") } }
+    let c = Lies.counts()
+    n = (c.0, c.1, c.2, 0)
+    let cut = v.pick(1000)
+    std.sim.Disk.crash(cut)
+    reboot()?
+
+    Lies.arm(if late { l } else { .Honest }, nth)
+    let last = open_sized("/log", "/note", TINY)?
+    n.3 = Lies.counts().1
+    if v.judge(last.1, told || Lies.told()) is .Some(why) { return .Some("third start: $why") }
+    n.3 += if last.1.doubt { 1000 } else { 0 }
+    .None
+}
+
+/// Every position of every lie, for some voters. Returns lies, doubts and broken promises.
+priv fn all_lies(from: u64, to: u64) -> (u64, u64, u64) needs { std.sim.Disk, std.sys.Fs, Lies } fails { std.sys.IoError } {
+    let runs: u64 = 0
+    let doubts: u64 = 0
+    let bad: u64 = 0
+    for seed in from..to {
+        // Writes, reads and syncs of an honest second life, and reads of the third.
+        let n: (u64, u64, u64, u64) = (0, 0, 0, 0)
+        if lie(seed, .Honest, 0, false, mut n)? is .Some(w) { let _ = dbg("honest seed $seed: $w"); bad += 1 }
+        let plans: Vec<(Lie, u64, bool)> = [
+            (Lie.LostWrite, n.0, false), (Lie.LostAtReboot, n.0, false),
+            (Lie.Misplaced { by: 512, back: false }, n.0, false), (Lie.Misplaced { by: 4096, back: false }, n.0, false),
+            (Lie.Misplaced { by: 4096, back: true }, n.0, false), (Lie.Misplaced { by: 100, back: true }, n.0, false),
+            (Lie.Torn { last: false }, n.0, false), (Lie.Torn { last: true }, n.0, false),
+            (Lie.WrongRead { by: 512, back: false }, n.1, false),
+            (Lie.WrongRead { by: 512, back: false }, n.3, true), (Lie.WrongRead { by: 64, back: false }, n.3, true),
+            (Lie.SyncDrops, n.2, false), (Lie.SyncForgets, n.2, false),
+        ]
+        for p in 0..plans.len() {
+            let (l, count, late) = plans[p]
+            for nth in 1..=count {
+                let m: (u64, u64, u64, u64) = (0, 0, 0, 0)
+                let r = try { lie(seed, l, nth, late, mut m)? } catch { std.sys.IoError { path, .. } => .Some("can't start: $path") }
+                if r is .Some(w) { bad += 1; if bad < 8 { let _ = dbg("seed $seed plan $p at $nth of $count: $w") } }
+                runs += 1
+                if m.3 >= 1000 { doubts += 1 }
+            }
+        }
+    }
+    let _ = dbg("$runs lies, $doubts ended in doubt, $bad unnoticed")
+    (runs, doubts, bad)
+}
+
+test "whatever one disk lies about, the answer is right or in doubt, part 1" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Lies.Live, std.sys.Fs.Lying } {
+        let (runs, doubts, bad) = all_lies(0, 3)?
+        assert bad == 0 && doubts > 0 && doubts < runs
+    }
+}
+test "whatever one disk lies about, the answer is right or in doubt, part 2" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Lies.Live, std.sys.Fs.Lying } {
+        let (runs, doubts, bad) = all_lies(3, 6)?
+        assert bad == 0 && doubts > 0 && doubts < runs
+    }
+}
+test "whatever one disk lies about, the answer is right or in doubt, part 3" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Lies.Live, std.sys.Fs.Lying } {
+        let (runs, doubts, bad) = all_lies(6, 9)?
+        assert bad == 0 && doubts > 0 && doubts < runs
+    }
+}
+test "whatever one disk lies about, the answer is right or in doubt, part 4" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Lies.Live, std.sys.Fs.Lying } {
+        let (runs, doubts, bad) = all_lies(9, 12)?
+        assert bad == 0 && doubts > 0 && doubts < runs
+    }
+}
+
+/// Leaves out one kind of sync.
+priv enum Skip { Log, Note, Names }
+priv layer std.sys.Fs.Sloppy(move skip: Skip): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        // Only the note has a fixed size.
+        let note = std.sys.Fs.size(fd)? == SLOT * 2
+        if (skip is .Note) && note || (skip is .Log) && !note { return }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if skip is .Names { return }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn any_loss() -> bool needs { std.sim.Disk, std.sys.Fs } {
+    for seed in 0..40 { if lives(seed, 25).is_some() { return true } }
+    false
+}
+test "planted: a log that isn't synced is caught" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Fs.Sloppy(.Log) } { assert any_loss() } }
+test "planted: a note that isn't synced is caught" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Fs.Sloppy(.Note) } { assert any_loss() } }
+test "planted: a new file whose name isn't synced is caught" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Fs.Sloppy(.Names) } { assert any_loss() } }
+
+// ---- the service, doubt, broken disks ----
+
+priv fn save(cut: Option<u64>, entries: Vec<base.LogPos>, doubt: bool, term: u64) -> base.WalReq {
+    let out: Vec<base.Entry> = []
+    for p in entries { out.push(base.Entry { pos: p, tag: base.FIRST_TAG, op: .Noop }) }
+    .Save { hard: base.Hard { term, vote: base.NO_NODE }, cut, entries: move out, doubt }
+}
+priv fn at(term: u64, index: u64) -> base.LogPos { base.LogPos { term, index } }
+priv fn saved(r: [base.WalRsp]) -> bool { r.all({ x => x is .Saved { .. } }) }
+
+test "the service keeps a log across restarts, on the real file system" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("s0-wal")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (w, f) = open(t.join("log"), t.join("note"))?
+        assert !f.doubt && f.entries.is_empty() && f.hard.term == 0
+        provide { LogStore.Live(move w) } {
+            assert saved(base.LogStore.save([save(.None, [at(1, 1), at(1, 2), at(1, 3)], false, 1), save(.Some(2), [at(2, 3)], false, 2)]))
+        }
+        let (_, g) = open(t.join("log"), t.join("note"))?
+        assert !g.doubt && g.entries.len() == 3 && g.entries[2].pos == at(2, 3) && g.hard.term == 2
+    }
+}
+
+test "doubt lasts over restarts, and keeps the claim, until the caller ends it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (w, _) = open("/log", "/note")?
+        assert saved(w.save([save(.None, [at(1, 1), at(1, 2)], false, 1)]))
+        let old = std.sys.Fs.read("/log/log-1")?
+        assert saved(w.save([save(.None, [at(1, 3)], false, 1)]))
+        // The last write is lost.
+        std.sys.Fs.write("/log/log-1", old)?
+        let (a, f) = open("/log", "/note")?
+        assert f.doubt && f.entries.len() == 2 && f.noted == at(1, 3)
+        // A new leader overrules an entry and adds its own. Still in doubt, and the claim stays.
+        assert saved(a.save([save(.Some(1), [at(2, 2), at(2, 3), at(2, 4)], true, 2)]))
+        let (b, g) = open("/log", "/note")?
+        assert g.doubt && g.entries.len() == 4 && g.noted == at(1, 3)
+        assert saved(b.save([save(.None, [], false, 2)]))
+        let (_, h) = open("/log", "/note")?
+        assert !h.doubt && h.entries.len() == 4 && h.noted == at(2, 4)
+    }
+}
+
+test "after a start, the note covers what was found" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (w, _) = open("/log", "/note")?
+        // Log written and synced, then the power goes.
+        let _ = std.sim.Disk.run(.Cut { at: 3, before: true })?
+        assert w.save([save(.None, [at(1, 1)], false, 1)])[0] is .Broken { .. }
+        std.sim.Disk.crash(1)
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let (_, f) = open("/log", "/note")?
+        let slip = get_slip(std.sys.Fs.read("/note/note")?)?
+        assert !f.doubt && f.entries.len() == 1 && (slip is .Some(s) && s.note.last == at(1, 1))
+    }
+}
+
+test "a missing disk means doubt, unless the voter never did anything" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (_, f) = open("/log", "/note")?
+        assert !f.doubt
+        std.sys.Fs.remove("/note/note")?
+        let (w, g) = open("/log", "/note")?
+        assert !g.doubt
+        assert saved(w.save([save(.None, [at(3, 1)], false, 3)]))
+        std.sys.Fs.remove("/note/note")?
+        let (_, h) = open("/log", "/note")?
+        assert h.doubt && h.entries.len() == 1
+        std.sys.Fs.remove_tree("/log")?
+        let (_, i) = open("/log", "/note")?
+        assert i.doubt && i.entries.is_empty() && i.hard.term == 3
+    }
+}
+
+test "after a failed sync everything is broken, and a gap is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (w, _) = open("/log", "/note")?
+        let _ = std.sim.Disk.run(.Cut { at: 2, before: true })?
+        assert w.save([save(.None, [at(1, 1)], false, 1)])[0] is .Broken { .. }
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let r = w.save([save(.None, [at(1, 1)], false, 1), save(.None, [], false, 1)])
+        assert r.len() == 2 && (r[0] is .Broken { .. }) && (r[1] is .Broken { .. })
+        let (x, f) = open("/log", "/note")?
+        assert !f.doubt
+        assert x.save([save(.None, [at(1, 9)], false, 1)])[0] is .Broken { .. }
+    }
+}
+
+test "a newer version's files are refused, not overwritten" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let _ = open("/log", "/note")?
+        for path in ["/log/log-1", "/note/note"] {
+            let b = std.sys.Fs.read(path)?
+            let kept = b.clone()
+            for i in [7u64, SLOT + 7] { if i < b.len() { b[i] = 2 } }
+            std.sys.Fs.write(path, b)?
+            assert (try open("/log", "/note")).is_err()
+            assert std.sys.Fs.read(path)? == b
+            std.sys.Fs.write(path, kept)?
+        }
+    }
+}
+
+test "no bytes trap the readers, and a frame packs like its struct" {
+    verify.property(seed: 31, trials: 300) { mut t =>
+        let r = t.draw<Rec>()
+        let out: buf<u8> = std.buf.new<u8>()
+        let start: Option<Start> = r.start
+        let _ = put_rec(mut out, 9, r.hard, r.cut, start, r.wipe, r.entries)
+        let bytes = bind.derive.vec_from_buf(move out)
+        let same = bytes[8..].eq(base.encode(r)) && get_rec(bytes, 0, 9).is_some() && get_rec(bytes, 0, 8).is_none()
+        let i = t.pick(bytes.len())
+        let was = bytes[i]
+        bytes[i] = t.draw<u8>()
+        same && (bytes[i] == was || get_rec(bytes, 0, 9).is_none())
+    }
+    verify.property(seed: 32, trials: 300) { mut t =>
+        let s = t.draw<Slip>()
+        let one = put_slip(s)
+        let two: Vec<u8> = Vec.zeroed_u8(SLOT)
+        let both = std.bytes.Bytes.new()
+        if s.seq % 2 == 0 { both.push_bytes(one); both.push_bytes(two) } else { both.push_bytes(two); both.push_bytes(one) }
+        let all = std.bytes.Bytes.into_vec(move both)
+        let good = try { get_slip(all)? == .Some(s) } catch { Newer {} => false }
+        let i = (s.seq % 2) * SLOT + t.pick(200)
+        all[i] = all[i] ^ (1 + t.pick(255).to_u8())
+        // Past the frame, and in the version, a change may go unseen or be refused.
+        let after = try { get_slip(all)? } catch { Newer {} => .None }
+        good && (after.is_none() || after == .Some(s))
+    }
+}

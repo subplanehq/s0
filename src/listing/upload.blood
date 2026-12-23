@@ -1,0 +1,249 @@
+/// Multipart uploads, all but the bodies of the parts.
+///
+/// An upload that was started with a checksum algorithm says so in `obj.sums`: one entry with an empty
+/// value. Its `full` tells whether the whole object gets one checksum, or a checksum of the parts' ones.
+namespace listing
+
+pub fn kind_named(s: str) -> Option<base.SumKind> {
+    match s { "CRC32" => .Some(.Crc32), "CRC32C" => .Some(.Crc32c), "CRC64NVME" => .Some(.Crc64Nvme), "SHA1" => .Some(.Sha1), "SHA256" => .Some(.Sha256), _ => .None }
+}
+/// As S3 shows it: base64, and the number of parts behind a checksum of checksums.
+pub fn sum_text(s: base.Sum, parts: u64) -> str {
+    let t = std.enc.base64_str(s.value, .Standard)
+    if s.full || parts == 0 { t } else { "$t-$parts" }
+}
+
+priv fn start_upload(now: base.Now, r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    if seen.is_empty() { return bucket.find(r) }
+    if bucket.failed(r, seen) is .Some(s) { return s }
+    let sum: Option<base.Sum> = .None
+    let form = r.head.header("x-amz-checksum-type")
+    if r.head.header("x-amz-checksum-algorithm") is .Some(a) {
+        let .Some(kind) = kind_named(a) else { return bucket.refuse(r, bucket.fault("InvalidRequest", "Checksum algorithm provided is unsupported.")) }
+        let full = if form is .Some(f) { f == "FULL_OBJECT" } else { kind is .Crc64Nvme }
+        // A SHA of the whole can't be made from the SHAs of the parts, and CRC64NVME is only ever whole.
+        let fits = match kind { .Sha1 | .Sha256 => !full, .Crc64Nvme => full, _ => true }
+        if !fits || (form is .Some(f) && f != "FULL_OBJECT" && f != "COMPOSITE") { return bucket.refuse(r, bucket.fault("InvalidRequest", "This checksum type doesn't go with this algorithm")) }
+        sum = .Some(base.Sum { kind, value: [], full })
+    } else if form.is_some() { return bucket.refuse(r, bucket.fault("InvalidRequest", "A checksum type needs an algorithm")) }
+    if seen.len() == 1 {
+        let .Bucket { bucket: b } = seen[0] else { return bucket.refuse(r, base.s3("InternalError")) }
+        let o = match describe(now, r, b) { .Ok(o) => o.clone(), .Err(f) => return bucket.refuse(r, f) }
+        if sum is .Some(s) { o.sums.push(s) }
+        return bucket.commit(.StartUpload { bucket: r.bucket.clone(), key: r.key.clone(), upload: r.token.clone(), obj: move o })
+    }
+    let x = base.Xml.new()
+    x.open("InitiateMultipartUploadResult ${bucket.XMLNS}")
+    x.leaf("Bucket", r.bucket)
+    x.leaf("Key", std.text.from_utf8_lossy(r.key))
+    x.leaf("UploadId", r.token)
+    x.close("InitiateMultipartUploadResult")
+    let h: Vec<(str, str)> = [("content-type", "application/xml")]
+    if sum is .Some(s) {
+        h.push(("x-amz-checksum-algorithm", kind_name(s.kind)))
+        h.push(("x-amz-checksum-type", if s.full { "FULL_OBJECT" } else { "COMPOSITE" }))
+    }
+    base.reply(200, h, x.finish())
+}
+
+priv fn upload_id(r: base.S3Req) -> str { r.arg("uploadId") ?? "" }
+priv fn get_upload(r: base.S3Req) -> base.MetaReq { .GetUpload { bucket: r.bucket.clone(), key: r.key.clone(), upload: upload_id(r) } }
+
+priv fn abort(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    if r.head.header("x-amz-if-match-initiated-time").is_some() { return bucket.refuse(r, base.s3("NotImplemented")) }
+    if seen.is_empty() { return bucket.commit(.Abort { bucket: r.bucket.clone(), key: r.key.clone(), upload: upload_id(r) }) }
+    if bucket.failed(r, seen) is .Some(s) { return s }
+    base.reply(204, [], [])
+}
+
+/// Parts after number `after`, at most `max`, with the markers around them. Parts are in order.
+priv fn part_page(mut x: base.Xml, parts: Vec<base.Part>, after: u64, max: u64, attributes: bool) {
+    let out: Vec<base.Part> = []
+    let more = false
+    for p in parts {
+        if p.n.to_u64() <= after { continue }
+        if out.len() >= max { more = true; break }
+        out.push(p.clone())
+    }
+    if attributes { x.leaf("PartsCount", "${parts.len()}") }
+    x.leaf("PartNumberMarker", "$after")
+    x.leaf("NextPartNumberMarker", "${if out.is_empty() { after } else { out[out.len() - 1].n.to_u64() }}")
+    x.leaf("MaxParts", "$max")
+    x.leaf("IsTruncated", flag(more && max > 0))
+    for p in out {
+        x.open("Part")
+        x.leaf("PartNumber", "${p.n}")
+        if !attributes {
+            x.leaf("LastModified", bucket.iso(p.modified_ms))
+            x.leaf("ETag", "\"${p.etag}\"")
+        }
+        x.leaf("Size", "${p.size}")
+        for s in p.sums { x.leaf("Checksum${kind_name(s.kind)}", sum_text(s, 0)) }
+        x.close("Part")
+    }
+}
+
+priv fn list_parts(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
+    let max = std.num.parse_u64(r.arg("max-parts") ?? "1000") ?? std.u64.MAX
+    let after = std.num.parse_u64(r.arg("part-number-marker") ?? "0") ?? std.u64.MAX
+    if max > 0x7fffffff || after > 0x7fffffff { return bucket.refuse(r, base.s3("InvalidArgument")) }
+    if seen.is_empty() { return .Ask { asks: [get_upload(r)] } }
+    let .Upload { obj, parts } = seen[0] else { return bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")) }
+    let x = base.Xml.new()
+    x.open("ListPartsResult ${bucket.XMLNS}")
+    x.leaf("Bucket", r.bucket)
+    x.leaf("Key", std.text.from_utf8_lossy(r.key))
+    x.leaf("UploadId", upload_id(r))
+    part_page(mut x, parts, after, std.num.min(max, 1000), false)
+    bucket.owner(mut x, "Initiator", obj.owner)
+    bucket.owner(mut x, "Owner", obj.owner)
+    x.leaf("StorageClass", "STANDARD")
+    for s in obj.sums {
+        x.leaf("ChecksumAlgorithm", kind_name(s.kind))
+        x.leaf("ChecksumType", if s.full { "FULL_OBJECT" } else { "COMPOSITE" })
+    }
+    x.close("ListPartsResult")
+    bucket.xml_reply(move x)
+}
+
+// ---- Completing
+
+/// A part as the client lists it, with the checksums it claims, as text.
+priv struct Claim { n: u32, etag: str, sums: Vec<(str, str)> }
+
+priv fn claims(body: [u8]) -> Option<Vec<Claim>> {
+    let root = try { bucket.read(body)? } catch { std.Malformed { .. } => return .None }
+    if root.name != "CompleteMultipartUpload" || !root.shaped([], ["Part"]) || root.kids.is_empty() || root.kids.len() > 10000 { return .None }
+    let out: Vec<Claim> = []
+    for p in root.kids {
+        if !p.shaped(["PartNumber", "ETag", "ChecksumCRC32", "ChecksumCRC32C", "ChecksumCRC64NVME", "ChecksumSHA1", "ChecksumSHA256"], []) { return .None }
+        let n = std.num.parse_u64(p.get_text("PartNumber") ?? "") ?? 0
+        let .Some(e) = p.get_text("ETag") else { return .None }
+        if n == 0 || n > 10000 { return .None }
+        let c = Claim { n: n.to_u32(), etag: bare_etag(e), sums: [] }
+        for k in p.kids { if k.name.starts_with("Checksum") { c.sums.push((k.name[8..].clone(), k.text.clone())) } }
+        out.push(move c)
+    }
+    .Some(out)
+}
+
+/// The MD5 of the parts' MD5s, and their number. The leader checks that the parts really have these ETags.
+pub fn etag_of(etags: Vec<str>) -> str {
+    let all: Vec<u8> = []
+    for e in etags {
+        let raw: Vec<u8> = []
+        let ok = try { raw.push_hex_decoded(e)? == 16 } catch { std.Malformed { .. } => false }
+        // ETags of encrypted parts needn't be MD5s. Any fixed bytes will do.
+        if ok { all.push_bytes(raw) } else { all.push_str(e) }
+    }
+    "${std.enc.hex_str(std.crypto.md5(all))}-${etags.len()}"
+}
+
+priv fn number(v: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(v.len(), 8) { n = n << 8 | v[i].to_u64() }
+    n
+}
+priv fn big_endian(n: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push((n >> (8 * (len - 1 - i)) & 255).to_u8()) }
+    out
+}
+
+/// The checksum of the whole object, from those of its parts. `.None` if a part has none of this kind.
+priv fn combine(kind: base.SumKind, full: bool, parts: Vec<base.Part>) -> Option<base.Sum> {
+    let all: Vec<u8> = []
+    let crc: u64 = 0
+    let (poly, len) = match kind { .Crc32 => (coding.CRC32, 4u64), .Crc32c => (coding.CRC32C, 4u64), _ => (coding.CRC64NVME, 8u64) }
+    for i in 0..parts.len() {
+        let v: Vec<u8> = []
+        for s in parts[i].sums { if s.kind == kind { v = s.value.clone() } }
+        if v.is_empty() { return .None }
+        crc = if i == 0 { number(v) } else { coding.crc_join(poly, crc, number(v), parts[i].size) }
+        all.push_bytes(v)
+    }
+    if full { return .Some(base.Sum { kind, value: big_endian(crc, len), full }) }
+    let value: Vec<u8> = match kind {
+        .Crc32 => big_endian(coding.crc32(0, all).to_u64(), 4),
+        .Crc32c => big_endian(coding.crc32c(0, all).to_u64(), 4),
+        .Crc64Nvme => big_endian(coding.crc64nvme(0, all), 8),
+        .Sha1 => std.crypto.sha1(all).to_vec(),
+        .Sha256 => std.crypto.sha256(all).to_vec(),
+    }
+    .Some(base.Sum { kind, value, full })
+}
+
+/// The checksums the finished object gets, after comparing everything the client claimed.
+priv fn final_sums(r: base.S3Req, want: Vec<Claim>, obj: base.Object, parts: Vec<base.Part>) -> Result<Vec<base.Sum>, base.Fault> {
+    let used: Vec<base.Part> = []
+    let size: u64 = 0
+    for c in want {
+        let hit: Option<base.Part> = .None
+        for p in parts { if p.n == c.n && p.etag == c.etag { hit = .Some(p.clone()) } }
+        // The leader finds the same, and says it in the right order with other mistakes.
+        let .Some(p) = hit else { return .Ok([]) }
+        for s in c.sums {
+            let same = false
+            for x in p.sums { if kind_name(x.kind) == s.0 && sum_text(x, 0) == s.1 { same = true } }
+            if !same { return .Err(bucket.fault("InvalidPart", "The checksum of part ${c.n} is not the one that was uploaded")) }
+        }
+        size += p.size
+        used.push(move p)
+    }
+    if r.head.header("x-amz-mp-object-size") is .Some(t) && (std.num.parse_u64(t) ?? std.u64.MAX) != size { return .Err(bucket.fault("InvalidRequest", "The object has $size bytes, not $t")) }
+    let sum: Option<base.Sum> = if obj.sums.is_empty() { combine(.Crc64Nvme, true, used) } else { combine(obj.sums[0].kind, obj.sums[0].full, used) }
+    if sum.is_none() && !obj.sums.is_empty() { return .Err(bucket.fault("InvalidRequest", "The upload was started with a checksum, but a part has none")) }
+    for k in ["CRC32", "CRC32C", "CRC64NVME", "SHA1", "SHA256"] {
+        let .Some(t) = r.head.header("x-amz-checksum-${bucket.lower(k)}") else { continue }
+        let same = if sum is .Some(s) { kind_name(s.kind) == k && (sum_text(s, used.len()) == t || sum_text(s, 0) == t) } else { false }
+        if !same { return .Err(bucket.fault("BadDigest", "The $k of the object doesn't match")) }
+    }
+    if r.head.header("x-amz-checksum-type") is .Some(t) && !(sum is .Some(s) && t == (if s.full { "FULL_OBJECT" } else { "COMPOSITE" })) {
+        return .Err(bucket.fault("InvalidRequest", "The upload was started with another checksum type"))
+    }
+    .Ok(if sum is .Some(s) { [s] } else { [] })
+}
+
+priv fn complete(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    let .Some(want) = claims(body) else { return bucket.refuse(r, malformed()) }
+    if seen.is_empty() { return .Ask { asks: [get_upload(r)] } }
+    let etags: Vec<str> = []
+    for c in want { etags.push(c.etag.clone()) }
+    let etag = etag_of(etags)
+    if seen.len() == 1 {
+        let sums: Vec<base.Sum> = []
+        match seen[0] {
+            .Upload { obj, parts } => match final_sums(r, want, obj, parts) { .Ok(s) => sums = s.clone(), .Err(f) => return bucket.refuse(r, f) },
+            // It may have been completed already, and the answer got lost. The leader knows.
+            .Failed { fault } if fault.code() == "NoSuchUpload" => {}
+            _ => return bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")),
+        }
+        let list: Vec<(u32, str)> = []
+        for c in want { list.push((c.n, c.etag.clone())) }
+        let cond = base.Cond.none()
+        cond.if_match = bare_etag(r.head.header("if-match") ?? "")
+        cond.if_none_match = bare_etag(r.head.header("if-none-match") ?? "")
+        return bucket.commit(.Complete { bucket: r.bucket.clone(), key: r.key.clone(), upload: upload_id(r), parts: move list, etag, sums: move sums, cond })
+    }
+    if seen[1] is .Failed { fault } { return bucket.refuse(r, fault) }
+    let .Done { vid, obj, .. } = seen[1] else { return bucket.refuse(r, base.s3("InternalError")) }
+    let key = ""
+    std.enc.push_percent_bytes(mut key, r.key, .Path)
+    let x = base.Xml.new()
+    x.open("CompleteMultipartUploadResult ${bucket.XMLNS}")
+    x.leaf("Location", "${if r.head.tls { "https" } else { "http" }}://${r.head.header("host") ?? "localhost"}/${r.bucket}/$key")
+    x.leaf("Bucket", r.bucket)
+    x.leaf("Key", std.text.from_utf8_lossy(r.key))
+    x.leaf("ETag", "\"$etag\"")
+    let h: Vec<(str, str)> = [("content-type", "application/xml")]
+    if !vid.is_empty() && vid != "null" { h.push(("x-amz-version-id", vid.clone())) }
+    if obj is .Some(o) {
+        for s in o.sums {
+            x.leaf("Checksum${kind_name(s.kind)}", sum_text(s, want.len()))
+            x.leaf("ChecksumType", if s.full { "FULL_OBJECT" } else { "COMPOSITE" })
+        }
+        for e in crypt.headers(o.crypt) { h.push(e.clone()) }
+    }
+    x.close("CompleteMultipartUploadResult")
+    base.reply(200, h, x.finish())
+}
