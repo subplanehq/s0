@@ -90,8 +90,8 @@ Say which result you got: only `Proved` means every state was tried. `Sampled` a
 ## Rules
 
 1. **Each file belongs to one part.** Don't edit another part's folder. If it has a bug, message its thread.
-2. **`src/base` is shared.** You may *add* a function, or a variant at the *end* of an enum, in a small pull request of its own that you merge at once. Changing or removing anything needs the coordinator, because it breaks others.
-3. **`src/fake` and `src/proof`** follow the same rule. If a stand-in is wrong, fix it, and say so to the coordinator.
+2. **`src/base` is shared.** You may *add* a function, or a variant at the *end* of an enum, in a small pull request of its own that you merge at once. Changing or removing anything goes through the thread "Lay the foundation for building s0", because it breaks others. Message it with the change you need. It decides, merges and tells the threads concerned.
+3. **`src/fake` and `src/proof`** follow the same rule. If a stand-in is wrong, fix it, and say so to that same thread.
 4. **`package.lock` and `workspace.blood`:** every outside package is already in place (`http`, `xml`, `verify`). Don't add others.
 5. **Merge early and often. There is no CI**, on med's decision: every thread checks on its own machine, then merges directly. Commit, then run this one command:
 
