@@ -1,0 +1,165 @@
+namespace listing
+
+priv fn doc(a: base.Answer) -> bucket.Node { bucket.read(a.body) ?? bucket.leaf("unreadable", "") }
+priv fn get(mut b: fake.Bench, op: base.S3Op, args: Vec<(str, str)>) -> base.Answer { b.small(fake.request(op, "box", "", args), [], answer) }
+priv fn put(mut b: fake.Bench, key: str) {
+    let _ = b.change(.Put { bucket: "box", key: std.bytes.of_str(key), obj: base.Object.new(1, "e", [base.Extent.Inline { data: [1] }]), cond: base.Cond.none(), import: false })
+}
+priv fn box(keys: Vec<str>, locks: bool) -> fake.Bench {
+    let b = fake.Bench.new()
+    let _ = b.change(.CreateBucket { name: "box", owner: "root", locks })
+    for k in keys { put(mut b, k) }
+    b
+}
+/// Keys and common prefixes, as `a b | c/`.
+priv fn names(n: bucket.Node) -> str {
+    let keys: Vec<str> = []
+    let groups: Vec<str> = []
+    for k in n.kids {
+        if k.name == "CommonPrefixes" { groups.push(k.get_text("Prefix") ?? "") } else if k.has("Key") { keys.push(k.get_text("Key") ?? "") }
+    }
+    "${std.text.join(keys, " ")} | ${std.text.join(groups, " ")}"
+}
+
+test "names, prefixes and what is echoed" {
+    let b = box(["foo+1/bar", "foo/bar/xyzzy", "quux ab/thud", "asdf+b"], false)
+    let n = doc(get(mut b, .ListObjects, [("delimiter", "/"), ("encoding-type", "url")]))
+    assert names(n) == "asdf%2Bb | foo%2B1/ foo/ quux%20ab/"
+    assert n.get_text("Delimiter") == .Some("/") && n.get_text("Marker") == .Some("") && n.get_text("MaxKeys") == .Some("1000")
+    let v2 = doc(get(mut b, .ListObjectsV2, [("prefix", "foo"), ("max-keys", "1"), ("start-after", "foo+")]))
+    assert names(v2) == "foo+1/bar | " && v2.get_text("KeyCount") == .Some("1") && v2.get_text("IsTruncated") == .Some("true")
+    assert !v2.has("Delimiter") && v2.get_text("StartAfter") == .Some("foo+") && !(v2.kid("Contents") ?? v2).has("Owner")
+    let own = doc(get(mut b, .ListObjectsV2, [("fetch-owner", "true"), ("continuation-token", "")]))
+    assert (own.kid("Contents") ?? own).has("Owner") && own.get_text("ContinuationToken") == .Some("")
+}
+
+test "limits and refusals" {
+    let b = box(["a", "b"], false)
+    let none = doc(get(mut b, .ListObjects, [("max-keys", "0")]))
+    assert names(none) == " | " && none.get_text("IsTruncated") == .Some("false")
+    assert doc(get(mut b, .ListObjects, [("max-keys", "5000")])).get_text("MaxKeys") == .Some("1000")
+    let bad: Vec<(base.S3Op, (str, str))> = [(.ListObjects, ("max-keys", "blah")), (.ListObjects, ("max-keys", "-1")), (.ListObjectsV2, ("continuation-token", "!!")),
+        (.ListObjects, ("encoding-type", "gzip")), (.ListObjectVersions, ("version-id-marker", "v1"))]
+    for x in bad { assert get(mut b, x.0, [x.1.clone()]).status == 400 }
+    let r = fake.request(.ListObjects, "nobox", "", [("max-keys", "0")])
+    assert b.small(r, [], answer).status == 404
+}
+
+test "versions and delete marks" {
+    let b = box(["a", "a", "b"], true)
+    let _ = b.change(.Delete { bucket: "box", key: [98], vid: .None, cond: base.Cond.none(), bypass: false })
+    let n = doc(get(mut b, .ListObjectVersions, []))
+    let seen = ""
+    for k in n.kids { if k.has("VersionId") { seen.push("${k.name}:${k.get_text("Key") ?? ""}:${k.get_text("IsLatest") ?? ""} ") } }
+    assert seen == "Version:a:true Version:a:false DeleteMarker:b:true Version:b:false "
+    let p = doc(get(mut b, .ListObjectVersions, [("max-keys", "1")]))
+    let q = doc(get(mut b, .ListObjectVersions, [("key-marker", p.get_text("NextKeyMarker") ?? ""), ("version-id-marker", p.get_text("NextVersionIdMarker") ?? "")]))
+    assert q.all("Version").len() == 2 && q.all("DeleteMarker").len() == 1
+}
+
+/// The leader may stop early, with few rows or none. `lazy` does that at random, as a real one does
+/// when it has to step over many delete marks.
+priv fn lazy(mut b: fake.Bench, mut t: std.Tape, r: base.S3Req) -> base.Answer {
+    let seen: Vec<base.MetaRsp> = []
+    loop {
+        match answer(b.now, r, [], seen) {
+            .Reply { answer: a } => return a.clone(),
+            .Ask { asks } => for q in asks {
+                let .List { q: l, .. } = q else { seen.push(b.ask(q)); continue }
+                let small = l.clone()
+                small.max = t.uint_span(0, l.max.to_u64()).to_u32()
+                let page = b.ask(.List { q: small.clone(), docs: 0 })
+                if small.max == 0 { page = .Page { page: base.Page { rows: [], prefixes: [], more: true, next: l.after.clone(), next_id: l.after_id.clone() } } }
+                seen.push(move page)
+            }
+        }
+    }
+}
+
+/// Lists everything page by page, following the markers like a client.
+priv fn walk(mut b: fake.Bench, mut t: std.Tape, op: base.S3Op, prefix: str, delimiter: str, mistake: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let args: Vec<(str, str)> = [("prefix", prefix.clone()), ("delimiter", delimiter.clone())]
+    let next: Vec<(str, str)> = []
+    for _ in 0..200 {
+        let all = args.clone()
+        for x in next { all.push(x.clone()) }
+        all.push(("max-keys", "${t.uint_span(1, 5)}"))
+        let n = doc(lazy(mut b, mut t, fake.request(op, "box", "", all)))
+        for k in n.kids {
+            if k.name == "CommonPrefixes" { out.push(k.get_text("Prefix") ?? "") } else if k.has("Key") { out.push("${k.get_text("Key") ?? ""}#${k.get_text("VersionId") ?? ""}") }
+        }
+        if n.get_text("IsTruncated") != .Some("true") { return out }
+        match op {
+            .ListObjects => {
+                let last = ""
+                for k in n.all("Contents") { last = k.get_text("Key") ?? "" }
+                next = [("marker", n.get_text("NextMarker") ?? last)]
+            }
+            .ListObjectsV2 => next = [("continuation-token", n.get_text("NextContinuationToken") ?? "")],
+            _ => next = [("key-marker", n.get_text("NextKeyMarker") ?? ""), ("version-id-marker", if mistake { "" } else { n.get_text("NextVersionIdMarker") ?? "" })],
+        }
+    }
+    out.push("never ended")
+    out
+}
+
+/// Pages of any size must add up to the simple answer. `mistake` forgets the version marker.
+priv fn adds_up(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "pages", seed: 21, trials: 250 }) { mut t =>
+        let b = box([], t.bool() || mistake)
+        let keys: Vec<str> = []
+        for _ in 0..t.pick(14) {
+            let k = ""
+            for _ in 0..t.uint_span(1, 4) { k.push(["a", "b", "/", "-", "\u{e9}"][t.pick(5)]) }
+            put(mut b, k)
+            if t.pick(4) == 0 { let _ = b.change(.Delete { bucket: "box", key: std.bytes.of_str(k), vid: .None, cond: base.Cond.none(), bypass: false }) }
+            keys.push(k)
+        }
+        let op: base.S3Op = if mistake { .ListObjectVersions } else { [base.S3Op.ListObjects, base.S3Op.ListObjectsV2, base.S3Op.ListObjectVersions][t.pick(3)] }
+        let prefix = ["", "a", "a/", "\u{e9}"][t.pick(4)]
+        let delimiter = ["", "/", "-", "a/"][t.pick(4)]
+        // The simple way: every row of the store, grouped by hand.
+        let want: Vec<str> = []
+        let kind: base.ListKind = if op is .ListObjectVersions { .Versions } else { .Keys }
+        let .Page { page } = b.ask(.List { q: base.ListReq { kind, bucket: "box", prefix: [], delimiter: [], after: [], after_id: "", max: 1000 }, docs: 0 }) else { return false }
+        for r in page.rows {
+            let k = std.text.from_utf8(r.key) ?? "?"
+            if !k.starts_with(prefix) { continue }
+            let name = "$k#${if kind is .Versions { r.id } else { "" }}"
+            if !delimiter.is_empty() {
+                let at = k.find_from(delimiter, prefix.len()) ?? k.len()
+                if at < k.len() { name = std.text.from_utf8(r.key.slice(0, at + delimiter.len())) ?? "?" }
+            }
+            if !want.contains(name) { want.push(name) }
+        }
+        let got = walk(mut b, mut t, op, prefix, delimiter, mistake)
+        want.sort()
+        got.sort()
+        got == want
+    }
+}
+test "pages of any size add up to the whole listing" {
+    adds_up(false).assert_ok()
+    verify.breaks("forgotten version marker", adds_up(true), .{}).assert_caught()
+}
+
+test "a client may delete each page before it asks for the next" {
+    let b = box(["a", "a", "a", "a", "a"], true)
+    let next: Vec<(str, str)> = [("max-keys", "2")]
+    for _ in 0..3 {
+        let n = doc(get(mut b, .ListObjectVersions, next))
+        for v in n.all("Version") { let _ = b.change(.Delete { bucket: "box", key: [97], vid: v.get_text("VersionId"), cond: base.Cond.none(), bypass: false }) }
+        next = [("max-keys", "2"), ("key-marker", n.get_text("NextKeyMarker") ?? ""), ("version-id-marker", n.get_text("NextVersionIdMarker") ?? "")]
+    }
+    assert b.change(.DropBucket { name: "box" }) is .Done { .. }
+}
+
+test "uploads in progress" {
+    let b = box([], false)
+    for u in ["u1", "u2"] { let _ = b.change(.StartUpload { bucket: "box", key: [97], upload: u.clone(), obj: base.Object.new(0, "", []) }) }
+    let n = doc(get(mut b, .ListMultipartUploads, [("max-uploads", "1")]))
+    assert n.all("Upload").len() == 1 && n.get_text("NextUploadIdMarker") == .Some("u1") && n.get_text("Bucket") == .Some("box")
+    let m = doc(get(mut b, .ListMultipartUploads, [("key-marker", "a"), ("upload-id-marker", "u1")]))
+    assert m.all("Upload").len() == 1 && (m.kid("Upload") ?? m).get_text("UploadId") == .Some("u2")
+}

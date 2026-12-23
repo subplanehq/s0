@@ -317,12 +317,17 @@ priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
         }
     }
     let page = base.Page { rows: [], prefixes: [], more: false, next: [], next_id: "" }
-    // With an `after_id`, go on inside the key `after`, behind that version.
-    let inside = !q.after_id.is_empty()
+    // With an `after_id`, go on inside the key `after`, behind that version. Page.next_id carries the
+    // version's position as `ID@POS`, so that it still works when the version was deleted meanwhile.
+    let from = (try { std.num.parse_u64(q.after_id[(q.after_id.find("@")? + 1)..])? } catch { _ => 0 })
+    let inside = q.after_id.is_empty()
     for r in all {
         match std.bytes.cmp(r.key, q.after) {
             .Less => continue,
-            .Equal if !q.after.is_empty() => { if !inside { continue }; if r.id == q.after_id { inside = false; continue }; if inside { continue } }
+            .Equal if !q.after.is_empty() => {
+                if q.after_id.is_empty() { continue }
+                if from > 0 { if r.obj.pos >= from { continue } } else if !inside { inside = r.id == q.after_id; continue }
+            }
             _ => {}
         }
         if r.key.len() < q.prefix.len() || !std.bytes.eq(r.key.view_of()[..q.prefix.len()], q.prefix) { continue }
@@ -342,7 +347,7 @@ priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
         if page.rows.len() + page.prefixes.len() >= q.max.to_u64() { page.more = true; break }
         if group.is_empty() {
             page.next = r.key.clone()
-            page.next_id = if q.kind is .Keys { "" } else { r.id.clone() }
+            page.next_id = match q.kind { .Keys => "", .Versions => "${r.id}@${r.obj.pos}", .Uploads => r.id.clone() }
             page.rows.push(r.clone())
         } else {
             page.next = group.clone()
