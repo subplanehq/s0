@@ -109,7 +109,7 @@ priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
 priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
     let md5 = std.mem.replace(mut o.up.md5, coding.Md5.new()).finish()
     // In a copy, the header is about the empty body of the request.
-    if o.src.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
+    if o.src.is_none() && o.form.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
     if o.up.seal.is_some() {
         let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
         let s = move s0
@@ -249,6 +249,11 @@ priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
     let versions = if o.settings is .Some(b) { (b.versioning is .On) && !(o.r.op is .UploadPart | .UploadPartCopy) } else { false }
     if versions && !vid.is_empty() { h.push(("x-amz-version-id", vid.clone())) }
     if o.src.is_some() { return copied(mut a, mut o, move h, mut out) }
+    if o.form is .Some(f) {
+        let x = form_answer(o, f, o.up.etag) ?? base.Answer { status: 204, headers: [], body: [] }
+        h.append_move(move x.headers)
+        return reply(mut a, mut o, base.Answer { status: x.status, headers: move h, body: move x.body }, mut out)
+    }
     h.push(("etag", "\"${o.up.etag}\""))
     sum_headers(o.up.sums, 0, mut h)
     reply(mut a, mut o, base.Answer { status: 200, headers: move h, body: [] }, mut out)

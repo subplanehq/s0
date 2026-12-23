@@ -1,8 +1,8 @@
-/// CRC-64/NVME by carry-less folding.
+/// CRC-64/NVME by tables: slicing by 8, in four lanes at once.
 ///
-/// Blood's `clmul` gives only the low 64 bits of a product, so each 64x64 product takes three 32-bit
-/// ones (Karatsuba). That is why it runs at about a quarter of C (spike 2). The constants are
-/// x^(8n) mod P for the folding distances, in reflected form, the same as ISA-L's.
+/// Spike 2 folded with carry-less multiplies instead. Blood's `clmul` gives only the low 64 bits of a
+/// product, so each 64x64 product took three, and in a default build each one is a call behind a CPU
+/// check: 0.8 GB/s, or 1.2 to 2.1 GB/s with BLOOD_CPU=native. The tables give 2 to 3 GB/s in both.
 namespace coding
 
 priv const CRC64_T: [u64; 256] = crc64_table()
@@ -17,58 +17,82 @@ priv const CRC64_T: [u64; 256] = crc64_table()
     t
 }
 
-@derive(Copy) priv struct W2 { lo: u64, hi: u64 }
+/// `CRC64_S[k][b]`: byte `b` followed by `k` zero bytes.
+priv const CRC64_S: [[u64; 256]; 8] = crc64_slices()
 
-/// 64x64 -> 127-bit carry-less product from three 32x32 ones.
-@inline(always) @overflow(wrap) priv fn wide(a: u64, b: u64) -> W2 {
-    let m: u64 = 0xffffffff
-    let p0 = (a & m).clmul(b & m)
-    let p1 = (a >> 32).clmul(b >> 32)
-    let pm = ((a ^ (a >> 32)) & m).clmul((b ^ (b >> 32)) & m) ^ p0 ^ p1
-    W2 { lo: p0 ^ (pm << 32), hi: p1 ^ (pm >> 32) }
+@overflow(wrap) priv fn crc64_slices() -> [[u64; 256]; 8] {
+    let a: [[u64; 256]; 8] = [[0; 256]; 8]
+    let t = crc64_table()
+    a[0] = t
+    for k in 1..8 {
+        let p: [u64; 256] = a[k - 1]
+        let r: [u64; 256] = [0; 256]
+        for n in 0..256 { r[n] = (p[n] >> 8) ^ t[p[n] & 255] }
+        a[k] = r
+    }
+    a
 }
 
-@inline(always) @overflow(wrap) priv fn fold(x: W2, klo: u64, khi: u64) -> W2 {
-    let a = wide(x.lo, klo)
-    let b = wide(x.hi, khi)
-    W2 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+/// Moves a state past 1024 zero bytes: `CRC64_Z[k][b]` for byte `k` of the state being `b`.
+priv const CRC64_Z: [[u64; 256]; 8] = crc64_zeros()
+
+@overflow(wrap) priv fn crc64_zeros() -> [[u64; 256]; 8] {
+    let t = crc64_table()
+    // Where each bit of the state goes after 1024 zero bytes.
+    let img: [u64; 64] = [0; 64]
+    for bit in 0..64 {
+        let c: u64 = 1 << bit
+        for _ in 0..1024 { c = t[c & 255] ^ (c >> 8) }
+        img[bit] = c
+    }
+    let z: [[u64; 256]; 8] = [[0; 256]; 8]
+    for k in 0..8 {
+        let r: [u64; 256] = [0; 256]
+        for v in 1..256 {
+            let low = v & (0 - v)
+            let b = low.trailing_zeros()
+            r[v] = r[v ^ low] ^ img[k * 8 + b]
+        }
+        z[k] = r
+    }
+    z
 }
 
-@inline(always) priv fn ld(d: [u8], i: u64) -> W2 { W2 { lo: std.bytes.load_u64_le(d, i), hi: std.bytes.load_u64_le(d, i + 8) } }
-@inline(always) priv fn x2(a: W2, b: W2) -> W2 { W2 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi } }
-
-@inline(always) @overflow(wrap) priv fn crc64_word(c: u64, w: u64) -> u64 {
-    let x = c ^ w
-    for _ in 0..8 { x = CRC64_T[x & 255] ^ (x >> 8) }
-    x
+@inline(always) @overflow(wrap) priv fn crc64_step8(c: u64, d: [u8], i: u64) -> u64 {
+    let x = c ^ std.bytes.load_u64_le(d, i)
+    CRC64_S[7][x & 255] ^ CRC64_S[6][(x >> 8) & 255] ^ CRC64_S[5][(x >> 16) & 255] ^ CRC64_S[4][(x >> 24) & 255]
+        ^ CRC64_S[3][(x >> 32) & 255] ^ CRC64_S[2][(x >> 40) & 255] ^ CRC64_S[1][(x >> 48) & 255] ^ CRC64_S[0][x >> 56]
 }
 
-/// Four 16-byte lanes folded 64 bytes at a time, then one table pass for the last bytes.
-/// Takes and gives the state before the final inversion.
+@inline(always) @overflow(wrap) priv fn crc64_skip1024(c: u64) -> u64 {
+    CRC64_Z[0][c & 255] ^ CRC64_Z[1][(c >> 8) & 255] ^ CRC64_Z[2][(c >> 16) & 255] ^ CRC64_Z[3][(c >> 24) & 255]
+        ^ CRC64_Z[4][(c >> 32) & 255] ^ CRC64_Z[5][(c >> 40) & 255] ^ CRC64_Z[6][(c >> 48) & 255] ^ CRC64_Z[7][c >> 56]
+}
+
+/// Four lanes of 1024 bytes each, so the table lookups of one don't wait for the others, joined by
+/// moving each lane's state past the bytes after it. No carry-less multiply, so the speed doesn't
+/// depend on how the binary is built. Takes and gives the state before the final inversion.
 @overflow(wrap) priv fn crc64_raw(start: u64, d: [u8]) -> u64 {
     let c = start
     let n = d.len()
     let i: u64 = 0
-    if n >= 128 {
-        let a = ld(d, 0)
-        a.lo = a.lo ^ c
-        let b = ld(d, 16)
-        let e = ld(d, 32)
-        let f = ld(d, 48)
-        i = 64
-        while n - i >= 64 {
-            a = x2(fold(a, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i))
-            b = x2(fold(b, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 16))
-            e = x2(fold(e, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 32))
-            f = x2(fold(f, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 48))
-            i += 64
+    while n - i >= 4096 {
+        let c0 = c
+        let c1: u64 = 0
+        let c2: u64 = 0
+        let c3: u64 = 0
+        let k: u64 = 0
+        while k < 1024 {
+            c0 = crc64_step8(c0, d, i + k)
+            c1 = crc64_step8(c1, d, i + 1024 + k)
+            c2 = crc64_step8(c2, d, i + 2048 + k)
+            c3 = crc64_step8(c3, d, i + 3072 + k)
+            k += 8
         }
-        b = x2(fold(a, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), b)
-        e = x2(fold(b, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), e)
-        f = x2(fold(e, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), f)
-        c = crc64_word(crc64_word(0, f.lo), f.hi)
+        c = c3 ^ crc64_skip1024(c2 ^ crc64_skip1024(c1 ^ crc64_skip1024(c0)))
+        i += 4096
     }
-    while i + 8 <= n { c = crc64_word(c, std.bytes.load_u64_le(d, i)); i += 8 }
+    while n - i >= 8 { c = crc64_step8(c, d, i); i += 8 }
     while i < n { c = CRC64_T[(c ^ d[i].to_u64()) & 255] ^ (c >> 8); i += 1 }
     c
 }

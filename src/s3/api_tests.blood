@@ -1,0 +1,213 @@
+/// Users, commands, forms and preflights, with real signatures where they matter.
+namespace s3
+
+const ROOT_KEYS: (str, str) = ("ROOTACCESSKEY0000000", "rootsecretrootsecretrootsecret00")
+
+/// A server with real users. Only root exists.
+priv fn real_rig() -> Rig {
+    let r = Rig { b: fake.Bench.new(), a: S3.new(ME, auth.Directory.empty(), crypt.Ring.none(), 7), id: 0 }
+    let .Ok(docs) = auth.first_docs(ROOT_KEYS.0, ROOT_KEYS.1, noise(64, 3)) else { assert false; return r }
+    for c in docs { assert r.b.change(c.clone()) is .Done { .. } }
+    r
+}
+
+priv fn signed(mut r: Rig, keys: (str, str), method: str, target: str, headers: Vec<(str, str)>, body: Vec<u8>) -> Got {
+    let h = head_of(method, target, headers, .Some(body.len()), false)
+    h.headers.push(("host", "localhost"))
+    auth.sign(mut h, auth.Keys { access: keys.0.clone(), secret: keys.1.clone(), token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), r.b.now)
+    let id = open(mut r, h)
+    finish(mut r, id, body)
+}
+priv fn as_root(mut r: Rig, method: str, target: str, body: Vec<u8>) -> Got { signed(mut r, ROOT_KEYS, method, target, [], body) }
+priv fn api(mut r: Rig, keys: (str, str), form: str) -> Got { signed(mut r, keys, "POST", "/", [("content-type", "application/x-www-form-urlencoded")], bytes("$form&Version=2010-05-08")) }
+
+priv fn new_user(mut r: Rig, name: str) -> (str, str) {
+    assert api(mut r, ROOT_KEYS, "Action=CreateUser&UserName=$name").status == 200
+    let k = api(mut r, ROOT_KEYS, "Action=CreateAccessKey&UserName=$name")
+    assert k.status == 200
+    (between(k.text(), "<AccessKeyId>", "<"), between(k.text(), "<SecretAccessKey>", "<"))
+}
+priv fn allow_user(mut r: Rig, name: str, actions: str, resource: str) {
+    let doc = ""
+    std.enc.push_percent(mut doc, "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[$actions],\"Resource\":\"$resource\"}]}", .Component)
+    assert api(mut r, ROOT_KEYS, "Action=PutUserPolicy&UserName=$name&PolicyName=p&PolicyDocument=$doc").status == 200
+}
+
+test "a user is made, allowed, and shut out again at once" {
+    let r = real_rig()
+    assert as_root(mut r, "PUT", "/box", []).status == 200
+    assert as_root(mut r, "PUT", "/box/k", [7]).status == 200
+    let ann = new_user(mut r, "ann")
+    assert signed(mut r, ann, "GET", "/box/k", [], []).status == 403
+    assert signed(mut r, ann, "GET", "/box/none", [], []).status == 403
+    allow_user(mut r, "ann", "\"s3:GetObject\"", "arn:aws:s3:::box/*")
+    assert signed(mut r, ann, "GET", "/box/k", [], []).body == [7]
+    // Without the right to list, a missing key looks like a secret one.
+    assert signed(mut r, ann, "GET", "/box/none", [], []).status == 403
+    assert signed(mut r, ann, "PUT", "/box/j", [], [1]).status == 403
+    assert signed(mut r, ann, "PUT", "/box/j", [("x-amz-copy-source", "box/k")], []).status == 403
+    assert signed(mut r, (ann.0.clone(), "wrong"), "GET", "/box/k", [], []).text().contains("SignatureDoesNotMatch")
+    assert api(mut r, ann, "Action=CreateUser&UserName=eve").status == 403
+    assert api(mut r, ROOT_KEYS, "Action=DeleteAccessKey&UserName=ann&AccessKeyId=${ann.0}").status == 200
+    assert signed(mut r, ann, "GET", "/box/k", [], []).text().contains("InvalidAccessKeyId")
+    assert r.a.ops.is_empty()
+}
+
+test "a copy needs the right to read its source" {
+    let r = real_rig()
+    for b in ["/mine", "/theirs"] { assert as_root(mut r, "PUT", b, []).status == 200 }
+    assert as_root(mut r, "PUT", "/theirs/k", [7]).status == 200
+    let ann = new_user(mut r, "ann")
+    allow_user(mut r, "ann", "\"s3:*\"", "arn:aws:s3:::mine*")
+    for source in ["theirs/k", "theirs/none"] { assert signed(mut r, ann, "PUT", "/mine/k", [("x-amz-copy-source", source.clone())], []).status == 403 }
+    assert signed(mut r, ROOT_KEYS, "PUT", "/mine/k", [("x-amz-copy-source", "theirs/k")], []).status == 200
+    assert signed(mut r, ann, "GET", "/mine/k", [], []).body == [7]
+    assert signed(mut r, ann, "GET", "/mine/none", [], []).status == 404
+}
+
+test "users changed by another gateway count here too" {
+    let r = real_rig()
+    assert as_root(mut r, "PUT", "/box", []).status == 200
+    let other = S3.new(ME, auth.Directory.empty(), crypt.Ring.none(), 8)
+    let ann = new_user(mut r, "ann")
+    allow_user(mut r, "ann", "\"s3:GetLifecycleConfiguration\",\"s3:PutObject\"", "*")
+    let here = std.mem.replace(mut r.a, move other)
+    assert signed(mut r, ann, "GET", "/box?lifecycle", [], []).status == 404
+    assert signed(mut r, ann, "PUT", "/box/k", [], [1]).status == 200
+    let there = std.mem.replace(mut r.a, move here)
+    assert api(mut r, ROOT_KEYS, "Action=DeleteAccessKey&UserName=ann&AccessKeyId=${ann.0}").status == 200
+    r.a = move there
+    // A write is refused by the leader, a setting after a second at most.
+    assert signed(mut r, ann, "PUT", "/box/k", [], [2]).status == 403
+    r.b.wait(mut r.a, ME, 1100)
+    assert signed(mut r, ann, "GET", "/box?lifecycle", [], []).status == 403
+}
+
+test "the user API refuses what it can't read" {
+    let r = real_rig()
+    assert api(mut r, ROOT_KEYS, "Name=x").text().contains("<ErrorResponse")
+    assert api(mut r, ROOT_KEYS, "Action=GetUser&Action=DeleteUser").status == 400
+    assert api(mut r, ROOT_KEYS, "Action=Get%20User").status == 400
+    assert signed(mut r, ROOT_KEYS, "POST", "/", [], noise(70_000, 1)).status == 413
+    let who = signed(mut r, ROOT_KEYS, "POST", "/", [], bytes("Action=GetCallerIdentity&Version=2011-06-15"))
+    assert who.status == 200 && who.text().contains("GetCallerIdentityResponse")
+    let id = open(mut r, head_of("POST", "/", [], .Some(22), false))
+    assert finish(mut r, id, bytes("Action=ListUsers&Foo=1")).status == 403
+}
+
+test "commands reach the leader once, and only from those allowed" {
+    let r = real_rig()
+    let ann = new_user(mut r, "ann")
+    assert signed(mut r, ann, "POST", "/s0/admin/v1/machine.remove", [], bytes("{\"node\":\"2\"}")).status == 403
+    assert as_root(mut r, "POST", "/s0/admin/v1/status", bytes("[1]")).status == 400
+    let _ = r.b.taken(.Observe)
+    let body = bytes("{\"node\":\"2\",\"dry-run\":\"true\"}")
+    let h = head_of("POST", "/s0/admin/v1/machine.remove", [("host", "localhost")], .Some(body.len()), false)
+    auth.sign(mut h, auth.Keys { access: ROOT_KEYS.0, secret: ROOT_KEYS.1, token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), r.b.now)
+    let id = open(mut r, h)
+    assert finish(mut r, id, body).status == 0
+    r.b.wait(mut r.a, ME, 3000)
+    let sent: Vec<base.Mail> = []
+    for m in std.mem.take(mut r.b.out) { if m.to.role == base.Role.Control && m.from.role == base.Role.S3 { sent.push(m.clone()) } }
+    assert sent.len() == 1 && sent[0].msg is .AdminReq { r: q } && q.name == "machine.remove" && q.args == [("node", "2"), ("dry-run", "true")] && q.who == "root"
+    for _ in 0..2 { r.b.send(mut r.a, ME, base.at(0, .Control), sent[0].id, .AdminRsp { r: base.AdminRsp { status: 200, json: "{}" } }) }
+    let got = r.b.taken(.Http)
+    assert got.len() == 1 && got[0] is .HttpAct { a: .Answer { status, body: b, .. } } && status == 200 && b == bytes("{}")
+    let audit = r.b.taken(.Observe)
+    let told = false
+    for m in audit { if m is .Audit { action, who, .. } && action == "Admin" && who == "root" { told = true } }
+    assert told && r.a.ops.is_empty() && r.a.calls.is_empty()
+}
+
+test "browsers ask first, and get the bucket's rules with the answer" {
+    let r = rig_with_bucket(false)
+    let ask: Vec<(str, str)> = [("origin", "https://a.example.com"), ("access-control-request-method", "PUT"), ("access-control-request-headers", "content-type, x-amz-date")]
+    let id = open(mut r, head_of("OPTIONS", "/box/k", ask, .Some(0), false))
+    assert finish(mut r, id, []).status == 403
+    let doc = "<CORSConfiguration><CORSRule><AllowedMethod>PUT</AllowedMethod><AllowedOrigin>https://*.example.com</AllowedOrigin><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>"
+    assert call(mut r, "PUT", "/box?cors", [], bytes(doc)).status == 200
+    let two = open(mut r, head_of("OPTIONS", "/box/k", ask, .Some(0), false))
+    let g = finish(mut r, two, [])
+    assert g.status == 200 && g.header("access-control-allow-origin") == "https://a.example.com" && g.header("access-control-allow-headers").contains("x-amz-date")
+    assert call(mut r, "PUT", "/box/k", [("origin", "https://a.example.com")], [1]).header("access-control-allow-origin") == "https://a.example.com"
+    assert call(mut r, "PUT", "/box/k", [("origin", "https://evil.com")], [1]).header("access-control-allow-origin") == ""
+    let three = open(mut r, head_of("OPTIONS", "/box/k", [("origin", "https://a.example.com")], .Some(0), false))
+    assert finish(mut r, three, []).status == 400
+}
+
+priv fn form(fields: Vec<(str, str)>, file: Vec<u8>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for f in fields { b.push_bytes(bytes("--XX\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n")) }
+    b.push_bytes(bytes("--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"cat.png\"\r\nContent-Type: image/png\r\n\r\n"))
+    b.push_bytes(file)
+    b.push_bytes(bytes("\r\n--XX--\r\n"))
+    b
+}
+
+/// A form as the page of a site would send it, signed with `keys`.
+priv fn signed_form(r: Rig, keys: (str, str), fields: Vec<(str, str)>, file: Vec<u8>) -> Vec<u8> {
+    let date = "20261223"
+    let f = fields.clone()
+    let conditions = "{\"bucket\":\"box\"},[\"starts-with\",\"$$key\",\"\"]"
+    for x in fields { if x.0 != "key" { conditions.push(",{\"${x.0}\":\"${x.1}\"}") } }
+    let stamp = "${date}T000000Z"
+    let credential = "${keys.0}/$date/us-east-1/s3/aws4_request"
+    for x in [("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", credential), ("x-amz-date", stamp)] {
+        conditions.push(",{\"${x.0}\":\"${x.1}\"}")
+        f.push(x.clone())
+    }
+    let policy = std.enc.base64_str(bytes("{\"expiration\":\"${auth.iso_text(r.b.now.wall + 60_000)}\",\"conditions\":[$conditions]}"), .Standard)
+    let k = std.crypto.hmac_sha256(bytes("AWS4${keys.1}"), bytes(date))
+    for step in ["us-east-1", "s3", "aws4_request", policy.clone()] { k = std.crypto.hmac_sha256(k, bytes(step)) }
+    f.push(("policy", policy))
+    f.push(("x-amz-signature", std.enc.hex_str(k)))
+    form(f, file)
+}
+
+test "a browser's form becomes an object" {
+    let r = real_rig()
+    assert as_root(mut r, "PUT", "/box", []).status == 200
+    let kind: Vec<(str, str)> = [("content-type", "multipart/form-data; boundary=XX"), ("host", "h")]
+    for n in [0u64, 5, 700_000] {
+        let file = noise(n, n)
+        let body = signed_form(r, ROOT_KEYS, [("key", "up/$${filename}"), ("x-amz-meta-a", "b"), ("success_action_status", "201")], file)
+        // A new gateway: it learns of the users only after the form began.
+        let id = open(mut r, head_of("POST", "/box", kind, .Some(body.len()), false))
+        let g = finish(mut r, id, body)
+        assert g.status == 201 && g.text().contains("<Key>up/cat.png</Key>")
+        let o = as_root(mut r, "GET", "/box/up/cat.png", [])
+        assert o.body == file && o.header("content-type") == "image/png" && o.header("x-amz-meta-a") == "b"
+    }
+    let plain = form([("key", "k")], [1])
+    let id = open(mut r, head_of("POST", "/box", kind, .Some(plain.len()), false))
+    assert finish(mut r, id, plain).status == 403
+    let ann = new_user(mut r, "ann")
+    let hers = signed_form(r, ann, [("key", "k")], [1])
+    let two = open(mut r, head_of("POST", "/box", kind, .Some(hers.len()), false))
+    assert finish(mut r, two, hers).status == 403
+    allow_user(mut r, "ann", "\"s3:PutObject\"", "*")
+    r.a = S3.new(ME, auth.Directory.empty(), crypt.Ring.none(), 9)
+    let three = open(mut r, head_of("POST", "/box", kind, .Some(hers.len()), false))
+    assert finish(mut r, three, hers).status == 204
+    assert as_root(mut r, "GET", "/box/k", []).body == [1]
+    let away = signed_form(r, ROOT_KEYS, [("key", "k"), ("success_action_redirect", "https://x/?a=1")], [2])
+    let four = open(mut r, head_of("POST", "/box", kind, .Some(away.len()), false))
+    let g = finish(mut r, four, away)
+    assert g.status == 303 && g.header("location").starts_with("https://x/?a=1&bucket=box&key=k&etag=%22")
+}
+
+test "a missing key is fetched from the old server while a bucket moves" {
+    let r = rig_with_bucket(false)
+    assert r.b.change(.SetBucket { name: "box", setting: "migrate", doc: [1] }) is .Done { .. }
+    let id = open(mut r, head_of("GET", "/box/old", [], .Some(0), true))
+    let ask: Vec<base.Mail> = []
+    for m in std.mem.take(mut r.b.out) { if m.to.role == base.Role.Migrate { ask.push(m.clone()) } }
+    assert ask.len() == 1 && ask[0].msg is .Fetch { bucket: b, key } && b == "box" && key == bytes("old")
+    assert r.b.change(.Put { bucket: "box", key: bytes("old"), obj: base.Object.new(1, "e", [.Inline { data: [9] }]), cond: base.Cond.none(), import: true }) is .Done { .. }
+    r.b.send(mut r.a, ME, base.at(0, .Migrate), ask[0].id, .Fetched { found: true, fault: .None })
+    let g = finish(mut r, id, [])
+    assert g.status == 200 && g.body == [9]
+    let two = open(mut r, head_of("GET", "/box/none", [], .Some(0), true))
+    for m in std.mem.take(mut r.b.out) { if m.to.role == base.Role.Migrate { r.b.send(mut r.a, ME, m.to, m.id, .Fetched { found: false, fault: .None }) } }
+    assert finish(mut r, two, []).status == 404 && r.a.ops.is_empty()
+}
