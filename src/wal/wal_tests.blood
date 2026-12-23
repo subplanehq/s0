@@ -124,6 +124,8 @@ priv fn Voter.judge(mut v: Voter, f: base.Found, lied: bool) -> Option<str> {
     }
     let at: Option<Truth> = .None
     for t in v.past { if t.same_log(f) { at = .Some(t.clone()) } }
+    let end = if f.entries.is_empty() { f.start } else { f.entries[f.entries.len() - 1].pos }
+    if f.noted != end { return .Some("sure, but the note claims ${f.noted}") }
     let .Some(t) = at else { return .Some("confirmed entries lost, or strange ones found: end ${v.past[0].end()}, found ${f.entries.len()} after ${f.start}") }
     v.past = [Truth { hard: f.hard, ..t }]
     .None
@@ -192,7 +194,10 @@ priv fn lie(seed: u64, l: Lie, nth: u64, late: bool, mut n: (u64, u64, u64, u64)
         if v.judge(f, told) is .Some(why) { return .Some("second start: $why") }
         if !f.doubt && v.work(mut w, 8) is .Some(why) { return .Some(why) }
     }
+    // Only the process restarts. What a failed sync left in memory can still be read, but isn't on the disk.
+    let again = try { Option<(Wal, base.Found)>.Some(open_sized("/log", "/note", TINY)?) } catch { std.sys.IoError { .. } => .None }
     told = Lies.told()
+    if again is .Some(o) { if v.judge(o.1, told) is .Some(why) { return .Some("restart: $why") } }
     let c = Lies.counts()
     n = (c.0, c.1, c.2, 0)
     let cut = v.pick(1000)
@@ -330,6 +335,20 @@ test "doubt lasts over restarts, and keeps the claim, until the caller ends it" 
         assert saved(b.save([save(.None, [], false, 2)]))
         let (_, h) = open("/log", "/note")?
         assert !h.doubt && h.entries.len() == 4 && h.noted == at(2, 4)
+    }
+}
+
+test "after a start, the note covers what was found" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (w, _) = open("/log", "/note")?
+        // Log written and synced, then the power goes.
+        let _ = std.sim.Disk.run(.Cut { at: 3, before: true })?
+        assert w.save([save(.None, [at(1, 1)], false, 1)])[0] is .Broken { .. }
+        std.sim.Disk.crash(1)
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+        let (_, f) = open("/log", "/note")?
+        let slip = get_slip(std.sys.Fs.read("/note/note")?)?
+        assert !f.doubt && f.entries.len() == 1 && (slip is .Some(s) && s.note.last == at(1, 1))
     }
 }
 
