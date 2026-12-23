@@ -1,0 +1,63 @@
+/// Mail between the threads of one process.
+namespace server
+
+/// One box per seat. A sender appends under a short lock and wakes the owner's poller.
+pub linear struct Post { boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, pub gates: u64 }
+
+/// The last waker belongs to the store, the others to the gateways.
+pub fn Post.new(move wakers: Vec<std.sys.Waker>) -> Post {
+    let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
+    for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
+    let gates = wakers.len() - 1
+    Post { boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), failed: std.sync.Atomic.new(false), gates }
+}
+
+/// Brings `away` to the other seats, and leaves it empty. One seat's mail to another stays in order.
+/// Mail that no seat of this machine takes is dropped: there are no links to other machines yet.
+pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
+    if away.is_empty() { return }
+    let sorted: Vec<Vec<base.Mail>> = []
+    for _ in 0..p.boxes.len() { sorted.push([]) }
+    let all = std.mem.take(mut away)
+    for m in move all { if seat_of(m.to, p.gates) is .Some(i) { sorted[i].push(move m) } }
+    for i in 0..sorted.len() {
+        if sorted[i].is_empty() { continue }
+        let bag = std.mem.take(mut sorted[i])
+        p.boxes[i].with { mut b => b.append_move(std.mem.take(mut bag)) }
+        p.wakers[i].wake()
+    }
+}
+
+/// Adds the mail that arrived for `seat` to `todo`.
+pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) {
+    let got: Vec<base.Mail> = []
+    p.boxes[seat].with { mut b => std.mem.swap(mut b, mut got) }
+    todo.append_move(move got)
+}
+
+/// Asks every seat to finish.
+pub fn Post.ask_to_stop(p: Post) {
+    p.stop.store(true, .Release)
+    for i in 0..p.wakers.len() { p.wakers[i].wake() }
+}
+pub fn Post.stopping(p: Post) -> bool { p.stop.load(.Acquire) }
+
+/// A gateway is done. The last one wakes the store, which has to outlive them all.
+pub fn Post.gate_closed(p: Post) { if p.open.fetch_sub(1, .AcqRel) == 1 { p.wakers[p.gates].wake() } }
+pub fn Post.gates_open(p: Post) -> u64 { p.open.load(.Acquire) }
+
+/// A thread broke, so the whole server stops.
+pub fn Post.fail_all(p: Post) {
+    p.failed.store(true, .Release)
+    p.ask_to_stop()
+}
+pub fn Post.has_failed(p: Post) -> bool { p.failed.load(.Acquire) }
+
+pub fn Post.close(move p: Post) {
+    let Post { boxes, wakers, stop, open, failed, .. } = move p
+    let _ = std.sync.Atomic.into_inner(move stop)
+    let _ = std.sync.Atomic.into_inner(move open)
+    let _ = std.sync.Atomic.into_inner(move failed)
+    for b in move boxes { let _ = std.sync.Mutex.into_inner(move b) }
+    for w in move wakers { std.sys.Waker.release(move w) }
+}
