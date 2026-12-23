@@ -151,14 +151,12 @@ pub struct Replay {
     pub reached: bool
     /// Synced bytes can't be read.
     pub damaged: bool
-    /// Bytes after the end, from a write that was never confirmed.
-    pub junk: bool
 }
 
 pub fn Replay.new(want: Place) -> Replay {
     Replay {
         hard: base.Hard { term: 0, vote: base.NO_NODE }, start: Start { at: NIL, checkpoint: .None }, base: NIL, entries: [],
-        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false, junk: false,
+        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false,
     }
 }
 
@@ -214,7 +212,7 @@ pub fn Replay.segment(mut r: Replay, bytes: [u8], h: Head, body: u64, mark: u32,
         r.damaged = true
         return false
     }
-    for b in bytes[at.bytes..] { if b != 0 { r.junk = true; break } }
+    // Whatever follows was never confirmed, or is left from the file's last use. New records overwrite it.
     true
 }
 
@@ -226,6 +224,8 @@ pub struct Opening {
     /// Entries after this index go into the new segment. The note doesn't cover them, so after a failed
     /// sync they may sit in memory only. In doubt, that can be anything.
     pub from: u64
+    /// Where the new segment follows on. After a failed sync, a later place may be gone after a power cut.
+    pub before: Place
 }
 
 /// Compares the log with the note. `slip` is `None` if there is no readable note.
@@ -253,7 +253,7 @@ pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
     let end = if entries.is_empty() { r.start.at } else { entries[entries.len() - 1].pos }
     let hard = r.hard
     let noted = end
-    let rewrite = moved || r.junk || r.segs.is_empty()
+    let rewrite = moved || r.segs.is_empty()
     if slip is .Some(s) {
         noted = s.note.last
         let i = noted.index
@@ -271,6 +271,8 @@ pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
         if hard.term != 0 || end.index != 0 { doubt = true }
     }
     let from = if doubt || noted.index < r.start.at.index { r.start.at.index } else { std.num.min(noted.index, end.index) }
+    let before = r.at
+    if !doubt && slip is .Some(s) && r.segs.any({ x => x.no == s.synced.seg }) { before = s.synced }
     if !doubt { noted = end }
-    Opening { found: base.Found { hard, start: r.start.at, checkpoint: r.start.checkpoint, entries: move entries, doubt, noted }, rewrite, from }
+    Opening { found: base.Found { hard, start: r.start.at, checkpoint: r.start.checkpoint, entries: move entries, doubt, noted }, rewrite, from, before }
 }

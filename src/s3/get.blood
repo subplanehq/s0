@@ -135,7 +135,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
         }
     }
     if status == 206 && len > 0 { h.push(("content-range", "bytes $from-${from + len - 1}/${x.size}")) }
-    if (o.r.head.header("x-amz-checksum-mode") ?? "") == "ENABLED" && len == x.size { sum_headers(x.sums, mut h) }
+    if (o.r.head.header("x-amz-checksum-mode") ?? "") == "ENABLED" && len == x.size { sum_headers(x.sums, x.parts.len(), mut h) }
 
     let d = no_down()
     d.status = status
@@ -154,7 +154,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
     }
     o.down = move d
     o.stage = .Send
-    if len == 0 { return give(mut a, mut o, [], true, mut out)? }
+    if len == 0 { return give(mut a, mut o, [], true, now, mut out)? }
     if o.down.fetch.is_empty() { fail .Damaged }
     fetch_next(mut a, mut o, now, mut out)?
 }
@@ -166,18 +166,21 @@ priv fn same_version(h: base.Head, x: base.Object) -> bool {
     !t.starts_with("W/") && bare_tag(t) == x.etag
 }
 
+/// Bytes read from the store that nobody has taken yet.
+priv fn waiting(o: Op) -> u64 { if o.stage == Stage.Copy { o.up.buf.len() } else { o.down.unsent } }
+
 /// Starts the next stretch if none is running and the client keeps up.
 priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && o.down.unsent < WINDOW {
+    while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && waiting(o) < WINDOW {
         let i = o.down.next
         match o.down.fetch[i].clone() {
             .Here { data } => {
                 o.down.next += 1
-                opened(mut a, mut o, data, mut out)?
+                opened(mut a, mut o, data, now, mut out)?
             }
             .Blob { blob, off, len, .. } => {
                 let id = new_piece(mut a, mut o)
-                let room = std.num.min(WINDOW - o.down.unsent, len)
+                let room = std.num.min(WINDOW - waiting(o), len)
                 o.down.cur = id
                 o.down.coming = room
                 o.down.later = len - room
@@ -190,7 +193,7 @@ priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails
 }
 
 priv fn on_data(mut a: S3, mut o: Op, id: u64, data: Vec<u8>, last: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    if o.stage != Stage.Send || o.down.cur != id { return }
+    if (o.stage != Stage.Send && o.stage != Stage.Copy) || o.down.cur != id { return }
     if data.len() > o.down.coming || (last && (data.len() != o.down.coming || o.down.later != 0)) { fail .Damaged }
     o.down.coming -= data.len()
     o.down.crc = coding.crc32(o.down.crc, data)
@@ -201,30 +204,35 @@ priv fn on_data(mut a: S3, mut o: Op, id: u64, data: Vec<u8>, last: bool, now: b
         if o.down.fetch[o.down.next] is .Blob { crc, .. } && crc is .Some(want) && want != o.down.crc { fail .Damaged }
         o.down.next += 1
     }
-    opened(mut a, mut o, data, mut out)?
+    opened(mut a, mut o, data, now, mut out)?
     fetch_next(mut a, mut o, now, mut out)?
     allow_more(a, mut o, now, mut out)
 }
 
 /// Turns stored bytes into the client's bytes and sends them.
-priv fn opened(mut a: S3, mut o: Op, data: Vec<u8>, mut out: base.Out) fails { base.Fault } {
+priv fn opened(mut a: S3, mut o: Op, data: Vec<u8>, now: base.Now, mut out: base.Out) fails { base.Fault } {
     let last = o.down.next == o.down.fetch.len()
     let plain: Vec<u8> = []
     let .Some(k0) = std.mem.replace(mut o.down.open, .None) else { fail base.s3("InternalError") }
-    let k = k0.clone()
+    let k = move k0
     let bad = k.feed(data, last, mut plain)
     o.down.open = .Some(move k)
     if bad is .Some(f) { fail f.clone() }
-    give(mut a, mut o, move plain, last, mut out)?
+    give(mut a, mut o, move plain, last, now, mut out)?
 }
 
-/// Sends bytes to the client. The status line waits for the first of them, so that a blob that
+/// Hands bytes to the client, or to the upload half of a copy. The status line waits for the first of them, so that a blob that
 /// can't be read at all still gives a proper error.
-priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, mut out: base.Out) fails { base.Fault } {
+priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
     if plain.is_empty() && !last { return }
     let n = plain.len()
     o.down.given += n
     if o.down.given > o.down.length || (last && o.down.given != o.down.length) { fail .Damaged }
+    if o.stage == Stage.Copy {
+        write(mut o, move plain)?
+        if last { close_upload(mut o, [])? }
+        return pump(mut a, mut o, now, mut out)?
+    }
     o.down.unsent += n
     a.bytes_out += n
     if o.started { out.reply(o.http, o.id, .HttpAct { a: .Body { data: move plain, last } }) }
@@ -236,7 +244,7 @@ priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, mut out: bas
 }
 
 priv fn allow_more(a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
-    let busy = o.down.unsent + o.down.coming
+    let busy = waiting(o) + o.down.coming
     if o.down.cur == 0 || o.down.later == 0 || busy >= WINDOW { return }
     let n = std.num.min(WINDOW - busy, o.down.later)
     if n < o.down.later && n < WINDOW / 4 { return }
