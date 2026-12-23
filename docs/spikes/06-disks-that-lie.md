@@ -30,7 +30,7 @@ sudo ext4/run.sh       # real file systems, 17 s; needs libfuse3-dev and xfsprog
 | 3 | One fault alone never costs an object | **Pass.** Every object stayed readable and was repaired |
 | 4 | One fault plus 2 lost disks or 1 lost log copy is never silent | **Pass.** 0 silent in 89,784 cases. Some objects were lost, always visibly. For bit rot, 1 position in 61 was tried with losses |
 | 5 | Removing any one defence shows silent damage | **Miss: 5 of 7.** See below |
-| 6 | Real ext4: never confirm what isn't on the device | **Pass.** The store refused in 8 of 8 requests. The version that retries the sync confirmed all 8, then lost one object silently and three visibly |
+| 6 | Real ext4: never confirm what isn't on the device | **Pass.** With the device refusing data during each of the 8 requests in turn, the store refused every time. The version that retries the sync confirmed every time. An object was then lost in 4 of the 8 runs, once silently. In the other 4, later requests had rewritten the same places |
 
 The same store on real ext4 with lost or shifted 4 KB blocks: 264 lies, 129 still mattered at the end, all 129 were reported, and none was silent.
 
@@ -65,7 +65,7 @@ Keep both. The first saves needless reconstruction and names the fault. The seco
 
 ## Findings
 
-1. **A lost final log write is invisible to the disk it happened on.** The log looks one entry shorter, which is also what a slow copy looks like. With one copy behind and the good one lost, the two left agree the entry never existed. Without the note, 26 cases were silent this way: 4 lost writes, 2 misplaced, 4 misdirected reads and 16 old disks returned. The rule "corrupt means unknown" can't help, because nothing is corrupt.
+1. **A lost final log write is invisible to the disk it happened on.** The log looks one entry shorter, which is also what a slow copy looks like. With one copy behind and the good one lost, the two left agree the entry never existed. Without the note, 26 object reads were silently wrong this way: 4 lost writes, 2 misplaced, 4 misdirected reads and 16 old disks returned. The rule "corrupt means unknown" can't help, because nothing is corrupt.
 2. **Wrong parity uses up the safety margin unseen.** A plain checksum pass misses it (16 of 16). The object then survived losing two disks only when one of them held the bad shard: 160 of 240 cases lost it, visibly. Recomputing the parity before confirming caught 28 of 28.
 3. **Block checksums can be tied to the client's checksum for free.** CRCs of the blocks combine into the CRC of the whole object, so no byte is read twice. Tested with CRC32C. CRC64NVME has the same property *(derived)*.
 
@@ -87,6 +87,7 @@ Add these to the rules in the options page, section 4 (proposed, needs the owner
 
 ## Limits
 
+- After the first run I changed how the test counts, not the store or the pass marks. A failed sync the store acted on while running now counts as reported (24 of 90 had not), and a misdirected read counts as a fault only if it returned different bytes.
 - The note costs one more sync per log copy. Its effect on 4 KB PUT speed is **not measured**. Writing it alongside the log entry needs its own rule for power cuts. Spikes 1 and 3 should cover both.
 - A machine with **one disk** can't catch a drive that loses its last writes together with the note, or is restored to an older state. Only another machine can.
 - One lie at a time. Two lies together, such as a lost log write and its lost note, were not tried.
