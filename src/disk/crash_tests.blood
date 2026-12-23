@@ -1,0 +1,137 @@
+/// Many lives of one disk, each ended by a power cut at a random write or sync, starts included.
+namespace disk
+
+/// What is allowed to be there for one blob: the confirmed state, or any later one.
+priv struct Blob1 { n: u64, len: u64, sure: bool, maybe: Vec<bool> }
+priv fn Blob1.last(b: Blob1) -> bool { if b.maybe.is_empty() { b.sure } else { b.maybe[b.maybe.len() - 1] } }
+
+priv struct Life { rnd: u64, blobs: Vec<Blob1>, next: u64, cleaned: u64, cuts: u64, ops: u64 }
+priv fn Life.pick(mut l: Life, n: u64) -> u64 { l.rnd = mix(l.rnd); (l.rnd >> 8) % n }
+
+/// Small enough that the log is cleaned all the time.
+priv const TIGHT: Config = Config { capacity: 700000, segment: 32768, large: 8192 }
+
+priv fn Life.new_len(mut l: Life) -> u64 {
+    match l.pick(6) { 0 => 1 + l.pick(600), 1 => 8192 + l.pick(20000), 2 => 4096, 3 => 8192, _ => 1 + l.pick(8000) }
+}
+
+/// Sends random batches until the disk breaks or `batches` are done. Returns a broken promise, if any.
+priv fn Life.work(mut l: Life, c: Cell, batches: u64) -> Option<str> needs { std.sys.Fs } {
+    for _ in 0..batches {
+        if l.pick(4) == 0 { let _ = c.idle(); continue }
+        let reqs: Vec<base.DiskReq> = []
+        // Which blob each request is about, and whether it should be there afterwards.
+        let want: Vec<Option<(u64, bool)>> = []
+        for _ in 0..1 + l.pick(5) {
+            let live = l.blobs.filter { b => b.last() }.len()
+            if l.pick(100) < 25 + live / 2 && !l.blobs.is_empty() {
+                let i = l.pick(l.blobs.len())
+                reqs.push(.Free { ids: [bid(l.blobs[i].n)] })
+                want.push(.Some((i, false)))
+                l.blobs[i].maybe.push(false)
+                continue
+            }
+            let i = l.blobs.len()
+            // Now and then a shard comes back to a disk that had it before.
+            if !l.blobs.is_empty() && l.pick(5) == 0 { i = l.pick(l.blobs.len()) }
+            if i == l.blobs.len() { let len = l.new_len(); l.blobs.push(Blob1 { n: l.next, len, sure: false, maybe: [] }); l.next += 1 }
+            let n = l.blobs[i].n
+            let len = l.blobs[i].len
+            if l.pick(3) == 0 {
+                let data = bytes_of(n, len)
+                reqs.push(.Open { id: bid(n), shard: 0, size: len, map_ver: 0 })
+                want.push(.None)
+                let at: u64 = 0
+                while at < len { let to = std.num.min(at + 5000, len); reqs.push(.Append { id: bid(n), shard: 0, off: at, data: data.slice(at, to) }); want.push(.None); at = to }
+                reqs.push(.Seal { head: head_of(n, 0, data) })
+            } else { reqs.push(put(n, len)) }
+            want.push(.Some((i, true)))
+            l.blobs[i].maybe.push(true)
+        }
+        let got = c.write(reqs)
+        if got.len() != reqs.len() { return .Some("one answer for each request") }
+        for k in 0..got.len() {
+            match got[k] {
+                .Broken { .. } => return .None,
+                .Full | .Damaged | .Missing | .OldMap { .. } => {
+                    // A refused seal changes nothing. "Missing" follows a refused open.
+                    if got[k] is .Damaged { return .Some("damaged, for a good shard") }
+                    if want[k] is .Some((_, w)) && !w { return .Some("a free was refused") }
+                }
+                _ => {}
+            }
+        }
+        for k in 0..got.len() {
+            let .Some((i, w)) = want[k] else { continue }
+            if got[k] is .Stored | .Ok { l.blobs[i].sure = w }
+        }
+        for b in mut l.blobs { b.maybe.clear() }
+        if l.pick(3) == 0 && !l.blobs.is_empty() {
+            let b = l.pick(l.blobs.len())
+            if whole(c, l.blobs[b].n, l.blobs[b].len) != l.blobs[b].sure { return .Some("blob ${l.blobs[b].n} isn't what was confirmed") }
+        }
+    }
+    .None
+}
+
+/// Whether a restart found everything that was confirmed, and nothing that can't be there.
+priv fn Life.judge(mut l: Life, c: Cell) -> Option<str> needs { std.sys.Fs } {
+    let there: Set<base.BlobId> = Set.new()
+    for x in listed(c, 7) { if !there.insert(x) { return .Some("listed twice") } }
+    let n: u64 = 0
+    for b in mut l.blobs {
+        let has = there.contains(bid(b.n))
+        if has { n += 1; if !whole(c, b.n, b.len) { return .Some("blob ${b.n} is listed but can't be read") } }
+        else if !(read(c, .Head { id: bid(b.n), shard: 0 }) is .Missing) { return .Some("blob ${b.n} is there but not listed") }
+        if has != b.sure && !b.maybe.contains(has) { return .Some(if has { "blob ${b.n} is back after it was freed" } else { "blob ${b.n} was confirmed and is gone" }) }
+        b.sure = has
+        b.maybe.clear()
+    }
+    if n != there.len() { return .Some("a blob nobody stored") }
+    if read(c, .Stat) is .Stat { s } && s.damaged != 0 { return .Some("${s.damaged} damaged without a cause") }
+    // Forget what is gone, or the test gets slow. Some stay, to come back.
+    if l.blobs.len() > 200 { l.blobs = l.blobs.filter { b => b.sure || b.n % 4 == 0 } }
+    audit(c)
+}
+
+priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
+    let reset = try { std.sim.Disk.run(.Reset)?; true } catch { std.sys.IoError { .. } => false }
+    if !reset { return .Some("no disk") }
+    l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: l.cleaned, cuts: l.cuts, ops: 0 }
+    for life in 0..count {
+        // One life in three is cut while it starts.
+        let far: u64 = if l.pick(3) == 0 { 12 } else { 400 }
+        let at = 1 + l.pick(far)
+        let before = l.pick(2) == 0
+        let _ = try { std.sim.Disk.run(.Cut { at, before })?; true } catch { std.sys.IoError { .. } => false }
+        let opened: Option<Disk> = try open_with("/d", 1, TIGHT)
+        let bad: Option<str> = .None
+        if move opened is .Some(d) {
+            let c = Cell.of(move d)
+            bad = l.judge(c)
+            // A cut makes reads fail too. Then nothing can be said.
+            if bad.is_none() { let n = l.pick(150); bad = l.work(c, n) }
+            l.cleaned += Shared.with_mutex(c.w) { mut w => w.counts.cleaned }
+            Cell.done(move c)
+        } else { l.cuts += 1 }
+        if bad is .Some(why) { return .Some("life $life: $why") }
+        let cut = l.pick(1000000)
+        std.sim.Disk.crash(cut)
+        let _ = try { std.sim.Disk.run(.Cut { at: 0, before: false })?; true } catch { std.sys.IoError { .. } => false }
+    }
+    .None
+}
+
+priv fn seeds(from: u64, to: u64) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
+    let bad: u64 = 0
+    let l = Life { rnd: 0, blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0 }
+    for seed in from..to { if lives(seed, 25, mut l) is .Some(w) { bad += 1; let _ = dbg("seed $seed: $w") } }
+    let _ = dbg("${l.cleaned} segments cleaned, ${l.cuts} starts cut short, $bad bad")
+    assert l.cleaned > 0 && l.cuts > 0
+    bad
+}
+
+test "power cuts lose nothing confirmed and bring nothing back, part 1" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(0, 15) == 0 } }
+test "power cuts lose nothing confirmed and bring nothing back, part 2" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(15, 30) == 0 } }
+test "power cuts lose nothing confirmed and bring nothing back, part 3" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(30, 45) == 0 } }
+test "power cuts lose nothing confirmed and bring nothing back, part 4" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(45, 60) == 0 } }

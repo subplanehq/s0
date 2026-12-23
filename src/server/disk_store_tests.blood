@@ -1,0 +1,96 @@
+/// One machine with data folders: the real log, Raft and blob actors over memory disks, started again and again.
+/// `Probe` stands in for the metadata.
+namespace server
+
+/// Proposes `todo` once it leads, and remembers what was confirmed.
+priv struct Probe { todo: Vec<u64>, seen: Vec<u64>, term: u64, state: u64, pieces: u64 }
+impl base.Actor for Probe {
+    fn on_mail(mut a: Probe, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        let _ = now.mono
+        match m.msg {
+            .LogEv { e: .Committed { entries } } => for e in entries { if e.op is .Fence { n } { a.seen.push(n) } }
+            .LogEv { e: .Led { term } } => {
+                a.term = term
+                for n in a.todo { out.send(base.at(0, .Log), term, .Read, .LogReq { r: .Propose { ops: [base.Op.Fence { n }] } }) }
+            }
+            .State { s } => { a.state = s.map_ver }
+            _ => {}
+        }
+    }
+    fn on_time(mut a: Probe, now: base.Now, mut out: base.Out) { let _ = (a.term, now.mono, out.me) }
+}
+
+const DATA: [str; 2] = ["/a", "/b"]
+
+/// One life of the machine, `ms` long. Ends without a goodbye, like a crash.
+priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives } fails { std.sys.IoError, BadSetting } {
+    let looks: Vec<Look> = []
+    let paths: Vec<str> = []
+    for d in DATA { std.sys.Fs.make_dir_all(d)?; looks.push(look(d)?); paths.push(d.clone()) }
+    let (ops, voter) = found_cluster(ID, 0, paths)
+    let saved = match judge(looks)? { .Fresh => settle_in(looks, ID, 0, voter)?, .Again { saved, .. } => saved.clone() }
+    let (w, found) = wal.open("/a/log", "/b/note")?
+    let noise: Vec<u8> = ID.to_vec()
+    noise.push_bytes(ID)
+    let gate = Gateway.new(0, 0, "", noise, .Some(saved.state.clone()))
+    let r = raft.Raft.new(voter, found, saved.state, 5)
+    let steward = Steward.new(0, 1, [1, 2], if saved.state.id.is_empty() { move ops } else { [] }, Root { docs: [], given: false, notice: "" }, saved.clone())
+    let store = DiskStore.new(Probe { todo: todo.clone(), seen: [], term: 0, state: 0, pieces: 0 }, move r, move steward)
+    let seats = Seats { gates: 1, blobs_at_gates: true, disks: [1, 2] }
+    let post: Vec<Vec<base.Mail>> = []
+    for _ in 0..seats.count() { post.push([]) }
+    let away: Vec<base.Mail> = []
+    let now = NOW
+    for _ in 0..ms / 10 {
+        now.mono += 10_000
+        now.wall += 10
+        Crew.tick(mut gate, now, mut post[0])
+        Crew.tick(mut store, now, mut post[1])
+        for _ in 0..8 {
+            settle(mut gate, now, mut post[0], mut away)
+            settle(mut store, now, mut post[1], mut away)
+            if Crew.news(mut store) is .Some(s) { for d in DATA { put_state(d, s)? } }
+            let mail = by_class(std.mem.take(mut post[2]))
+            for m in move mail { if m.msg is .WalReq { r } { for a in w.save([r.clone()]) { answer_mail(m, .WalRsp { r: a.clone() }, mut away) } } }
+            for i in 0..2 {
+                write_disk((i + 1).to_u32(), std.mem.take(mut post[seats.writer(i)]), mut away)
+                let reads = std.mem.take(mut post[seats.reader(i)])
+                for m in move reads { read_disk((i + 1).to_u32(), move m, mut away) }
+            }
+            let all = std.mem.take(mut away)
+            for m in move all {
+                if (m.to.role is .Blob) && (m.msg is .BlobReq { .. }) { store.meta.pieces += 1 }
+                if seats.of(m) is .Some(i) { post[i].push(move m) }
+            }
+        }
+    }
+    store.meta
+}
+
+test "a cluster of one machine is made once, and confirmed entries survive every restart" {
+    provide { std.sys.MemFs, fake.Drives.Memory } {
+        let a = live([11, 12], 500)?
+        assert a.term > 0 && a.seen == [11, 12] && a.state == 1
+        let s = look("/b")?.state ?? Saved { at: 0, state: base.Cluster.empty() }
+        assert s.state.id == ID.to_vec() && s.state.disks.len() == 2 && s.state.map_ver == 1
+        let b = live([13], 500)?
+        assert b.term > a.term && b.seen == [11, 12, 13] && b.state == 1
+        // From now on nothing is confirmed before its log piece is in the blob store, so 13 went through there.
+        assert b.pieces > 0
+        let c = live([], 500)?
+        assert c.seen == [11, 12, 13]
+        // No restart made it again or changed it.
+        assert (look("/a")?.state ?? Saved { at: 0, state: base.Cluster.empty() }).state == s.state
+    }
+}
+
+test "a first start that is cut off early is finished by the next one" {
+    for ms in [0u64, 10, 20, 30, 40, 60] {
+        provide { std.sys.MemFs, fake.Drives.Memory } {
+            let _ = live([1], ms)?
+            let b = live([2], 500)?
+            assert b.seen.len() > 0 && b.seen[b.seen.len() - 1] == 2
+            assert (look("/a")?.state ?? Saved { at: 0, state: base.Cluster.empty() }).state.map_ver == 1
+        }
+    }
+}

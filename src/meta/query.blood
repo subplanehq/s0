@@ -1,0 +1,349 @@
+/// Answers to questions. The actor sends them only once the log has confirmed that this machine still leads.
+namespace meta
+
+/// Rows one listing may look at. It then returns what it has, and where to go on. So a stretch of a
+/// million deleted keys costs many short requests, never a long one.
+pub const LIST_WORK: u64 = 5000
+const ROWS_MAX: u64 = 10000
+
+priv fn sorry(code: str) -> base.MetaRsp { .Failed { fault: base.s3(code) } }
+
+/// The owner in the blob header of everything that `Meta` writes itself.
+pub const OWN_BLOB: str = "\0meta"
+
+pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp fails { Wait, Broken } {
+    match q {
+        .Lookup { bucket, key, vid, docs } => {
+            if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }
+            let .Some(b) = s.buckets.get_cloned(bucket) else { return sorry("NoSuchBucket") }
+            let top = newest(s, mut c, b.id, key)?
+            if top.is_none() { return sorry(if vid.is_some() { "NoSuchVersion" } else { "NoSuchKey" }) }
+            let .Some(at) = version(s, mut c, b.id, key, top, vid)? else { return sorry("NoSuchVersion") }
+            .Found { obj: at.obj.clone(), latest: at.latest, bucket: move b }
+        }
+        .List { q: r, docs } => {
+            if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }
+            let .Some(b) = s.buckets.get_view(r.bucket) else { return sorry("NoSuchBucket") }
+            .Page { page: list(s, mut c, b.id, r, work)? }
+        }
+        .GetBucket { name } => if s.buckets.get_cloned(name) is .Some(b) { .Bucket { bucket: b.clone() } } else { sorry("NoSuchBucket") },
+        .ListBuckets { after, max } => {
+            let out: Vec<base.Bucket> = []
+            let more = false
+            // Only a refused loop ends early.
+            let r: Result<(), Wait> = try {
+                s.buckets.for_each_range(.Excluded(after.clone()), .Unbounded) { _, b =>
+                    if out.len() >= max.to_u64() { more = true; fail Wait {} }
+                    out.push(b.clone())
+                }
+            }
+            let _ = r.is_ok()
+            .Buckets { buckets: move out, more }
+        }
+        .GetUpload { bucket, key, upload: id } => {
+            let .Some(b) = s.buckets.get_view(bucket) else { return sorry("NoSuchBucket") }
+            let .Some(o) = object(get(s, mut c, upload(b.id, key, id))?)? else { return sorry("NoSuchUpload") }
+            .Upload { obj: o.clone(), parts: parts_of(s, mut c, b.id, key, id)? }
+        }
+        .GetDoc { space, name } => {
+            let docs: Vec<base.Doc> = []
+            if s.docs.get_cloned((space.clone(), name.clone())) is .Some(d) { docs.push(d.clone()) }
+            .Docs { docs: move docs, ver: s.docs_ver }
+        }
+        .ListDocs { space } => {
+            let docs: Vec<base.Doc> = []
+            s.docs.for_each { k, d => if k.0 == space { docs.push(d.clone()) } }
+            .Docs { docs: move docs, ver: s.docs_ver }
+        }
+        .Events { queue, after, max } => match queue { .Notify => events(s.notify, after, max), .Replicate => events(s.replicate, after, max) },
+        .Named { blobs } => {
+            let keep: Vec<base.BlobId> = []
+            let waits = false
+            // Look at all of them, so that everything missing is fetched at once.
+            for b in blobs {
+                let yes = try { needed(s, mut c, b.0, b.1)? } catch {
+                    Wait { .. } => { waits = true; true }
+                    _ => ?
+                }
+                if yes { keep.push(b.0) }
+            }
+            if waits { fail Wait {} }
+            .Named { keep: move keep }
+        }
+        .Garbage { max } => .Garbage { blobs: s.garbage(max.to_u64()) },
+        .Usage { bucket } => {
+            let .Some(b) = s.buckets.get_view(bucket) else { return sorry("NoSuchBucket") }
+            let u = s.usage.get_cloned(b.id) ?? Usage { bucket: b.id, objects: 0, bytes: 0 }
+            .Usage { objects: u.objects, bytes: u.bytes }
+        }
+        // Changes go through the log.
+        .Commit { .. } | .OpenSession { .. } | .Fence { .. } | .Freed { .. } => sorry("InternalError"),
+    }
+}
+
+priv fn events(q: std.VecDeque<base.Event>, after: u64, max: u32) -> base.MetaRsp {
+    let out: Vec<base.Event> = []
+    // Numbers only rise, so the place to start can be found by halving.
+    let lo: u64 = 0
+    let hi = q.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let early = if q.get(mid) is .Some(e) { e.seq <= after } else { false }
+        if early { lo = mid + 1 } else { hi = mid }
+    }
+    for i in lo..q.len() {
+        if out.len() >= max.to_u64() { break }
+        if q.get(i) is .Some(e) { out.push(e.to_owned()) }
+    }
+    .Events { events: move out }
+}
+
+// ---- Which blobs are needed
+
+priv fn names(val: Vec<u8>, kind: u8, blob: base.BlobId) -> bool {
+    for e in lost([kind, 0, 0, 0, 0, 0, 0, 0, 0], val, false, .Dies).extents {
+        if e is .Whole { blob: b } && b.id == blob { return true }
+    }
+    false
+}
+
+/// Errs on the side of yes. Rows that newer ones have replaced count too: the flush hasn't counted their
+/// bodies out yet, and then they go through `Garbage`.
+pub fn needed(s: State, mut c: Cache, blob: base.BlobId, owner: Vec<u8>) -> bool fails { Wait, Broken } {
+    if s.dead.contains(blob) || s.spent.contains(blob) { return true }
+    if blob.session >= base.LEADER_SESSION {
+        if !std.bytes.eq(owner, std.bytes.of_str(OWN_BLOB)) {
+            // A piece of the log. It is needed until every kept checkpoint reaches past it.
+            let span = base.decode<raft.Span>(owner) catch { std.Malformed { .. } => return true }
+            return s.kept.is_empty() || s.kept[0].index < span.last.index
+        }
+        if s.packs.contains(blob) { return true }
+        for t in s.tables { if t.blob.id == blob { return true } }
+        for k in s.kept { if k.blob.id == blob { return true } }
+        return false
+    }
+    let cut: u64 = 0
+    while cut < owner.len() && owner[cut] != 0 { cut += 1 }
+    if cut == owner.len() { return true }
+    let bucket = std.text.from_utf8_slice(owner.view_of()[..cut]) catch { std.Malformed { .. } => return true }
+    let key = owner.view_of()[cut + 1..].to_vec()
+    let ids: Vec<u64> = []
+    if s.buckets.get_view(bucket) is .Some(b) { ids.push(b.id) }
+    for d in s.dropped { if d.1 == bucket { ids.push(d.0) } }
+    for id in ids {
+        let here = current(id, key)
+        let end = here.clone()
+        end.push(0)
+        for w in [(here, end), both(HISTORY, id, key), both(PART, id, key)] {
+            let sc = Scan.new(s, w.0, w.1, std.u64.MAX)
+            sc.old = true
+            while sc.next(s, mut c)? is .Some(r) { if names(r.val, r.key[0], blob) { return true } }
+        }
+    }
+    false
+}
+priv fn both(kind: u8, id: u64, key: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    let all = of_key(kind, id, key)
+    let end = past(all)
+    (all, end)
+}
+
+// ---- Listing
+
+priv fn key_of(r: table.Row) -> Name fails { Broken } { name(r.key) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } } }
+priv fn row_object(r: table.Row) -> base.Object fails { Broken } {
+    base.decode<base.Object>(r.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
+}
+
+/// The common prefix that `key` falls under. Empty for none.
+priv fn group_of(q: base.ListReq, key: [u8]) -> Vec<u8> {
+    let d = q.delimiter.len()
+    if d == 0 { return [] }
+    let n = q.prefix.len()
+    while n + d <= key.len() {
+        if std.bytes.eq(key[n..n + d], q.delimiter) { return key[..n + d].to_vec() }
+        n += 1
+    }
+    []
+}
+
+priv fn later(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if std.bytes.cmp(a, b) is .Less { b.clone() } else { a.clone() } }
+
+pub fn list(s: State, mut c: Cache, bucket: u64, q: base.ListReq, work: u64) -> base.Page fails { Wait, Broken } {
+    let p = base.Page { rows: [], prefixes: [], more: false, next: q.after.clone(), next_id: q.after_id.clone() }
+    let max = std.num.min(q.max.to_u64(), ROWS_MAX)
+    // A common prefix that was already listed is passed over as a whole.
+    let from = q.after.clone()
+    let skip = !from.is_empty() && q.after_id.is_empty() && group_of(q, from) == from && std.bytes.starts_with(from, q.prefix)
+    match q.kind {
+        .Keys => {
+            if !from.is_empty() { if skip { from = past(from) } else { from.push(0) } }
+            keys(s, mut c, bucket, q, from, max, work, mut p)?
+        }
+        .Versions => {
+            if skip { from = past(from) } else if !from.is_empty() && q.after_id.is_empty() { from.push(0) }
+            versions(s, mut c, bucket, q, from, max, work, mut p)?
+        }
+        .Uploads => {
+            let start = within(UPLOAD, bucket, if skip { past(from) } else { from })
+            if !from.is_empty() && !skip {
+                start = of_key(UPLOAD, bucket, from)
+                if q.after_id.is_empty() { start = past(start) } else { start.push_str(q.after_id); start.push(0) }
+            }
+            uploads(s, mut c, bucket, q, start, max, work, mut p)?
+        }
+    }
+    p
+}
+
+/// Puts a common prefix on the page. False if the page is full.
+priv fn add_group(mut p: base.Page, max: u64, group: Vec<u8>) -> bool {
+    if p.rows.len() + p.prefixes.len() >= max { p.more = true; return false }
+    p.next = group.clone()
+    p.next_id = ""
+    p.prefixes.push(group.clone())
+    true
+}
+
+priv fn keys(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec<u8>, max: u64, work: u64, mut p: base.Page) fails { Wait, Broken } {
+    let all = within(CURRENT, bucket, q.prefix)
+    let to = past(all)
+    let sc = Scan.new(s, later(all, within(CURRENT, bucket, from)), to, work)
+    while sc.next(s, mut c)? is .Some(r) {
+        let n = key_of(r)?
+        let o = row_object(r)?
+        if o.deleted { continue }
+        let group = group_of(q, n.key)
+        if !group.is_empty() {
+            if !add_group(mut p, max, group) { return }
+            let spent = sc.work
+            sc = Scan.new(s, past(within(CURRENT, bucket, group)), to, work)
+            sc.work = spent
+            continue
+        }
+        if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
+        p.next = n.key.clone()
+        p.rows.push(base.ListRow { key: n.key.clone(), id: o.vid.clone(), latest: true, obj: bare(o) })
+    }
+    stop(sc, mut p)?
+}
+
+/// After a scan that ran out of work, the next page goes on behind the last row it looked at.
+priv fn stop(sc: Scan, mut p: base.Page) fails { Broken } {
+    if !sc.tired { return }
+    p.more = true
+    // Out of work right behind a common prefix, which is where the page already ends.
+    if sc.at.is_empty() { return }
+    let n = name(sc.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
+    p.next = n.key.clone()
+    p.next_id = match n.kind { UPLOAD => std.text.from_utf8_lossy(n.rest), HISTORY => "@${n.pos()}", _ => "" }
+}
+
+priv fn uploads(s: State, mut c: Cache, bucket: u64, q: base.ListReq, start: Vec<u8>, max: u64, work: u64, mut p: base.Page) fails { Wait, Broken } {
+    let all = within(UPLOAD, bucket, q.prefix)
+    let to = past(all)
+    let sc = Scan.new(s, later(all, start), to, work)
+    while sc.next(s, mut c)? is .Some(r) {
+        let n = key_of(r)?
+        let group = group_of(q, n.key)
+        if !group.is_empty() {
+            if !add_group(mut p, max, group) { return }
+            let spent = sc.work
+            sc = Scan.new(s, past(within(UPLOAD, bucket, group)), to, work)
+            sc.work = spent
+            continue
+        }
+        if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
+        let id = std.text.from_utf8_lossy(n.rest)
+        p.next = n.key.clone()
+        p.next_id = id.clone()
+        p.rows.push(base.ListRow { key: n.key.clone(), id: move id, latest: true, obj: bare(row_object(r)?) })
+    }
+    stop(sc, mut p)?
+}
+
+/// Newest and older versions are kept apart, so two scans run side by side. Every key with old versions has
+/// a newest one, which comes first.
+///
+/// `Page.next_id` is `ID@POS`. The position finds the place again even if that version is gone by then.
+priv fn versions(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec<u8>, max: u64, work: u64, mut p: base.Page) fails { Wait, Broken } {
+    let news = within(CURRENT, bucket, q.prefix)
+    let olds = within(HISTORY, bucket, q.prefix)
+    let (news_to, olds_to) = (past(news), past(olds))
+    let start = later(q.prefix, from)
+    // Going on inside a key: `below` is the position of the last version listed.
+    let below: Option<u64> = .None
+    if !q.after_id.is_empty() && !from.is_empty() {
+        let at = std.bytes.rfind_byte(std.bytes.of_str(q.after_id), 64)
+        if at is .Some(i) { below = try { .Some(std.num.parse_u64(q.after_id[i + 1..])?) } catch { _ => .None } }
+        if below.is_none() {
+            let top = newest(s, mut c, bucket, from)?
+            let v = version(s, mut c, bucket, from, top, .Some(q.after_id.clone()))?
+            // An ID that isn't there any more, and doesn't say where it was. Go on with the next key.
+            below = if v is .Some(x) { .Some(x.obj.pos) } else { .Some(0) }
+        }
+    }
+    let olds_from = within(HISTORY, bucket, start)
+    if below is .Some(b) && start == from { olds_from = if b == 0 { past(of_key(HISTORY, bucket, from)) } else { history(bucket, from, b - 1) } }
+    let ns = Scan.new(s, later(news, within(CURRENT, bucket, start)), news_to, work)
+    let os = Scan.new(s, later(olds, olds_from), olds_to, work)
+    let old = os.next(s, mut c)?
+    let seeks: u64 = 0
+    loop {
+        let r = ns.next(s, mut c)?
+        let .Some(nr) = r else {
+            stop(ns, mut p)?
+            return
+        }
+        let n = key_of(nr)?
+        let o = row_object(nr)?
+        let group = group_of(q, n.key)
+        if !group.is_empty() {
+            if !add_group(mut p, max, group) { return }
+            let (a, b) = (ns.work, os.work)
+            ns = Scan.new(s, past(within(CURRENT, bucket, group)), news_to, work)
+            os = Scan.new(s, past(within(HISTORY, bucket, group)), olds_to, work)
+            ns.work = a
+            os.work = b
+            old = os.next(s, mut c)?
+            continue
+        }
+        if old.is_none() && os.tired {
+            // Out of work among what is left of keys that are gone. Those can be jumped over.
+            let behind = if os.at.is_empty() { true } else {
+                let t = name(os.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
+                std.bytes.cmp(t.key, n.key) is .Less
+            }
+            if behind {
+                seeks += 1
+                if seeks > 4 { p.more = true; return }
+                os = Scan.new(s, of_key(HISTORY, bucket, n.key), olds_to, work)
+                old = os.next(s, mut c)?
+            }
+        }
+        let listed = if below is .Some(b) { n.key == from && o.pos >= b } else { false }
+        if !listed {
+            if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
+            p.next = n.key.clone()
+            p.next_id = "${o.vid}@${o.pos}"
+            p.rows.push(base.ListRow { key: n.key.clone(), id: o.vid.clone(), latest: true, obj: bare(o) })
+        }
+        loop {
+            let .Some(h) = old else {
+                if os.tired {
+                    let t = name(os.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
+                    if t.key == n.key { stop(os, mut p)?; return }
+                }
+                break
+            }
+            let hn = key_of(h)?
+            if hn.key != n.key { break }
+            if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
+            let ho = row_object(h)?
+            p.next = n.key.clone()
+            p.next_id = "${ho.vid}@${ho.pos}"
+            p.rows.push(base.ListRow { key: n.key.clone(), id: ho.vid.clone(), latest: false, obj: bare(ho) })
+            old = os.next(s, mut c)?
+        }
+    }
+}

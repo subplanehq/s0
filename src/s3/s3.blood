@@ -674,9 +674,15 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
         }
         .Missing => {
             o.settings = .Some(bucket_of(all[0])?)
-            judge(a, o)?
+            let list = may_list(a, o, o.r.bucket, o.r.key, o.settings)
+            let read: Result<(), base.Fault> = try { judge(a, o)? }
+            if read is .Err(f) {
+                // Whoever may list the key could see there that it is missing.
+                if !list || f.code() != "AccessDenied" { fail f.clone() }
+                fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey")
+            }
             o.judged = true
-            if !may_list(a, o, o.r.bucket, o.r.key, o.settings) { o.refusal = .Some(refuse("AccessDenied", "Access Denied")) }
+            if !list { o.refusal = .Some(refuse("AccessDenied", "Access Denied")) }
             if fetch(mut a, mut o, o.settings, o.r.key, o.r.vid, now, mut out) { return }
             fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey")
         }
