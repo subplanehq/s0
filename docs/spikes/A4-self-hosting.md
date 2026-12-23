@@ -28,6 +28,7 @@ Two versions were tested per rival: the previous release, upgraded to the newest
 | **Replace a disk:** noticed? | Not in `status` after 12 s | Yes, disk shown as failed | Disk disappears from the list, with no alert seen |
 | Refilled by itself? | No | Yes, 53 s after the swap began | Not within 30 s |
 | Refilled after a command | About 5 minutes | Not needed | 30 s |
+| Client errors on *other* machines during the swap | 0 | 0 | 2 of 1,568 requests |
 | **Upgrade,** per machine | 9 s | 8 to 12 s | 11 to 16 s |
 | Client errors on *other* machines during upgrade | 0 | 0 | 5 of about 1,300 requests |
 | Confirmed writes lost | 0 of 2,776 | 0 of 1,486 | 0 of 2,589 |
