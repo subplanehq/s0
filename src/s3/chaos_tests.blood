@@ -1,0 +1,252 @@
+/// Two gateways, three metadata machines whose leader changes, and a network that loses, repeats and
+/// reorders mail. Whatever clients are told must fit one correct store, and a removed user stays out.
+namespace s3
+
+/// Mistakes that the test must notice.
+@derive(Copy, Eq, Show)
+priv enum Bug {
+    None
+    /// A change that is sent again counts as a new one.
+    NewIds
+    /// An unconfirmed answer is believed.
+    Early
+    /// The leader isn't told how old the gateway's users are.
+    OldUsers
+}
+
+const GATES: [u32; 2] = [0, 4]
+
+/// One client request. `to` and `answer` are set once it is answered for sure.
+priv struct Ask2 { id: u64, gate: u64, key: u64, what: proof.Do, ann: bool, from: u64, body: Vec<u8>, sent: bool, status: u32, got: Vec<u8>, done: bool, to: u64, answer: Option<proof.Got> }
+
+priv struct World {
+    bug: Bug
+    now: base.Now
+    turn: u64
+    net: proof.Chaos
+    meta: fake.Meta
+    blob: fake.Blob
+    gates: Vec<S3>
+    leader: u32
+    asks: Vec<Ask2>
+    ann: (str, str)
+    /// When the user was removed, or the end of time.
+    removed: u64
+    wrong: str
+    fresh: u64
+}
+
+priv fn world(bug: Bug) -> World {
+    let r = real_rig()
+    assert as_root(mut r, "PUT", "/box", []).status == 200
+    let ann = new_user(mut r, "ann")
+    allow_user(mut r, "ann", "\"s3:*\"", "*")
+    let gates: Vec<S3> = []
+    for n in GATES {
+        let a = S3.new(base.at(n, .S3), auth.Directory.empty(), crypt.Ring.none(), n.to_u64())
+        a.voters = [1, 2, 3]
+        a.leader = 1
+        gates.push(move a)
+    }
+    World { bug, now: r.b.now, turn: 0, net: proof.Chaos.new(6, 6), meta: std.mem.replace(mut r.b.meta, fake.Meta.new()), blob: fake.Blob.new(1000), gates: move gates,
+        leader: 1, asks: [], ann, removed: std.u64.MAX, wrong: "", fresh: 1_000_000 }
+}
+
+/// The body that stands for `val`. Every third is too long for the log.
+priv fn body_of(val: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let n: u64 = if val % 3 == 0 { 2100 } else { 1 }
+    for _ in 0..n { for i in 0u64..8 { b.push((val >> (i * 8)).to_u8()) } }
+    b
+}
+
+priv fn start_ask(mut w: World, gate: u64, key: u64, what: proof.Do, ann: bool) {
+    let id = w.asks.len() + 1
+    let (method, body, extra): (str, Vec<u8>, Vec<(str, str)>) = match what {
+        .Put { val, absent } => ("PUT", body_of(val), if absent { [("if-none-match", "*")] } else { [] }),
+        .Delete => ("DELETE", [], []),
+        .Get => ("GET", [], []),
+    }
+    let h = head_of(method, "/box/k$key", extra, .Some(body.len()), false)
+    h.headers.push(("host", "h"))
+    let k = if ann { w.ann.clone() } else { ROOT_KEYS }
+    auth.sign(mut h, auth.Keys { access: k.0.clone(), secret: k.1.clone(), token: "", aws_region: "r" }, std.enc.hex_str(std.crypto.sha256(body)), w.now)
+    w.asks.push(Ask2 { id, gate, key, what, ann, from: w.turn, body, sent: false, status: 0, got: [], done: false, to: 0, answer: .None })
+    to_gate(mut w, gate, id, .Head { head: h })
+}
+
+priv fn to_gate(mut w: World, gate: u64, id: u64, move e: base.HttpEv) {
+    w.net.add([base.Mail { from: base.at(GATES[gate], .Http), to: base.at(GATES[gate], .S3), id, class: .Read, msg: .HttpEv { e: move e } }])
+}
+
+/// Sorts what a gateway sent: answers go to the client at once, the rest into the network.
+priv fn collect(mut w: World, gate: u64, move mail: Vec<base.Mail>) {
+    for m in move mail {
+        if m.to.role == base.Role.Observe { continue }
+        if m.to.role != base.Role.Http { w.net.add([move m]); continue }
+        let .HttpAct { a: act } = m.msg else { continue }
+        let i = m.id - 1
+        if w.asks[i].done { w.wrong = "an answer after the end"; continue }
+        match act {
+            .Take { .. } => {
+                if w.asks[i].sent { continue }
+                w.asks[i].sent = true
+                let body = w.asks[i].body.clone()
+                to_gate(mut w, gate, m.id, .Body { data: move body })
+                to_gate(mut w, gate, m.id, .End)
+            }
+            .Answer { status, body, last, .. } => {
+                if w.asks[i].status != 0 { w.wrong = "two answers" }
+                w.asks[i].status = status
+                w.asks[i].got.push_bytes(body)
+                if last { ended(mut w, i) }
+            }
+            .Body { data, last } => {
+                w.asks[i].got.push_bytes(data)
+                if last { ended(mut w, i) }
+            }
+            .Abort => { w.asks[i].done = true }
+        }
+    }
+}
+
+priv fn ended(mut w: World, i: u64) {
+    w.asks[i].done = true
+    let k = w.asks[i].clone()
+    let got: Option<proof.Got> = match k.status {
+        200 | 204 => if k.what is .Get { .Some(.Saw { val: read_val(k.got) }) } else { .Some(.Ok) },
+        404 => .Some(.Missing),
+        412 => .Some(.Refused),
+        403 | 503 => .None,
+        _ => { w.wrong = "status ${k.status}"; .None }
+    }
+    if k.status == 403 && !(k.ann && w.removed != std.u64.MAX) { w.wrong = "refused without a reason" }
+    if got is .Some(g) {
+        if k.ann && k.from > w.removed { w.wrong = "a removed user got in" }
+        w.asks[i].to = w.turn
+        w.asks[i].answer = .Some(g)
+    }
+}
+
+/// 0, which is never written, if the bytes aren't whole.
+priv fn read_val(b: Vec<u8>) -> u64 {
+    if b.len() < 8 { return 0 }
+    let v: u64 = 0
+    for i in 0u64..8 { v = v | b[i].to_u64() << (i * 8) }
+    if body_of(v) == b { v } else { 0 }
+}
+
+priv fn deliver(mut w: World, move m: base.Mail) {
+    let out = base.Out.new(m.to)
+    match m.to.role {
+        .S3 => {
+            let g: u64 = if m.to.node == GATES[0] { 0 } else { 1 }
+            w.gates[g].on_mail(w.now, move m, mut out)
+            return collect(mut w, g, move out.mail)
+        }
+        .Blob => w.blob.on_mail(w.now, move m, mut out),
+        .Meta => {
+            if m.msg is .MetaReq { r } {
+                if m.to.node != w.leader { out.reply(m.from, m.id, .MetaRsp { r: .Failed { fault: .NotLeader { hint: if w.turn % 3 == 0 { base.NO_NODE } else { w.leader } } } }) }
+                else {
+                    let q = r.clone()
+                    if w.bug == Bug.NewIds && q is .Commit { docs, change, .. } {
+                        w.fresh += 1
+                        q = .Commit { req: base.ReqId { session: 77, seq: w.fresh, client: (0, 0) }, docs, change: change.clone() }
+                    }
+                    if w.bug == Bug.OldUsers { q = with_docs(q, 0) }
+                    if q is .Lookup { .. } {
+                        let guess = base.Object.new(8, "x", [.Inline { data: body_of(1_000_001) }])
+                        if w.bug == Bug.Early && w.turn % 4 == 0 && w.meta.buckets.len() > 0 { out.reply(m.from, m.id, .MetaRsp { r: .Found { obj: move guess, latest: true, bucket: w.meta.buckets[0].clone() } }) }
+                        else { out.reply(m.from, m.id, .MetaRsp { r: .Early { obj: move guess } }) }
+                    }
+                    out.reply(m.from, m.id, .MetaRsp { r: w.meta.answer(w.now, q) })
+                }
+            }
+        }
+        _ => {}
+    }
+    w.net.add(move out.mail)
+}
+
+priv fn turn(mut w: World, mut t: std.Tape, calm: bool) {
+    w.turn += 1
+    let ms: u64 = if calm { 100 } else { [1u64, 10, 200, 1200][t.pick(4)] }
+    w.now.mono += ms * 1000
+    w.now.wall += ms
+    for g in 0..w.gates.len() {
+        let out = base.Out.new(base.at(GATES[g], .S3))
+        w.gates[g].on_time(w.now, mut out)
+        collect(mut w, g, move out.mail)
+    }
+    let n: u64 = if calm { 40 } else { t.pick(40) }
+    for _ in 0..n { if w.net.next(mut t) is .Some(m) { deliver(mut w, m.clone()) } }
+}
+
+/// All that clients know. A read without an answer says nothing, and 403 means that nothing happened.
+priv fn history(w: World) -> proof.History {
+    let h = proof.History.new()
+    for k in w.asks {
+        if k.answer.is_none() && ((k.what is .Get) || k.status == 403) { continue }
+        let n = h.begin(k.id.to_u16(), k.from, k.key, k.what)
+        if k.answer is .Some(g) { h.end(n, k.to, g) }
+    }
+    h
+}
+
+priv fn story(bug: Bug) -> verify.Proof<()> {
+    verify.check(.{ name: "gateways on a bad network", seed: 11, trials: 150, shrink_replays: if bug == Bug.None { 40 } else { 0 } }) { mut t =>
+        let w = world(bug)
+        w.net.lose = [3u64, 6, 20][t.pick(3)]
+        let keys = 1 + t.pick(2)
+        let val: u64 = 1
+        for _ in 0..80 {
+            if t.pick(2) == 0 && w.asks.len() < 20 {
+                let key = t.pick(keys)
+                val += 1
+                let what: proof.Do = match t.pick(6) { 0 | 1 => .Put { val, absent: false }, 2 => .Put { val, absent: true }, 3 => .Delete, _ => .Get }
+                let gate = t.pick(2)
+                let ann = t.bool()
+                start_ask(mut w, gate, key, what, ann)
+            }
+            match t.pick(30) {
+                0 | 1 => { w.leader = (1 + t.pick(3)).to_u32() }
+                2 => { let _ = w.meta.answer(w.now, .Fence { session: w.gates[t.pick(2)].session }) }
+                3 => {
+                    if w.removed == std.u64.MAX {
+                        let _ = w.meta.answer(w.now, .Commit { req: base.ReqId { session: 78, seq: w.turn, client: (0, 0) }, docs: 0, change: .DropDoc { space: "key", name: w.ann.0.clone() } })
+                        w.removed = w.turn
+                    }
+                }
+                _ => {}
+            }
+            turn(mut w, mut t, false)
+        }
+        // The network heals. Everybody gets an answer, and both gateways agree on the end.
+        w.net.lose = 0
+        w.net.repeat = 0
+        for round in 0..2 {
+            if round == 1 { for g in 0..2 { for key in 0..2 { start_ask(mut w, g, key, .Get, false) } } }
+            for _ in 0..400 {
+                let open = false
+                for k in w.asks { if !k.done { open = true } }
+                if !open { break }
+                turn(mut w, mut t, true)
+            }
+        }
+        for k in w.asks { if !k.done { w.wrong = "no answer to ${k.id}" } }
+        for g in w.gates { if !g.ops.is_empty() || !g.blobs.is_empty() || !g.calls.is_empty() { w.wrong = "something is left behind" } }
+        let fits = history(w).check("s3")
+        if !(fits is .Proved { .. } | .Bounded { .. }) && w.wrong.is_empty() { w.wrong = "the answers don't fit one store" }
+        t.show("wrong", w.wrong)
+        w.wrong.is_empty()
+    }
+}
+
+test "answers fit one correct store on a bad network" {
+    story(.None).assert_ok()
+}
+
+test "the bad network catches planted mistakes" {
+    for bug in [Bug.NewIds, Bug.Early, Bug.OldUsers] { verify.breaks("$bug", story(bug), .{}).assert_caught() }
+}
