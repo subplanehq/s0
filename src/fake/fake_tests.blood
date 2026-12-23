@@ -1,0 +1,81 @@
+namespace fake
+
+/// Stores what it is sent in a blob and commits it, as the S3 actor will.
+priv struct Tiny { key: Vec<u8>, seq: u64, done: u64 }
+impl base.Actor for Tiny {
+    fn on_mail(mut a: Tiny, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        let _ = now.mono
+        match m.msg {
+            .HttpEv { e } => if e is .Body { data } { out.send(base.at(0, .Blob), 1, .Upload, .BlobReq { r: .Put { session: 0, kind: .Data, owner: [], data: data.clone() } }) },
+            .BlobRsp { r } => if r is .Stored { blob, .. } {
+                a.seq += 1
+                let obj = base.Object.new(blob.len, "e${a.seq}", [base.Extent.Whole { blob }])
+                let change = base.Change.Put { bucket: "b", key: a.key.clone(), obj: move obj, cond: base.Cond.none(), import: false }
+                out.send(base.at(0, .Meta), 1, .Read, .MetaReq { r: .Commit { req: base.ReqId { session: 1, seq: a.seq, client: (0, 0) }, docs: 0, change: move change } })
+            },
+            .MetaRsp { r } => if r is .Done { .. } { a.done += 1; out.send(base.at(0, .Http), 1, .Read, .HttpAct { a: .Abort }) },
+            _ => {}
+        }
+    }
+    fn on_time(mut a: Tiny, now: base.Now, mut out: base.Out) { let _ = (a.seq, now.mono, out.me.node) }
+}
+
+test "an actor runs against the stand-ins" {
+    let b = Bench.new()
+    assert b.change(.CreateBucket { name: "b", owner: "root", locks: false }) is .Done { .. }
+    let t = Tiny { key: [120], seq: 0, done: 0 }
+    let me = base.at(0, .S3)
+    for _ in 0..2 { b.send(mut t, me, base.at(0, .Http), 1, .HttpEv { e: .Body { data: [1, 2, 3] } }) }
+    assert t.done == 2 && b.taken(.Http).len() == 2
+    let .Found { obj, .. } = b.ask(.Lookup { bucket: "b", key: [120], vid: .None, docs: 0 }) else { assert false; return }
+    assert obj.etag == "e2" && obj.size == 3
+    let .Garbage { blobs } = b.ask(.Garbage { max: 10 }) else { assert false; return }
+    assert blobs.len() == 1
+}
+
+priv fn put(mut b: Bench, key: str) {
+    let _ = b.change(.Put { bucket: "b", key: std.bytes.of_str(key), obj: base.Object.new(1, "e", [base.Extent.Inline { data: [1] }]), cond: base.Cond.none(), import: false })
+}
+
+test "listing by page and delimiter, with a and a/b both there" {
+    let b = Bench.new()
+    let _ = b.change(.CreateBucket { name: "b", owner: "root", locks: false })
+    for k in ["a", "a/b", "a/c/d", "z", "q/1", "q/2"] { put(mut b, k) }
+    let q = base.ListReq { kind: .Keys, bucket: "b", prefix: [], delimiter: [47], after: [], after_id: "", max: 2 }
+    let rows: Vec<str> = []
+    for _ in 0..10 {
+        let .Page { page } = b.ask(.List { q: q.clone(), docs: 0 }) else { assert false; return }
+        for r in page.rows { rows.push(std.text.from_utf8(r.key)?) }
+        for p in page.prefixes { rows.push(std.text.from_utf8(p)?) }
+        if !page.more { break }
+        q.after = page.next.clone()
+    }
+    rows.sort()
+    assert std.text.join(rows, " ") == "a a/ q/ z"
+}
+
+test "versions, delete marks and locks" {
+    let b = Bench.new()
+    let _ = b.change(.CreateBucket { name: "b", owner: "root", locks: true })
+    put(mut b, "k")
+    let .Done { vid, .. } = b.change(.Delete { bucket: "b", key: [107], vid: .None, cond: base.Cond.none(), bypass: false }) else { assert false; return }
+    assert vid != "null"
+    let q = base.ListReq { kind: .Versions, bucket: "b", prefix: [], delimiter: [], after: [], after_id: "", max: 10 }
+    let .Page { page } = b.ask(.List { q, docs: 0 }) else { assert false; return }
+    assert page.rows.len() == 2 && page.rows[0].obj.deleted
+    let old = page.rows[1].id.clone()
+    let far = base.Lock { mode: .Compliance, until_ms: b.now.wall + 1000, hold: false }
+    assert b.change(.SetLock { bucket: "b", key: [107], vid: .Some(old.clone()), lock: far, bypass: false }) is .Done { .. }
+    let gone = b.change(.Delete { bucket: "b", key: [107], vid: .Some(old.clone()), cond: base.Cond.none(), bypass: true })
+    assert gone is .Failed { .. }
+}
+
+test "a small operation can be driven to its answer" {
+    let b = Bench.new()
+    let a = b.small(request(.ListBuckets, "", "", []), [], refuse)
+    assert a.status == 501
+}
+priv fn refuse(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    let _ = (now.mono, body.len(), seen.len())
+    base.Step.Reply { answer: base.error_answer(base.s3("NotImplemented"), r.head.path, r.token) }
+}

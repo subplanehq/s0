@@ -1,0 +1,56 @@
+/// Everything that can go wrong with a request, and what S3 clients are told.
+namespace base
+
+@derive(Eq, Show, std.Draw, bind.Pack)
+pub enum Fault {
+    /// Ask this machine instead. `NO_NODE` if nobody knows.
+    NotLeader { hint: u32 }
+    /// It may have happened. Never answer "it didn't".
+    Unknown
+    /// The caller's users and policies are older than the leader's. Fetch documents, judge again.
+    StaleDocs { ver: u64 }
+    /// This session was refused for good.
+    Fenced
+    /// Too few machines or disks for the full promise. Nothing was confirmed.
+    Unprotected
+    Full
+    /// The data is damaged or lost beyond repair.
+    Damaged
+    /// The blob is gone. Look the key up again.
+    Gone
+    Busy
+    /// An S3 answer, by its code, such as `NoSuchKey`. See `s3_status`.
+    S3 { code: str, detail: str }
+}
+
+pub fn s3(code: str) -> Fault { Fault.S3 { code: code.clone(), detail: "" } }
+
+/// HTTP status of an S3 error code. Unknown codes are 400.
+pub fn s3_status(code: str) -> u32 {
+    match code {
+        "AccessDenied" | "SignatureDoesNotMatch" | "InvalidAccessKeyId" | "RequestTimeTooSkewed" | "ExpiredToken" | "InvalidObjectState" => 403,
+        "NoSuchKey" | "NoSuchBucket" | "NoSuchUpload" | "NoSuchVersion" | "NoSuchBucketPolicy" | "NoSuchLifecycleConfiguration"
+            | "NoSuchCORSConfiguration" | "NoSuchTagSet" | "ObjectLockConfigurationNotFoundError" | "ReplicationConfigurationNotFoundError"
+            | "ServerSideEncryptionConfigurationNotFoundError" | "NoSuchObjectLockConfiguration" | "NoSuchPublicAccessBlockConfiguration" => 404,
+        "MethodNotAllowed" => 405,
+        "BucketAlreadyExists" | "BucketAlreadyOwnedByYou" | "BucketNotEmpty" | "OperationAborted" | "ConditionalRequestConflict" | "InvalidBucketState" => 409,
+        "MissingContentLength" => 411,
+        "PreconditionFailed" => 412,
+        "InvalidRange" => 416,
+        "InternalError" => 500,
+        "NotImplemented" => 501,
+        "ServiceUnavailable" | "SlowDown" => 503,
+        "InsufficientStorage" => 507,
+        _ => 400,
+    }
+}
+
+/// The S3 code for any fault. An unknown outcome is always a 503, which clients retry.
+pub fn Fault.code(f: Fault) -> str {
+    match f {
+        .S3 { code, .. } => code.clone(),
+        .Full => "InsufficientStorage",
+        .Damaged => "InternalError",
+        _ => "ServiceUnavailable",
+    }
+}

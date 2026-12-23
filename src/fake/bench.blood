@@ -1,0 +1,110 @@
+/// Tests one real actor against stand-ins for everything around it.
+///
+///     let b = fake.Bench.new()
+///     let a = MyActor.new(..)
+///     b.send(mut a, base.at(0, .S3), base.at(0, .Client), 1, msg)   // runs until nobody has mail left
+///     b.out                                                         // what left for roles nobody plays
+///
+/// The actor under test is preferred over the stand-in with the same role. Mail is handled in order,
+/// one at a time, so a run always repeats. For lost, late and doubled mail, use the `sim` part.
+namespace fake
+
+pub struct Bench {
+    pub now: base.Now
+    pub meta: Meta
+    pub blob: Blob
+    pub log: Log
+    pub disks: Disks
+    /// Mail to roles that nobody plays here, in order. Tests read and clear it.
+    pub out: Vec<base.Mail>
+    queue: Vec<base.Mail>
+}
+pub fn Bench.new() -> Bench {
+    Bench { now: base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }, meta: Meta.new(), blob: Blob.new(1000), log: Log.new(), disks: Disks.new(), out: [], queue: [] }
+}
+
+/// Delivers one message to `a`, which has the address `me`, and everything that follows from it.
+pub fn Bench.send<A: base.Actor>(mut b: Bench, mut a: A, me: base.Addr, from: base.Addr, id: u64, move msg: base.Msg) {
+    b.queue.push(base.Mail { from, to: me, id, class: .Read, msg: move msg })
+    pump(mut b, mut a, me)
+}
+
+/// Moves time on by `ms`, in ticks of 10 ms, for the actor and the stand-in log.
+pub fn Bench.wait<A: base.Actor>(mut b: Bench, mut a: A, me: base.Addr, ms: u64) {
+    for _ in 0..(ms + 9) / 10 {
+        b.now.mono += 10_000
+        b.now.wall += 10
+        let out = base.Out.new(me)
+        a.on_time(b.now, mut out)
+        b.queue.append_move(move out.mail)
+        if me.role != base.Role.Log {
+            let o = base.Out.new(base.at(me.node, .Log))
+            b.log.on_time(b.now, mut o)
+            b.queue.append_move(move o.mail)
+        }
+        pump(mut b, mut a, me)
+    }
+}
+
+priv fn pump<A: base.Actor>(mut b: Bench, mut a: A, me: base.Addr) {
+    while !b.queue.is_empty() {
+        let batch = std.mem.take(mut b.queue)
+        for m in move batch {
+            let out = base.Out.new(m.to)
+            let now = b.now
+            if m.to.role == me.role && (m.to.node == me.node || m.to.node == base.NO_NODE) { a.on_mail(now, move m, mut out) }
+            else {
+                match m.to.role {
+                    .Meta => b.meta.on_mail(now, move m, mut out),
+                    .Blob => b.blob.on_mail(now, move m, mut out),
+                    .Log => b.log.on_mail(now, move m, mut out),
+                    .Disk => b.disks.on_mail(now, move m, mut out),
+                    _ => b.out.push(move m),
+                }
+            }
+            b.queue.append_move(move out.mail)
+        }
+    }
+}
+
+/// Asks the stand-in metadata directly, to set up a test or look at the result.
+pub fn Bench.ask(mut b: Bench, r: base.MetaReq) -> base.MetaRsp { b.meta.answer(b.now, r) }
+
+/// Commits a change as s0 itself would.
+pub fn Bench.change(mut b: Bench, move c: base.Change) -> base.MetaRsp {
+    let seq = b.meta.pos + 1_000_000
+    b.ask(base.MetaReq.Commit { req: base.ReqId { session: 999, seq, client: (0, 0) }, docs: 0, change: move c })
+}
+
+/// Mail addressed to `to` that left the test, taken out of `out`.
+pub fn Bench.taken(mut b: Bench, to: base.Role) -> Vec<base.Msg> {
+    let all = std.mem.take(mut b.out)
+    let got: Vec<base.Msg> = []
+    for m in move all { if m.to.role == to { got.push(m.msg.clone()) } else { b.out.push(move m) } }
+    got
+}
+
+/// Runs a small-body S3 operation, the pattern of `base/s3.blood`, against the stand-in metadata.
+/// `f` is the part's `answer` function.
+pub fn Bench.small(mut b: Bench, r: base.S3Req, body: Vec<u8>, f: fn(base.Now, base.S3Req, [u8], Vec<base.MetaRsp>) -> base.Step) -> base.Answer {
+    let seen: Vec<base.MetaRsp> = []
+    for _ in 0..1000 {
+        match f(b.now, r, body, seen) {
+            .Reply { answer } => return answer.clone(),
+            .Ask { asks } => {
+                for q in asks {
+                    let a = if q is .Commit { change, .. } { b.change(change.clone()) } else { b.ask(q) }
+                    seen.push(move a)
+                }
+            }
+        }
+    }
+    base.error_answer(base.s3("InternalError"), "never finished", r.token)
+}
+
+/// A request by root, for `small` and for tests of the S3 actor.
+pub fn request(op: base.S3Op, bucket: str, key: str, args: Vec<(str, str)>) -> base.S3Req {
+    let who = base.Identity { user: "root", access: "root", root: true, policies: [], session_policy: [] }
+    let head = base.Head { method: "GET", path: "/$bucket/$key", query: "", headers: [], length: .Some(0), peer: "127.0.0.1", tls: false }
+    base.S3Req { op, bucket: bucket.clone(), key: std.bytes.of_str(key), vid: .None, args: args.clone(), head: move head, who: move who, token: "test" }
+}

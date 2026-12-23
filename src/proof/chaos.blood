@@ -1,0 +1,37 @@
+/// A network that loses, repeats, delays and reorders mail between machines, driven by a `std.Tape`.
+/// A failing run shrinks to a short one and prints a token that repeats it.
+///
+/// Mail within one machine is only mixed between senders: it is never lost, repeated or reordered.
+namespace proof
+
+pub struct Chaos {
+    queue: Vec<base.Mail>
+    /// One message in this many is lost, and one in this many is delivered twice. 0 is never.
+    pub lose: u64
+    pub repeat: u64
+    /// Machines that can't reach others for now.
+    pub cut: Vec<u32>
+}
+pub fn Chaos.new(lose: u64, repeat: u64) -> Chaos { Chaos { queue: [], lose, repeat, cut: [] } }
+pub fn Chaos.add(mut c: Chaos, move mail: Vec<base.Mail>) { c.queue.append_move(move mail) }
+pub fn Chaos.is_empty(c: Chaos) -> bool { c.queue.is_empty() }
+
+/// Drops all mail to and from a machine's memory, as when it loses power.
+pub fn Chaos.crash(mut c: Chaos, node: u32) { c.queue.retain { m => m.to.node != node } }
+
+/// The next message to deliver. `None` if this turn delivers nothing: the queue is empty, or it was lost.
+pub fn Chaos.next(mut c: Chaos, mut t: std.Tape) -> Option<base.Mail> {
+    if c.queue.is_empty() { return .None }
+    let i = t.pick(c.queue.len())
+    if c.queue[i].from.node == c.queue[i].to.node {
+        // The oldest one on the same way goes first.
+        for k in 0..i { if c.queue[k].from == c.queue[i].from && c.queue[k].to == c.queue[i].to { i = k; break } }
+    }
+    let far = c.queue[i].from.node != c.queue[i].to.node
+    if far && c.repeat > 0 && t.pick(c.repeat) == c.repeat - 1 { return .Some(c.queue[i].clone()) }
+    let .Ok(m) = try c.queue.remove(i) else { return .None }
+    if !far { return .Some(move m) }
+    if c.cut.contains(m.from.node) || c.cut.contains(m.to.node) { return .None }
+    if c.lose > 0 && t.pick(c.lose) == c.lose - 1 { return .None }
+    .Some(move m)
+}

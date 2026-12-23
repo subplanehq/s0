@@ -1,0 +1,33 @@
+namespace base
+
+test "mail survives encoding" {
+    let r = MetaReq.Put_test()
+    let bytes = encode(r)
+    let back: MetaReq = decode(bytes)?
+    assert encode(back) == bytes
+    let cut = try { let _m: MetaReq = decode(bytes.view_of()[..bytes.len() - 1])?; false } catch { Malformed { .. } => true }
+    assert cut
+}
+
+priv fn MetaReq.Put_test() -> MetaReq {
+    let obj = Object.new(3, "abc", [Extent.Inline { data: [1, 2, 3] }])
+    MetaReq.Commit { req: ReqId { session: 1, seq: 2, client: (0, 0) }, docs: 0,
+        change: Change.Put { bucket: "b", key: [0, 255], obj: move obj, cond: Cond.none(), import: false } }
+}
+
+test "conditions" {
+    let absent = Cond { if_match: "", if_none_match: "*", if_size: .None, if_modified_ms: .None }
+    assert absent.holds(.None, 0, 0)
+    assert !absent.holds(.Some("e"), 1, 1)
+    let same = Cond { if_match: "e", if_none_match: "", if_size: .None, if_modified_ms: .None }
+    assert same.holds(.Some("e"), 1, 1)
+    assert !same.holds(.Some("f"), 1, 1)
+    assert !same.holds(.None, 0, 0)
+}
+
+test "error documents are escaped" {
+    let a = error_answer(s3("NoSuchKey"), "/b/<x>", "t")
+    assert a.status == 404
+    let text = std.text.from_utf8(a.body)?
+    assert text.contains("<Resource>/b/&lt;x&gt;</Resource>")
+}

@@ -1,0 +1,30 @@
+/// The I/O services of `base/io.blood`, in memory.
+namespace fake
+
+priv fn disk_write(s: std.sync.Shared<std.sync.Mutex<Disks>>, disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> {
+    std.sync.Shared.with_mutex(s, { mut d =>
+        let out: Vec<base.DiskRsp> = []
+        for r in reqs { out.push(answer(mut d, disk, r)) }
+        out
+    })
+}
+priv fn disk_read(s: std.sync.Shared<std.sync.Mutex<Disks>>, disk: u32, r: base.DiskReq) -> base.DiskRsp {
+    std.sync.Shared.with_mutex(s, { mut d => answer(mut d, disk, r) })
+}
+
+/// All disks in memory. Starts empty with every `provide`.
+pub layer Drives.Memory(): base.Drives {
+    let s: std.sync.Shared<std.sync.Mutex<Disks>> = std.sync.Shared.new_mutex<Disks>(Disks.new())
+    fn write(disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> { disk_write(s, disk, reqs) }
+    fn read(disk: u32, req: base.DiskReq) -> base.DiskRsp { disk_read(s, disk, req) }
+    fn idle(disk: u32) -> bool { let _ = disk; false }
+}
+
+/// Answers every call with 200 and an empty body.
+pub layer Outbound.Ok: base.Outbound {
+    fn call(c: base.HttpCall) -> base.HttpReply { let _ = c.url.len(); base.HttpReply { status: 200, headers: [], body: [] } }
+}
+/// Nobody ever answers.
+pub layer Outbound.Down: base.Outbound {
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { fail base.Unreachable { why: "no route to ${c.url}" } }
+}

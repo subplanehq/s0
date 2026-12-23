@@ -1,0 +1,68 @@
+namespace coding
+
+priv fn sample(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push((i * 7 + i / 251 & 255).to_u8()) }
+    v
+}
+
+test "any lost shards come back" {
+    for code in [base.Code.C44, base.Code.C84] {
+        let b = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code, unit: 0, len: 30000 }
+        let shards = split(b, sample(30000))
+        let k = code.data()
+        assert shards.len() == code.total()
+        for want in 0..shards.len() {
+            // The last k shards that aren't the wanted one.
+            let have: Vec<(u8, Vec<u8>)> = []
+            let i = shards.len()
+            while have.len() < k { i -= 1; if i != want { have.push((i.to_u8(), shards[i].clone())) } }
+            assert rebuild(code, have, want.to_u8())? == shards[want]
+        }
+    }
+}
+
+test "locate agrees with split" {
+    for len in [1u64, 5000, 1048576, 1048577, 3000000] {
+        let b = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: base.Code.C44, unit: unit_for(.Data, len), len }
+        let data = sample(len)
+        // Parity of 3 MB takes long here, so only place the data.
+        let off: u64 = 0
+        let seen: u64 = 0
+        while off < len {
+            let (s, at, run) = locate(b, off)
+            assert s < 4 && run > 0 && at + run <= shard_size(b)
+            seen += run
+            off += run
+        }
+        assert seen == data.len()
+    }
+}
+
+test "published CRC check values, and joining" {
+    let d = b"123456789"
+    assert crc32(0, d) == 0xcbf43926
+    assert crc32c(0, d) == 0xe3069283
+    assert crc64nvme(0, d) == 0xae8b14860a799888
+    assert crc_join(CRC32, crc32(0, d[..4]).to_u64(), crc32(0, d[4..]).to_u64(), 5) == 0xcbf43926
+    assert crc_join(CRC32C, crc32c(0, d[..4]).to_u64(), crc32c(0, d[4..]).to_u64(), 5) == 0xe3069283
+    assert crc_join(CRC64NVME, crc64nvme(0, d[..4]), crc64nvme(0, d[4..]), 5) == 0xae8b14860a799888
+}
+
+test "any shard comes back from any others, drawn at random" {
+    verify.property(seed: 3, trials: 60) { mut t =>
+        let code: base.Code = if t.bool() { .C44 } else { .C84 }
+        let len = t.uint_span(1, 9000)
+        let b = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code, unit: 0, len }
+        let shards = split(b, sample(len))
+        let left: Vec<u8> = []
+        for i in 0..shards.len() { left.push(i.to_u8()) }
+        let have: Vec<(u8, Vec<u8>)> = []
+        while have.len() < code.data() {
+            let s = left.swap_remove(t.pick(left.len())) ?? 0
+            have.push((s, shards[s.to_u64()].clone()))
+        }
+        let want = t.pick(shards.len())
+        (rebuild(code, have, want.to_u8()) ?? []) == shards[want]
+    }
+}

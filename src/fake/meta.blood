@@ -1,0 +1,437 @@
+/// The S3 data model in memory, answering `MetaReq` at once and in order. It doubles as the
+/// reference that simulations compare the real cluster with, so correct matters more than fast.
+namespace fake
+
+priv struct Slot { bucket: u64, key: Vec<u8>, versions: Vec<base.Object> }
+priv struct Upload { bucket: u64, key: Vec<u8>, id: str, obj: base.Object, parts: Vec<base.Part> }
+
+pub struct Meta {
+    pub buckets: Vec<base.Bucket>
+    /// Sorted by bucket and key. Versions are newest first.
+    slots: Vec<Slot>
+    uploads: Vec<Upload>
+    docs: Vec<base.Doc>
+    docs_ver: u64
+    events: Vec<(base.Queue, base.Event)>
+    pub pos: u64
+    sessions: u64
+    fenced: Vec<u64>
+    seen: Vec<(base.ReqId, base.MetaRsp)>
+    garbage: Vec<base.BlobRef>
+}
+
+pub fn Meta.new() -> Meta {
+    Meta { buckets: [], slots: [], uploads: [], docs: [], docs_ver: 1, events: [], pos: 0, sessions: 0, fenced: [], seen: [], garbage: [] }
+}
+
+priv fn no(code: str) -> base.MetaRsp { base.MetaRsp.Failed { fault: base.s3(code) } }
+
+priv fn bucket_at(m: Meta, name: str) -> Option<u64> {
+    for i in 0..m.buckets.len() { if m.buckets[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Where the key is, or where it would go.
+priv fn slot_at(m: Meta, bucket: u64, key: [u8]) -> (u64, bool) {
+    for i in 0..m.slots.len() {
+        if m.slots[i].bucket < bucket { continue }
+        if m.slots[i].bucket > bucket { return (i, false) }
+        match std.bytes.cmp(m.slots[i].key, key) { .Less => {}, .Equal => return (i, true), .Greater => return (i, false) }
+    }
+    (m.slots.len(), false)
+}
+
+priv fn version_at(s: Slot, vid: Option<str>) -> Option<u64> {
+    let .Some(v) = vid else { return if s.versions.is_empty() { .None } else { .Some(0) } }
+    for i in 0..s.versions.len() { if s.versions[i].vid == v { return .Some(i) } }
+    .None
+}
+
+priv fn bare(o: base.Object) -> base.Object {
+    let c = o.clone()
+    c.body = []
+    c
+}
+
+/// Blobs of a body, for cleanup.
+priv fn drop_body(mut m: Meta, body: Vec<base.Extent>) {
+    for e in body { if e is .Whole { blob } { m.garbage.push(blob) } }
+}
+
+priv fn locked(o: base.Object, bypass: bool, wall: u64) -> bool {
+    if o.lock.hold { return true }
+    if o.lock.until_ms <= wall { return false }
+    (o.lock.mode is .Compliance) || ((o.lock.mode is .Governance) && !bypass)
+}
+
+priv fn add_event(mut m: Meta, name: str, b: base.Bucket, key: Vec<u8>, o: base.Object, wall: u64) {
+    for s in b.settings {
+        let q: base.Queue = if s.0 == "notification" { .Notify } else if s.0 == "replication" { .Replicate } else { continue }
+        m.events.push((q, base.Event { seq: m.pos, name: name.clone(), bucket: b.name.clone(), key: key.clone(), vid: o.vid.clone(), size: o.size, etag: o.etag.clone(), at_ms: wall }))
+    }
+}
+
+/// Puts a new version of a key in place.
+priv fn store(mut m: Meta, b: base.Bucket, key: Vec<u8>, move o: base.Object, import: bool) -> base.Object {
+    let keep = import && !o.vid.is_empty() && o.vid != "null"
+    if !keep { o.vid = if b.versioning is .On { "v${m.pos}" } else { "null" } }
+    o.pos = m.pos
+    let (i, there) = slot_at(m, b.id, key)
+    if !there { try { m.slots.insert(i, Slot { bucket: b.id, key: key.clone(), versions: [] })? } catch { NotFound => assert false } }
+    let old = std.mem.take(mut m.slots[i].versions)
+    let next: Vec<base.Object> = [o.clone()]
+    for v in old { if v.vid == o.vid { drop_body(mut m, v.body) } else { next.push(v.clone()) } }
+    m.slots[i].versions = move next
+    o
+}
+
+priv fn has_setting(b: base.Bucket, name: str) -> bool {
+    for s in b.settings { if s.0 == name { return true } }
+    false
+}
+
+priv fn setting(mut b: base.Bucket, name: str, doc: Vec<u8>) {
+    b.settings.retain { s => s.0 != name }
+    if !doc.is_empty() { b.settings.push((name.clone(), doc.clone())) }
+    if name == "versioning" {
+        let text = std.text.from_utf8_lossy(doc)
+        b.versioning = if text.contains("Enabled") { .On } else if text.contains("Suspended") { .Suspended } else { b.versioning }
+    }
+}
+
+priv fn commit(mut m: Meta, c: base.Change, wall: u64) -> base.MetaRsp fails { NotFound } {
+    let done = base.MetaRsp.Done { vid: "", pos: m.pos, obj: .None }
+    match c {
+        .CreateBucket { name, owner, locks } => {
+            if bucket_at(m, name) is .Some(i) { return no(if m.buckets[i].owner == owner { "BucketAlreadyOwnedByYou" } else { "BucketAlreadyExists" }) }
+            m.buckets.push(base.Bucket { id: m.pos, name: name.clone(), owner: owner.clone(), created_ms: wall, settings: [], versioning: if locks { .On } else { .Never }, locks })
+            m.buckets.sort_by { a, b => a.name.cmp(b.name) }
+            return move done
+        }
+        .PutDoc { space, name, body, if_ver } => {
+            let at: Option<u64> = .None
+            for i in 0..m.docs.len() { if m.docs[i].space == space && m.docs[i].name == name { at = .Some(i) } }
+            let have = if at is .Some(i) { m.docs[i].ver } else { 0 }
+            if if_ver is .Some(v) && v != have { return no("PreconditionFailed") }
+            if at is .Some(i) { let _ = m.docs.remove(i)? }
+            m.docs_ver = m.pos + 1
+            m.docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: m.docs_ver, body: body.clone() })
+            return move done
+        }
+        .DropDoc { space, name } => {
+            m.docs.retain { d => d.space != space || d.name != name }
+            m.docs_ver = m.pos + 1
+            return move done
+        }
+        .AckEvents { queue, upto } => {
+            m.events.retain { e => e.0 != queue || e.1.seq > upto }
+            return move done
+        }
+        _ => {}
+    }
+    let name = match c {
+        .DropBucket { name } | .SetBucket { name, .. } => name.clone(),
+        .Put { bucket, .. } | .Delete { bucket, .. } | .SetTags { bucket, .. } | .SetLock { bucket, .. } | .StartUpload { bucket, .. }
+            | .PutPart { bucket, .. } | .Complete { bucket, .. } | .Abort { bucket, .. } => bucket.clone(),
+        _ => "",
+    }
+    let .Some(bi) = bucket_at(m, name) else { return no("NoSuchBucket") }
+    let b = m.buckets[bi].clone()
+    match c {
+        .DropBucket { .. } => {
+            for s in m.slots { if s.bucket == b.id && !s.versions.is_empty() { return no("BucketNotEmpty") } }
+            let _ = m.buckets.remove(bi)?
+            move done
+        }
+        .SetBucket { setting: what, doc, .. } => { setting(mut m.buckets[bi], what, doc); move done }
+        .Put { key, obj, cond, import, .. } => {
+            if judge(m, b, key, cond) is .Some(f) { return base.MetaRsp.Failed { fault: move f } }
+            if import && cond.if_none_match == "*" && slot_at(m, b.id, key).1 { return no("PreconditionFailed") }
+            let o = obj.clone()
+            if !import { o.modified_ms = wall }
+            let o2 = store(mut m, b, key, move o, import)
+            add_event(mut m, "s3:ObjectCreated:Put", b, key, o2, wall)
+            .Done { vid: o2.vid.clone(), pos: m.pos, obj: .None }
+        }
+        .Delete { key, vid, cond, bypass, .. } => {
+            if judge(m, b, key, cond) is .Some(f) { return base.MetaRsp.Failed { fault: move f } }
+            let (i, there) = slot_at(m, b.id, key)
+            let marks = !(b.versioning is .Never) || has_setting(b, "migrate")
+            if vid is .Some(_) || !marks {
+                if !there { return .Done { vid: vid.clone() ?? "", pos: m.pos, obj: .None } }
+                let .Some(v) = version_at(m.slots[i], vid) else { return .Done { vid: vid.clone() ?? "", pos: m.pos, obj: .None } }
+                if locked(m.slots[i].versions[v], bypass, wall) { return no("AccessDenied") }
+                let old = m.slots[i].versions.remove(v)?
+                if m.slots[i].versions.is_empty() { let _ = m.slots.remove(i)? }
+                drop_body(mut m, old.body)
+                add_event(mut m, "s3:ObjectRemoved:Delete", b, key, old, wall)
+                return .Done { vid: old.vid.clone(), pos: m.pos, obj: .Some(bare(old)) }
+            }
+            let mark = base.Object.new(0, "", [])
+            mark.deleted = true
+            mark.modified_ms = wall
+            let o = store(mut m, b, key, move mark, false)
+            add_event(mut m, "s3:ObjectRemoved:DeleteMarkerCreated", b, key, o, wall)
+            .Done { vid: o.vid.clone(), pos: m.pos, obj: .Some(move o) }
+        }
+        .SetTags { key, vid, tags, .. } => {
+            let (i, there) = slot_at(m, b.id, key)
+            if !there { return no("NoSuchKey") }
+            let .Some(v) = version_at(m.slots[i], vid) else { return no("NoSuchVersion") }
+            if m.slots[i].versions[v].deleted { return no("MethodNotAllowed") }
+            m.slots[i].versions[v].tags = tags.clone()
+            .Done { vid: m.slots[i].versions[v].vid.clone(), pos: m.pos, obj: .None }
+        }
+        .SetLock { key, vid, lock, bypass, .. } => {
+            if !b.locks { return no("InvalidRequest") }
+            let (i, there) = slot_at(m, b.id, key)
+            if !there { return no("NoSuchKey") }
+            let .Some(v) = version_at(m.slots[i], vid) else { return no("NoSuchVersion") }
+            let old = m.slots[i].versions[v].lock
+            let live = old.until_ms > wall
+            let weaker = lock.until_ms < old.until_ms || lock.mode != old.mode
+            if live && weaker && ((old.mode is .Compliance) || ((old.mode is .Governance) && !bypass)) {
+                // Compliance may only get longer. Governance may be weakened with the bypass permission.
+                return no("AccessDenied")
+            }
+            m.slots[i].versions[v].lock = lock
+            .Done { vid: m.slots[i].versions[v].vid.clone(), pos: m.pos, obj: .None }
+        }
+        .StartUpload { key, upload, obj, .. } => {
+            let o = obj.clone()
+            o.modified_ms = wall
+            m.uploads.push(Upload { bucket: b.id, key: key.clone(), id: upload.clone(), obj: move o, parts: [] })
+            move done
+        }
+        .PutPart { key, upload, part, .. } => {
+            let .Some(u) = upload_at(m, b.id, key, upload) else { return no("NoSuchUpload") }
+            let old = std.mem.take(mut m.uploads[u].parts)
+            for p in old { if p.n == part.n { drop_body(mut m, p.body) } else { m.uploads[u].parts.push(p.clone()) } }
+            let p = part.clone()
+            p.modified_ms = wall
+            m.uploads[u].parts.push(move p)
+            m.uploads[u].parts.sort_by { x, y => x.n.cmp(y.n) }
+            move done
+        }
+        .Complete { key, upload, parts, etag, sums, cond, .. } => {
+            let .Some(u) = upload_at(m, b.id, key, upload) else {
+                // Repeating it is fine while that object is still current.
+                let (i, there) = slot_at(m, b.id, key)
+                if there && m.slots[i].versions[0].etag == etag {
+                    return .Done { vid: m.slots[i].versions[0].vid.clone(), pos: m.pos, obj: .Some(bare(m.slots[i].versions[0])) }
+                }
+                return no("NoSuchUpload")
+            }
+            if parts.is_empty() { return no("MalformedXML") }
+            let o = m.uploads[u].obj.clone()
+            o.etag = etag.clone()
+            o.sums = sums.clone()
+            let last: u32 = 0
+            for i in 0..parts.len() {
+                let want = parts[i].clone()
+                if want.0 <= last { return no("InvalidPartOrder") }
+                last = want.0
+                let found = false
+                for p in m.uploads[u].parts {
+                    if p.n != want.0 || p.etag != want.1 { continue }
+                    if p.size < 5242880 && i + 1 < parts.len() { return no("EntityTooSmall") }
+                    found = true
+                    o.size += p.size
+                    for e in p.body { o.body.push(e.clone()) }
+                    let mark = p.clone()
+                    mark.body = []
+                    o.parts.push(move mark)
+                }
+                if !found { return no("InvalidPart") }
+            }
+            if judge(m, b, key, cond) is .Some(f) { return base.MetaRsp.Failed { fault: move f } }
+            let gone = m.uploads.remove(u)?
+            for p in gone.parts {
+                let used = false
+                for w in parts { if w.0 == p.n { used = true } }
+                if !used { drop_body(mut m, p.body) }
+            }
+            o.modified_ms = wall
+            let o2 = store(mut m, b, key, move o, false)
+            add_event(mut m, "s3:ObjectCreated:CompleteMultipartUpload", b, key, o2, wall)
+            .Done { vid: o2.vid.clone(), pos: m.pos, obj: .Some(bare(o2)) }
+        }
+        .Abort { key, upload, .. } => {
+            let .Some(u) = upload_at(m, b.id, key, upload) else { return no("NoSuchUpload") }
+            let gone = m.uploads.remove(u)?
+            for p in gone.parts { drop_body(mut m, p.body) }
+            move done
+        }
+        _ => no("InternalError"),
+    }
+}
+
+priv fn upload_at(m: Meta, bucket: u64, key: Vec<u8>, id: str) -> Option<u64> {
+    for i in 0..m.uploads.len() { if m.uploads[i].bucket == bucket && m.uploads[i].id == id && m.uploads[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn judge(m: Meta, b: base.Bucket, key: Vec<u8>, c: base.Cond) -> Option<base.Fault> {
+    let (i, there) = slot_at(m, b.id, key)
+    let live = there && !m.slots[i].versions[0].deleted
+    let ok = if live {
+        let o = m.slots[i].versions[0].clone()
+        c.holds(.Some(o.etag.clone()), o.size, o.modified_ms)
+    } else { c.holds(.None, 0, 0) }
+    if ok { return .None }
+    if !live && !c.if_match.is_empty() { return .Some(base.s3("NoSuchKey")) }
+    .Some(base.s3("PreconditionFailed"))
+}
+
+priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
+    let .Some(bi) = bucket_at(m, q.bucket) else { return no("NoSuchBucket") }
+    let id = m.buckets[bi].id
+    // Everything that could be listed, in order.
+    let all: Vec<base.ListRow> = []
+    if q.kind is .Uploads {
+        for u in m.uploads { if u.bucket == id { all.push(base.ListRow { key: u.key.clone(), id: u.id.clone(), latest: true, obj: u.obj.clone() }) } }
+        all.sort_by { a, b => match std.bytes.cmp(a.key, b.key) { .Equal => a.id.cmp(b.id), o => o } }
+    } else {
+        for s in m.slots {
+            if s.bucket != id { continue }
+            for i in 0..s.versions.len() {
+                if (q.kind is .Keys) && (i > 0 || s.versions[i].deleted) { continue }
+                all.push(base.ListRow { key: s.key.clone(), id: s.versions[i].vid.clone(), latest: i == 0, obj: bare(s.versions[i]) })
+            }
+        }
+    }
+    let page = base.Page { rows: [], prefixes: [], more: false, next: [], next_id: "" }
+    // With an `after_id`, go on inside the key `after`, behind that version.
+    let inside = !q.after_id.is_empty()
+    for r in all {
+        match std.bytes.cmp(r.key, q.after) {
+            .Less => continue,
+            .Equal if !q.after.is_empty() => { if !inside { continue }; if r.id == q.after_id { inside = false; continue }; if inside { continue } }
+            _ => {}
+        }
+        if r.key.len() < q.prefix.len() || !std.bytes.eq(r.key.view_of()[..q.prefix.len()], q.prefix) { continue }
+        let group: Vec<u8> = []
+        if !q.delimiter.is_empty() {
+            let n = q.prefix.len()
+            while n + q.delimiter.len() <= r.key.len() {
+                let end = n + q.delimiter.len()
+                if std.bytes.eq(r.key.view_of()[n..end], q.delimiter) { group = r.key.slice(0, end); break }
+                n += 1
+            }
+        }
+        if !group.is_empty() {
+            // `after` may be a common prefix that was already listed.
+            if group == q.after || page.prefixes.contains(group) { continue }
+        }
+        if page.rows.len() + page.prefixes.len() >= q.max.to_u64() { page.more = true; break }
+        if group.is_empty() {
+            page.next = r.key.clone()
+            page.next_id = if q.kind is .Keys { "" } else { r.id.clone() }
+            page.rows.push(r.clone())
+        } else {
+            page.next = group.clone()
+            page.next_id = ""
+            page.prefixes.push(move group)
+        }
+    }
+    .Page { page: move page }
+}
+
+/// Every blob that something still needs.
+priv fn needed(m: Meta) -> Set<base.BlobId> {
+    let keep: Set<base.BlobId> = Set.new()
+    for s in m.slots { for v in s.versions { for e in v.body { if e is .Whole { blob } { let _ = keep.insert(blob.id) } } } }
+    for u in m.uploads { for p in u.parts { for e in p.body { if e is .Whole { blob } { let _ = keep.insert(blob.id) } } } }
+    keep
+}
+
+pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp {
+    match r {
+        .Commit { req, docs, change } => {
+            if m.fenced.contains(req.session) { return .Failed { fault: .Fenced } }
+            for s in m.seen {
+                let same = if req.client == (0, 0) { s.0 == req } else { s.0.client == req.client }
+                if same { return s.1.clone() }
+            }
+            if docs != 0 && docs < m.docs_ver { return .Failed { fault: .StaleDocs { ver: m.docs_ver } } }
+            m.pos += 1
+            let a = commit(mut m, change, now.wall) ?? no("InternalError")
+            m.seen.push((req, a.clone()))
+            a
+        }
+        .Lookup { bucket, key, vid, docs } => {
+            if docs != 0 && docs < m.docs_ver { return .Failed { fault: .StaleDocs { ver: m.docs_ver } } }
+            let .Some(bi) = bucket_at(m, bucket) else { return no("NoSuchBucket") }
+            let (i, there) = slot_at(m, m.buckets[bi].id, key)
+            if !there { return no(if vid.is_some() { "NoSuchVersion" } else { "NoSuchKey" }) }
+            let .Some(v) = version_at(m.slots[i], vid) else { return no("NoSuchVersion") }
+            .Found { obj: m.slots[i].versions[v].clone(), latest: v == 0, bucket: m.buckets[bi].clone() }
+        }
+        .List { q, docs } => {
+            if docs != 0 && docs < m.docs_ver { return .Failed { fault: .StaleDocs { ver: m.docs_ver } } }
+            list(m, q)
+        }
+        .GetBucket { name } => { if bucket_at(m, name) is .Some(i) { .Bucket { bucket: m.buckets[i].clone() } } else { no("NoSuchBucket") } }
+        .ListBuckets { after, max } => {
+            let out: Vec<base.Bucket> = []
+            let more = false
+            for b in m.buckets {
+                if b.name <= after { continue }
+                if out.len() >= max.to_u64() { more = true; break }
+                out.push(b.clone())
+            }
+            .Buckets { buckets: move out, more }
+        }
+        .GetUpload { bucket, key, upload } => {
+            let .Some(bi) = bucket_at(m, bucket) else { return no("NoSuchBucket") }
+            let .Some(u) = upload_at(m, m.buckets[bi].id, key, upload) else { return no("NoSuchUpload") }
+            .Upload { obj: m.uploads[u].obj.clone(), parts: m.uploads[u].parts.clone() }
+        }
+        .GetDoc { space, name } => {
+            let out: Vec<base.Doc> = []
+            for d in m.docs { if d.space == space && d.name == name { out.push(d.clone()) } }
+            .Docs { docs: move out, ver: m.docs_ver }
+        }
+        .ListDocs { space } => {
+            let out: Vec<base.Doc> = []
+            for d in m.docs { if d.space == space { out.push(d.clone()) } }
+            .Docs { docs: move out, ver: m.docs_ver }
+        }
+        .Events { queue, after, max } => {
+            let out: Vec<base.Event> = []
+            for e in m.events { if e.0 == queue && e.1.seq > after && out.len() < max.to_u64() { out.push(e.1.clone()) } }
+            .Events { events: move out }
+        }
+        .OpenSession { .. } => { m.sessions += 1; .Session { n: m.sessions } }
+        .Fence { session } => { m.fenced.push(session); .Ok }
+        .Named { blobs } => {
+            let have = needed(m)
+            let keep: Vec<base.BlobId> = []
+            for b in blobs { if have.contains(b.0) { keep.push(b.0) } }
+            .Named { keep: move keep }
+        }
+        .Garbage { max } => {
+            let out: Vec<base.BlobRef> = []
+            for b in m.garbage { if out.len() < max.to_u64() { out.push(b) } }
+            .Garbage { blobs: move out }
+        }
+        .Usage { bucket } => {
+            let .Some(bi) = bucket_at(m, bucket) else { return no("NoSuchBucket") }
+            let objects: u64 = 0
+            let bytes: u64 = 0
+            for s in m.slots { if s.bucket == m.buckets[bi].id { for v in s.versions { objects += 1; bytes += v.size } } }
+            .Usage { objects, bytes }
+        }
+        .Freed { blobs } => { m.garbage.retain { g => !blobs.contains(g.id) }; .Ok }
+    }
+}
+
+impl base.Actor for Meta {
+    fn on_mail(mut a: Meta, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        if m.msg is .MetaReq { r } {
+            let rsp = a.answer(now, r)
+            out.reply(m.from, m.id, .MetaRsp { r: move rsp })
+        }
+    }
+    fn on_time(mut a: Meta, now: base.Now, mut out: base.Out) { let _ = (a.pos, now.mono, out.me.node) }
+}

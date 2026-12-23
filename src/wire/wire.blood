@@ -1,0 +1,27 @@
+/// Mail between machines: who the other side is, and how mail becomes frames on a socket.
+///
+/// STAND-IN: frames only. The `wire` part adds identity, priorities, credit and the socket driver.
+namespace wire
+
+pub const MAX_FRAME: u64 = 134217728
+
+/// Frame: length of the rest (u32), CRC32 of the rest (u32), then the mail.
+pub fn push_frame(mut out: std.bytes.Bytes, m: base.Mail) {
+    let body = base.encode(m)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(std.hash.crc32(body))
+    out.push_bytes(body)
+}
+
+/// Takes the first whole frame out of `rx`. `None` means more bytes are needed.
+pub fn take_frame(mut rx: std.bytes.Bytes) -> Option<base.Mail> fails { std.Malformed } {
+    if rx.len() < 8 { return .None }
+    let n = std.bytes.load_u32_le(rx, 0).to_u64()
+    if n > MAX_FRAME { fail std.Malformed { at: 0 } }
+    if rx.len() < 8 + n { return .None }
+    let body = rx.view_range(8, 8 + n)
+    if std.hash.crc32(body) != std.bytes.load_u32_le(rx, 4) { fail std.Malformed { at: 4 } }
+    let m: base.Mail = base.decode(body)?
+    rx.consume(8 + n)
+    .Some(m)
+}

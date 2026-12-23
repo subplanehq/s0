@@ -1,0 +1,112 @@
+/// All disks of a cluster in memory, answering `DiskReq` by lane. Disks can be broken, hung or made to lie.
+namespace fake
+
+priv struct Shard { disk: u32, id: base.BlobId, shard: u8, head: Option<base.ShardHead>, data: Vec<u8> }
+
+pub struct Disks {
+    shards: Vec<Shard>
+    pub dead: Vec<u32>
+    /// These never answer.
+    pub hung: Vec<u32>
+    vers: Map<u32, u64>
+}
+pub fn Disks.new() -> Disks { Disks { shards: [], dead: [], hung: [], vers: Map.new() } }
+
+priv fn find(d: Disks, disk: u32, id: base.BlobId, shard: u8) -> Option<u64> {
+    for i in 0..d.shards.len() { if d.shards[i].disk == disk && d.shards[i].id == id && d.shards[i].shard == shard { return .Some(i) } }
+    .None
+}
+/// Flips one byte of a stored shard. False if it isn't there.
+pub fn Disks.damage(mut d: Disks, disk: u32, id: base.BlobId, shard: u8, at: u64) -> bool {
+    let .Some(i) = find(d, disk, id, shard) else { return false }
+    d.shards[i].data[at] = d.shards[i].data[at] ^ 1
+    true
+}
+/// Loses everything on a disk, as when it is replaced.
+pub fn Disks.wipe(mut d: Disks, disk: u32) { d.shards.retain { s => s.disk != disk } }
+pub fn Disks.has(d: Disks, disk: u32, id: base.BlobId, shard: u8) -> bool { find(d, disk, id, shard).is_some() }
+
+priv fn answer(mut d: Disks, disk: u32, r: base.DiskReq) -> base.DiskRsp {
+    if d.dead.contains(disk) { return .Broken { why: "dead" } }
+    let ver = d.vers.lookup(disk) ?? 0
+    match r {
+        .Put { head, data } => {
+            if head.map_ver < ver { return .OldMap { ver } }
+            if find(d, disk, head.blob.id, head.shard).is_some() { return .Stored }
+            d.shards.push(Shard { disk, id: head.blob.id, shard: head.shard, head: .Some(head.clone()), data: data.clone() })
+            .Stored
+        }
+        .Open { id, shard, map_ver, .. } => {
+            if map_ver < ver { return .OldMap { ver } }
+            d.shards.push(Shard { disk, id, shard, head: .None, data: [] })
+            .Got { upto: 0 }
+        }
+        .Append { id, shard, off, data } => {
+            let .Some(i) = find(d, disk, id, shard) else { return .Missing }
+            if off == d.shards[i].data.len() { d.shards[i].data.push_bytes(data) }
+            .Got { upto: d.shards[i].data.len() }
+        }
+        .Seal { head } => {
+            if head.map_ver < ver { return .OldMap { ver } }
+            let .Some(i) = find(d, disk, head.blob.id, head.shard) else { return .Missing }
+            d.shards[i].head = .Some(head.clone())
+            .Stored
+        }
+        .Drop { id, shard } => {
+            d.shards.retain { s => s.disk != disk || s.id != id || s.shard != shard || s.head.is_some() }
+            .Ok
+        }
+        .Read { id, shard, off, len } => {
+            let .Some(i) = find(d, disk, id, shard) else { return .Missing }
+            let .Some(head) = d.shards[i].head.clone() else { return .Missing }
+            let from = off / base.BLOCK * base.BLOCK
+            let size = d.shards[i].data.len()
+            if off + len > size { return .Damaged }
+            let to = (off + len + base.BLOCK - 1) / base.BLOCK * base.BLOCK
+            if to > size { to = size }
+            let data = d.shards[i].data.slice(from, to)
+            let sums = coding.block_sums(data, base.BLOCK)
+            for k in 0..sums.len() { if head.own.get_view(from / base.BLOCK + k) != .Some(sums[k]) { return .Damaged } }
+            .Data { off: from, data: move data }
+        }
+        .Head { id, shard } => {
+            let .Some(i) = find(d, disk, id, shard) else { return .Missing }
+            if d.shards[i].head is .Some(h) { .Head { head: h.clone() } } else { .Missing }
+        }
+        .Free { ids } => { d.shards.retain { s => s.disk != disk || !ids.contains(s.id) }; .Ok }
+        .Holds { after, max } => {
+            let out: Vec<base.Held> = []
+            for s in d.shards {
+                if s.disk != disk || s.id <= after { continue }
+                if s.head is .Some(h) { out.push(base.Held { blob: h.blob, shard: s.shard, kind: h.kind, owner: h.owner.clone(), bytes: s.data.len() }) }
+            }
+            out.sort_by { a, b => a.blob.id.cmp(b.blob.id) }
+            let more = out.len() > max.to_u64()
+            if more { out.truncate(max.to_u64()) }
+            .Holds { shards: move out, more }
+        }
+        .SetMap { ver: v } => { if v > ver { d.vers.insert(disk, v) }; .Ok }
+        .Stat => {
+            let s = base.DiskStat { size: 1 << 40, used: 0, shards: 0, damaged: 0, slow_ms: 0 }
+            for x in d.shards { if x.disk == disk { s.used += x.data.len(); s.shards += 1 } }
+            .Stat { s }
+        }
+        .Check { id, shard } => {
+            let .Some(i) = find(d, disk, id, shard) else { return .Missing }
+            let .Some(h) = d.shards[i].head.clone() else { return .Missing }
+            if coding.block_sums(d.shards[i].data, base.BLOCK) == h.own { .Ok } else { .Damaged }
+        }
+    }
+}
+
+impl base.Actor for Disks {
+    fn on_mail(mut a: Disks, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        let _ = now.mono
+        let .DiskReq { r } = m.msg else { return }
+        let disk = m.to.lane
+        if a.hung.contains(disk) { return }
+        let rsp = answer(mut a, disk, r)
+        out.mail.push(base.Mail { from: m.to, to: m.from, id: m.id, class: m.class, msg: .DiskRsp { r: move rsp } })
+    }
+    fn on_time(mut a: Disks, now: base.Now, mut out: base.Out) { let _ = (a.dead.len(), now.mono, out.me.node) }
+}

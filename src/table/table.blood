@@ -1,0 +1,54 @@
+/// Sorted tables of keys, as bytes. Pure: whoever holds one of these fetches the bytes.
+///
+/// STAND-IN: one block and no filter. The `table` part replaces the format and keeps the names.
+namespace table
+
+/// Rows sort by `key`, then by `pos`, newest first. `meta` builds keys so that this order is the one it needs.
+@derive(Eq, bind.Pack)
+pub struct Row { pub key: Vec<u8>, pub pos: u64, pub dead: bool, pub val: Vec<u8> }
+
+pub fn before(a: Row, b: Row) -> bool {
+    match std.bytes.cmp(a.key, b.key) { .Less => true, .Greater => false, .Equal => a.pos > b.pos }
+}
+
+/// Builds a table. Rows must come in order.
+pub struct Builder { rows: Vec<Row> }
+pub fn Builder.new() -> Builder { Builder { rows: [] } }
+pub fn Builder.add(mut b: Builder, move r: Row) { b.rows.push(move r) }
+/// About how long `finish` would be now.
+pub fn Builder.size(b: Builder) -> u64 {
+    let n: u64 = 0
+    for r in b.rows { n += r.key.len() + r.val.len() + 16 }
+    n
+}
+/// The table: blocks, then the index, then a footer of `FOOTER` bytes.
+pub fn Builder.finish(move b: Builder) -> Vec<u8> {
+    let out = base.encode(b.rows)
+    let n = out.len()
+    out.push_u64_le(n)
+    out
+}
+pub const FOOTER: u64 = 8
+
+/// Where the index is, from the last `FOOTER` bytes of a table of `len` bytes: offset and length.
+pub fn index_at(footer: [u8], len: u64) -> (u64, u64) fails { std.Malformed } {
+    if footer.len() != FOOTER || len < FOOTER || std.bytes.load_u64_le(footer, 0) != len - FOOTER { fail std.Malformed { at: 0 } }
+    (len - FOOTER, FOOTER)
+}
+
+/// The opened index. Small enough to keep in memory for every table.
+pub struct Index { len: u64 }
+pub fn Index.open(bytes: [u8]) -> Index fails { std.Malformed } {
+    if bytes.len() != FOOTER { fail std.Malformed { at: 0 } }
+    Index { len: std.bytes.load_u64_le(bytes, 0) }
+}
+/// How many blocks there are.
+pub fn Index.blocks(x: Index) -> u64 { let _ = x.len; 1 }
+/// Offset and length of block `i`.
+pub fn Index.block(x: Index, i: u64) -> (u64, u64) { let _ = i; (0, x.len) }
+/// The first block that can hold a key at or after `key`. `None` if all keys are smaller.
+pub fn Index.seek(x: Index, key: [u8]) -> Option<u64> { let _ = (x.len, key.len()); .Some(0) }
+/// False means that exact key is surely not here.
+pub fn Index.may_have(x: Index, key: [u8]) -> bool { let _ = (x.len, key.len()); true }
+
+pub fn rows(block: [u8]) -> Vec<Row> fails { std.Malformed } { base.decode(block)? }

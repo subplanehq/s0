@@ -1,0 +1,119 @@
+/// How parts talk. Every role is an `Actor`: mail comes in, mail goes out, and nothing else happens.
+/// `on_mail` lists no `needs`, so the compiler refuses clocks, files, sockets and random numbers in it.
+/// That is what lets a whole cluster replay from one seed.
+///
+/// Rules:
+/// - A reply swaps `from` and `to`, and keeps `id`. The asker picks `id`, unique among its own open requests.
+/// - News that nobody asked for has `id` 0.
+/// - Mail to another machine can be lost, repeated, late or out of order. Mail within one never is.
+/// - Whoever asks sets its own time limit, in `on_time`. A late reply to a forgotten `id` is dropped.
+/// - Enums that are stored or sent only grow at the end.
+namespace base
+
+@derive(Copy, Eq, Hash, Show, std.Draw, bind.Pack)
+pub enum Role {
+    /// Sockets and HTTP framing. Does I/O.
+    Http
+    /// S3 requests, one lane per gateway core.
+    S3
+    /// Reads and writes coded blobs, one lane per core that needs it.
+    Blob
+    /// Raft and log pieces.
+    Log
+    /// The Raft log disk and the voter's note. Does I/O.
+    Wal
+    /// Keys, buckets and documents.
+    Meta
+    /// One data disk. The lane is the disk ID. Does I/O.
+    Disk
+    /// Cluster state, joining and jobs.
+    Control
+    /// Rebuilding, moving and checking shards.
+    Repair
+    /// Finds and frees blobs nobody needs.
+    Gc
+    /// Lifecycle rules, on the leader.
+    Lifecycle
+    /// Event notifications, on the leader.
+    Notify
+    /// Copies to another cluster, on the leader.
+    Replicate
+    /// Fetches objects that a migration hasn't copied yet.
+    Migrate
+    /// Counters and the audit log.
+    Observe
+    /// Test clients and tools.
+    Client
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw, bind.Pack)
+pub struct Addr { pub node: u32, pub role: Role, pub lane: u32 }
+
+pub fn at(node: u32, role: Role) -> Addr { Addr { node, role, lane: 0 } }
+pub fn at_lane(node: u32, role: Role, lane: u32) -> Addr { Addr { node, role, lane } }
+
+@derive(std.Draw, bind.Pack)
+pub enum Msg {
+    HttpEv { e: HttpEv }
+    HttpAct { a: HttpAct }
+    MetaReq { r: MetaReq }
+    MetaRsp { r: MetaRsp }
+    BlobReq { r: BlobReq }
+    BlobRsp { r: BlobRsp }
+    DiskReq { r: DiskReq }
+    DiskRsp { r: DiskRsp }
+    LogReq { r: LogReq }
+    LogEv { e: LogEv }
+    Raft { m: RaftMsg }
+    WalReq { r: WalReq }
+    WalRsp { r: WalRsp }
+    Control { m: ControlMsg }
+    Repair { m: RepairMsg }
+    AdminReq { r: AdminReq }
+    AdminRsp { r: AdminRsp }
+    /// The newest cluster state. Control sends it to every role on its machine when it changes.
+    State { s: Cluster }
+    /// From `S3` to `Migrate`: a key is missing in a bucket that has the setting `migrate`.
+    /// `Migrate` imports it if the old server has it, and answers `Fetched`. Then look it up again.
+    Fetch { bucket: str, key: Vec<u8> }
+    Fetched { found: bool, fault: Option<Fault> }
+    /// To `Observe`, from any actor, at most once a second: totals since the start.
+    Stats { stats: Vec<(str, u64)> }
+    /// To `Observe`: refused signatures, denied requests and admin commands. Never holds a secret.
+    Audit { at_ms: u64, who: str, action: str, resource: str, status: u32, peer: str }
+}
+
+@derive(std.Draw, bind.Pack)
+pub struct Mail { pub from: Addr, pub to: Addr, pub id: u64, pub class: Class, pub msg: Msg }
+
+/// Where an actor puts the mail it sends.
+pub struct Out { pub me: Addr, pub mail: Vec<Mail> }
+
+pub fn Out.new(me: Addr) -> Out { Out { me, mail: [] } }
+
+pub fn Out.send(mut o: Out, to: Addr, id: u64, class: Class, move msg: Msg) {
+    o.mail.push(Mail { from: o.me, to, id, class, msg: move msg })
+}
+
+/// Answers mail that came from `to` with `id`.
+pub fn Out.reply(mut o: Out, to: Addr, id: u64, move msg: Msg) { o.send(to, id, .Read, move msg) }
+
+pub trait Actor {
+    fn on_mail(mut a: Self, now: Now, move m: Mail, mut out: Out);
+    /// Called about every 10 ms. All timers live here.
+    fn on_time(mut a: Self, now: Now, mut out: Out);
+}
+
+/// Bytes for the network or a disk. The reader is told the limit, so bad input can't allocate more.
+pub fn encode<T: bind.Pack>(x: T) -> Vec<u8> {
+    let b: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(x, mut b)
+    bind.derive.vec_from_buf(move b)
+}
+
+pub fn decode<T: bind.Pack>(bytes: [u8]) -> T fails { std.Malformed } {
+    let r = try { bind.reader(bytes)? } catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } }
+    let x: T = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    x
+}
