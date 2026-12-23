@@ -38,7 +38,7 @@ Reported but not judged: latency, reads that miss the cache, one connection, and
 - **Runs:** three rounds with fresh data, one system at a time, in a different order each round. 6 s per PUT run and 4 s per GET run, after a warm-up. GETs choose from 20,000 keys. Seed 1.
 - **RustFS really was strict:** `strace` showed one `fdatasync` and two `fsync` calls per PUT.
 
-**The Blood server** ([code](01-small-objects/server/), about 900 lines) has two reactor threads that own the sockets. PUTs go to one log writer, which writes and syncs whatever has gathered, updates an index in memory and only then lets the reactors answer. GETs read the log. With two processes, a gateway does HTTP, signatures and hashes, and a storage process owns the log. They talk over TCP on the same machine.
+**The Blood server** ([code](01-small-objects/server/), about 1,000 lines) has two reactor threads that own the sockets. PUTs go to one log writer, which writes and syncs whatever has gathered, updates an index in memory and only then lets the reactors answer. GETs read the log. With two processes, a gateway does HTTP, signatures and hashes, and a storage process owns the log. They talk over TCP on the same machine.
 
 ## 3. Results
 
