@@ -1,0 +1,184 @@
+/// The documents that say who exists and what they may do: spaces `user`, `key`, `group`, `policy`
+/// and `session`. `iam` writes them, `auth` reads them.
+///
+/// Each starts with a magic number, a version and its kind, and ends with a CRC32C.
+/// Secret keys are stored as they are, because Signature V4 needs them. Encrypting them is up to `crypt`.
+namespace auth
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct User {
+    pub name: str
+    pub id: str
+    pub path: str
+    /// May do everything that a bucket policy doesn't deny. Only `first_docs` makes one.
+    pub root: bool
+    pub created_ms: u64
+    pub groups: Vec<str>
+    /// Names of documents in the space `policy`.
+    pub attached: Vec<str>
+    /// Policies that belong to this user alone, by name.
+    pub inline: Vec<(str, Vec<u8>)>
+    pub tags: Vec<(str, str)>
+}
+pub fn User.new(name: str, id: str, created_ms: u64) -> User {
+    User { name: name.clone(), id: id.clone(), path: "/", root: false, created_ms, groups: [], attached: [], inline: [], tags: [] }
+}
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Key { pub access: str, pub secret: str, pub user: str, pub active: bool, pub created_ms: u64 }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Group { pub name: str, pub id: str, pub path: str, pub created_ms: u64, pub attached: Vec<str>, pub inline: Vec<(str, Vec<u8>)> }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Policy { pub name: str, pub id: str, pub path: str, pub note: str, pub created_ms: u64, pub updated_ms: u64, pub doc: Vec<u8> }
+
+/// Temporary credentials. They can do what `user` can, narrowed by `policy` unless that is empty.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Session { pub access: str, pub secret: str, pub token: str, pub user: str, pub name: str, pub until_ms: u64, pub policy: Vec<u8> }
+
+priv const MAGIC: [u8; 4] = b"s0id"
+priv const VERSION: u8 = 1
+priv const KIND_USER: u8 = 1
+priv const KIND_KEY: u8 = 2
+priv const KIND_GROUP: u8 = 3
+priv const KIND_POLICY: u8 = 4
+priv const KIND_SESSION: u8 = 5
+
+priv fn seal<T: bind.Pack>(kind: u8, x: T) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(MAGIC)
+    out.push(VERSION)
+    out.push(kind)
+    out.push_bytes(base.encode(x))
+    let sum = std.hash.crc32c(out)
+    for i in 0..4 { out.push((sum >> (i * 8).to_u32()).to_u8()) }
+    out
+}
+
+priv fn unseal<T: bind.Pack>(kind: u8, d: [u8]) -> T fails { std.Malformed } {
+    if d.len() < 10 { fail std.Malformed { at: 0 } }
+    let end = d.len() - 4
+    let sum: u32 = 0
+    for i in 0..4 { sum = sum | (d[end + i].to_u32() << (i * 8).to_u32()) }
+    if !std.bytes.starts_with(d, MAGIC) || d[4] != VERSION || d[5] != kind || std.hash.crc32c(d[..end]) != sum { fail std.Malformed { at: 0 } }
+    base.decode<T>(d[6..end])?
+}
+
+pub fn User.encode(x: User) -> Vec<u8> { seal(KIND_USER, x) }
+pub fn User.decode(d: [u8]) -> User fails { std.Malformed } { unseal<User>(KIND_USER, d)? }
+pub fn Key.encode(x: Key) -> Vec<u8> { seal(KIND_KEY, x) }
+pub fn Key.decode(d: [u8]) -> Key fails { std.Malformed } { unseal<Key>(KIND_KEY, d)? }
+pub fn Group.encode(x: Group) -> Vec<u8> { seal(KIND_GROUP, x) }
+pub fn Group.decode(d: [u8]) -> Group fails { std.Malformed } { unseal<Group>(KIND_GROUP, d)? }
+pub fn Policy.encode(x: Policy) -> Vec<u8> { seal(KIND_POLICY, x) }
+pub fn Policy.decode(d: [u8]) -> Policy fails { std.Malformed } { unseal<Policy>(KIND_POLICY, d)? }
+pub fn Session.encode(x: Session) -> Vec<u8> { seal(KIND_SESSION, x) }
+pub fn Session.decode(d: [u8]) -> Session fails { std.Malformed } { unseal<Session>(KIND_SESSION, d)? }
+
+/// Users, keys and policies, ready for lookups.
+pub struct Directory {
+    pub ver: u64
+    testing: bool
+    users: Map<str, User>
+    keys: Map<str, Key>
+    groups: Map<str, Group>
+    policies: Map<str, Policy>
+    sessions: Map<str, Session>
+}
+
+pub fn Directory.empty() -> Directory {
+    Directory { ver: 0, testing: false, users: Map.new(), keys: Map.new(), groups: Map.new(), policies: Map.new(), sessions: Map.new() }
+}
+/// Believes the access key without checking the signature. The user `root` may do everything, others nothing.
+pub fn Directory.for_tests() -> Directory { Directory { testing: true, ..Directory.empty() } }
+
+/// Whether this one is `for_tests` and must not be replaced by loaded documents.
+pub fn Directory.fixed(d: Directory) -> bool { d.testing }
+
+/// From `MetaRsp.Docs`, all five spaces together. `ver` is the lowest version among those answers.
+/// A document that can't be read is left out, and whoever depends on it is refused.
+pub fn Directory.load(move docs: Vec<base.Doc>, ver: u64) -> Directory {
+    let d = Directory.empty()
+    d.ver = ver
+    for x in docs {
+        let _ = try { d.add(x)? } catch { std.Malformed { .. } => false }
+    }
+    d
+}
+
+priv fn Directory.add(mut d: Directory, x: base.Doc) -> bool fails { std.Malformed } {
+    match x.space {
+        "user" => { let u = User.decode(x.body)?; d.users.insert(x.name.clone(), move u) }
+        "key" => {
+            let k = Key.decode(x.body)?
+            // The key the operator set wins over any other with the same name.
+            if x.name == ROOT || !d.keys.contains(k.access) { d.keys.insert(k.access.clone(), move k) }
+        }
+        "group" => { let g = Group.decode(x.body)?; d.groups.insert(x.name.clone(), move g) }
+        "policy" => { let p = Policy.decode(x.body)?; d.policies.insert(x.name.clone(), move p) }
+        "session" => { let s = Session.decode(x.body)?; d.sessions.insert(s.access.clone(), move s) }
+        _ => {}
+    }
+    true
+}
+
+/// Name of the root user, and of the document that holds the operator's root key.
+pub const ROOT: str = "root"
+/// In the space `setting`: 32 random bytes that new secret keys are made from.
+pub const SEED: str = "iam-seed"
+
+/// What a new cluster commits before it serves anyone: the root user, its key, and the seed for new secrets.
+/// `random` is 32 fresh random bytes. Committing it again with another key replaces the old root key.
+pub fn first_docs(access: str, secret: str, random: [u8]) -> Result<Vec<base.Change>, base.Fault> {
+    if access.len() < 3 || access.len() > 128 || !plain_name(access) { return .Err(bad("InvalidArgument", "The root access key needs 3 to 128 letters, digits or _.@-")) }
+    if secret.len() < 8 { return .Err(bad("InvalidArgument", "The root secret key needs at least 8 characters")) }
+    if random.len() < 32 { return .Err(bad("InvalidArgument", "The seed needs 32 random bytes")) }
+    let root = User { root: true, ..User.new(ROOT, ROOT, 0) }
+    let key = Key { access: access.clone(), secret: secret.clone(), user: ROOT, active: true, created_ms: 0 }
+    .Ok([
+        base.Change.PutDoc { space: "user", name: ROOT, body: root.encode(), if_ver: .Some(0) },
+        base.Change.PutDoc { space: "setting", name: SEED, body: random.to_vec(), if_ver: .Some(0) },
+        base.Change.PutDoc { space: "key", name: ROOT, body: key.encode(), if_ver: .None },
+    ])
+}
+
+/// Letters, digits and `_.@-`, `+=,` as in IAM names.
+pub fn plain_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '@' || c == '-' || c == '+' || c == '=' || c == ',') { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn bad(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
+
+/// A secret, and to which user and session it belongs.
+priv struct Holder { secret: str, user: str, session: Option<Session> }
+
+priv fn find_holder(d: Directory, access: str) -> Holder fails { base.Fault } {
+    if d.keys.get_view(access) is .Some(k) && k.active { return Holder { secret: k.secret.clone(), user: k.user.clone(), session: .None } }
+    if d.sessions.get_view(access) is .Some(s) { return Holder { secret: s.secret.clone(), user: s.user.clone(), session: .Some(s.to_owned()) } }
+    fail base.s3("InvalidAccessKeyId")
+}
+
+/// The identity of a user, with every policy that applies. A policy that is missing or damaged becomes an
+/// empty document, which `allow` can't read and therefore denies: it may have held a denial.
+priv fn identity_of(d: Directory, access: str, h: Holder) -> base.Identity fails { base.Fault } {
+    let .Some(u) = d.users.get_view(h.user) else { fail base.s3("InvalidAccessKeyId") }
+    let policies: Vec<Vec<u8>> = []
+    collect(d, u.attached, u.inline, mut policies)
+    for g in u.groups {
+        if d.groups.get_view(g) is .Some(x) { collect(d, x.attached, x.inline, mut policies) } else { policies.push([]) }
+    }
+    let narrow: Vec<u8> = if h.session is .Some(s) { s.policy.clone() } else { [] }
+    base.Identity { user: u.name.clone(), access: access.clone(), root: u.root, policies: move policies, session_policy: move narrow }
+}
+
+priv fn collect(d: Directory, attached: Vec<str>, inline: Vec<(str, Vec<u8>)>, mut out: Vec<Vec<u8>>) {
+    for name in attached {
+        if d.policies.get_view(name) is .Some(p) { out.push(p.doc.clone()) } else { out.push([]) }
+    }
+    for p in inline { out.push(p.1.clone()) }
+}

@@ -1,12 +1,180 @@
 namespace auth
 
-priv fn head(a: str) -> base.Head {
-    base.Head { method: "GET", path: "/", query: "", headers: [("authorization", a.clone())], length: .Some(0), peer: "127.0.0.1", tls: false }
+// Published examples: "Authenticating Requests (AWS Signature Version 4)" in the S3 API reference.
+priv const ACCESS: str = "AKIAIOSFODNN7EXAMPLE"
+priv const SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+/// 24 May 2013, 00:00 UTC.
+priv const THEN: u64 = 1_369_353_600_000
+
+priv fn example_directory() -> Directory {
+    let docs: Vec<base.Doc> = []
+    for c in first_docs(ACCESS, SECRET, b"0123456789abcdef0123456789abcdef").ok() ?? [] {
+        if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) }
+    }
+    let ann = User.new("ann", "U1", 0)
+    docs.push(base.Doc { space: "user", name: "ann", ver: 1, body: ann.encode() })
+    for (access, active) in [("ANNKEY", true), ("OLDKEY", false)] {
+        let k = Key { access: access.clone(), secret: "annsecret", user: "ann", active, created_ms: 0 }
+        docs.push(base.Doc { space: "key", name: access.clone(), ver: 1, body: k.encode() })
+    }
+    let s = Session { access: "TEMP", secret: "tempsecret", token: "tok/en+1=", user: "ann", name: "job", until_ms: THEN + 60_000, policy: [] }
+    docs.push(base.Doc { space: "session", name: "TEMP", ver: 1, body: s.encode() })
+    Directory.load(move docs, 1)
 }
 
-test "the stand-in refuses everyone outside tests" {
-    let h = head("AWS4-HMAC-SHA256 Credential=root/x")
-    let now = base.Now { mono: 0, wall: 0 }
-    assert authenticate(Directory.empty(), h, now) is .Err(_)
-    assert authenticate(Directory.for_tests(), h, now) is .Ok(_)
+priv fn at_time(wall: u64) -> base.Now { base.Now { mono: 0, wall } }
+
+priv fn request(method: str, path: str, query: str, move headers: Vec<(str, str)>, length: u64) -> base.Head {
+    base.Head { method: method.clone(), path: path.clone(), query: query.clone(), headers: move headers, length: .Some(length), peer: "192.0.2.1", tls: true }
+}
+
+priv fn signed_by_aws(signed: str, sig: str) -> (str, str) {
+    ("authorization", "AWS4-HMAC-SHA256 Credential=$ACCESS/20130524/us-east-1/s3/aws4_request,SignedHeaders=$signed,Signature=$sig")
+}
+
+priv fn code_of<T>(r: Result<T, base.Fault>) -> str { if r is .Err(f) { f.code() } else { "" } }
+
+test "published header examples: GET, PUT, and queries" {
+    let d = example_directory()
+    let host = ("host", "examplebucket.s3.amazonaws.com")
+    let date = ("x-amz-date", "20130524T000000Z")
+    let empty = ("x-amz-content-sha256", EMPTY_SHA)
+    let get = request("GET", "/test.txt", "", [host.clone(), ("range", "bytes=0-9"), empty.clone(), date.clone(),
+        signed_by_aws("host;range;x-amz-content-sha256;x-amz-date", "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")], 0)
+    let put = request("PUT", "/test$$file.text", "", [host.clone(), ("date", "Fri, 24 May 2013 00:00:00 GMT"), date.clone(), ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+        ("x-amz-content-sha256", "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"),
+        signed_by_aws("date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class", "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")], 21)
+    let life = request("GET", "/", "lifecycle", [host.clone(), empty.clone(), date.clone(),
+        signed_by_aws("host;x-amz-content-sha256;x-amz-date", "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")], 0)
+    let list = request("GET", "/", "max-keys=2&prefix=J", [host.clone(), empty.clone(), date.clone(),
+        signed_by_aws("host;x-amz-content-sha256;x-amz-date", "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")], 0)
+    for h in [get, put, life, list] {
+        let r = authenticate(d, h, at_time(THEN))
+        assert code_of(r) == ""
+        assert (if r is .Ok(who) { who.root } else { false })
+        // 15 minutes of clock error are fine, more is not.
+        assert authenticate(d, h, at_time(THEN + 900_000)) is .Ok(_)
+        assert code_of(authenticate(d, h, at_time(THEN + 900_001))) == "RequestTimeTooSkewed"
+        assert code_of(authenticate(d, h, at_time(THEN - 900_001))) == "RequestTimeTooSkewed"
+        assert code_of(authenticate(Directory.empty(), h, at_time(THEN))) == "InvalidAccessKeyId"
+    }
+}
+
+test "published presigned URL" {
+    let d = example_directory()
+    let q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+    let h = request("GET", "/test.txt", q, [("host", "examplebucket.s3.amazonaws.com")], 0)
+    assert code_of(authenticate(d, h, at_time(THEN))) == ""
+    assert code_of(authenticate(d, h, at_time(THEN + 86_399_999))) == ""
+    assert code_of(authenticate(d, h, at_time(THEN + 86_400_000))) == "AccessDenied"
+    // F-SIG-UNSIGNED-HEADER: whoever holds the URL can't turn it into a copy.
+    let copy = h.clone()
+    copy.headers.push(("x-amz-copy-source", "/secret/key"))
+    assert code_of(authenticate(d, copy, at_time(THEN))) == "AccessDenied"
+    // Our own `presign` makes the very same one.
+    let keys = Keys { access: ACCESS, secret: SECRET, token: "", aws_region: "us-east-1" }
+    assert presign(request("GET", "/test.txt", "", [("host", "examplebucket.s3.amazonaws.com")], 0), keys, 86400, at_time(THEN)) == q
+}
+
+priv fn chunked_example(trailer: bool) -> (base.Head, Vec<u8>) {
+    let kind = if trailer { "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" } else { "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" }
+    let headers: Vec<(str, str)> = [("host", "s3.amazonaws.com"), ("x-amz-date", "20130524T000000Z"), ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+        ("x-amz-content-sha256", kind), ("content-encoding", "aws-chunked"), ("x-amz-decoded-content-length", "66560"), ("content-length", "66824")]
+    if trailer {
+        headers.push(("x-amz-trailer", "x-amz-checksum-crc32c"))
+        let _ = headers.retain { x => x.0 != "content-length" }
+        headers.push(signed_by_aws("content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-storage-class;x-amz-trailer", "106e2a8a18243abcf37539882f36619c00e2dfc72633413f02d3b74544bfeb8e"))
+    } else {
+        headers.push(signed_by_aws("content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-storage-class", "4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9"))
+    }
+    let sigs: [str; 3] = if trailer { ["b474d8862b1487a5145d686f57f013e54db672cee1c953b3010fb58501ef5aa2", "1c1344b170168f8e65b41376b44b20fe354e373826ccbbe2c1d40a8cae51e5c7", "2ca2aba2005185cf7159c6277faf83795951dd77a3a99e6e65d5c9f85863f992"] }
+        else { ["ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648", "0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497", "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9"] }
+    let body = std.bytes.Bytes.new()
+    for (i, size) in [(0u64, 65536u64), (1, 1024), (2, 0)] {
+        body.push_hex(size, if size == 0 { 1 } else if size == 1024 { 3 } else { 5 }, .Lower)
+        body.push_str(";chunk-signature=${sigs[i]}\r\n")
+        for _ in 0..size { body.push_byte('a') }
+        if size > 0 { body.push_str("\r\n") }
+    }
+    if trailer { body.push_str("x-amz-checksum-crc32c:sOO8/Q==\r\nx-amz-trailer-signature:d81f82fc3505edab99d459891051a732e8730629a2e4a59689829ca17fe2e435\r\n") }
+    body.push_str("\r\n")
+    (request("PUT", "/examplebucket/chunkObject.txt", "", move headers, 0), std.bytes.Bytes.into_vec(move body))
+}
+
+/// Feeds the body in pieces of `step` bytes. The fault's code, or how many clean bytes and checksums came out.
+priv fn run_body(d: Directory, h: base.Head, body: [u8], step: u64) -> Result<(Vec<u8>, u64), base.Fault> {
+    try {
+        let who = judge_head(d, h, "", at_time(THEN))?
+        let b = open_body(d, h, who)?
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < body.len() {
+            let end = if at + step < body.len() { at + step } else { body.len() }
+            if b.feed(body[at..end], mut out) is .Some(f) { fail f.clone() }
+            at = end
+        }
+        let sums = finish_body(move b)?
+        (move out, sums.len())
+    }
+}
+
+test "published chunked uploads, with and without a trailer, in any pieces" {
+    let d = example_directory()
+    for trailer in [false, true] {
+        let (h, body) = chunked_example(trailer)
+        for step in [100000u64, 1000, 7] {
+            let r = run_body(d, h, body, step)
+            assert code_of(r) == ""
+            assert (if r is .Ok(x) { x.0.len() == 66560 && x.1 == (if trailer { 1 } else { 0 }) } else { false })
+        }
+        // Any byte of the body is covered.
+        for at in [3u64, 40, 5000, 65700, 66000, body.len() - 60, body.len() - 1] {
+            let changed = body.clone()
+            changed[at] = changed[at] ^ 1
+            assert run_body(d, h, changed, 5000) is .Err(_)
+        }
+        for cut in [1u64, 2, 3, 90, 1000, 66000] { assert run_body(d, h, body.slice(0, body.len() - cut), 5000) is .Err(_) }
+    }
+}
+
+test "keys, sessions and tokens" {
+    let d = example_directory()
+    let now = at_time(THEN)
+    let h = request("GET", "/b/k", "", [("host", "s0")], 0)
+    let ann = h.clone()
+    sign(mut ann, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "x" }, EMPTY_SHA, now)
+    assert (if authenticate(d, ann, now) is .Ok(w) { w.user == "ann" && !w.root } else { false })
+    let wrong = h.clone()
+    sign(mut wrong, Keys { access: "ANNKEY", secret: "guess", token: "", aws_region: "x" }, EMPTY_SHA, now)
+    assert code_of(authenticate(d, wrong, now)) == "SignatureDoesNotMatch"
+    let old = h.clone()
+    sign(mut old, Keys { access: "OLDKEY", secret: "annsecret", token: "", aws_region: "x" }, EMPTY_SHA, now)
+    assert code_of(authenticate(d, old, now)) == "InvalidAccessKeyId"
+    for (token, wall, want) in [("tok/en+1=", THEN, ""), ("", THEN, "InvalidToken"), ("other", THEN, "InvalidToken"), ("tok/en+1=", THEN + 60_000, "ExpiredToken")] {
+        let t = h.clone()
+        let k = Keys { access: "TEMP", secret: "tempsecret", token: token.clone(), aws_region: "x" }
+        sign(mut t, k, EMPTY_SHA, now)
+        assert code_of(authenticate(d, t, at_time(wall))) == want
+        let u = h.clone()
+        u.query = presign(h, k, 600, now)
+        assert code_of(authenticate(d, u, at_time(wall))) == want
+    }
+}
+
+test "a failed attempt to sign in never becomes anonymous" {
+    let d = example_directory()
+    let now = at_time(THEN)
+    assert (if authenticate(d, request("GET", "/b/k", "", [], 0), now) is .Ok(w) { w.user.is_empty() && !w.root } else { false })
+    for a in ["", "AWS root:abc", "Bearer x", "Basic cm9vdA==", "AWS4-HMAC-SHA256 ", "AWS4-ECDSA-P256-SHA256 Credential=x", "AWS4-HMAC-SHA256 Credential=root/x,SignedHeaders=host,Signature="] {
+        assert authenticate(d, request("GET", "/b/k", "", [("authorization", a.clone())], 0), now) is .Err(_)
+    }
+    for q in ["X-Amz-Signature=1", "X-Amz-Credential=a", "X-Amz-Algorithm=none", "AWSAccessKeyId=a&Signature=b&Expires=9"] {
+        assert authenticate(d, request("GET", "/b/k", q, [], 0), now) is .Err(_)
+    }
+}
+
+test "the stand-in refuses everyone but root" {
+    let h = request("GET", "/", "", [("authorization", "AWS4-HMAC-SHA256 Credential=root/x")], 0)
+    assert authenticate(Directory.empty(), h, at_time(0)) is .Err(_)
+    assert authenticate(Directory.for_tests(), h, at_time(0)) is .Ok(_)
 }
