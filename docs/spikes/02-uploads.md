@@ -6,17 +6,17 @@
 
 ## Answer
 
-**Not yet.** The Blood upload server is fast enough (83-96% of the C server with disk writes on), handles 5 GiB uploads and 2,000 slow clients, keeps memory flat and returned no bad data. One mark fails: **CRC64NVME in Blood runs at 25% of C**. The 8-hour mark was not reached: LONG_SHORT The cause is in Blood: `std.u64.clmul` returns only the low 64 bits of the carry-less product, so each 128-bit fold needs six multiplies instead of two. 
+**Not yet.** The Blood upload server is fast enough (83-96% of the C server with disk writes on), handles 5 GiB uploads and 2,000 slow clients, keeps memory flat and returned no bad data. One mark fails: **CRC64NVME in Blood runs at 25% of C**. The cause is in Blood: `std.u64.clmul` returns only the low 64 bits of the carry-less product, so each 128-bit fold needs six multiplies instead of two. The 8-hour mark was not reached: the longest run lasted 30 minutes, 7.5 hours short. 
 | # | Mark | Result | Verdict |
 |---|---|---|---|
 | P1 | Each step at least 70% of C | MD5 100%, CRC32 71%, 8+4 71%, **CRC64NVME 25%** | **Fail** (CRC64NVME) |
 | P2 | Upload path at least 70% of C server | 83% (1 conn), 85% (16), 87% (256), 96% (2,000) with disk | Pass |
 | P3 | 5 GiB uploads work | 5,368,709,120-byte PUT on both servers, digests and rebuilt shards match | Pass |
 | P4 | Memory per upload bounded, not tied to object size | Blood RSS 8 MiB for 64 MiB and for 5 GiB. 2,032 MiB with 2,000 open uploads (limit 4,256) | Pass |
-| P5 | Memory flat over the long run | LONG_P5 |
+| P5 | Memory flat over the long run | +2.3% peak RSS from first to last quarter of a 30-minute run (limit 10%). Too short to stand in for 8 hours | Pass for 30 minutes only |
 | P6 | No corruption | 0 bad digests and 0 bad shard rebuilds in every Blood run. Checker caught all four kinds of planted fault | Pass for what ran |
 | P7 | No crash, no unplanned connection errors | Blood server stayed up and cut off no upload in any run that fit the disk. The 224 drops in the first run were a full disk | Pass for what ran |
-| P8 | 8 hours, 2,000 slow clients | LONG_P8 |
+| P8 | 8 hours, 2,000 slow clients | 30 minutes with 2,000 slow clients, 7.5 hours short | **Not met** |
 
 ## Setup
 
@@ -66,16 +66,16 @@ The C CRC64NVME and memcpy (10,588) are close, so the C side is limited by memor
 
 | | C, 540 s | Blood, 540 s | Blood, long run |
 |---|---|---|---|
-| Uploads completed, digests correct | 11,462 | 11,177 | LONG_OK |
-| Bad digests | 0 | 0 | LONG_BAD |
-| Objects rebuilt from 8 of 12 shards, correct / wrong | 286 / 0 | 277 / 0 | LONG_CHK |
-| Planned aborts | 577 | 616 | LONG_ABORT |
-| Uploads the server cut off | 0 | 0 | LONG_ERR |
-| Average MB/s | 582 | 392 | LONG_MBPS |
-| Peak RSS | 1,983 MiB | 2,055 MiB | LONG_RSS |
-| Server alive at the end | yes | yes | LONG_ALIVE |
+| Uploads completed, digests correct | 11,462 | 11,177 | 40,215 |
+| Bad digests | 0 | 0 | 0 |
+| Objects rebuilt from 8 of 12 shards, correct / wrong | 286 / 0 | 277 / 0 | 1,008 / 0 |
+| Planned aborts | 577 | 616 | 2,113 |
+| Uploads the server cut off | 0 | 0 | 0 |
+| Average MB/s | 582 | 392 | 522 |
+| Peak RSS | 1,983 MiB | 2,055 MiB | 2,100 MiB |
+| Server alive at the end | yes | yes | yes (stopped by hand) |
 
-LONG_NOTES
+- The long run was planned for 2 hours and **stopped by hand after 1,822 s (30 minutes)** at the owner's request, so its last line is a 10-second sample rather than a final summary. RSS peaked at 2,052 MiB in the first quarter and 2,100 MiB in the last quarter (+2.3%). Rebuild checks were still running when it was stopped (0 pending at the last sample).
 
 - **Throughput under this mix:** Blood moved 67% as many bytes as C in the same 9 minutes. Most bytes come from the two fast clients, whose uploads share reactor threads with 2,000 slow connections. This is a diagnostic, not P2, which was measured separately above and passed.
 
@@ -86,7 +86,7 @@ LONG_NOTES
 - **Blocker for Blood, needs the owner:** a full 128-bit carry-less multiply (or a CRC64 intrinsic like the one Blood already has for CRC32). Without it, CRC64NVME stays near a quarter of C. Nothing has been filed with the Blood project. A request could read: *"`std.u64.clmul` returns only the low 64 bits of the carry-less product. Please add the high half (for example `clmul_hi`, or a `u64 x u64 -> (lo, hi)` form that lowers to one `pclmulqdq`/`pmull`), so CRC-64 folding needs one multiply per 64-bit word instead of three. Measured effect: CRC-64/NVME at 25% of ISA-L on a Sapphire Rapids VM."* SDKs send CRC32 by default (report 06), so CRC32 matters more today, but S3 computes CRC64NVME itself when a client sends no checksum.
 - **8+4 and CRC32 pass by 1 point.** On a quieter machine they could land on either side. A GFNI intrinsic would likely put 8+4 well clear.
 - **The reactor design works in Blood** with `std.sys.Poll`, `std.os` sockets and one pool thread per reactor (`BLOOD_THREADS`). It held 2,000 connections with no special work. Report 01's blocked-thread limit was not hit, because nothing blocks except `fdatasync`.
-- **Still owed for spike 2:** LONG_OWED and a rerun of P1 after any CRC64 fix.
+- **Still owed for spike 2:** the 8-hour run on a machine that stays up (P5, P8), and a rerun of P1 after any CRC64 fix.
 
 ## Rejected
 
