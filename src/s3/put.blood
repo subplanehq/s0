@@ -32,7 +32,7 @@ priv struct Up {
     closing: bool
     etag: str
     /// A checksum that s0 computes itself, because the client sends none.
-    sum: Option<Summer>
+    sum: Option<auth.Summer>
     sums: Vec<base.Sum>
     /// The date of the new object.
     at_ms: u64
@@ -70,11 +70,11 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
         let .Some(x) = o.upload else { fail base.s3("InternalError") }
         if !x.crypt.is_empty() { fail refuse("NotImplemented", "Encrypted multipart uploads aren't supported here.") }
         for h in o.r.head.headers { if h.0.starts_with("x-amz-server-side-encryption") { fail refuse("InvalidRequest", "The multipart upload was not started with encryption.") } }
-        if !x.sums.is_empty() { u.sum = .Some(new_summer(x.sums[0].kind)) }
+        if !x.sums.is_empty() { u.sum = .Some(auth.Summer.new(x.sums[0].kind)) }
     } else {
         let _ = write_cond(o.r.head)?
         let _ = describe(o, o.at)?
-        if o.src.is_some() && copy_sum(o)? is .Some(k) { u.sum = .Some(new_summer(k)) }
+        if o.src.is_some() && copy_sum(o)? is .Some(k) { u.sum = .Some(auth.Summer.new(k)) }
         if crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) {
             u.envelope = s.envelope.clone()
             u.seal = .Some(s.clone())
@@ -91,7 +91,7 @@ priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     if o.up.sum.is_some() {
         let .Some(k0) = std.mem.replace(mut o.up.sum, .None) else { return }
         let k = move k0
-        sum_add(mut k, clean)
+        k.add(clean)
         o.up.sum = .Some(move k)
     }
     let before = o.up.buf.len()
@@ -109,7 +109,7 @@ priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
 priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
     let md5 = std.mem.replace(mut o.up.md5, coding.Md5.new()).finish()
     // In a copy, the header is about the empty body of the request.
-    if o.src.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
+    if o.src.is_none() && o.form.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
     if o.up.seal.is_some() {
         let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
         let s = move s0
@@ -120,7 +120,7 @@ priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
     o.up.etag = std.enc.hex_str(md5)
     o.up.sums = move sums
     if std.mem.replace(mut o.up.sum, .None) is .Some(k) {
-        let own = sum_end(k.clone())
+        let own = k.clone().finish()
         if o.up.sums.is_empty() { o.up.sums = [own] }
         else if o.up.sums[0].kind != own.kind { fail refuse("InvalidRequest", "The upload was started with ${listing.kind_name(own.kind)}, but this part came with ${listing.kind_name(o.up.sums[0].kind)}.") }
     }
@@ -249,6 +249,11 @@ priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
     let versions = if o.settings is .Some(b) { (b.versioning is .On) && !(o.r.op is .UploadPart | .UploadPartCopy) } else { false }
     if versions && !vid.is_empty() { h.push(("x-amz-version-id", vid.clone())) }
     if o.src.is_some() { return copied(mut a, mut o, move h, mut out) }
+    if o.form is .Some(f) {
+        let x = form_answer(o, f, o.up.etag) ?? base.Answer { status: 204, headers: [], body: [] }
+        h.append_move(move x.headers)
+        return reply(mut a, mut o, base.Answer { status: x.status, headers: move h, body: move x.body }, mut out)
+    }
     h.push(("etag", "\"${o.up.etag}\""))
     sum_headers(o.up.sums, 0, mut h)
     reply(mut a, mut o, base.Answer { status: 200, headers: move h, body: [] }, mut out)
