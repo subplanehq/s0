@@ -347,7 +347,7 @@ We go on with the recommendation until med says otherwise.
 - **Protecting reads while a checkpoint is saved** works for the processor but not yet for the disk. Test this first on a real NVMe drive.
 - **Upgrades with mixed versions** have no model.
 - **Placing shards of 16 to 64 KB directly,** outside the shard log. It would cut both cleaning and index memory, for up to 25% padding. Worth a test before the format is fixed.
-- **Encryption at rest.** Encrypted blocks break the free link to the client's checksum, so it needs its own design.
+- **Encryption at rest** has its own page: [encryption.md](encryption.md).
 - **Several sites**, two-way replication and event notifications.
 - **The protocol between machines** and how machines prove who they are to each other. [Running s0](operations.md) covers joining.
 - **The whole design** hasn't been attacked by a red team since these changes.
