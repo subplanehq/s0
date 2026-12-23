@@ -1,0 +1,39 @@
+/// `std.sys.Fs` for `O_DIRECT` files: every read and write goes through one page-aligned buffer, because Blood's own
+/// buffers are only 16-byte aligned and the disk wants 512. One thread only. Only the real run uses it, not the simulator.
+namespace shardlog
+
+@target(os = "linux")
+pub shareable extern service Raw {
+    fn map(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    fn peek(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn poke(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn pread(fd: i32, addr: u64, n: u64, at: u64) -> i64 fails { std.os.Errno } = "pread"
+    fn pwrite(fd: i32, addr: u64, n: u64, at: u64) -> i64 fails { std.os.Errno } = "pwrite"
+}
+
+pub const BOUNCE: u64 = 4194304
+
+pub fn bounce() -> u64 needs { Raw } {
+    let p = Raw.map(0, BOUNCE, 3, 0x8022, -1, 0)
+    assert p < 0xffffffffffff0000
+    p
+}
+
+pub layer DirectFs(move mem: u64): std.sys.Fs needs { std.sys.Fs, Raw } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.num.min(len, BOUNCE)
+        let got = try { Raw.pread(fd.borrow().raw_fd(), mem, n, at)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "read") }
+        let start = into.len()
+        into.resize(start + got.to_u64(), 0)
+        let d = into.slice_mut(start, start + got.to_u64())
+        if got > 0 { let _ = Raw.peek(mut d, mem, got.to_u64()) }
+        got.to_u64()
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.num.min(bytes.len, BOUNCE)
+        if n > 0 { let _ = Raw.poke(mem, bytes[0..n], n) }
+        let got = try { Raw.pwrite(fd.borrow().raw_fd(), mem, n, at)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "write") }
+        got.to_u64()
+    }
+    ..
+}
