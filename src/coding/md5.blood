@@ -155,13 +155,14 @@ priv fn md5_digest(h: [u32; 4], rest: [u8], total: u64) -> [u8; 16]
 
 // ---- several streams ----
 
-/// Bytes a stream may hold back while it waits for others to hash alongside.
-priv const MANY_HOLD: u64 = 32768
+/// Bytes a stream may hold back while it waits for others to hash alongside. Pieces of an upload
+/// arrive in up to 128 KiB or so, and a stream must hold more than one piece for others to catch up.
+priv const MANY_HOLD: u64 = 262144
 
 priv struct Lane { h: [u32; 4], buf: Vec<u8>, at: u64, total: u64 }
 
 /// MD5 of `n` streams, such as the parts of one upload, hashed eight at a time when their data
-/// arrives together. Each stream holds back at most 32 KiB, so memory is fixed. The digests are the
+/// arrives together. Each stream holds back at most 256 KiB, so memory is fixed. The digests are the
 /// same as `Md5` gives each stream alone.
 pub struct Md5Many { lanes: Vec<Lane> }
 
@@ -297,15 +298,11 @@ priv fn md5x8(mut h: [simd<u32, 8>; 4], lanes: [Lane], idx: [u64; 8], blocks: u6
     let o6 = lanes[idx[6]].at
     let o7 = lanes[idx[7]].at
     let ones = sp(0xffffffff)
-    let m: [simd<u32, 8>; 16] = [sp(0); 16]
     for blk in 0..blocks {
         let o = blk * 64
-        for j in 0..16 {
-            let q = o + j * 4
-            m[j] = std.simd.u32x8.from_array([std.bytes.load_u32_le(b0, o0 + q), std.bytes.load_u32_le(b1, o1 + q),
-                std.bytes.load_u32_le(b2, o2 + q), std.bytes.load_u32_le(b3, o3 + q), std.bytes.load_u32_le(b4, o4 + q),
-                std.bytes.load_u32_le(b5, o5 + q), std.bytes.load_u32_le(b6, o6 + q), std.bytes.load_u32_le(b7, o7 + q)])
-        }
+        let x = gather8(b0, o0 + o, b1, o1 + o, b2, o2 + o, b3, o3 + o, b4, o4 + o, b5, o5 + o, b6, o6 + o, b7, o7 + o)
+        let y = gather8(b0, o0 + o + 32, b1, o1 + o + 32, b2, o2 + o + 32, b3, o3 + o + 32, b4, o4 + o + 32, b5, o5 + o + 32, b6, o6 + o + 32, b7, o7 + o + 32)
+        let m: [simd<u32, 8>; 16] = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]
         let a = h[0]
         let b = h[1]
         let c = h[2]
@@ -376,4 +373,41 @@ priv fn md5x8(mut h: [simd<u32, 8>; 4], lanes: [Lane], idx: [u64; 8], blocks: u6
         b = c + std.simd.u32x8.rotate_left(b + (d ^ (c | (a ^ ones))) + m[9] + sp(0xeb86d391), 21)
         h = [h[0] + a, h[1] + b, h[2] + c, h[3] + d]
     }
+}
+
+// The transpose of runtime benchmarks: 32 bytes of each of eight streams to one word per vector.
+@inline(always) priv fn zip32(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]),
+     std.simd.u32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]])]
+}
+@inline(always) priv fn zip64(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]),
+     std.simd.u32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]])]
+}
+@inline(always) priv fn perm128(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]),
+     std.simd.u32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])]
+}
+
+@inline(always) priv fn gather8(b0: [u8], o0: u64, b1: [u8], o1: u64, b2: [u8], o2: u64, b3: [u8], o3: u64,
+    b4: [u8], o4: u64, b5: [u8], o5: u64, b6: [u8], o6: u64, b7: [u8], o7: u64) -> [simd<u32, 8>; 8] {
+    let a = zip32(std.simd.u32x8.load(b0, o0), std.simd.u32x8.load(b1, o1))
+    let b = zip32(std.simd.u32x8.load(b2, o2), std.simd.u32x8.load(b3, o3))
+    let c = zip32(std.simd.u32x8.load(b4, o4), std.simd.u32x8.load(b5, o5))
+    let e = zip32(std.simd.u32x8.load(b6, o6), std.simd.u32x8.load(b7, o7))
+    let u0 = zip64(a[0], b[0])
+    let u1 = zip64(a[1], b[1])
+    let u2 = zip64(c[0], e[0])
+    let u3 = zip64(c[1], e[1])
+    let p0 = perm128(u0[0], u2[0])
+    let p1 = perm128(u0[1], u2[1])
+    let p2 = perm128(u1[0], u3[0])
+    let p3 = perm128(u1[1], u3[1]);
+    [p0[0], p1[0], p2[0], p3[0], p0[1], p1[1], p2[1], p3[1]]
 }

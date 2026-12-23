@@ -97,8 +97,12 @@ priv fn start_copy(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, now: base.Now, 
     o.judged = true
     let gone = if s.obj is .Some(x) { x.deleted && s.vid.is_none() } else { true }
     if gone {
-        if !may_list(a, o, s.bucket, s.key, s.settings) { fail refuse("AccessDenied", "Access Denied") }
-        fail if s.obj.is_some() { base.s3("NoSuchKey") } else { fault_of(all[1]) }
+        let f = if s.obj.is_some() { base.s3("NoSuchKey") } else { fault_of(all[1]) }
+        if s.obj.is_none() && f.code() != "NoSuchKey" && f.code() != "NoSuchVersion" { fail f }
+        if !may_list(a, o, s.bucket, s.key, s.settings) { f = refuse("AccessDenied", "Access Denied") }
+        o.refusal = .Some(f.clone())
+        if s.obj.is_none() && fetch(mut a, mut o, s.settings, s.key, s.vid, now, mut out) { return }
+        fail f
     }
     let .Some(x) = s.obj else { fail base.s3("InternalError") }
     if x.deleted { fail refuse("InvalidRequest", "The source of a copy request may not specifically refer to a delete marker by version id.") }
