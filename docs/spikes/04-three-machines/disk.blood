@@ -1,0 +1,190 @@
+/// One machine's disk: Blood's `std.sim.SimFs`, which knows what a power cut keeps, tears or loses.
+/// Bytes are written when an operation starts and synced when it finishes, so a crash in between
+/// can leave any mix.
+namespace three
+
+pub struct Disk {
+    fs: std.sim.SimFs
+    fd: i32
+    path: str
+    no: u64
+    open_: Vec<i32>
+    old: str
+    /// A new log file's name still has to be synced, not only its bytes.
+    fresh: bool
+    dels: Vec<u64>
+    pub puts: Vec<(u64, u64)>
+    files: Map<u64, Vec<str>>
+    /// Bytes written, for the report: log, and shards at a quarter of a table each.
+    pub wal_bytes: u64
+    pub shard_bytes: u64
+    pub syncs: u64
+}
+
+pub fn Disk.new() -> Disk {
+    Disk {
+        fs: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }),
+        fd: 0 - 1, path: "", no: 0, open_: [], old: "", fresh: false, dels: [], puts: [], files: Map.new(),
+        wal_bytes: 0, shard_bytes: 0, syncs: 0,
+    }
+}
+
+/// These disks are never told to fail an operation, so a failure is a bug in the simulator.
+priv fn run(mut d: Disk, op: std.sim.SimOp) -> std.sim.SimOut {
+    try { std.sim.sim_fs_run(mut d.fs, op)? } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            std.sim.SimOut.Done
+        }
+    }
+}
+
+priv fn open(mut d: Disk, path: str, how: std.sys.OpenHow) -> i32 {
+    if run(mut d, .Open { path: path.clone(), how }) is .Fd(raw) { raw } else { 0 - 1 }
+}
+
+priv fn sync_names(mut d: Disk) {
+    let fd = open(mut d, "/", .Read)
+    let _ = run(mut d, .Sync(fd))
+    let _ = run(mut d, .Close(fd))
+}
+
+pub fn Disk.start(mut d: Disk, b: Batch) {
+    if b.rotate {
+        d.old = d.path.clone()
+        d.fresh = true
+        if d.fd >= 0 { let _ = run(mut d, .Close(d.fd)) }
+        d.no += 1
+        d.path = "/w${d.no}"
+        d.fd = open(mut d, d.path.clone(), .Append)
+    }
+    if b.wal.len() > 0 {
+        d.wal_bytes += b.wal.len()
+        let bytes = b.wal.view_of().to_vec()
+        let _ = run(mut d, .WriteFd { fd: d.fd, bytes })
+    }
+    for s in b.shards {
+        let path = "/b${s.id}-${s.mask}"
+        d.puts.push((s.id, s.mask))
+        // A repeated request must not reopen a file that is already synced: a crash could tear it.
+        let names: Vec<str> = d.files.lookup(s.id) ?? []
+        if names.contains(path) { continue }
+        let fd = open(mut d, path.clone(), .Truncate)
+        let bytes = shard_file(s.mask, s.rows)
+        d.shard_bytes += s.rows.len() * 32 * bits(s.mask) / 4
+        let _ = run(mut d, .WriteFd { fd, bytes })
+        d.open_.push(fd)
+        names.push(path)
+        d.files.insert(s.id, move names)
+    }
+    d.dels = b.dels.clone()
+}
+
+/// Finishes the running operation. Returns the blobs it removed.
+pub fn Disk.finish(mut d: Disk) -> Vec<u64> {
+    d.syncs += 1
+    if d.fd >= 0 { let _ = run(mut d, .Sync(d.fd)) }
+    let fds = std.mem.replace(mut d.open_, [])
+    for fd in fds {
+        let _ = run(mut d, .Sync(fd))
+        let _ = run(mut d, .Close(fd))
+    }
+    if fds.len() > 0 || d.fresh { sync_names(mut d) }
+    d.fresh = false
+    if d.old.len() > 0 {
+        let _ = run(mut d, .Remove(d.old.clone()))
+        d.old = ""
+    }
+    let dels = std.mem.replace(mut d.dels, [])
+    for id in dels {
+        if d.files.lookup(id) is .Some(names) {
+            for p in names { let _ = run(mut d, .Remove(p.clone())) }
+            let _ = d.files.remove(id)
+        }
+    }
+    dels
+}
+
+priv fn read_file(mut d: Disk, path: str) -> Vec<u8> {
+    if run(mut d, .Read(path.clone())) is .Bytes(bytes) { bytes.clone() } else { [] }
+}
+
+/// Every shard of blob `id` this disk holds.
+pub fn Disk.shards(mut d: Disk, id: u64) -> (u64, Vec<Row>) {
+    let mask: u64 = 0
+    let rows: Vec<Row> = []
+    let names: Vec<str> = d.files.lookup(id) ?? []
+    for p in names {
+        let s = read_shard(read_file(mut d, p).view_of())
+        if s.0 != 0 {
+            mask = mask | s.0
+            rows = s.1.clone()
+        }
+    }
+    (mask, rows)
+}
+
+/// Power loss: unsynced bytes and names are kept, lost or torn as `seed` decides.
+pub fn Disk.crash(mut d: Disk, seed: u64) {
+    std.sim.sim_fs_crash(mut d.fs, seed)
+    d.fd = 0 - 1
+    d.path = ""
+    d.open_.clear()
+    d.old = ""
+    d.fresh = false
+    d.dels.clear()
+    d.puts.clear()
+}
+
+/// Reads the disk after a start: the newest complete log, and every intact shard.
+pub fn Disk.recover(mut d: Disk) -> Found {
+    let found = Found { man: Manifest.empty() }
+    d.files = Map.new()
+    let logs: Vec<u64> = []
+    let names: Vec<str> = []
+    if run(mut d, .List("/")) is .Entries(entries) {
+        for e in entries { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        if name.starts_with("w") {
+            logs.push(std.num.parse_u64(name.replace("w", "")) ?? 0)
+        } else if name.starts_with("b") {
+            let own = name.replace("b", "")
+            let parts = own.split("-")
+            let id = std.num.parse_u64(parts[0]) ?? 0
+            let path = "/$name"
+            let s = read_shard(read_file(mut d, path).view_of())
+            if s.0 == 0 {
+                let _ = run(mut d, .Remove(path.clone()))
+            } else {
+                let all: Vec<str> = d.files.lookup(id) ?? []
+                all.push(path.clone())
+                d.files.insert(id, move all)
+            }
+        }
+    }
+    logs.sort()
+    let got = false
+    while logs.len() > 0 {
+        let no = logs[logs.len() - 1]
+        logs.truncate(logs.len() - 1)
+        d.no = std.num.max(d.no, no)
+        let path = "/w$no"
+        if !got && read_log(read_file(mut d, path).view_of()) is .Some(f) {
+            found = f.clone()
+            got = true
+            d.old = path.clone()
+        } else {
+            let _ = run(mut d, .Remove(path.clone()))
+        }
+    }
+    d.path = d.old.clone()
+    d.old = ""
+    let ids = d.files.keys()
+    for id in ids {
+        let s = d.shards(id)
+        found.blobs.push((id, s.0))
+    }
+    found
+}
