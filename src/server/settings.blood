@@ -3,6 +3,8 @@ namespace server
 
 pub struct Settings {
     pub memory: bool
+    /// Data folders, one per disk.
+    pub data: Vec<str>
     pub listen: std.sys.SocketAddr
     /// Gateway cores.
     pub gates: u64
@@ -14,8 +16,10 @@ pub struct Settings {
 pub struct BadSetting { pub why: str }
 
 pub const USAGE: str = """
-usage: s0 server --memory [--listen 127.0.0.1:9000] [--domain NAME] [--gateways N]
+usage: s0 server --data DIR [--data DIR ...] [--listen 127.0.0.1:9000] [--domain NAME] [--gateways N]
+       s0 server --memory [...]
 
+  --data        an empty folder for s0 alone, on a disk of its own. Once for each disk.
   --memory      keep everything in memory. All data is gone when the server stops.
   --listen      the address for S3 clients. Only addresses of this machine itself for now.
   --domain      also accept bucket names in the host name, as in BUCKET.NAME
@@ -27,17 +31,22 @@ Without them, s0 makes a random one and prints it once.
 
 /// `args` come after `s0 server`. `cores` is what this machine has.
 pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
-    let s = Settings { memory: false, listen: std.sys.SocketAddr.localhost(9000), gates: if cores == 0 { 1 } else if cores > 64 { 64 } else { cores }, domain: "" }
+    let s = Settings { memory: false, data: [], listen: std.sys.SocketAddr.localhost(9000), gates: if cores == 0 { 1 } else if cores > 64 { 64 } else { cores }, domain: "" }
     let i: u64 = 0
     while i < args.len() {
         let name = args[i].clone()
         i += 1
         if name == "--memory" { s.memory = true; continue }
-        if name != "--listen" && name != "--domain" && name != "--gateways" { fail BadSetting { why: "unknown option $name" } }
+        if name != "--data" && name != "--listen" && name != "--domain" && name != "--gateways" { fail BadSetting { why: "unknown option $name" } }
         if i == args.len() { fail BadSetting { why: "$name needs a value" } }
         let v = args[i].clone()
         i += 1
-        if name == "--listen" {
+        if name == "--data" {
+            if !v.starts_with("/") { fail BadSetting { why: "--data needs a full path that starts with /" } }
+            let path = std.path.normalize(v)
+            if s.data.contains(path) { fail BadSetting { why: "--data $path is there twice" } }
+            s.data.push(move path)
+        } else if name == "--listen" {
             s.listen = try { std.sys.SocketAddr.parse(v)? } catch { std.Malformed { .. } => fail BadSetting { why: "--listen needs an address and a port, such as 127.0.0.1:9000" } }
             if s.listen.port() == 0 { fail BadSetting { why: "--listen needs a port above 0" } }
             if !is_local(s.listen) { fail BadSetting { why: "--listen only takes addresses of this machine itself for now, such as 127.0.0.1:9000" } }
@@ -46,7 +55,7 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
             if s.gates == 0 || s.gates > 64 { fail BadSetting { why: "--gateways needs a number from 1 to 64" } }
         }
     }
-    if !s.memory { fail BadSetting { why: "only --memory works so far" } }
+    if s.memory == !s.data.is_empty() { fail BadSetting { why: "give either --memory, or --data for each data folder" } }
     s
 }
 

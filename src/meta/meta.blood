@@ -1,5 +1,486 @@
-/// Keys, buckets, documents, flushes and merges. An `Actor` for `Role.Meta`.
+/// The actor for `Role.Meta`. Every voter runs one and applies the log. The leader's also answers.
+///
+/// ```text
+/// change:   gates ─► judge ─► Propose ─► Committed ─► apply ─► answer
+/// question: query ─► Confirm (shared) ─► answer
+/// ```
+/// `judge` and `query` are plain functions. If they need a block of a table that isn't in memory, it is
+/// fetched and they run again.
 namespace meta
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// How often a block is asked for again after a failure, and how many times.
+const RETRY: u64 = 100_000
+const TRIES: u64 = 30
+/// How long the blob store may be silent.
+const SILENT: u64 = 5_000_000
+
+/// A request on its way to an answer.
+priv struct Task {
+    id: u64
+    who: Vec<(base.Addr, u64)>
+    q: base.MetaReq
+    passes: Vec<Pass> = []
+    /// How many of them it is through.
+    inside: u64 = 0
+    /// Blocks it waits for.
+    missing: u64 = 0
+    /// The lowest clock of a majority, and with it the confirmation that this machine leads.
+    clock: Option<u64> = .None
+    asked: bool = false
+    answer: Option<base.MetaRsp> = .None
+    logged: bool = false
+}
+
+/// Bytes on their way from the blob store.
+priv struct Fetch { what: Want, off: u64, len: u64, data: Vec<u8>, at: u64, tries: u64, idle: bool }
+
+/// The state is being read from a checkpoint. What the log says meanwhile waits.
+priv struct Loading { blob: base.BlobRef, id: u64, data: Vec<u8>, at: u64, idle: bool, later: Vec<base.LogEv> }
+
+pub struct Meta {
+    pub me: base.Addr
+    pub s: State
+    c: Cache
+    loading: Option<Loading>
+    /// The term this machine leads, once it may serve.
+    term: Option<u64>
+    hint: u32
+    last_id: u64
+
+    // Only the leader has any of these. They go when it stops leading.
+    tasks: Map<u64, Task>
+    open: Map<(base.Addr, u64), u64>
+    ready: std.VecDeque<u64>
+    gates: Gates
+    next_pos: u64
+    next_session: u64
+    /// Entries to propose at the end of this turn.
+    ops: Vec<base.Op>
+    /// The task of each entry that was proposed and isn't confirmed yet, in order. 0 is the actor's own work.
+    sent: std.VecDeque<u64>
+    repeats: Map<Asked, u64>
+    fencing: Set<u64>
+    asking: Vec<u64>
+    round: Option<(u64, Vec<u64>)>
+    fetches: Map<u64, Fetch>
+    fetching: Map<Want, u64>
+    waiting: Map<Want, Vec<u64>>
+    /// Rows that one listing may look at.
+    pub list_work: u64
+}
+
+/// `seed` is unused so far: nothing here is random.
+pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
+    let _ = seed
+    Meta {
+        me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
+        gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], round: .None,
+        fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
+    }
+}
+pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
+
+priv fn new_id(mut a: Meta) -> u64 { a.last_id += 1; a.last_id }
+priv fn log_at(a: Meta) -> base.Addr { base.at(a.me.node, .Log) }
+priv fn blob_at(a: Meta) -> base.Addr { base.at(a.me.node, .Blob) }
+
+impl base.Actor for Meta {
+    fn on_mail(mut a: Meta, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        match m.msg {
+            .MetaReq { r } => request(mut a, m.from, m.id, r, mut out),
+            .LogEv { e } => {
+                let busy = false
+                if a.loading is .Some(_) { busy = !(e is .Start { .. }) }
+                if busy { wait_for_state(mut a, e) } else { on_log(mut a, m.id, e, now, mut out) }
+            }
+            .BlobRsp { r } => on_blob(mut a, m.id, r, now, mut out),
+            _ => return
+        }
+        settle(mut a, now, mut out)
+    }
+
+    fn on_time(mut a: Meta, now: base.Now, mut out: base.Out) {
+        if std.mem.replace(mut a.loading, .None) is .Some(l0) {
+            let l = l0.clone()
+            if (l.idle && now.mono - l.at > RETRY) || now.mono - l.at > SILENT {
+                if !l.idle { out.send(blob_at(a), l.id, .Read, .BlobReq { r: .Cancel }) }
+                a.loading = .Some(move l)
+                read_state(mut a, now, mut out)
+            } else { a.loading = .Some(move l) }
+        }
+        let again: Vec<u64> = []
+        a.fetches.for_each { id, f => if (f.idle && now.mono - f.at > RETRY) || now.mono - f.at > SILENT { again.push(id) } }
+        for id in again {
+            let .Some(f) = a.fetches.remove(id) else { continue }
+            if !f.idle { out.send(blob_at(a), id, .Read, .BlobReq { r: .Cancel }) }
+            retry(mut a, move f, now, mut out)
+        }
+        settle(mut a, now, mut out)
+    }
+}
+
+// ---- Following the log
+
+priv fn wait_for_state(mut a: Meta, e: base.LogEv) {
+    let .Some(l0) = std.mem.replace(mut a.loading, .None) else { return }
+    let l = move l0
+    l.later.push(e.clone())
+    a.loading = .Some(move l)
+}
+
+priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base.Out) {
+    match e {
+        .Start { checkpoint, at } => {
+            step_down(mut a, base.NO_NODE, mut out)
+            a.s = State.new()
+            a.c = Cache.new(a.c.limit)
+            a.loading = .None
+            if checkpoint is .Some(blob) {
+                a.loading = .Some(Loading { blob, id: 0, data: [], at: 0, idle: true, later: [] })
+                read_state(mut a, now, mut out)
+            } else { a.s.at = at }
+        }
+        .Led { term } => {
+            a.term = .Some(term)
+            a.hint = a.me.node
+            a.next_pos = a.s.pos + 1
+            a.next_session = a.s.opened + 1
+        }
+        .Lost { hint, .. } => step_down(mut a, hint, mut out),
+        .Committed { entries } => for x in entries { on_entry(mut a, x, mut out) },
+        .ReadOk { clock } => on_round(mut a, id, .Some(clock), mut out),
+        .ReadFailed { hint } => {
+            a.hint = hint
+            on_round(mut a, id, .None, mut out)
+        }
+    }
+}
+
+priv fn on_entry(mut a: Meta, e: base.Entry, mut out: base.Out) {
+    // After a restart the log may begin before the checkpoint ends.
+    if e.pos.index <= a.s.at.index { return }
+    a.s.apply(e)
+    if a.term is .Some(t) && t == e.pos.term {
+        // Nobody else proposes these, and they are confirmed in the order they were proposed.
+        let rsp: base.MetaRsp = match e.op {
+            .Apply { answer, .. } => base.decode<base.MetaRsp>(answer) catch { std.Malformed { .. } => base.MetaRsp.Failed { fault: .Unknown } },
+            .Session { n, .. } => .Session { n },
+            .Fence { n } => { let _ = a.fencing.remove(n); .Ok }
+            .Freed { .. } | .Edit { .. } => .Ok,
+            _ => return
+        }
+        let id = a.sent.pop_front() ?? 0
+        if id != 0 { finish(mut a, id, rsp, mut out) }
+    }
+}
+
+/// Everybody who still waits hears that nothing is known, or where to ask.
+priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
+    a.term = .None
+    a.hint = if hint == a.me.node { base.NO_NODE } else { hint }
+    for t in a.tasks.values_view() {
+        let f: base.Fault = if t.logged { .Unknown } else { .NotLeader { hint: a.hint } }
+        for w in t.who { out.reply(w.0, w.1, .MetaRsp { r: .Failed { fault: f.clone() } }) }
+    }
+    for id in a.fetches.keys_view() { out.send(blob_at(a), id, .Read, .BlobReq { r: .Cancel }) }
+    a.tasks = Map.new()
+    a.open = Map.new()
+    a.ready = std.VecDeque.new()
+    a.gates = Gates.new()
+    a.ops = []
+    a.sent = std.VecDeque.new()
+    a.repeats = Map.new()
+    a.fencing = Set.new()
+    a.asking = []
+    a.round = .None
+    a.fetches = Map.new()
+    a.fetching = Map.new()
+    a.waiting = Map.new()
+}
+
+// ---- Requests
+
+priv fn request(mut a: Meta, from: base.Addr, id: u64, r: base.MetaReq, mut out: base.Out) {
+    if a.term.is_none() { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
+    // The same question again, because the answer takes long.
+    if a.open.contains((from, id)) { return }
+    let t = Task { id: new_id(mut a), who: [(from, id)], q: r.clone() }
+    let go = true
+    match r {
+        .Commit { req, change, .. } => {
+            if a.s.fenced(req.session) || a.fencing.contains(req.session) { return fail_to(from, id, .Fenced, mut out) }
+            if req.session != 0 {
+                if a.s.earlier(req) is .Some(x) { return out.reply(from, id, .MetaRsp { r: x.clone() }) }
+                if a.repeats.get_cloned(asked(req)) is .Some(first) {
+                    a.open.insert((from, id), first)
+                    let _ = a.tasks.modify(first) { x => x.who.push((from, id)) }
+                    return
+                }
+                a.repeats.insert(asked(req), t.id)
+            }
+            t.passes = passes(change)
+        }
+        .OpenSession { node, lane } => {
+            propose(mut a, t.id, .Session { n: base.session_number(a.s.cluster.generation, a.next_session), node, lane })
+            a.next_session += 1
+            t.logged = true
+            go = false
+        }
+        .Fence { session } => {
+            let _ = a.fencing.insert(session)
+            propose(mut a, t.id, .Fence { n: session })
+            t.logged = true
+            go = false
+        }
+        .Freed { blobs } => {
+            propose(mut a, t.id, .Freed { blobs: blobs.clone() })
+            t.logged = true
+            go = false
+        }
+        _ => { a.asking.push(t.id); t.asked = true }
+    }
+    a.open.insert((from, id), t.id)
+    let tid = t.id
+    a.tasks.insert(tid, move t)
+    if go { advance(mut a, tid) }
+}
+
+priv fn fail_to(to: base.Addr, id: u64, f: base.Fault, mut out: base.Out) { out.reply(to, id, .MetaRsp { r: .Failed { fault: f.clone() } }) }
+
+/// Takes the next gates. Through all of them, the task may be judged.
+priv fn advance(mut a: Meta, id: u64) {
+    let .Some(t) = a.tasks.remove(id) else { return }
+    while t.inside < t.passes.len() {
+        if !a.gates.enter(t.passes[t.inside], id) { a.tasks.insert(id, move t); return }
+        t.inside += 1
+    }
+    a.tasks.insert(id, move t)
+    a.ready.push_back(id)
+}
+
+priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
+    a.ops.push(move op)
+    a.sent.push_back(task)
+}
+
+/// Answers and forgets a task, and lets the next ones through its gates.
+priv fn finish(mut a: Meta, id: u64, rsp: base.MetaRsp, mut out: base.Out) {
+    let .Some(t) = a.tasks.remove(id) else { return }
+    for w in t.who {
+        out.reply(w.0, w.1, .MetaRsp { r: rsp.clone() })
+        let _ = a.open.remove(w)
+    }
+    if t.q is .Commit { req, .. } && req.session != 0 { let _ = a.repeats.remove(asked(req)) }
+    for i in 0..t.inside {
+        for next in a.gates.leave(t.passes[i]) {
+            let _ = a.tasks.modify(next) { x => x.inside += 1 }
+            advance(mut a, next)
+        }
+    }
+}
+
+/// Runs a task as far as it gets.
+priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
+    let .Some(t) = a.tasks.remove(id) else { return }
+    a.c.wants = []
+    if t.q is .Commit { req, docs, change } {
+        // Both may have changed while it waited.
+        let stop: Option<base.Fault> = if a.s.fenced(req.session) || a.fencing.contains(req.session) { .Some(.Fenced) }
+            else if docs != 0 && docs < a.s.docs_ver { .Some(.StaleDocs { ver: a.s.docs_ver }) } else { .None }
+        if stop is .Some(f) { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: f.clone() }, mut out) }
+        let k = Case { pos: a.next_pos, wall: now.wall, clock: t.clock }
+        let v: Verdict = try { judge(a.s, mut a.c, k, change)? } catch {
+            Wait { .. } => return hold(mut a, move t, now, mut out)
+            NoClock { .. } => {
+                a.asking.push(id)
+                t.asked = true
+                a.tasks.insert(id, move t)
+                return
+            }
+            Broken { .. } => { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: .Damaged }, mut out) }
+        }
+        a.next_pos += 1
+        t.logged = true
+        a.tasks.insert(id, move t)
+        // Refusals are remembered too. Otherwise a late copy of a refused PUT could succeed after its data was freed.
+        propose(mut a, id, .Apply { req, pos: k.pos, at_ms: now.wall, answer: base.encode(v.answer), effects: if v.effects.is_empty() { [] } else { base.encode(v.effects) } })
+        return
+    }
+    let rsp: base.MetaRsp = try { query(a.s, mut a.c, t.q, a.list_work)? } catch {
+        Wait { .. } => return hold(mut a, move t, now, mut out)
+        Broken { .. } => .Failed { fault: .Damaged }
+    }
+    if t.clock.is_some() { a.tasks.insert(id, move t); return finish(mut a, id, rsp, mut out) }
+    // The gateway may start fetching the data while the log confirms that we lead.
+    if rsp is .Found { obj, .. } && !(obj.body.is_empty() || (obj.body[0] is .Inline { .. })) {
+        for w in t.who { out.reply(w.0, w.1, .MetaRsp { r: .Early { obj: obj.clone() } }) }
+    }
+    t.answer = .Some(move rsp)
+    a.tasks.insert(id, move t)
+}
+
+/// The log's answer to `Confirm`: with a clock if we lead.
+priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
+    let .Some(r) = a.round else { return }
+    if r.0 != id { return }
+    let who = r.1.clone()
+    a.round = .None
+    for w in who {
+        let .Some(t) = a.tasks.remove(w) else { continue }
+        t.clock = clock
+        let answer = t.answer.clone()
+        let judged = t.q is .Commit { .. }
+        a.tasks.insert(w, move t)
+        if clock.is_none() { finish(mut a, w, .Failed { fault: .NotLeader { hint: a.hint } }, mut out) }
+        else if answer is .Some(x) { finish(mut a, w, x, mut out) }
+        else if judged { a.ready.push_back(w) }
+    }
+}
+
+/// The end of every turn: runs what can run, then sends what that asks for.
+priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
+    let .Some(term) = a.term else { return }
+    while a.ready.pop_front() is .Some(id) { run(mut a, id, now, mut out) }
+    if !a.ops.is_empty() { out.send(log_at(a), term, .Read, .LogReq { r: .Propose { ops: std.mem.take(mut a.ops) } }) }
+    // One round at a time, for everybody who asked before it began.
+    if a.round.is_none() && !a.asking.is_empty() {
+        let id = new_id(mut a)
+        a.round = .Some((id, std.mem.take(mut a.asking)))
+        out.send(log_at(a), id, .Read, .LogReq { r: .Confirm })
+    }
+}
+
+// ---- Fetching
+
+/// Puts a task aside until the blocks it wants are here.
+priv fn hold(mut a: Meta, move t: Task, now: base.Now, mut out: base.Out) {
+    let id = t.id
+    let wants = std.mem.take(mut a.c.wants)
+    assert !wants.is_empty()
+    t.missing = wants.len()
+    a.tasks.insert(id, move t)
+    for w in wants {
+        a.waiting.push_entry(w, id)
+        if a.fetching.contains(w) { continue }
+        start(mut a, w, 0, now, mut out)
+    }
+}
+
+/// Asks for a block, or for the index: its footer first, then the rest.
+priv fn start(mut a: Meta, w: Want, tries: u64, now: base.Now, mut out: base.Out) {
+    let blob: Option<base.BlobRef> = .None
+    for t in a.s.tables { if t.blob.id == w.blob { blob = .Some(t.blob) } }
+    let at: Option<(u64, u64)> = if blob is .Some(b) && w.block == INDEX { .Some((b.len - std.num.min(b.len, table.FOOTER), std.num.min(b.len, table.FOOTER))) } else { a.c.place(w) }
+    // A table that was merged away: whoever wanted it asks the new list.
+    let .Some(b) = blob else { return arrived(mut a, w) }
+    let .Some(x) = at else { return arrived(mut a, w) }
+    read(mut a, b, Fetch { what: w, off: x.0, len: x.1, data: [], at: now.mono, tries, idle: false }, mut out)
+}
+priv fn read(mut a: Meta, blob: base.BlobRef, move f: Fetch, mut out: base.Out) {
+    let id = new_id(mut a)
+    out.send(blob_at(a), id, .Read, .BlobReq { r: .Read { blob, off: f.off, len: f.len, room: f.len } })
+    a.fetching.insert(f.what, id)
+    a.fetches.insert(id, move f)
+}
+
+priv fn retry(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
+    if f.tries < TRIES { return start(mut a, f.what, f.tries + 1, now, mut out) }
+    let _ = a.fetching.remove(f.what)
+    // Nothing was judged or logged, so asking again is safe.
+    for id in a.waiting.remove(f.what) ?? [] { finish(mut a, id, .Failed { fault: .Busy }, mut out) }
+}
+
+/// Wakes everybody who waited for a block.
+priv fn arrived(mut a: Meta, w: Want) {
+    let _ = a.fetching.remove(w)
+    for id in a.waiting.remove(w) ?? [] {
+        let .Some(t) = a.tasks.remove(id) else { continue }
+        t.missing -= std.num.min(t.missing, 1)
+        let go = t.missing == 0
+        a.tasks.insert(id, move t)
+        if go { a.ready.push_back(id) }
+    }
+}
+
+priv fn on_blob(mut a: Meta, id: u64, r: base.BlobRsp, now: base.Now, mut out: base.Out) {
+    let mine = if a.loading is .Some(l) { l.id == id } else { false }
+    if mine { return on_state(mut a, r, now, mut out) }
+    let .Some(f) = a.fetches.remove(id) else { return }
+    f.at = now.mono
+    match r {
+        .Data { data, last } => {
+            f.data.push_bytes(data)
+            if !last { a.fetches.insert(id, move f); return }
+            if f.data.len() != f.len { return again_later(mut a, id, move f) }
+            fetched(mut a, move f, now, mut out)
+        }
+        .Failed { .. } => again_later(mut a, id, move f),
+        _ => { a.fetches.insert(id, move f) }
+    }
+}
+priv fn again_later(mut a: Meta, id: u64, move f: Fetch) {
+    f.idle = true
+    a.fetches.insert(id, move f)
+}
+
+priv fn fetched(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
+    let w = f.what
+    if w.block != INDEX {
+        let keep: Set<Want> = Set.new()
+        for k in a.waiting.keys_view() { let _ = keep.insert(k) }
+        a.c.trim(keep)
+        a.c.add_block(w, move f.data)
+        return arrived(mut a, w)
+    }
+    let blob: Option<base.BlobRef> = .None
+    for t in a.s.tables { if t.blob.id == w.blob { blob = .Some(t.blob) } }
+    let .Some(b) = blob else { return arrived(mut a, w) }
+    let good = try {
+        if f.off + table.FOOTER == b.len && f.len == table.FOOTER {
+            let (off, len) = table.index_at(f.data, b.len)?
+            read(mut a, b, Fetch { what: w, off, len, data: [], at: now.mono, tries: f.tries, idle: false }, mut out)
+        } else {
+            a.c.add_index(w.blob, table.Index.open(f.data)?)
+            arrived(mut a, w)
+        }
+        true
+    } catch { std.Malformed { .. } => false }
+    // Checked by the blob store and still wrong. Another try may read other shards.
+    if !good { retry(mut a, move f, now, mut out) }
+}
+
+// ---- Loading a checkpoint
+
+priv fn read_state(mut a: Meta, now: base.Now, mut out: base.Out) {
+    let id = new_id(mut a)
+    let .Some(l0) = std.mem.replace(mut a.loading, .None) else { return }
+    let l = move l0
+    l.id = id
+    l.data = []
+    l.at = now.mono
+    l.idle = false
+    out.send(blob_at(a), id, .Read, .BlobReq { r: .Read { blob: l.blob, off: 0, len: l.blob.len, room: l.blob.len } })
+    a.loading = .Some(move l)
+}
+
+priv fn on_state(mut a: Meta, r: base.BlobRsp, now: base.Now, mut out: base.Out) {
+    let .Some(l0) = std.mem.replace(mut a.loading, .None) else { return }
+    let l = move l0
+    l.at = now.mono
+    if r is .Data { data, last } {
+        l.data.push_bytes(data)
+        if !last { a.loading = .Some(move l); return }
+        let s: Result<State, std.Malformed> = try { State.load(base.decode<base.Checkpoint>(l.data)?, l.blob)? }
+        match move s {
+            .Ok(x) => {
+                a.s = move x
+                for e in l.later { on_log(mut a, 0, e, now, mut out) }
+                return
+            }
+            .Err(_) => {}
+        }
+    }
+    // Without the state there is nothing to do but to try again.
+    l.idle = true
+    a.loading = .Some(move l)
+}

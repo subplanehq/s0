@@ -6,6 +6,7 @@ namespace blob
 priv enum Health { Good, Missing, Damaged, Broken }
 
 /// One shard, as this read sees it.
+@derive(Copy)
 priv struct View {
     /// 0 is where the group map has it. 1 is where it still is while it moves.
     place: u64
@@ -86,16 +87,25 @@ priv fn start_read(mut a: Blob, name: Name, class: base.Class, blob: base.BlobRe
 priv fn look(a: Blob, mut r: Read) {
     r.ver = a.state.map_ver
     r.views = []
-    for _ in 0..r.blob.code.total() { r.views.push(View { place: 0, health: .Good, ask: 0, late: false }) }
+    for _ in 0..shards_of(a, r.blob) { r.views.push(View { place: 0, health: .Good, ask: 0, late: false }) }
 }
 
-/// The disk of a shard that a read should ask now.
+/// How many shards there may be. A group of copies can have grown since the blob was written, and then
+/// repair has added copies that `code` doesn't count.
+priv fn shards_of(a: Blob, b: base.BlobRef) -> u64 {
+    if b.code.data() > 1 { return b.code.total() }
+    let now: u64 = if a.state.group_at(b.group) is .Some(i) { a.state.groups[i].disks.len() } else { 0 }
+    std.num.max(std.num.min(now, 64), b.code.total())
+}
+
+/// The disk of a shard that a read should ask now. An old place counts only while its disk works: it can
+/// also be one that was lost, or no disk at all.
 priv fn disk_of(a: Blob, b: base.BlobRef, shard: u64, place: u64) -> Option<u32> {
     let .Some(i) = a.state.group_at(b.group) else { return .None }
     let g = a.state.groups[i]
     if place == 0 { return g.disks.get_cloned(shard) }
     let .Some(d) = g.from.get_cloned(shard) else { return .None }
-    if place == 1 && g.disks.get_view(shard) != .Some(d) { .Some(d) } else { .None }
+    if place == 1 && g.disks.get_view(shard) != .Some(d) && usable(a.homes, d) { .Some(d) } else { .None }
 }
 
 priv fn with_read(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, p: Pull) {
@@ -165,7 +175,7 @@ priv fn why(r: Read) -> base.Fault {
         if v.health is .Missing { missing += 1 }
         if v.health is .Damaged { damaged += 1 }
     }
-    if missing > r.blob.code.total() - r.blob.code.data() || (missing > 0 && damaged == 0) { .Gone } else { .Damaged }
+    if missing > r.views.len() - r.blob.code.data() || (missing > 0 && damaged == 0) { .Gone } else { .Damaged }
 }
 
 priv fn restart(mut a: Blob, mut r: Read) {
@@ -173,7 +183,10 @@ priv fn restart(mut a: Blob, mut r: Read) {
     for q in mut r.parts {
         for w in q.waits { let _ = a.asks.remove(w.ask) }
         q.waits = []
+        q.got = []
         q.wide = false
+        // There may be fewer copies now.
+        q.first = q.shard
     }
     r.fix = []
     look(a, mut r)
@@ -208,7 +221,7 @@ priv fn plan(mut a: Blob, mut r: Read, now: base.Now) {
 
 /// Which copy to read: one on this machine, else any that answers.
 priv fn nearest(mut a: Blob, r: Read, now: base.Now) -> u8 {
-    let total = r.blob.code.total()
+    let total = r.views.len()
     let start = roll(mut a, total)
     let best: u64 = 0
     let points: u64 = 0
@@ -376,25 +389,28 @@ priv fn finish(mut a: Blob, mut r: Read, i: u64) {
     let one = r.blob.code.data() == 1
     for g in q.got {
         if !g.right || (!one && g.shard != q.shard) || g.from > q.at || g.from + g.data.len() < q.at + q.len { continue }
-        r.parts[i].ready = .Some(g.data.slice(q.at - g.from, q.at - g.from + q.len))
+        r.parts[i].ready = .Some(part_of(g.data, q.at - g.from, q.at - g.from + q.len))
         return
     }
     if !q.wide || one { return }
+    let there: u64 = 0
+    for g in q.got { if g.right && g.from <= q.from && g.from + g.data.len() >= q.to { there += 1 } }
+    if there < r.blob.code.data() { return }
     let have: Vec<(u8, Vec<u8>)> = []
     for g in q.got {
         if !g.right || g.from > q.from || g.from + g.data.len() < q.to { continue }
-        have.push((g.shard, g.data.slice(q.from - g.from, q.to - g.from)))
+        have.push((g.shard, part_of(g.data, q.from - g.from, q.to - g.from)))
     }
-    if have.len() < r.blob.code.data() { return }
     let data = coding.rebuild(r.blob.code, have, q.shard) ?? []
     let (from, at, len, shard) = (q.from, q.at, q.len, q.shard)
     a.rebuilt += 1
     if data.is_empty() || !check_rebuilt(r.blob, shard, from, data, agreed(a, r.blob.id, have)) {
         // Every source was right by its own checksums, so the blob was wrong from the start.
         for v in mut r.views { v.health = .Damaged }
+        r.parts[i].got = []
         return
     }
-    r.parts[i].ready = .Some(data.slice(at - from, at - from + len))
+    r.parts[i].ready = .Some(part_of(data, at - from, at - from + len))
 }
 
 /// The checksums of all data blocks, as most of the given shards have them.

@@ -1,0 +1,239 @@
+/// The actor when the log is slow, loses its leader, or repeats requests.
+namespace meta
+
+/// A log that confirms only when told to. Mail to it is kept in order.
+priv struct Slow {
+    a: Meta
+    now: base.Now
+    term: u64
+    index: u64
+    /// Proposed and not confirmed.
+    open: Vec<base.Op>
+    confirms: Vec<u64>
+    /// Answers to clients: address lane and ID.
+    said: Vec<(u32, u64, base.MetaRsp)>
+}
+priv fn slow() -> Slow {
+    let w = Slow { a: Meta.new(ME, 1), now: base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }, term: 0, index: 0, open: [], confirms: [], said: [] }
+    tell(mut w, 0, .Start { checkpoint: .None, at: base.LogPos { term: 0, index: 0 } })
+    elect(mut w, 0)
+    w
+}
+priv fn mail(mut w: Slow, from: base.Addr, id: u64, move msg: base.Msg) {
+    let out = base.Out.new(ME)
+    base.Actor.on_mail(mut w.a, w.now, base.Mail { from, to: ME, id, class: .Read, msg: move msg }, mut out)
+    for m in out.mail {
+        match m.msg {
+            .LogReq { r } => match r {
+                .Propose { ops } => { if m.id == w.term { for x in ops { w.open.push(x.clone()) } } }
+                .Confirm => w.confirms.push(m.id),
+                _ => {}
+            },
+            .MetaRsp { r } => w.said.push((m.to.lane, m.id, r.clone())),
+            _ => {}
+        }
+    }
+}
+priv fn tell(mut w: Slow, id: u64, move e: base.LogEv) { mail(mut w, base.at(0, .Log), id, .LogEv { e: move e }) }
+priv fn send(mut w: Slow, client: u32, id: u64, q: base.MetaReq) { mail(mut w, base.at_lane(1, .S3, client), id, .MetaReq { r: q.clone() }) }
+
+/// Confirms the first `n` open proposals.
+priv fn confirm(mut w: Slow, n: u64) {
+    let entries: Vec<base.Entry> = []
+    let rest: Vec<base.Op> = []
+    for i in 0..w.open.len() {
+        if i >= n { rest.push(w.open[i].clone()); continue }
+        w.index += 1
+        entries.push(base.Entry { pos: base.LogPos { term: w.term, index: w.index }, tag: base.FIRST_TAG, op: w.open[i].clone() })
+    }
+    w.open = move rest
+    if !entries.is_empty() { tell(mut w, 0, .Committed { entries: move entries }) }
+}
+priv fn reads(mut w: Slow) {
+    for id in std.mem.take(mut w.confirms) { tell(mut w, id, .ReadOk { clock: w.now.wall }) }
+}
+/// Loses the leader and wins again. The new term keeps the first `keep` open proposals.
+priv fn elect(mut w: Slow, keep: u64) {
+    if w.term > 0 { tell(mut w, 0, .Lost { term: w.term, hint: 7 }) }
+    w.confirms = []
+    confirm(mut w, keep)
+    w.open = []
+    w.term += 1
+    w.index += 1
+    tell(mut w, 0, .Committed { entries: [base.Entry { pos: base.LogPos { term: w.term, index: w.index }, tag: base.FIRST_TAG, op: .Noop }] })
+    tell(mut w, 0, .Led { term: w.term })
+}
+priv fn told(mut w: Slow, id: u64) -> Option<base.MetaRsp> {
+    let got: Option<base.MetaRsp> = .None
+    for x in w.said { if x.1 == id { got = .Some(x.2.clone()) } }
+    got
+}
+
+priv fn put_x(seq: u64, etag: str, cond: base.Cond) -> base.MetaReq {
+    .Commit { req: base.ReqId { session: 1, seq, client: (0, 0) }, docs: 0, change: .Put { bucket: "x", key: [107], obj: base.Object.new(1, etag, []), cond: cond.clone(), import: false } }
+}
+priv fn absent() -> base.Cond { base.Cond { if_none_match: "*", ..base.Cond.none() } }
+priv fn with_bucket() -> Slow {
+    let w = slow()
+    send(mut w, 0, 1, .Commit { req: base.ReqId { session: 1, seq: 1, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "x", owner: "o", locks: false } })
+    confirm(mut w, 9)
+    w
+}
+
+test "nobody is answered before the entry is confirmed, and rivals wait for each other" {
+    let w = with_bucket()
+    send(mut w, 0, 2, put_x(2, "a", absent()))
+    send(mut w, 1, 3, put_x(3, "b", absent()))
+    // Only the first was judged. The second can't be until the first is in.
+    assert w.open.len() == 1 && told(mut w, 2).is_none() && told(mut w, 3).is_none()
+    confirm(mut w, 1)
+    assert told(mut w, 2) is .Some(.Done { .. })
+    assert w.open.len() == 1 && told(mut w, 3).is_none()
+    confirm(mut w, 1)
+    assert told(mut w, 3) is .Some(.Failed { .. })
+}
+
+test "a repeated request gets the first answer, also from the next leader" {
+    let w = with_bucket()
+    send(mut w, 0, 2, put_x(2, "a", absent()))
+    send(mut w, 0, 9, put_x(2, "a", absent()))
+    assert w.open.len() == 1
+    // The new leader finds the entry in its log. The client was told that nobody knows.
+    elect(mut w, 1)
+    assert told(mut w, 2) is .Some(.Failed { fault: .Unknown }) && told(mut w, 9) is .Some(.Failed { fault: .Unknown })
+    send(mut w, 0, 10, put_x(2, "a", absent()))
+    assert told(mut w, 10) is .Some(.Done { .. }) && w.open.is_empty()
+}
+
+test "a request that is older than the memory for repeats is never done again" {
+    let w = with_bucket()
+    send(mut w, 0, 2, put_x(2, "a", base.Cond.none()))
+    confirm(mut w, 1)
+    w.now.wall += REMEMBER_MS + 1
+    for i in 3..6 { send(mut w, 0, i, put_x(i, "b", base.Cond.none())); confirm(mut w, 1) }
+    send(mut w, 0, 7, put_x(2, "a", base.Cond.none()))
+    assert told(mut w, 7) is .Some(.Failed { fault: .Unknown }) && w.open.is_empty()
+}
+
+test "a fenced session is refused, from the moment the fence is on its way" {
+    let w = with_bucket()
+    send(mut w, 0, 2, .Fence { session: 1 })
+    send(mut w, 0, 3, put_x(3, "a", base.Cond.none()))
+    assert told(mut w, 3) is .Some(.Failed { fault: .Fenced }) && told(mut w, 2).is_none()
+    confirm(mut w, 1)
+    assert told(mut w, 2) is .Some(.Ok)
+    elect(mut w, 0)
+    send(mut w, 0, 4, put_x(4, "a", base.Cond.none()))
+    assert told(mut w, 4) is .Some(.Failed { fault: .Fenced })
+}
+
+test "without the lead nothing is answered, and questions wait for a round begun after them" {
+    let w = with_bucket()
+    let q = base.MetaReq.GetBucket { name: "x" }
+    send(mut w, 0, 2, q)
+    send(mut w, 0, 3, q)
+    assert w.confirms.len() == 1 && told(mut w, 2).is_none()
+    reads(mut w)
+    assert told(mut w, 2) is .Some(.Bucket { .. }) && told(mut w, 3).is_none() && w.confirms.len() == 1
+    tell(mut w, 0, .Lost { term: w.term, hint: 7 })
+    assert told(mut w, 3) is .Some(.Failed { fault: .NotLeader { hint: 7 } })
+    send(mut w, 0, 4, q)
+    assert told(mut w, 4) is .Some(.Failed { fault: .NotLeader { hint: 7 } })
+}
+
+test "a lock ends by the clock of a majority, not by the leader's" {
+    let w = slow()
+    send(mut w, 0, 1, .Commit { req: base.ReqId { session: 1, seq: 1, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "x", owner: "o", locks: true } })
+    confirm(mut w, 1)
+    send(mut w, 0, 2, put_x(2, "a", base.Cond.none()))
+    confirm(mut w, 1)
+    let until = w.now.wall + 1000
+    send(mut w, 0, 3, .Commit { req: base.ReqId { session: 1, seq: 3, client: (0, 0) }, docs: 0, change: .SetRetention { bucket: "x", key: [107], vid: .Some("v2"), mode: .Compliance, until_ms: until, bypass: false } })
+    confirm(mut w, 1)
+    // This machine's clock is an hour ahead. The others' lowest isn't.
+    w.now.wall += 3_600_000
+    for n in 4..6 {
+        send(mut w, 0, n, .Commit { req: base.ReqId { session: 1, seq: n, client: (0, 0) }, docs: 0, change: .Delete { bucket: "x", key: [107], vid: .Some("v2"), cond: base.Cond.none(), bypass: true } })
+        assert w.open.is_empty() && w.confirms.len() == 1
+        for id in std.mem.take(mut w.confirms) { tell(mut w, id, .ReadOk { clock: if n == 4 { until - 1 } else { until } }) }
+        confirm(mut w, 1)
+    }
+    assert told(mut w, 4) is .Some(.Failed { .. }) && told(mut w, 5) is .Some(.Done { .. })
+}
+
+// ---- Histories
+
+/// A few clients on one key, while the log is slow and leaders come and go. Is there one order that explains every answer?
+priv fn story(mut t: std.Tape, broken: bool) -> proof.History {
+    let w = with_bucket()
+    let h = proof.History.new()
+    let time: u64 = 10
+    let seq: u64 = 10
+    // For each client: its number in the history, what it asked, and the ID of that mail.
+    let busy: Vec<Option<(u64, base.MetaReq, u64)>> = [.None, .None, .None]
+    let names: Vec<u16> = [1, 2, 3]
+    let fresh: u16 = 4
+    for _ in 0..40 {
+        time += 1
+        w.said = []
+        let c = t.pick(3)
+        match t.pick(8) {
+            0 | 1 | 2 | 3 => {
+                if busy[c] is .Some(x) {
+                    // Asks again, as a gateway does.
+                    let q = x.1.clone()
+                    if broken && q is .Commit { req, docs, change } {
+                        seq += 1
+                        q = .Commit { req: base.ReqId { seq, ..req }, docs, change: change.clone() }
+                    }
+                    send(mut w, c.to_u32(), x.2, q)
+                } else {
+                    seq += 1
+                    let absent_only = t.pick(2) == 0
+                    let (what, q): (proof.Do, base.MetaReq) = match t.pick(4) {
+                        0 | 1 => (.Put { val: seq, absent: absent_only }, put_x(seq, "$seq", if absent_only { absent() } else { base.Cond.none() })),
+                        2 => (.Delete, .Commit { req: base.ReqId { session: 1, seq, client: (0, 0) }, docs: 0, change: .Delete { bucket: "x", key: [107], vid: .None, cond: base.Cond.none(), bypass: false } }),
+                        _ => (.Get, .Lookup { bucket: "x", key: [107], vid: .None, docs: 0 }),
+                    }
+                    busy[c] = .Some((h.begin(names[c], time, 1, what), q.clone(), seq))
+                    send(mut w, c.to_u32(), seq, q)
+                }
+            }
+            4 | 5 => confirm(mut w, 1 + t.pick(3)),
+            6 => reads(mut w),
+            _ => elect(mut w, t.pick(3)),
+        }
+        time += 1
+        for x in w.said {
+            let k = x.0.to_u64()
+            let .Some(b) = busy[k] else { continue }
+            if b.2 != x.1 { continue }
+            let got: proof.Got = match x.2 {
+                .Done { .. } => .Ok,
+                .Found { obj, .. } => .Saw { val: std.num.parse_u64(obj.etag) ?? 0 },
+                .Failed { fault } => match fault {
+                    .S3 { code, .. } => if code == "NoSuchKey" { .Missing } else { .Refused },
+                    // Sometimes the client gives up for good, and nobody ever knows.
+                    _ => {
+                        if t.pick(4) == 0 { busy[k] = .None; names[k] = fresh; fresh += 1 }
+                        continue
+                    }
+                },
+                _ => continue,
+            }
+            h.end(b.0, time, got)
+            busy[k] = .None
+        }
+    }
+    h
+}
+
+priv fn orders(broken: bool) -> verify.Proof<()> {
+    verify.check(.{ seed: 5, trials: 400, name: "orders" }) { mut t => story(mut t, broken).check("one key") is .Proved { .. } | .Sampled { .. } }
+}
+
+test "one order explains every answer, across leaders and repeats" {
+    orders(false).assert_ok()
+    // A gateway that numbers its repeats anew would do some changes twice.
+    verify.breaks("repeats not recognised", orders(true), .{}).assert_caught()
+}

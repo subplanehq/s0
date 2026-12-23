@@ -1,0 +1,135 @@
+/// Where every shard of a disk is, in memory: 12 bytes an entry, and tables that are 78 to 88% full.
+///
+/// An entry is 51 bits of a hash of the blob ID, the place in the log, the record's size, and whether the
+/// data is in `large`. 12 more bits of the hash pick one of 4,096 tables, so each grows by itself and
+/// growing never doubles the memory. Two IDs with the same 63 bits both keep their entry. The caller tells them apart by reading the
+/// record, which holds the full ID.
+namespace disk
+
+priv const PARTS: u64 = 4096
+priv const PLACE_BITS: u64 = 36
+priv const PLACE_MASK: u64 = 0xfffffffff
+/// A place is a unit number in the log. The last one stands for "empty".
+pub const PLACE_MAX: u64 = 0xffffffffe
+
+/// `lo`: 28 bits of the hash, then place + 1. `hi`: 23 bits of the hash, "large", then units. `lo` 0 is empty.
+priv struct Part { lo: Vec<u64>, hi: Vec<u32>, n: u64 }
+
+pub struct Index { parts: Vec<Part>, n: u64 }
+
+/// A place, and the units of the record there.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub place: u64, pub units: u32, pub large: bool }
+priv fn low(s: Spot) -> u32 { s.units | (if s.large { 256 } else { 0 }) }
+
+pub fn Index.new() -> Index {
+    let parts: Vec<Part> = Vec.with_capacity<Part>(PARTS)
+    for _ in 0..PARTS { parts.push(Part { lo: [], hi: [], n: 0 }) }
+    Index { parts: move parts, n: 0 }
+}
+pub fn Index.len(x: Index) -> u64 { x.n }
+/// Bytes that the tables take.
+pub fn Index.bytes(x: Index) -> u64 { let t: u64 = 0; for p in x.parts { t += p.lo.len() * 12 }; t }
+
+@overflow(wrap) pub fn hash_of(id: base.BlobId) -> u64 {
+    std.hash.mix64(std.hash.mix64(id.session + 0x9e3779b97f4a7c15) ^ (id.seq * 0xbf58476d1ce4e5b9))
+}
+
+@inline priv fn tag(h: u64) -> (u64, u32) { ((h >> 23 & 0xfffffff) << PLACE_BITS, ((h & 0x7fffff) << 9).to_u32()) }
+/// The first slot to try, from bits that every entry still holds.
+@inline priv fn home(lo: u64, hi: u32, cap: u64) -> u64 { (((lo >> PLACE_BITS) << 4 | (hi >> 28).to_u64()) * cap) >> 32 }
+@inline priv fn next(i: u64, cap: u64) -> u64 { if i + 1 == cap { 0 } else { i + 1 } }
+
+priv fn put_in(mut p: Part, lo: u64, hi: u32) {
+    let cap = p.lo.len()
+    let i = home(lo, hi, cap)
+    while p.lo[i] != 0 { i = next(i, cap) }
+    p.lo[i] = lo
+    p.hi[i] = hi
+    p.n += 1
+}
+
+pub fn Index.add(mut x: Index, h: u64, s: Spot)
+    requires s.place <= PLACE_MAX && s.units < 256
+{
+    let i = h >> 52
+    let cap = x.parts[i].lo.len()
+    if (x.parts[i].n + 1) * 8 > cap * 7 {
+        let to = cap + cap / 8 + 4
+        let q = Part { lo: Vec.filled(to, 0u64), hi: Vec.filled(to, 0u32), n: 0 }
+        for k in 0..cap { if x.parts[i].lo[k] != 0 { put_in(mut q, x.parts[i].lo[k], x.parts[i].hi[k]) } }
+        x.parts[i] = move q
+    }
+    let (a, b) = tag(h)
+    put_in(mut x.parts[i], a | (s.place + 1), b | low(s))
+    x.n += 1
+}
+
+/// The `k`th entry with this hash. There is more than one only if two hashes are equal.
+pub fn Index.nth(x: Index, h: u64, k: u64) -> Option<Spot> {
+    let (a, b) = tag(h)
+    let i = h >> 52
+    let cap = x.parts[i].lo.len()
+    if cap == 0 { return .None }
+    let at = home(a, b, cap)
+    let left = k
+    while x.parts[i].lo[at] != 0 {
+        let lo = x.parts[i].lo[at]
+        let hi = x.parts[i].hi[at]
+        if (lo & ~PLACE_MASK) == a && (hi & 0xfffffe00) == b {
+            if left == 0 { return .Some(Spot { place: (lo & PLACE_MASK) - 1, units: hi & 255, large: (hi & 256) != 0 }) }
+            left -= 1
+        }
+        at = next(at, cap)
+    }
+    .None
+}
+
+priv fn slot(x: Index, h: u64, place: u64) -> Option<u64> {
+    let (a, b) = tag(h)
+    let i = h >> 52
+    let cap = x.parts[i].lo.len()
+    if cap == 0 { return .None }
+    let at = home(a, b, cap)
+    while x.parts[i].lo[at] != 0 {
+        if x.parts[i].lo[at] == a | (place + 1) && (x.parts[i].hi[at] & 0xfffffe00) == b { return .Some(at) }
+        at = next(at, cap)
+    }
+    .None
+}
+
+/// Whether the record at `place` is the one that counts for this hash.
+pub fn Index.is_at(x: Index, h: u64, place: u64) -> bool { slot(x, h, place).is_some() }
+
+/// The record moved. False if the index didn't have it at `from`.
+pub fn Index.moved(mut x: Index, h: u64, from: u64, to: Spot) -> bool {
+    let .Some(at) = slot(x, h, from) else { return false }
+    let (a, b) = tag(h)
+    x.parts[h >> 52].lo[at] = a | (to.place + 1)
+    x.parts[h >> 52].hi[at] = b | low(to)
+    true
+}
+
+/// Removes one entry. False if there was none at `place`.
+pub fn Index.drop(mut x: Index, h: u64, place: u64) -> bool {
+    let .Some(hole) = slot(x, h, place) else { return false }
+    let i = h >> 52
+    let cap = x.parts[i].lo.len()
+    // Pull later entries back, unless that would put one before its home.
+    let at = next(hole, cap)
+    while x.parts[i].lo[at] != 0 {
+        let want = home(x.parts[i].lo[at], x.parts[i].hi[at], cap)
+        let fits = if at >= want { hole >= want && hole < at } else { hole >= want || hole < at }
+        if fits {
+            x.parts[i].lo[hole] = x.parts[i].lo[at]
+            x.parts[i].hi[hole] = x.parts[i].hi[at]
+            hole = at
+        }
+        at = next(at, cap)
+    }
+    x.parts[i].lo[hole] = 0
+    x.parts[i].hi[hole] = 0
+    x.parts[i].n -= 1
+    x.n -= 1
+    true
+}

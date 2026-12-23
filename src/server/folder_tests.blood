@@ -1,0 +1,84 @@
+namespace server
+
+const ID: [u8] = b"0123456789abcdef"
+
+priv fn blank(path: str) -> Look { Look { path: path.clone(), label: .None, state: .None, bad: false, strangers: false, log: false, note: false } }
+priv fn used(path: str, disk: u32) -> Look {
+    let state = base.Cluster.empty()
+    state.voters = [base.Voter { id: 1, node: 0, log_disk: 1, note_disk: 2 }]
+    Look { label: .Some(Label { cluster: ID.to_vec(), node: 0, disk, ready: true }), state: .Some(Saved { at: disk.to_u64(), state: move state }), strangers: true, log: disk == 1, note: disk == 2, ..blank(path) }
+}
+priv fn refusal(looks: Vec<Look>) -> str { try { let _ = judge(looks)?; "" } catch { BadSetting { why } => why } }
+
+test "folders: a fresh start, and the same folders in any order" {
+    assert judge([blank("/a"), blank("/b")])? is .Fresh
+    // The first start broke off before anything was confirmed.
+    let half = used("/a", 1)
+    half.label = .Some(Label { cluster: ID.to_vec(), node: 0, disk: 1, ready: false })
+    assert judge([half, blank("/b")])? is .Fresh
+    let .Again { disks, log, note, saved, .. } = judge([used("/b", 2), used("/a", 1)])? else { assert false; return }
+    assert disks == [2, 1] && log == 1 && note == 0
+    // The newest copy of the state wins.
+    assert saved.at == 2
+}
+
+test "folders: nothing wrong passes as empty" {
+    let photos = blank("/a")
+    photos.strangers = true
+    assert refusal([photos]).contains("other files")
+    let torn = blank("/a")
+    torn.bad = true
+    assert refusal([torn]).contains("damaged")
+    assert refusal([used("/a", 1), blank("/b")]).contains("/b is empty")
+    assert refusal([used("/a", 1)]).contains("voter's note")
+    assert refusal([used("/b", 2)]).contains("Raft log")
+    assert refusal([used("/a", 1), used("/b", 1)]).contains("same disk")
+    let other = used("/b", 2)
+    other.label = .Some(Label { cluster: b"another".to_vec(), node: 0, disk: 2, ready: true })
+    assert refusal([used("/a", 1), other]).contains("another machine")
+    let gone = used("/a", 1)
+    gone.log = false
+    assert refusal([gone, used("/b", 2)]).contains("is missing")
+    assert !refusal([]).is_empty()
+}
+
+test "labels and states survive the trip, and no changed byte passes" {
+    let label = Label { cluster: ID.to_vec(), node: 3, disk: 7, ready: true }
+    let bytes = label.encode()
+    assert Label.decode(bytes)? == label
+    for i in 0..bytes.len() {
+        let bad = bytes.clone()
+        bad[i] = bad[i] ^ 64
+        assert (try Label.decode(bad)).is_err()
+    }
+    // One kind of file never passes as the other.
+    assert (try Saved.decode(bytes)).is_err()
+    verify.property(seed: 5, trials: 200) { mut t =>
+        let s = t.draw<Saved>()
+        (Saved.decode(s.encode()) ?? Saved { at: 0, state: base.Cluster.empty() }) == s
+    }
+    verify.property(seed: 6, trials: 200) { mut t =>
+        let junk = t.vec(60) { mut t => t.draw<u8>() }
+        (try Saved.decode(junk)).is_err() && (try Label.decode(junk)).is_err()
+    }
+}
+
+test "a crash at any point of the first start leaves folders that start" {
+    let voter = base.Voter { id: 1, node: 0, log_disk: 1, note_disk: 2 }
+    provide { std.sys.MemFs } {
+        for d in ["/a", "/b"] { std.sys.Fs.make_dir_all(d)? }
+        let s = settle_in([look("/a")?, look("/b")?], ID, 0, voter)?
+        assert s.state.voters == [voter]
+        let .Again { log, note, .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert log == 0 && note == 1
+        // As if only one label had become ready.
+        put_label("/b", Label { cluster: ID.to_vec(), node: 0, disk: 2, ready: false })?
+        assert judge([look("/a")?, look("/b")?])? is .Again { .. }
+        // As if none had. The cluster keeps its ID.
+        put_label("/a", Label { cluster: ID.to_vec(), node: 0, disk: 1, ready: false })?
+        assert judge([look("/a")?, look("/b")?])? is .Fresh
+        let _ = settle_in([look("/a")?, look("/b")?], b"another", 0, voter)?
+        let l = look("/a")?
+        assert l.log && l.label == .Some(Label { cluster: ID.to_vec(), node: 0, disk: 1, ready: true })
+    }
+}
