@@ -11,3 +11,381 @@ test "a table reads back in order" {
     assert got.len() == 100 && got[50].pos == 50
     assert before(got[1], got[2])
 }
+
+test "a table without rows" {
+    let t = Builder.new().finish()
+    check(t)?
+    let x = open(t)?
+    assert x.blocks() == 0 && x.rows() == 0 && x.seek([]).is_none() && !x.may_have([1])
+}
+
+// ---- against a sorted list ----
+
+priv fn open(t: Vec<u8>) -> Index fails { std.Malformed } {
+    let (off, n) = index_at(t.view_of()[t.len() - FOOTER..], t.len())?
+    Index.open(t.view_of()[off..off + n])?
+}
+
+/// A row from a number, so that failing inputs shrink. Few keys, some of them long, and a few large values.
+priv fn row_of(x: u64) -> Row {
+    let key: Vec<u8> = []
+    let same: u64 = if x % 3 == 0 { 300 } else { 5 }
+    for _ in 0..same { key.push('k') }
+    key.push((x / 3 % 40).to_u8())
+    if x % 2 == 0 { key.push((x / 120 % 5).to_u8()) }
+    let size: u64 = match x / 600 % 32 { 0 => 40000, 1 => 5000, 2 => 0, _ => x / 600 % 300 }
+    let val: Vec<u8> = []
+    for i in 0..size { val.push((x + i & 255).to_u8()) }
+    Row { key: move key, pos: x / 7 % 1000, dead: x % 5 == 0, val: move val }
+}
+
+/// The simple version: what the stand-in was, a list.
+priv fn sorted(xs: Vec<u64>) -> Vec<Row> {
+    let all: Vec<Row> = []
+    for x in xs { all.push(row_of(x)) }
+    all.sort_by { a, b => if before(a, b) { .Less } else if before(b, a) { .Greater } else { .Equal } }
+    let out: Vec<Row> = []
+    for r in all { if out.is_empty() || before(out[out.len() - 1], r) { out.push(r.clone()) } }
+    move out
+}
+priv fn built(xs: Vec<u64>) -> Vec<u8> {
+    let b = Builder.new()
+    for r in sorted(xs) { b.add(r.clone()) }
+    b.finish()
+}
+priv fn say(r: Row) -> str { "${std.hash.xxh64(r.key, 0)} ${r.pos} ${r.dead} ${std.hash.xxh64(r.val, 0)}" }
+
+/// Everything a reader can ask, answered from the list.
+priv fn from_list(xs: Vec<u64>) -> Vec<str> {
+    let all = sorted(xs)
+    let out: Vec<str> = []
+    for r in all { out.push(say(r)) }
+    for x in xs {
+        for probe in [x, x + 1, x + 6] {
+            let want = row_of(probe).key
+            let got = "no"
+            let from = "end"
+            for r in all {
+                if got == "no" && r.key == want { got = say(r) }
+                if from == "end" && !(std.bytes.cmp(r.key, want) is .Less) { from = say(r) }
+            }
+            out.push(move got)
+            out.push(move from)
+        }
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+priv enum Slip { None, NextBlock, Filter }
+
+/// The same answers, from the bytes of a table.
+priv fn from_table(xs: Vec<u64>, slip: Slip) -> Vec<str> {
+    try {
+        let t = built(xs)
+        check(t)?
+        let x = open(t)?
+        let out: Vec<str> = []
+        for i in 0..x.blocks() {
+            let (at, n) = x.block(i)
+            for r in rows(t.view_of()[at..at + n])? { out.push(say(r)) }
+        }
+        for v in xs {
+            for probe in [v, v + 1, v + 6] {
+                let want = row_of(probe).key
+                let got = "no"
+                let from = "end"
+                if x.seek(want) is .Some(i) {
+                    let j = if slip is .NextBlock && i + 1 < x.blocks() { i + 1 } else { i }
+                    let (at, n) = x.block(j)
+                    let block = t.view_of()[at..at + n]
+                    let hash_seen = if slip is .Filter { x.may_have(want.view_of()[1..]) } else { x.may_have(want) }
+                    if hash_seen { if find(block, want)? is .Some(r) { got = say(r) } }
+                    for r in rows(block)? { if from == "end" && !(std.bytes.cmp(r.key, want) is .Less) { from = say(r) } }
+                }
+                out.push(move got)
+                out.push(move from)
+            }
+        }
+        move out
+    } catch { std.Malformed { at } => ["malformed at $at"] }
+}
+
+priv fn agrees(slip: Slip) -> verify.Proof<()> {
+    verify.check_compare<Vec<u64>, Vec<str>>(
+        .{ name: "table", seed: 11, trials: 150, shrink_replays: 200 },
+        { mut t: std.Tape => t.vec<u64>(120) { mut t => t.uint_span(0, 5000000) } },
+        { xs: Vec<u64> => from_table(xs, slip) },
+        { xs: Vec<u64> => from_list(xs) },
+    )
+}
+test "random tables agree with a sorted list, and the test notices a wrong block or filter" {
+    agrees(.None).assert_ok()
+    verify.breaks("seek one block too far", agrees(.NextBlock), .{}).assert_caught()
+    verify.breaks("filter asked about another key", agrees(.Filter), .{}).assert_caught()
+}
+
+// ---- layout ----
+
+test "blocks stay inside a cell, and the size is known before finishing" {
+    verify.property(seed: 21, trials: 60) { mut t =>
+        let b = Builder.new()
+        let top = t.uint_span(1, 6000)
+        let big: u64 = 0
+        for i in 0..t.uint_span(1, 400) {
+            let val: Vec<u8> = []
+            for _ in 0..t.uint_span(0, top) { val.push(7) }
+            if val.len() + 40 > CELL / 4 { big += 1 }
+            b.add(Row { key: [(i / 256).to_u8(), (i % 256).to_u8()], pos: i, dead: false, val: move val })
+        }
+        let said = b.size()
+        let made = b.finish()
+        let x = open(made) ?? open(Builder.new().finish()) ?? { return false }
+        let across: u64 = 0
+        let next = HEAD
+        for i in 0..x.blocks() {
+            let (at, n) = x.block(i)
+            if at != next { return false }
+            next = at + n
+            if at / CELL != (at + n - 1) / CELL { across += 1 }
+        }
+        across <= big && made.len() <= said && said <= made.len() + KEY_LIMIT + 32
+    }
+}
+
+test "a cell is what blobs check, and stripes hold whole cells" {
+    let unit = coding.unit_for(.Table, 1000000).to_u64()
+    assert unit % CELL == 0 && unit == PACK_UNIT && coding.unit_for(.Pack, 1000000).to_u64() == unit
+    assert KEY_LIMIT > base.KEY_MAX
+}
+
+test "the filter lets few absent keys through, and never stops a present one" {
+    let b = Builder.new()
+    for i in 0..20000 { b.add(Row { key: be(i * 2), pos: 1, dead: false, val: [] }) }
+    let x = open(b.finish())?
+    let wrong: u64 = 0
+    for i in 0..20000 {
+        assert x.may_have(be(i * 2))
+        if x.may_have(be(i * 2 + 1)) { wrong += 1 }
+    }
+    assert wrong < 200
+}
+priv fn be(x: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(x)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "asking the index allocates nothing" {
+    let b = Builder.new()
+    for i in 0..3000 { b.add(Row { key: be(i), pos: 1, dead: false, val: [1, 2, 3] }) }
+    let x = open(b.finish())?
+    assert ask(x, be(1500))
+}
+@budget(max_heap_allocs: 0)
+priv fn ask(x: Index, key: Vec<u8>) -> bool { x.may_have(key) && x.seek(key).is_some() }
+
+// ---- damage ----
+
+/// Reads a table the way `meta` does, from the footer on.
+priv fn read_all(t: Vec<u8>) -> u64 fails { std.Malformed } {
+    let x = open(t)?
+    let seen: u64 = 0
+    for i in 0..x.blocks() {
+        let (at, n) = x.block(i)
+        if at + n > t.len() { fail std.Malformed { at } }
+        seen += rows(t.view_of()[at..at + n])?.len()
+    }
+    seen
+}
+priv fn small() -> Vec<u8> {
+    let b = Builder.new()
+    for i in 0..12 { b.add(Row { key: be(i / 2), pos: 100 - i, dead: i % 3 == 0, val: be(i * 77) }) }
+    b.add(Row { key: [1], pos: 1, dead: false, val: Vec.filled(4090, 9) })
+    b.add(Row { key: [2], pos: 1, dead: false, val: Vec.filled(4090, 9) })
+    b.add(Row { key: [3], pos: 1, dead: false, val: Vec.filled(4090, 9) })
+    b.add(Row { key: [4], pos: 1, dead: false, val: Vec.filled(4000, 9) })
+    b.finish()
+}
+
+/// How many changes of one byte go unnoticed. Tries every byte.
+priv fn missed(whole: bool) -> u64 {
+    let t = small()
+    let n: u64 = 0
+    for i in 0..t.len() {
+        for flip in [1u8, 128, 255] {
+            t[i] = t[i] ^ flip
+            let ok = if whole { (try check(t)).is_ok() } else { (try read_all(t)).is_ok() }
+            if ok { n += 1 }
+            t[i] = t[i] ^ flip
+        }
+    }
+    n
+}
+test "every changed byte is noticed" {
+    let t = small()
+    check(t)?
+    assert open(t)?.blocks() == 2 && read_all(t)? == 16
+    assert missed(true) == 0
+    // A reader never fetches the magic number at the front. Everything else it does.
+    assert missed(false) == HEAD * 3
+}
+
+test "a table cut short or grown is refused" {
+    let t = small()
+    for cut in [1u64, 8, 32, 100, 5000] {
+        let less = t.slice(0, t.len() - cut)
+        assert (try check(less)).is_err()
+    }
+    t.push(0)
+    assert (try check(t)).is_err()
+}
+
+test "hostile bytes with right checksums never trap" {
+    verify.property(seed: 31, trials: 3000) { mut t =>
+        // A real block or index with some bytes changed, or random ones, signed again.
+        let whole = small()
+        let x = open(whole) ?? { return false }
+        let (at, n) = x.block(0)
+        let end = whole.len() - FOOTER
+        let index = t.bool()
+        let d = if t.pick(4) == 0 { t.vec<u8>(60) { mut t => t.draw<u8>() } }
+            else if index { whole.slice(at + n + x.block(1).1, end) } else { whole.slice(at, at + 400) }
+        for _ in 0..t.uint_span(1, 4) { if d.len() > 4 { let i = t.pick(d.len() - 4) + 4; d[i] = t.draw<u8>() } }
+        if d.len() >= 4 {
+            let sum = std.hash.crc32c(d.view_of()[4..])
+            for i in 0..4 { d[i] = (sum >> (8 * i).to_u32() & 255).to_u8() }
+        }
+        if (try Index.open(d)) is .Ok(y) {
+            let _ = (y.seek([3]), y.may_have([3]))
+            for i in 0..y.blocks() { let _ = (y.block(i), y.last(i).len()) }
+        }
+        let a = try rows(d)
+        let b = try find(d, [2])
+        // Whatever `rows` refuses, `find` may only accept if it stopped before the bad place.
+        a.is_err() || b.is_ok()
+    }
+}
+
+// ---- merging ----
+
+/// Tables from newest to oldest writes, over few keys. Table 0 is the oldest.
+priv fn history(mut t: std.Tape, tables: u64) -> Vec<Vec<Row>> {
+    let out: Vec<Vec<Row>> = []
+    let pos: u64 = 1
+    for _ in 0..tables {
+        let all: Vec<Row> = []
+        for _ in 0..t.uint_span(0, 12) {
+            all.push(Row { key: [t.pick(6).to_u8()], pos, dead: t.pick(3) == 0, val: be(pos) })
+            pos += 1
+        }
+        all.sort_by { a, b => if before(a, b) { .Less } else { .Greater } }
+        out.push(move all)
+    }
+    move out
+}
+
+/// Runs a merge, handing out `chunk` rows at a time. Gives what it kept and what it dropped.
+priv fn merged(from: Vec<Vec<Row>>, forget: bool, chunk: u64) -> (Vec<Row>, Vec<Row>) {
+    let m = Merge.new(from.len(), forget)
+    let at: Vec<u64> = Vec.filled(from.len(), 0)
+    let kept: Vec<Row> = []
+    let dropped: Vec<Row> = []
+    loop {
+        match m.pull() {
+            .Need { src } => {
+                let i = at[src]
+                let left = from[src].len() - i
+                if left == 0 { m.end(src); continue }
+                let n = if left < chunk { left } else { chunk }
+                m.feed(src, from[src].slice(i, i + n))
+                at[src] = i + n
+            }
+            .Keep { row } => kept.push(row.clone())
+            .Drop { row } => dropped.push(row.clone())
+            .Done => break
+        }
+    }
+    (move kept, move dropped)
+}
+
+/// What a reader sees: the newest value of each key, if it isn't a delete mark.
+priv fn seen(tables: Vec<Vec<Row>>) -> Vec<Option<Vec<u8>>> {
+    let out: Vec<Option<Vec<u8>>> = []
+    for k in 0..6 {
+        let best: Option<Row> = .None
+        for t in tables { for r in t { if r.key[0].to_u64() == k && (best is .None || (best is .Some(b) && b.pos < r.pos)) { best = .Some(r.clone()) } } }
+        out.push(if best is .Some(r) && !r.dead { .Some(r.val.clone()) } else { .None })
+    }
+    move out
+}
+
+/// Merging any neighbours changes nothing for a reader. `always` forgets delete marks although an older table stays out.
+priv fn merge_holds(always: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "merge", seed: 41, trials: 1500 }) { mut t =>
+        let all = history(mut t, 5)
+        let from = t.pick(5)
+        let to = t.uint_span(from + 1, 5)
+        let picked: Vec<Vec<Row>> = []
+        let after: Vec<Vec<Row>> = []
+        for i in 0..5 { if i >= from && i < to { picked.push(all[i].clone()) } else { after.push(all[i].clone()) } }
+        let (kept, dropped) = merged(picked, always || from == 0, t.uint_span(1, 5))
+        let rows_in: u64 = 0
+        for p in picked { rows_in += p.len() }
+        if kept.len() + dropped.len() != rows_in { return false }
+        for i in 0..kept.len() {
+            if i > 0 && !(std.bytes.cmp(kept[i - 1].key, kept[i].key) is .Less) { return false }
+            if from == 0 && kept[i].dead { return false }
+        }
+        after.push(move kept)
+        seen(all) == seen(after)
+    }
+}
+test "merging never changes what a reader sees, and the test notices a forgotten delete mark" {
+    merge_holds(false).assert_ok()
+    verify.breaks("delete marks dropped while an older table stays out", merge_holds(true), .{}).assert_caught()
+}
+
+test "one write in two sources is kept once and never given up" {
+    let a: Vec<Row> = [Row { key: [1], pos: 5, dead: false, val: [9] }, Row { key: [1], pos: 3, dead: false, val: [8] }]
+    let (kept, dropped) = merged([a.clone(), a.clone()], true, 1)
+    assert kept.len() == 1 && kept[0].pos == 5 && dropped.len() == 1 && dropped[0].pos == 3
+}
+
+// ---- packs ----
+
+test "bodies in a pack stay in one shard, never overlap, and read back" {
+    verify.property(seed: 51, trials: 40) { mut t =>
+        let b = PackBuilder.new()
+        let put: Vec<(u64, u64, u32, u8)> = []
+        let end: u64 = 0
+        let total: u64 = 0
+        for i in 0..t.uint_span(1, 60) {
+            let n = t.uint_span(0, base.INLINE_MAX)
+            let (at, crc) = b.add(Vec.filled(n, i.to_u8()))
+            if at < end { return false }
+            end = at + n
+            total += n
+            put.push((at, n, crc, i.to_u8()))
+        }
+        if b.total() != total || b.size() != end { return false }
+        let p = b.finish()
+        let r = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C84, unit: coding.unit_for(.Pack, p.len()), len: p.len() }
+        for x in put {
+            let body = p.slice(x.0, x.0 + x.1)
+            if !body_ok(body, x.1, x.2) { return false }
+            if x.1 == 0 { continue }
+            if body[0] != x.3 || coding.locate(r, x.0).2 < x.1 { return false }
+            body[x.1 / 2] = body[x.1 / 2] ^ 4
+            if body_ok(body, x.1, x.2) { return false }
+        }
+        true
+    }
+}
+
+test "a pack says when it is full" {
+    let b = PackBuilder.new()
+    let body: Vec<u8> = Vec.filled(base.INLINE_MAX, 1)
+    while b.fits(body.len()) { let _ = b.add(body) }
+    assert b.size() <= base.BLOB_MAX && b.size() + 2 * base.INLINE_MAX > base.BLOB_MAX - PACK_UNIT
+}
