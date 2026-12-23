@@ -1,0 +1,243 @@
+/// Object data on its way in: `PutObject` and `UploadPart`.
+///
+/// The body stays in memory until it is known to be small. Up to `base.INLINE_MAX` it goes into the log,
+/// otherwise into blobs of at most `base.BLOB_MAX`. Nothing is visible before the leader confirms the change.
+namespace s3
+
+/// A body that is announced to be this small is sent to the blob store in one piece.
+priv const WHOLE: u64 = 524288
+/// Largest body of one request.
+priv const PUT_MAX: u64 = 5368709120
+
+/// One blob of the body.
+priv struct Piece { id: u64, len: u64, crc: u32, blob: Option<base.BlobRef> }
+
+/// The stored form of a body, as far as it has come.
+priv struct Up {
+    seal: Option<crypt.Sealer>
+    envelope: Vec<u8>
+    md5: coding.Md5
+    /// Bytes of the client.
+    plain: u64
+    announced: Option<u64>
+    /// Stored bytes, and those of them that aren't in a blob yet.
+    total: u64
+    buf: Vec<u8>
+    /// The blob being written, or 0.
+    cur: u64
+    room: u64
+    sent: u64
+    crc: u32
+    pieces: Vec<Piece>
+    closing: bool
+    etag: str
+    sums: Vec<base.Sum>
+}
+priv fn no_up() -> Up {
+    Up { seal: .None, envelope: [], md5: coding.Md5.new(), plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", sums: [] }
+}
+
+priv fn part_number(o: Op) -> u32 fails { base.Fault } {
+    let n = number(o.r.arg("partNumber") ?? "") ?? 0
+    if n < 1 || n > 10000 { fail refuse("InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive") }
+    n.to_u32()
+}
+
+priv fn start_upload(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault } {
+    // Everything that can be refused is refused before the client sends its data.
+    if o.r.op is .UploadPart { let _ = part_number(o)? } else {
+        let _ = write_cond(o.r.head)?
+        let _ = describe(o, o.at.wall)?
+    }
+    let _ = claimed_md5(o.r.head)?
+    let u = no_up()
+    u.announced = if o.r.head.header("x-amz-decoded-content-length") is .Some(t) { number(t) } else { o.r.head.length }
+    if u.announced is .Some(n) && n > PUT_MAX { fail refuse("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
+    let .Some(b) = o.settings else { fail base.s3("InternalError") }
+    if crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) {
+        u.envelope = s.envelope.clone()
+        u.seal = .Some(s.clone())
+    }
+    o.check = .Some(auth.Body.new(a.dir, o.raw, o.r.who)?)
+    o.up = move u
+    o.stage = .Upload
+    if o.ended {
+        o.ended = false
+        return on_end(mut a, mut o, o.at, mut out)?
+    }
+    take_more(mut o, 0, mut out)
+}
+
+/// Adds clean bytes of the client.
+priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
+    o.up.plain += clean.len()
+    if o.up.plain > PUT_MAX { fail refuse("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
+    o.up.md5.update(clean)
+    let before = o.up.buf.len()
+    if std.mem.replace(mut o.up.seal, .None) is .Some(s0) {
+        let s = s0.clone()
+        s.feed(clean, mut o.up.buf)
+        o.up.seal = .Some(move s)
+    } else if before == 0 { o.up.buf = move clean } else { o.up.buf.push_bytes(clean) }
+    o.up.total += o.up.buf.len() - before
+}
+
+/// The body is complete and everything claimed about it was right.
+priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
+    let md5 = std.mem.replace(mut o.up.md5, coding.Md5.new()).finish()
+    if claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
+    if std.mem.replace(mut o.up.seal, .None) is .Some(s0) {
+        let s = s0.clone()
+        let before = o.up.buf.len()
+        s.finish(mut o.up.buf)
+        o.up.total += o.up.buf.len() - before
+    }
+    o.up.etag = std.enc.hex_str(md5)
+    o.up.sums = move sums
+    o.up.closing = true
+}
+
+priv fn blob_actor(a: S3) -> base.Addr { base.at_lane(a.me.node, .Blob, a.me.lane) }
+
+priv fn new_piece(mut a: S3, mut o: Op) -> u64 {
+    let id = next_id(mut a)
+    a.blobs.insert(id, o.id)
+    o.blobs.push(id)
+    id
+}
+
+/// Moves what is here into blobs, as far as there is room, and commits once all of it is stored.
+priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    if o.stage != Stage.Upload { return }
+    let owner = base.owner_of(o.r.bucket, o.r.key)
+    while !o.up.buf.is_empty() {
+        if o.up.cur == 0 {
+            let first = o.up.pieces.is_empty()
+            if first && o.up.closing && o.up.total <= base.INLINE_MAX { break }
+            if o.up.closing && o.up.buf.len() <= base.BLOB_MAX {
+                let data = std.mem.take(mut o.up.buf)
+                let id = new_piece(mut a, mut o)
+                o.up.pieces.push(Piece { id, len: data.len(), crc: coding.crc32(0, data), blob: .None })
+                out.send(blob_actor(a), id, .Upload, .BlobReq { r: .Put { session: o.session, kind: .Data, owner, data: move data } })
+                break
+            }
+            let small = if o.up.announced is .Some(n) { n <= WHOLE } else { false }
+            if first && (small || o.up.buf.len() <= base.INLINE_MAX) { break }
+            // The size is only a promise if nothing is added to the bytes.
+            let rest = if o.up.announced is .Some(n) && o.up.envelope.is_empty() { n - (o.up.total - o.up.buf.len()) } else { 0 }
+            let id = new_piece(mut a, mut o)
+            o.up.cur = id
+            o.up.room = 0
+            o.up.sent = 0
+            o.up.crc = 0
+            out.send(blob_actor(a), id, .Upload, .BlobReq { r: .Open { session: o.session, kind: .Data, owner: owner.clone(), size: std.num.min(rest, base.BLOB_MAX) } })
+        }
+        let n = std.num.min(std.num.min(o.up.buf.len(), o.up.room), base.BLOB_MAX - o.up.sent)
+        if n == 0 { break }
+        let all = std.mem.take(mut o.up.buf)
+        let data: Vec<u8> = []
+        if n == all.len() { data = move all } else {
+            o.up.buf = all.slice(n, all.len())
+            all.truncate(n)
+            data = move all
+        }
+        o.up.crc = coding.crc32(o.up.crc, data)
+        o.up.sent += n
+        o.up.room -= n
+        out.send(blob_actor(a), o.up.cur, .Upload, .BlobReq { r: .Chunk { data: move data } })
+        if o.up.sent == base.BLOB_MAX { close_blob(a, mut o, mut out) }
+    }
+    if !o.up.closing { return }
+    if o.up.cur != 0 && o.up.buf.is_empty() { close_blob(a, mut o, mut out) }
+    if o.up.cur != 0 { return }
+    let body: Vec<base.Extent> = []
+    for p in o.up.pieces {
+        let .Some(b) = p.blob else { return }
+        body.push(.Whole { blob: b })
+    }
+    if !o.up.buf.is_empty() { body.push(.Inline { data: std.mem.take(mut o.up.buf) }) }
+    commit_upload(mut a, mut o, move body, now, mut out)?
+}
+
+priv fn close_blob(a: S3, mut o: Op, mut out: base.Out) {
+    out.send(blob_actor(a), o.up.cur, .Upload, .BlobReq { r: .Close })
+    o.up.pieces.push(Piece { id: o.up.cur, len: o.up.sent, crc: o.up.crc, blob: .None })
+    o.up.cur = 0
+}
+
+/// A blob is safe. What the disks hold must be what we sent, or the object must not exist.
+priv fn stored(mut o: Op, id: u64, blob: base.BlobRef, crc: u32) fails { base.Fault } {
+    o.blobs.retain { b => b != id }
+    for p in mut o.up.pieces {
+        if p.id != id { continue }
+        if p.crc != crc || p.len != blob.len { fail .Damaged }
+        p.blob = .Some(blob)
+        return
+    }
+    fail .Damaged
+}
+
+/// Headers that are stored and sent back as they came.
+priv const STORED: str = " content-type cache-control content-disposition content-language expires "
+
+/// The object that the headers describe, without its body.
+priv fn describe(o: Op, wall: u64) -> base.Object fails { base.Fault } {
+    let x = base.Object.new(0, "", [])
+    x.owner = o.r.who.user.clone()
+    x.modified_ms = wall
+    let meta: u64 = 0
+    for h in o.r.head.headers {
+        if h.0.starts_with("x-amz-meta-") {
+            meta += h.0.len() - 11 + h.1.len()
+            x.headers.push(h.clone())
+        } else if listed(STORED, h.0) { x.headers.push(h.clone()) }
+        else if h.0 == "content-encoding" {
+            let kept: Vec<str> = []
+            for e in h.1.split(",") { if e.trim() != "aws-chunked" && !e.trim().is_empty() { kept.push(e.trim()) } }
+            if !kept.is_empty() { x.headers.push(("content-encoding", std.text.join(kept, ", "))) }
+        }
+    }
+    if meta > 2048 { fail refuse("MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size") }
+    if o.r.head.header("x-amz-tagging") is .Some(t) {
+        x.tags = split_query(t) ?? (fail refuse("InvalidArgument", "The header 'x-amz-tagging' shall be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates."))
+        if bucket.tags_fault(x.tags, 10) is .Some(f) { fail f.clone() }
+    }
+    if o.settings is .Some(b) { x.lock = bucket.default_lock(b, wall) }
+    for n in ["x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date", "x-amz-object-lock-legal-hold"] {
+        if o.r.head.header(n).is_some() { fail refuse("NotImplemented", "The header $n isn't supported here.") }
+    }
+    x
+}
+
+priv fn commit_upload(mut a: S3, mut o: Op, move body: Vec<base.Extent>, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    let change: base.Change = if o.r.op is .UploadPart {
+        let part = base.Part { n: part_number(o)?, size: o.up.plain, etag: o.up.etag.clone(), modified_ms: now.wall, body: move body, sums: o.up.sums.clone(), crypt: o.up.envelope.clone() }
+        .PutPart { bucket: o.r.bucket.clone(), key: o.r.key.clone(), upload: o.r.arg("uploadId") ?? "", part: move part }
+    } else {
+        let x = describe(o, now.wall)?
+        x.size = o.up.plain
+        x.etag = o.up.etag.clone()
+        x.body = move body
+        x.sums = o.up.sums.clone()
+        x.crypt = o.up.envelope.clone()
+        .Put { bucket: o.r.bucket.clone(), key: o.r.key.clone(), obj: move x, cond: write_cond(o.r.head)?, import: false }
+    }
+    let q = commit(mut a, mut o, move change)
+    ask(mut a, mut o, .Commit, [move q], now, mut out)
+}
+
+priv fn sum_headers(sums: Vec<base.Sum>, mut h: Vec<(str, str)>) {
+    for s in sums {
+        h.push(("x-amz-checksum-${std.text.ascii_lower_str(listing.kind_name(s.kind))}", std.enc.base64_str(s.value, .Standard)))
+        h.push(("x-amz-checksum-type", if s.full { "FULL_OBJECT" } else { "COMPOSITE" }))
+    }
+}
+
+priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
+    let h: Vec<(str, str)> = [("etag", "\"${o.up.etag}\"")]
+    sum_headers(o.up.sums, mut h)
+    h.append_move(crypt.headers(o.up.envelope))
+    let versions = if o.settings is .Some(b) { b.versioning is .On } else { false }
+    if versions && !vid.is_empty() { h.push(("x-amz-version-id", vid.clone())) }
+    reply(mut a, mut o, base.Answer { status: 200, headers: move h, body: [] }, mut out)
+}

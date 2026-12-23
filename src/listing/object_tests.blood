@@ -1,0 +1,239 @@
+namespace listing
+
+priv fn text(a: base.Answer) -> str { std.text.from_utf8_lossy(a.body) }
+priv fn is_error(a: base.Answer, status: u32, code: str) -> bool { a.status == status && text(a).contains("<Code>$code</Code>") }
+priv fn head_of(a: base.Answer, name: str) -> str {
+    for h in a.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+priv fn on(mut b: fake.Bench, op: base.S3Op, vid: Option<str>, headers: Vec<(str, str)>, body: str) -> base.Answer {
+    let r = fake.request(op, "box", "k", [])
+    r.vid = vid.clone()
+    r.head.headers = headers.clone()
+    b.small(r, std.bytes.of_str(body), answer)
+}
+priv fn latest(mut b: fake.Bench) -> base.Object {
+    let .Found { obj, .. } = b.ask(.Lookup { bucket: "box", key: [107], vid: .None, docs: 0 }) else { return base.Object.new(0, "missing", []) }
+    obj
+}
+const BYPASS: (str, str) = ("x-amz-bypass-governance-retention", "true")
+
+test "object tags" {
+    let b = box(["k"], false)
+    assert !text(on(mut b, .GetObjectTagging, .None, [], "")).contains("<Tag>")
+    let put = "<Tagging><TagSet><Tag><Key>a</Key><Value>1 &lt; 2</Value></Tag></TagSet></Tagging>"
+    assert on(mut b, .PutObjectTagging, .None, [], put).status == 200
+    assert text(on(mut b, .GetObjectTagging, .None, [], "")).contains("<Tag><Key>a</Key><Value>1 &lt; 2</Value></Tag>")
+    let many = ""
+    for i in 0..11 { many.push("<Tag><Key>$i</Key><Value/></Tag>") }
+    assert is_error(on(mut b, .PutObjectTagging, .None, [], "<Tagging><TagSet>$many</TagSet></Tagging>"), 400, "BadRequest")
+    assert is_error(on(mut b, .PutObjectTagging, .None, [], "<Tagging><TagSet><Tag><Key>${std.text.repeat("a", 129)}</Key><Value/></Tag></TagSet></Tagging>"), 400, "InvalidTag")
+    assert latest(mut b).tags.len() == 1
+    assert on(mut b, .DeleteObjectTagging, .None, [], "").status == 204
+    assert latest(mut b).tags.is_empty()
+}
+
+test "retention and legal hold" {
+    let plain = box(["k"], false)
+    let keep = "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2100-01-01T00:00:00Z</RetainUntilDate></Retention>"
+    for op in [base.S3Op.GetObjectRetention, base.S3Op.GetObjectLegalHold] { assert is_error(on(mut plain, op, .None, [], ""), 400, "InvalidRequest") }
+    assert is_error(on(mut plain, .PutObjectRetention, .None, [], keep), 400, "InvalidRequest")
+    assert is_error(on(mut plain, .PutObjectLegalHold, .None, [], "<LegalHold><Status>ON</Status></LegalHold>"), 400, "InvalidRequest")
+
+    let b = box(["k"], true)
+    assert is_error(on(mut b, .GetObjectRetention, .None, [], ""), 404, "NoSuchObjectLockConfiguration")
+    assert on(mut b, .PutObjectRetention, .None, [], keep).status == 200
+    assert text(on(mut b, .GetObjectRetention, .None, [], "")).contains("<RetainUntilDate>2100-01-01T00:00:00.000Z<")
+    assert on(mut b, .PutObjectLegalHold, .None, [], "<LegalHold><Status>ON</Status></LegalHold>").status == 200
+    assert text(on(mut b, .GetObjectLegalHold, .None, [], "")).contains("<Status>ON<")
+    assert is_error(on(mut b, .PutObjectRetention, .None, [], "<Retention/>"), 403, "AccessDenied")
+    assert on(mut b, .PutObjectRetention, .None, [BYPASS], "<Retention/>").status == 200
+    assert latest(mut b).lock == base.Lock { mode: .None, until_ms: 0, hold: true }
+    for bad in ["<Retention><Mode>governance</Mode><RetainUntilDate>2100-01-01T00:00:00Z</RetainUntilDate></Retention>", "<Retention><Mode>GOVERNANCE</Mode></Retention>", ""] {
+        assert is_error(on(mut b, .PutObjectRetention, .None, [], bad), 400, "MalformedXML")
+    }
+    assert is_error(on(mut b, .PutObjectRetention, .None, [], "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2001-01-01T00:00:00Z</RetainUntilDate></Retention>"), 400, "InvalidArgument")
+    assert is_error(on(mut b, .PutObjectLegalHold, .None, [], "<LegalHold><Status>abc</Status></LegalHold>"), 400, "MalformedXML")
+}
+
+priv fn kill(mut b: fake.Bench, who: Option<base.Identity>, headers: Vec<(str, str)>, body: str) -> base.Answer {
+    let r = fake.request(.DeleteObjects, "box", "", [])
+    r.head.headers = headers.clone()
+    if who is .Some(w) { r.who = w.clone() }
+    b.small(r, std.bytes.of_str(body), answer)
+}
+
+test "deleting many" {
+    let b = box(["a", "b", "k"], true)
+    let until = b.now.wall + 100000
+    assert b.change(.SetRetention { bucket: "box", key: [107], vid: .None, mode: .Governance, until_ms: until, bypass: false }) is .Done { .. }
+    let v = latest(mut b).vid.clone()
+    let body = "<Delete><Object><Key>a</Key></Object><Object><Key>nothing</Key><VersionId>v99</VersionId></Object><Object><Key>k</Key><VersionId>$v</VersionId></Object><Object><Key>b</Key><ETag>\"other\"</ETag></Object><Object><Key>${std.text.repeat("x", 1025)}</Key></Object></Delete>"
+    let n = doc(kill(mut b, .None, [], body))
+    assert n.all("Deleted").len() == 2 && n.all("Error").len() == 3
+    assert n.kids[0].get_text("DeleteMarker") == .Some("true") && n.kids[0].has("DeleteMarkerVersionId")
+    assert n.kids[2].get_text("Code") == .Some("AccessDenied") && n.kids[2].get_text("Key") == .Some("k")
+    assert n.kids[3].get_text("Code") == .Some("PreconditionFailed") && n.kids[4].get_text("Code") == .Some("KeyTooLongError")
+    let quiet = doc(kill(mut b, .None, [BYPASS], "<Delete><Quiet>true</Quiet><Object><Key>k</Key><VersionId>$v</VersionId></Object></Delete>"))
+    assert quiet.kids.is_empty() && latest(mut b).etag == "missing"
+    // Nobody may delete nothing, and a refusal says so key by key.
+    let denied = doc(kill(mut b, .Some(base.Identity.nobody()), [], "<Delete><Object><Key>b</Key></Object></Delete>"))
+    assert denied.all("Error").len() == 1 && denied.kids[0].get_text("Code") == .Some("AccessDenied")
+    assert b.ask(.Lookup { bucket: "box", key: [98], vid: .None, docs: 0 }) is .Found { .. }
+    let much = std.text.repeat("<Object><Key>a</Key></Object>", 1001)
+    for bad in ["<Delete>$much</Delete>", "<Delete></Delete>", "<Delete><Object><Key>b</Key><IfNothing/></Object></Delete>", "junk"] { assert is_error(kill(mut b, .None, [], bad), 400, "MalformedXML") }
+}
+
+/// A bucket policy that lets `ann` delete, but not under `safe/`, and not past a lock.
+test "each key of a multi-delete is judged by the policy" {
+    let b = box(["free", "safe/x", "k"], true)
+    let v = latest(mut b).vid.clone()
+    let until = b.now.wall + 100000
+    let _ = b.change(.SetRetention { bucket: "box", key: [107], vid: .None, mode: .Governance, until_ms: until, bypass: false })
+    let rules = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":[\"s3:DeleteObject\",\"s3:DeleteObjectVersion\"],\"Resource\":\"arn:aws:s3:::box/*\"},{\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:DeleteObject*\",\"Resource\":\"arn:aws:s3:::box/safe/*\"}]}"
+    assert b.change(.SetBucket { name: "box", setting: "policy", doc: std.bytes.of_str(rules) }) is .Done { .. }
+    let ann = base.Identity.nobody()
+    ann.user = "ann"
+    ann.access = "ann-key"
+    let n = doc(kill(mut b, .Some(ann), [BYPASS], "<Delete><Object><Key>free</Key></Object><Object><Key>safe/x</Key></Object><Object><Key>k</Key><VersionId>$v</VersionId></Object></Delete>"))
+    assert n.all("Deleted").len() == 1 && n.kids[0].get_text("Key") == .Some("free")
+    assert n.kids[1].get_text("Code") == .Some("AccessDenied") && n.kids[2].get_text("Code") == .Some("AccessDenied")
+    assert latest(mut b).vid == v
+}
+
+test "what a new object carries" {
+    let b = box([], true)
+    let k = b.meta.buckets[0].clone()
+    let r = fake.request(.PutObject, "box", "k", [])
+    r.head.headers = [("content-type", "a/b"), ("host", "x"), ("x-amz-meta-one", "1"), ("content-encoding", "aws-chunked, gzip"), ("x-amz-tagging", "a=1&b=x%20y+z"),
+        ("x-amz-object-lock-mode", "COMPLIANCE"), ("x-amz-object-lock-retain-until-date", "2100-01-01T00:00:00Z"), ("x-amz-object-lock-legal-hold", "ON")]
+    let .Ok(o) = describe(b.now, r, k) else { assert false; return }
+    assert o.headers == [("content-type", "a/b"), ("x-amz-meta-one", "1"), ("content-encoding", "gzip")]
+    assert o.tags == [("a", "1"), ("b", "x y z")] && o.owner == "root"
+    assert o.lock == base.Lock { mode: .Compliance, until_ms: 4102444800000, hold: true }
+    let bad: Vec<(str, str)> = [("x-amz-object-lock-mode", "COMPLIANCE"), ("x-amz-object-lock-retain-until-date", "2100-01-01T00:00:00Z"), ("x-amz-object-lock-legal-hold", "yes"),
+        ("x-amz-tagging", "a=1&a=2"), ("x-amz-tagging", "a=%zz"), ("x-amz-acl", "public-read"), ("x-amz-storage-class", "GLACIER"), ("x-amz-meta-big", std.text.repeat("a", 2048))]
+    for h in bad {
+        r.head.headers = [h.clone()]
+        assert describe(b.now, r, k) is .Err(_)
+    }
+    // Without locks in the bucket, a lock would be a promise that nobody keeps.
+    let open = box([], false)
+    r.head.headers = [("x-amz-object-lock-legal-hold", "ON")]
+    assert describe(b.now, r, open.meta.buckets[0]) is .Err(_)
+}
+
+/// Starts an upload and adds parts with these contents, as the S3 actor would.
+priv fn upload(mut b: fake.Bench, headers: Vec<(str, str)>, parts: Vec<Vec<u8>>) -> str {
+    let a = on(mut b, .CreateMultipartUpload, .None, headers, "")
+    let id = doc(a).get_text("UploadId") ?? ""
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        let sums: Vec<base.Sum> = [base.Sum { kind: .Crc64Nvme, value: big_endian(coding.crc64nvme(0, p), 8), full: true }, base.Sum { kind: .Crc32c, value: big_endian(coding.crc32c(0, p).to_u64(), 4), full: true },
+            base.Sum { kind: .Sha256, value: std.crypto.sha256(p).to_vec(), full: true }]
+        let part = base.Part { n: (i + 1).to_u32(), size: p.len(), etag: std.enc.hex_str(std.crypto.md5(p)), modified_ms: 0, body: [base.Extent.Inline { data: p.clone() }], sums, crypt: [] }
+        assert b.change(.PutPart { bucket: "box", key: [107], upload: id.clone(), part }) is .Done { .. }
+    }
+    id
+}
+priv fn finish(mut b: fake.Bench, id: str, headers: Vec<(str, str)>, inner: str) -> base.Answer {
+    let r = fake.request(.CompleteMultipartUpload, "box", "k", [("uploadId", id.clone())])
+    r.head.headers = headers.clone()
+    b.small(r, std.bytes.of_str("<CompleteMultipartUpload>$inner</CompleteMultipartUpload>"), answer)
+}
+priv fn listed(parts: Vec<Vec<u8>>) -> str {
+    let out = ""
+    for i in 0..parts.len() { out.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>&quot;${std.enc.hex_str(std.crypto.md5(parts[i]))}&quot;</ETag></Part>") }
+    out
+}
+
+test "a multipart upload from start to end" {
+    let big = Vec.filled(5242880, 7u8)
+    let parts: Vec<Vec<u8>> = [big, std.bytes.of_str("tail")]
+    let whole = parts[0].clone()
+    whole.push_bytes(parts[1])
+    let b = box([], true)
+    let id = upload(mut b, [("content-type", "a/b")], parts)
+    let one = fake.request(.ListParts, "box", "k", [("uploadId", id.clone()), ("max-parts", "1")])
+    let page = doc(b.small(one, [], answer))
+    assert page.all("Part").len() == 1 && page.get_text("NextPartNumberMarker") == .Some("1") && page.get_text("IsTruncated") == .Some("true")
+    let crc = std.enc.base64_str(big_endian(coding.crc64nvme(0, whole), 8), .Standard)
+    let list = listed(parts)
+    assert is_error(finish(mut b, id, [("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")], list), 400, "BadDigest")
+    assert is_error(finish(mut b, id, [("x-amz-mp-object-size", "3")], list), 400, "InvalidRequest")
+    assert is_error(finish(mut b, id, [], ""), 400, "MalformedXML")
+    assert is_error(finish(mut b, id, [], list.replace("PartNumber>2<", "PartNumber>3<")), 400, "InvalidPart")
+    let a = finish(mut b, id, [("x-amz-checksum-crc64nvme", crc.clone())], list)
+    assert a.status == 200 && doc(a).get_text("ChecksumCRC64NVME") == .Some(crc) && head_of(a, "x-amz-version-id").starts_with("v")
+    let o = latest(mut b)
+    assert o.etag.ends_with("-2") && o.size == whole.len() && o.headers == [("content-type", "a/b")]
+    // The answer got lost, and the client asks again.
+    assert finish(mut b, id, [], list).status == 200
+    put(mut b, "k")
+    assert is_error(finish(mut b, id, [], list), 404, "NoSuchUpload")
+    assert is_error(b.small(one, [], answer), 404, "NoSuchUpload")
+}
+
+test "checksums of checksums, conditions and giving up" {
+    let b = box([], false)
+    let parts: Vec<Vec<u8>> = [std.bytes.of_str("only")]
+    let id = upload(mut b, [("x-amz-checksum-algorithm", "SHA256")], parts)
+    let want = "${std.enc.base64_str(std.crypto.sha256(std.crypto.sha256(parts[0])), .Standard)}-1"
+    assert doc(finish(mut b, id, [], listed(parts))).get_text("ChecksumSHA256") == .Some(want.clone())
+    let r = fake.request(.GetObjectAttributes, "box", "k", [])
+    r.head.headers = [("x-amz-object-attributes", "ETag,Checksum,ObjectParts,ObjectSize")]
+    let n = doc(b.small(r, [], answer))
+    assert (n.kid("Checksum") ?? n).get_text("ChecksumSHA256") == .Some(want) && (n.kid("ObjectParts") ?? n).get_text("PartsCount") == .Some("1") && n.get_text("ObjectSize") == .Some("4")
+    r.head.headers = []
+    assert is_error(b.small(r, [], answer), 400, "InvalidArgument")
+
+    let again = fake.request(.CreateMultipartUpload, "box", "k", [])
+    again.token = "second"
+    assert b.small(again, [], answer).status == 200
+    let part = base.Part { n: 1, size: 1, etag: "00", modified_ms: 0, body: [], sums: [], crypt: [] }
+    assert b.change(.PutPart { bucket: "box", key: [107], upload: "second", part }) is .Done { .. }
+    assert is_error(finish(mut b, "second", [("if-none-match", "*")], "<Part><PartNumber>1</PartNumber><ETag>00</ETag></Part>"), 412, "PreconditionFailed")
+    let stop = fake.request(.AbortMultipartUpload, "box", "k", [("uploadId", "second")])
+    assert b.small(stop, [], answer).status == 204
+    assert is_error(b.small(stop, [], answer), 404, "NoSuchUpload")
+    assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "SHA1"), ("x-amz-checksum-type", "FULL_OBJECT")], ""), 400, "InvalidRequest")
+    assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "MD5")], ""), 400, "InvalidRequest")
+}
+
+/// `mistake` joins with the length of the wrong part.
+priv fn joins(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "joined checksums", seed: 31, trials: 300 }) { mut t =>
+        let kind = [base.SumKind.Crc32, base.SumKind.Crc32c, base.SumKind.Crc64Nvme][t.pick(3)]
+        let whole: Vec<u8> = []
+        let parts: Vec<base.Part> = []
+        for i in 0..t.uint_span(1, 5) {
+            let d = t.bytes(40)
+            whole.push_bytes(d)
+            let v = match kind { .Crc32 => big_endian(coding.crc32(0, d).to_u64(), 4), .Crc32c => big_endian(coding.crc32c(0, d).to_u64(), 4), _ => big_endian(coding.crc64nvme(0, d), 8) }
+            parts.push(base.Part { n: (i + 1).to_u32(), size: if mistake { 7 } else { d.len() }, etag: "", modified_ms: 0, body: [], sums: [base.Sum { kind, value: v, full: true }], crypt: [] })
+        }
+        let want = match kind { .Crc32 => big_endian(coding.crc32(0, whole).to_u64(), 4), .Crc32c => big_endian(coding.crc32c(0, whole).to_u64(), 4), _ => big_endian(coding.crc64nvme(0, whole), 8) }
+        combine(kind, true, parts) == .Some(base.Sum { kind, value: want, full: true })
+    }
+}
+test "the joined checksum of the parts is the checksum of the whole" {
+    joins(false).assert_ok()
+    verify.breaks("wrong length", joins(true), .{}).assert_caught()
+}
+
+test "no body or header traps, whatever it says" {
+    verify.property(seed: 41, trials: 500) { mut t =>
+        let b = box(["k"], t.bool())
+        let docs = ["<Delete><Object><Key>k</Key><VersionId>v1</VersionId><Size>1</Size></Object></Delete>", "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a\"</ETag></Part></CompleteMultipartUpload>",
+            "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2100-01-01T00:00:00Z</RetainUntilDate></Retention>", "<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>"]
+        let ops = [base.S3Op.DeleteObjects, base.S3Op.CompleteMultipartUpload, base.S3Op.PutObjectRetention, base.S3Op.PutObjectTagging, base.S3Op.GetObjectAttributes, base.S3Op.CreateMultipartUpload]
+        let body = std.bytes.of_str(docs[t.pick(4)])
+        for _ in 0..t.pick(4) { body[t.pick(body.len())] = t.draw<u8>() }
+        let r = fake.request(ops[t.pick(6)], "box", "k", [("uploadId", t.ascii(8))])
+        for h in ["x-amz-tagging", "x-amz-object-attributes", "x-amz-max-parts", "x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date", "x-amz-checksum-algorithm", "x-amz-meta-a"] {
+            if t.pick(4) == 0 { r.head.headers.push((h.clone(), t.utf8(30))) }
+        }
+        let a = b.small(r, body, answer)
+        a.status >= 200 && a.status < 500
+    }
+}

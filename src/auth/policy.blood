@@ -1,0 +1,695 @@
+/// The policy language of AWS: reading a document strictly, and judging a request by it.
+///
+/// A document is refused if any part of it isn't understood. One that is already stored and can't be
+/// read denies everything, because it may have held a denial.
+namespace auth
+
+/// Longest policy document.
+pub const POLICY_MAX: u64 = 20480
+/// The one account of a cluster, in ARNs. It may also be left empty there.
+pub const ACCOUNT: str = "000000000000"
+
+priv struct Rules { statements: Vec<Statement>, variables: bool }
+priv struct Statement {
+    deny: bool
+    /// Empty in a policy of a user or group, which has no principal.
+    who: Vec<str>
+    not_who: bool
+    actions: Vec<str>
+    not_actions: bool
+    resources: Vec<str>
+    not_resources: bool
+    tests: Vec<Test>
+}
+priv struct Test { op: Op, negated: bool, if_exists: bool, set: SetRule, key: str, values: Vec<str> }
+@derive(Copy, Eq) priv enum Op { Equals, Fold, Like, NumEq, NumLess, NumLessEq, NumMore, NumMoreEq, DateEq, DateLess, DateLessEq, DateMore, DateMoreEq, Bool, Ip, Null }
+@derive(Copy, Eq) priv enum SetRule { Any, ForAll, ForAny }
+
+/// `Unclear` is a value that can't be judged. A denial then applies, a permission doesn't.
+@derive(Copy, Eq) priv enum Truth { Yes, No, Unclear }
+@derive(Copy, Eq) priv enum Verdict { Silent, Allowed, Denied }
+
+priv fn malformed(why: str) -> base.Fault { bad("MalformedPolicy", why) }
+
+// ---- reading ----
+
+priv fn read_rules(doc: [u8], for_bucket: bool) -> Rules fails { base.Fault } {
+    if doc.len() > POLICY_MAX { fail malformed("The policy is longer than 20 KB") }
+    let v = std.json.decode_value_bytes(doc, 16) ?? (fail malformed("This policy contains invalid Json"))
+    let out = Rules { statements: [], variables: false }
+    let found = false
+    let .Object { keys, values } = v else { fail malformed("The policy must be an object") }
+    no_repeats(keys)?
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "Version" => {
+                match values.get(i).as_str() ?? "" {
+                    "2012-10-17" => { out.variables = true }
+                    "2008-10-17" => {}
+                    _ => fail malformed("The policy must contain a valid version string"),
+                }
+            }
+            "Id" => {}
+            "Statement" => {
+                found = true
+                if values.get(i) is .List { items } {
+                    for j in 0..items.len() { out.statements.push(read_statement(items.get(j), for_bucket)?) }
+                } else { out.statements.push(read_statement(values.get(i), for_bucket)?) }
+            }
+            _ => fail malformed("Unknown element ${keys.get(i)}"),
+        }
+    }
+    if !found || out.statements.is_empty() { fail malformed("Missing required field Statement") }
+    out
+}
+
+/// Two readers could each take a different one of them.
+priv fn no_repeats(keys: buf<str>) fails { base.Fault } {
+    for i in 0..keys.len() { for j in 0..i { if keys.get(i) == keys.get(j) { fail malformed("${keys.get(i)} is there twice") } } }
+}
+
+priv fn read_statement(v: std.json.Value, for_bucket: bool) -> Statement fails { base.Fault } {
+    let .Object { keys, values } = v else { fail malformed("A statement must be an object") }
+    no_repeats(keys)?
+    let s = Statement { deny: false, who: [], not_who: false, actions: [], not_actions: false, resources: [], not_resources: false, tests: [] }
+    let effect = false
+    for i in 0..keys.len() {
+        let x = values.get(i)
+        match keys.get(i) {
+            "Sid" => { if !x.is_str() { fail malformed("Sid must be text") } }
+            "Effect" => {
+                effect = true
+                match x.as_str() ?? "" { "Allow" => {}, "Deny" => { s.deny = true }, _ => fail malformed("Effect must be Allow or Deny") }
+            }
+            "Principal" | "NotPrincipal" => {
+                if !for_bucket { fail malformed("Policy document should not specify a principal.") }
+                if !s.who.is_empty() { fail malformed("Principal and NotPrincipal exclude each other") }
+                s.not_who = keys.get(i) == "NotPrincipal"
+                s.who = read_principal(x)?
+            }
+            "Action" | "NotAction" => {
+                if !s.actions.is_empty() { fail malformed("Action and NotAction exclude each other") }
+                s.not_actions = keys.get(i) == "NotAction"
+                for a in texts(x)? {
+                    let low = std.text.ascii_lower_str(a)
+                    if low != "*" && !low.starts_with("s3:") && (for_bucket || !(low.starts_with("s0:") || low.starts_with("iam:") || low.starts_with("sts:"))) { fail malformed("Policy has invalid action") }
+                    s.actions.push(move low)
+                }
+            }
+            "Resource" | "NotResource" => {
+                if !s.resources.is_empty() { fail malformed("Resource and NotResource exclude each other") }
+                s.not_resources = keys.get(i) == "NotResource"
+                s.resources = texts(x)?
+                for r in s.resources {
+                    if r != "*" && !r.starts_with(S3_ARN) && (for_bucket || !r.starts_with(IAM_ARN)) { fail malformed("Policy has invalid resource") }
+                }
+            }
+            "Condition" => { s.tests = read_condition(x)? }
+            _ => fail malformed("Unknown element ${keys.get(i)}"),
+        }
+    }
+    if !effect { fail malformed("Missing required field Effect") }
+    if s.actions.is_empty() { fail malformed("Missing required field Action") }
+    if s.resources.is_empty() { fail malformed("Missing required field Resource") }
+    if for_bucket && s.who.is_empty() { fail malformed("Missing required field Principal") }
+    if s.not_who && !s.deny { fail malformed("Allow with NotPrincipal is not allowed") }
+    s
+}
+
+priv const S3_ARN: str = "arn:aws:s3:::"
+priv const IAM_ARN: str = "arn:aws:iam::"
+
+/// One text or a list of them, never empty.
+priv fn texts(v: std.json.Value) -> Vec<str> fails { base.Fault } {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).as_str() ?? (fail malformed("Expected text"))) }
+    } else { out.push(v.as_str() ?? (fail malformed("Expected text"))) }
+    if out.is_empty() { fail malformed("An empty list says nothing") }
+    out
+}
+
+/// `*`, ARNs, and names of kinds that s0 doesn't have, which never match.
+priv fn read_principal(v: std.json.Value) -> Vec<str> fails { base.Fault } {
+    if v.as_str() is .Some(s) {
+        if s != "*" { fail malformed("Invalid principal in policy") }
+        return ["*"]
+    }
+    let .Object { keys, values } = v else { fail malformed("Invalid principal in policy") }
+    no_repeats(keys)?
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let kind = keys.get(i)
+        if kind != "AWS" && kind != "Service" && kind != "Federated" && kind != "CanonicalUser" { fail malformed("Invalid principal in policy") }
+        for x in texts(values.get(i))? {
+            if kind != "AWS" { out.push("$kind:$x"); continue }
+            let all_digits = x.len() == 12 && number(x).is_some()
+            if x != "*" && !all_digits && !((x.starts_with(IAM_ARN) || x.starts_with("arn:aws:sts::")) && x.split(":").len() == 6 && !x.ends_with(":")) { fail malformed("Invalid principal in policy") }
+            out.push(x.clone())
+        }
+    }
+    if out.is_empty() { fail malformed("Invalid principal in policy") }
+    out
+}
+
+priv fn read_condition(v: std.json.Value) -> Vec<Test> fails { base.Fault } {
+    let .Object { keys, values } = v else { fail malformed("Condition must be an object") }
+    no_repeats(keys)?
+    let out: Vec<Test> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let set = SetRule.Any
+        if name.starts_with("ForAllValues:") { set = .ForAll; name = name["ForAllValues:".len()..].clone() }
+        else if name.starts_with("ForAnyValue:") { set = .ForAny; name = name["ForAnyValue:".len()..].clone() }
+        let if_exists = name.ends_with("IfExists")
+        if if_exists { name = name[..name.len() - "IfExists".len()].clone() }
+        let (op, negated) = operator(name) ?? (fail malformed("Invalid condition operator ${keys.get(i)}"))
+        if op == Op.Null && if_exists { fail malformed("Null can't be used with IfExists") }
+        let .Object { keys: names, values: wants } = values.get(i) else { fail malformed("A condition operator needs an object") }
+        no_repeats(names)?
+        for j in 0..names.len() {
+            let key = names.get(j)
+            if !known_key(key) { fail malformed("Policy has an invalid condition key: $key") }
+            let want = condition_values(wants.get(j))?
+            for w in want { if !sound(op, w) { fail malformed("Invalid value for the condition $key") } }
+            out.push(Test { op, negated, if_exists, set, key: key.clone(), values: move want })
+        }
+    }
+    out
+}
+
+/// Values may also be written as numbers and booleans.
+priv fn condition_values(v: std.json.Value) -> Vec<str> fails { base.Fault } {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(plain_text(items.get(i))?) }
+    } else { out.push(plain_text(v)?) }
+    if out.is_empty() { fail malformed("A condition needs a value") }
+    out
+}
+priv fn plain_text(v: std.json.Value) -> str fails { base.Fault } {
+    match v {
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        _ => fail malformed("A condition value must be text"),
+    }
+}
+
+priv fn operator(name: str) -> Option<(Op, bool)> {
+    .Some(match name {
+        "StringEquals" | "BinaryEquals" => (Op.Equals, false),
+        "StringNotEquals" => (Op.Equals, true),
+        "StringEqualsIgnoreCase" => (Op.Fold, false),
+        "StringNotEqualsIgnoreCase" => (Op.Fold, true),
+        "StringLike" | "ArnLike" | "ArnEquals" => (Op.Like, false),
+        "StringNotLike" | "ArnNotLike" | "ArnNotEquals" => (Op.Like, true),
+        "NumericEquals" => (Op.NumEq, false),
+        "NumericNotEquals" => (Op.NumEq, true),
+        "NumericLessThan" => (Op.NumLess, false),
+        "NumericLessThanEquals" => (Op.NumLessEq, false),
+        "NumericGreaterThan" => (Op.NumMore, false),
+        "NumericGreaterThanEquals" => (Op.NumMoreEq, false),
+        "DateEquals" => (Op.DateEq, false),
+        "DateNotEquals" => (Op.DateEq, true),
+        "DateLessThan" => (Op.DateLess, false),
+        "DateLessThanEquals" => (Op.DateLessEq, false),
+        "DateGreaterThan" => (Op.DateMore, false),
+        "DateGreaterThanEquals" => (Op.DateMoreEq, false),
+        "Bool" => (Op.Bool, false),
+        "IpAddress" => (Op.Ip, false),
+        "NotIpAddress" => (Op.Ip, true),
+        "Null" => (Op.Null, false),
+        _ => return .None,
+    })
+}
+
+/// Keys that s0 fills in. A condition on any other would never do what its author meant.
+priv fn known_key(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key)
+    for x in ["aws:sourceip", "aws:securetransport", "aws:currenttime", "aws:epochtime", "aws:useragent", "aws:referer", "aws:username", "aws:userid",
+        "aws:principaltype", "aws:principalarn", "aws:principalaccount", "s3:prefix", "s3:delimiter", "s3:max-keys", "s3:versionid", "s3:authtype", "s3:signatureversion",
+        "s3:signatureage", "s3:requestobjecttagkeys", "s3:if-match", "s3:if-none-match", "s3:object-lock-mode", "s3:object-lock-legal-hold",
+        "s3:object-lock-retain-until-date", "s3:object-lock-remaining-retention-days", "s3:locationconstraint", "s0:bucketowner"] { if x == k { return true } }
+    k.starts_with("s3:x-amz-") || (k.starts_with("s3:requestobjecttag/") && k.len() > 20) || (k.starts_with("s3:existingobjecttag/") && k.len() > 21)
+}
+
+/// Whether the policy's own value makes sense for the operator.
+priv fn sound(op: Op, w: str) -> bool {
+    match op {
+        .Equals | .Fold | .Like => true,
+        .NumEq | .NumLess | .NumLessEq | .NumMore | .NumMoreEq => decimal(w).is_some(),
+        .DateEq | .DateLess | .DateLessEq | .DateMore | .DateMoreEq => moment(w).is_some(),
+        .Bool | .Null => truth_of(w).is_some(),
+        .Ip => net_of(w).is_some(),
+    }
+}
+
+// ---- values ----
+
+priv fn decimal(s: str) -> Option<f64> {
+    if s.is_empty() || s.len() > 32 { return .None }
+    for i in 0..s.len() { let c = s.byte(i); if !(std.text.is_ascii_digit(c) || c == '-' || c == '.') { return .None } }
+    (try std.num.parse_f64(s)).ok()
+}
+priv fn truth_of(s: str) -> Option<bool> { match std.text.ascii_lower_str(s) { "true" => .Some(true), "false" => .Some(false), _ => .None } }
+
+/// Milliseconds: `2026-12-23`, `2026-12-23T22:52:31Z`, with a fraction or an offset, or seconds since 1970.
+priv fn moment(s: str) -> Option<u64> {
+    if number(s) is .Some(n) { return if n > 253_402_300_799 { .None } else { .Some(n * 1000) } }
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let year = digits_at(s, 0, 4)?
+    let month = digits_at(s, 5, 2)?
+    let day = digits_at(s, 8, 2)?
+    if s.len() == 10 { return civil_ms(year, month, day, 0, 0, 0) }
+    if s.len() < 20 || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let base_ms = civil_ms(year, month, day, digits_at(s, 11, 2)?, digits_at(s, 14, 2)?, digits_at(s, 17, 2)?)?
+    let i: u64 = 19
+    let ms: u64 = 0
+    if s.byte(i) == '.' {
+        i += 1
+        let scale: u64 = 100
+        let from = i
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { ms += (s.byte(i) - '0').to_u64() * scale; scale = scale / 10; i += 1 }
+        if i == from { return .None }
+    }
+    if s[i..] == "Z" { return .Some(base_ms + ms) }
+    if s.len() != i + 6 || s.byte(i + 3) != ':' || (s.byte(i) != '+' && s.byte(i) != '-') { return .None }
+    let shift = (digits_at(s, i + 1, 2)? * 60 + digits_at(s, i + 4, 2)?) * 60_000
+    if s.byte(i) == '-' { return .Some(base_ms + ms + shift) }
+    if base_ms + ms < shift { .None } else { .Some(base_ms + ms - shift) }
+}
+
+/// 16 bytes. An IPv4 address is `::ffff:a.b.c.d`, however it was written.
+priv fn address(s: str) -> Option<Vec<u8>> {
+    if s.contains(":") { return address6(s) }
+    let out: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255]
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    for p in parts {
+        // A leading zero means octal to some readers.
+        if p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return .None }
+        let n = number(p)?
+        if n > 255 { return .None }
+        out.push(n.to_u8())
+    }
+    .Some(out)
+}
+priv fn address6(s: str) -> Option<Vec<u8>> {
+    let halves: Vec<str> = if (try s.find("::")).ok() is .Some(at) { [s[..at].clone(), s[at + 2..].clone()] } else { [s.clone()] }
+    let first = groups6(halves[0])?
+    if halves.len() == 1 { return if first.len() == 16 { .Some(first) } else { .None } }
+    let last = groups6(halves[1])?
+    if first.len() + last.len() > 14 { return .None }
+    while first.len() + last.len() < 16 { first.push(0) }
+    first.push_bytes(last)
+    .Some(first)
+}
+priv fn groups6(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if s.is_empty() { return .Some(out) }
+    let parts = s.split(":")
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.contains(".") {
+            if i + 1 != parts.len() { return .None }
+            let v4 = address(p)?
+            out.push_bytes(v4.view_of()[12..])
+            continue
+        }
+        if p.is_empty() || p.len() > 4 { return .None }
+        let n = hex_size(p)?
+        out.push((n / 256).to_u8())
+        out.push((n % 256).to_u8())
+    }
+    if out.len() > 16 { .None } else { .Some(out) }
+}
+
+/// An address and how many leading bits count, of 128.
+priv fn net_of(s: str) -> Option<(Vec<u8>, u64)> {
+    let slash = s.find("/") ?? s.len()
+    let a = address(s[..slash].clone())?
+    let wide: u64 = if s[..slash].contains(":") { 128 } else { 32 }
+    let bits = if slash == s.len() { wide } else { number(s[slash + 1..].clone())? }
+    if bits > wide { return .None }
+    .Some((move a, 128 - wide + bits))
+}
+priv fn within(a: Vec<u8>, net: Vec<u8>, bits: u64) -> bool {
+    for i in 0..16 {
+        let left = if bits > i * 8 { bits - i * 8 } else { 0 }
+        if left >= 8 { if a[i] != net[i] { return false } }
+        else if left > 0 {
+            let drop = (8 - left).to_u8()
+            if (a[i] >> drop) != (net[i] >> drop) { return false }
+        }
+    }
+    true
+}
+
+// ---- patterns ----
+
+priv const MANY: u32 = 256
+priv const ONE: u32 = 257
+
+/// A pattern as bytes and wildcards. `${name}` becomes the request's value, where a `*` is a plain letter:
+/// a user can't widen a policy by choosing a name. `None` if a variable has no single value.
+priv fn pattern(text: str, wild: bool, variables: bool, ctx: Vec<(str, str)>) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if variables && c == '$' && i + 1 < text.len() && text.byte(i + 1) == '{' {
+            let end = std.text.find_byte_in(text, i, text.len(), '}')
+            if end == text.len() { return .None }
+            let name = text[i + 2..end].clone()
+            i = end + 1
+            if name == "*" || name == "?" || name == "$$" { out.push(name.byte(0).to_u32()); continue }
+            let got = lookup(ctx, name)
+            if got.len() != 1 { return .None }
+            for j in 0..got[0].len() { out.push(got[0].byte(j).to_u32()) }
+            continue
+        }
+        out.push(if wild && c == '*' { MANY } else if wild && c == '?' { ONE } else { c.to_u32() })
+        i += 1
+    }
+    .Some(out)
+}
+
+/// `*` stands for any bytes, `/` included, and `?` for one character.
+priv fn glob(p: Vec<u32>, s: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where to go back to: after the last `*`, and what it has swallowed so far.
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while j < s.len() {
+        if i < p.len() && p[i] == MANY { star = .Some(i); mark = j; i += 1; continue }
+        if i < p.len() && p[i] == ONE {
+            i += 1
+            j += 1
+            while j < s.len() && (s[j] & 0xc0) == 0x80 { j += 1 }
+            continue
+        }
+        if i < p.len() && p[i] == s[j].to_u32() { i += 1; j += 1; continue }
+        let .Some(back) = star else { return false }
+        mark += 1
+        i = back + 1
+        j = mark
+    }
+    while i < p.len() && p[i] == MANY { i += 1 }
+    i == p.len()
+}
+
+/// Every value of a condition key. Names ignore case, except the tag after the slash.
+priv fn lookup(ctx: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in ctx { if same_key(x.0, name) { out.push(x.1.clone()) } }
+    out
+}
+priv fn same_key(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let slash = a.find("/") ?? a.len()
+    if a.is_char_boundary(slash) && b.is_char_boundary(slash) { std.text.eq_ignore_ascii_case(a[..slash], b[..slash]) && a[slash..] == b[slash..] } else { false }
+}
+
+// ---- judging ----
+
+priv fn compare_value(op: Op, have: str, want: str, variables: bool, ctx: Vec<(str, str)>) -> Truth {
+    let yes: Option<bool> = match op {
+        .Equals | .Like => if pattern(want, op == Op.Like, variables, ctx) is .Some(p) { .Some(glob(p, have)) } else { .None },
+        .Fold => if pattern(std.text.ascii_lower_str(want), false, variables, ctx) is .Some(p) { .Some(glob(p, std.text.ascii_lower_str(have))) } else { .None },
+        .NumEq => two(decimal(have), decimal(want), { a, b => a == b }),
+        .NumLess => two(decimal(have), decimal(want), { a, b => a < b }),
+        .NumLessEq => two(decimal(have), decimal(want), { a, b => a <= b }),
+        .NumMore => two(decimal(have), decimal(want), { a, b => a > b }),
+        .NumMoreEq => two(decimal(have), decimal(want), { a, b => a >= b }),
+        .DateEq => two(moment(have), moment(want), { a, b => a == b }),
+        .DateLess => two(moment(have), moment(want), { a, b => a < b }),
+        .DateLessEq => two(moment(have), moment(want), { a, b => a <= b }),
+        .DateMore => two(moment(have), moment(want), { a, b => a > b }),
+        .DateMoreEq => two(moment(have), moment(want), { a, b => a >= b }),
+        .Bool | .Null => two(truth_of(have), truth_of(want), { a, b => a == b }),
+        .Ip => in_net(have, want),
+    }
+    match yes { .Some(true) => .Yes, .Some(false) => .No, .None => .Unclear }
+}
+priv fn two<T: Copy>(a: Option<T>, b: Option<T>, f: (T, T) -> bool) -> Option<bool> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    .Some(f(x, y))
+}
+priv fn in_net(have: str, want: str) -> Option<bool> {
+    let a = address(have)?
+    let (net, bits) = net_of(want)?
+    .Some(within(a, net, bits))
+}
+
+priv fn holds(t: Test, variables: bool, ctx: Vec<(str, str)>) -> Truth {
+    let have = lookup(ctx, t.key)
+    if t.op == Op.Null {
+        let absent = have.is_empty()
+        for w in t.values { if truth_of(w) is .Some(b) && b == absent { return .Yes } }
+        return .No
+    }
+    if have.is_empty() {
+        if t.if_exists || t.set == SetRule.ForAll { return .Yes }
+        if t.set == SetRule.ForAny { return .No }
+        return if t.negated { .Yes } else { .No }
+    }
+    let unclear = false
+    let some = false
+    let all = true
+    for h in have {
+        let hit = Truth.No
+        for w in t.values {
+            let one = compare_value(t.op, h, w, variables, ctx)
+            if one == Truth.Yes { hit = .Yes; break }
+            if one == Truth.Unclear { hit = .Unclear }
+        }
+        if hit == Truth.Unclear { unclear = true; continue }
+        if (hit == Truth.Yes) != t.negated { some = true } else { all = false }
+    }
+    if unclear { return .Unclear }
+    // Several values without a set rule: a match is any of them, "not equal" is none of them.
+    let every = t.set == SetRule.ForAll || (t.set == SetRule.Any && t.negated)
+    if (if every { all } else { some }) { .Yes } else { .No }
+}
+
+/// `wide`: the ARN of the account names everyone in it. Denials read it so, permissions don't.
+priv fn named(names: Vec<str>, who: base.Identity, wide: bool) -> bool {
+    let someone = !who.user.is_empty()
+    for n in names {
+        if n == "*" { return true }
+        if !someone { continue }
+        if n == ACCOUNT { if wide || who.root { return true }; continue }
+        let p = n.split(":")
+        if p.len() != 6 || (p[2] != "iam" && p[2] != "sts") || !(p[4].is_empty() || p[4] == ACCOUNT) { continue }
+        if p[5] == ROOT { if wide || who.root { return true }; continue }
+        let slash = std.bytes.rfind_byte(p[5], '/') ?? 0
+        if p[2] == "iam" && p[5].starts_with("user/") && p[5][slash + 1..] == who.user { return true }
+    }
+    false
+}
+
+/// What the action works on: `bucket/key` for S3, `user/NAME` and so on for the user API.
+priv fn resource_of(ask: Ask) -> Vec<u8> {
+    let out = std.bytes.of_str(ask.bucket)
+    if !ask.key.is_empty() {
+        if !ask.bucket.is_empty() { out.push('/') }
+        out.push_bytes(ask.key)
+    }
+    out
+}
+
+/// Whether one of the resources covers it. `*` alone covers everything. An S3 ARN covers S3 only, so
+/// that `"Action": "*"` on a bucket never reaches users or machines.
+priv fn covers(resources: Vec<str>, action: str, what: [u8], variables: bool, ctx: Vec<(str, str)>) -> Truth {
+    let unclear = false
+    for r in resources {
+        if r == "*" { return .Yes }
+        let rest = ""
+        if action.starts_with("s3:") && r.starts_with(S3_ARN) { rest = r[S3_ARN.len()..].clone() }
+        else if action.starts_with("iam:") && r.starts_with(IAM_ARN) {
+            let tail = r[IAM_ARN.len()..].clone()
+            let colon = tail.find(":") ?? 0
+            let account = tail[..colon].clone()
+            if !(account.is_empty() || account == ACCOUNT || account == "*") { continue }
+            rest = tail[colon + 1..].clone()
+        } else { continue }
+        if pattern(rest, true, variables, ctx) is .Some(p) { if glob(p, what) { return .Yes } } else { unclear = true }
+    }
+    if unclear { .Unclear } else { .No }
+}
+
+/// Goes through every statement, because a denial anywhere wins.
+priv fn judge(rules: Rules, who: base.Identity, action: str, what: [u8], ctx: Vec<(str, str)>) -> Verdict {
+    let got = Verdict.Silent
+    for s in rules.statements {
+        if !s.who.is_empty() && named(s.who, who, s.deny && !s.not_who) == s.not_who { continue }
+        let act = false
+        for a in s.actions { if pattern(a, true, false, []) is .Some(p) { if glob(p, action) { act = true; break } } }
+        if act == s.not_actions { continue }
+        let all = covers(s.resources, action, what, rules.variables, ctx)
+        if s.not_resources && all != Truth.Unclear { all = if all == Truth.Yes { .No } else { .Yes } }
+        for t in s.tests {
+            if all == Truth.No { break }
+            let one = holds(t, rules.variables, ctx)
+            if one != Truth.Yes { all = one }
+        }
+        if s.deny && all != Truth.No { return .Denied }
+        if !s.deny && all == Truth.Yes { got = .Allowed }
+    }
+    got
+}
+
+priv fn judge_doc(doc: [u8], for_bucket: bool, who: base.Identity, action: str, what: [u8], ctx: Vec<(str, str)>) -> Verdict {
+    let r = try { read_rules(doc, for_bucket)? }
+    if r is .Ok(rules) { judge(rules, who, action, what, ctx) } else { .Denied }
+}
+
+/// Private unless something allows it. An explicit denial always wins, also over root.
+///
+/// Decides from `who` and `ask` alone. Every user belongs to the one account, so a policy of the user or
+/// one of the bucket is enough. A session policy must allow it as well.
+pub fn allow(dir: Directory, who: base.Identity, ask: Ask) -> bool {
+    let _ = dir.ver
+    let action = std.text.ascii_lower_str(ask.action)
+    if action.is_empty() { return false }
+    let what = resource_of(ask)
+    let ctx = trusted_context(who, ask)
+    let from_bucket = Verdict.Silent
+    if ask.settings is .Some(b) {
+        if setting_of(b, "policy") is .Some(doc) {
+            from_bucket = judge_doc(doc, true, who, action, what, ctx)
+            if from_bucket == Verdict.Denied {
+                // Otherwise a mistake in the policy would lock everyone out for ever.
+                let repair = who.root && who.session_policy.is_empty() && (action == "s3:getbucketpolicy" || action == "s3:putbucketpolicy" || action == "s3:deletebucketpolicy")
+                if !repair { return false }
+            }
+            if from_bucket == Verdict.Allowed && who.user.is_empty() && restricts_public(b) && is_public(doc) { from_bucket = .Silent }
+        }
+    }
+    let ok = who.root || from_bucket == Verdict.Allowed
+    for doc in who.policies {
+        match judge_doc(doc, false, who, action, what, ctx) { .Denied => return false, .Allowed => { ok = true }, .Silent => {} }
+    }
+    // Anyone who is signed in may ask who they are and get temporary credentials for themselves.
+    if action.starts_with("sts:") && !who.user.is_empty() { ok = true }
+    if ok && !who.session_policy.is_empty() { ok = judge_doc(who.session_policy, false, who, action, what, ctx) == Verdict.Allowed }
+    ok
+}
+
+/// The caller's context, with everything about the identity taken from the identity.
+priv fn trusted_context(who: base.Identity, ask: Ask) -> Vec<(str, str)> {
+    let own: Vec<str> = ["aws:username", "aws:userid", "aws:principaltype", "aws:principalarn", "aws:principalaccount", "s0:bucketowner"]
+    let out: Vec<(str, str)> = []
+    for x in ask.context { if !own.contains(std.text.ascii_lower_str(x.0)) { out.push(x.clone()) } }
+    if who.user.is_empty() { out.push(("aws:PrincipalType", "Anonymous")) }
+    else {
+        out.push(("aws:username", who.user.clone()))
+        out.push(("aws:userid", who.user.clone()))
+        out.push(("aws:PrincipalAccount", ACCOUNT))
+        out.push(("aws:PrincipalType", if who.root { "Account" } else { "User" }))
+        out.push(("aws:PrincipalArn", if who.root { "arn:aws:iam::$ACCOUNT:root" } else { "arn:aws:iam::$ACCOUNT:user/${who.user}" }))
+    }
+    if ask.settings is .Some(b) { out.push(("s0:BucketOwner", b.owner.clone())) }
+    out
+}
+
+priv fn setting_of(b: base.Bucket, name: str) -> Option<Vec<u8>> {
+    for s in b.settings { if s.0 == name && !s.1.is_empty() { return .Some(s.1.clone()) } }
+    .None
+}
+
+// ---- checks for whoever stores policies ----
+
+/// `None` if a bucket may have this policy.
+pub fn check_policy(doc: [u8], bucket: str) -> Option<base.Fault> {
+    let r = try { read_rules(doc, true)? }
+    match r {
+        .Err(f) => .Some(f.clone()),
+        .Ok(rules) => {
+            for s in rules.statements {
+                for x in s.resources {
+                    if x == "*" { continue }
+                    let rest = x[S3_ARN.len()..].clone()
+                    let slash = rest.find("/") ?? rest.len()
+                    let fits = if pattern(rest[..slash].clone(), true, false, []) is .Some(p) { glob(p, bucket) } else { false }
+                    if !fits { return .Some(malformed("Policy has invalid resource")) }
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// `None` if a user, group or session may have this policy.
+pub fn check_user_policy(doc: [u8]) -> Option<base.Fault> { (try { read_rules(doc, false)?.statements.len() }).err() }
+
+/// Whether a bucket policy lets in anyone at all, as `GetBucketPolicyStatus` means it. A policy that can't be read counts as public.
+pub fn is_public(doc: [u8]) -> bool {
+    let r = try { read_rules(doc, true)? }
+    let .Ok(rules) = r else { return true }
+    for s in rules.statements {
+        if s.deny || !s.who.contains("*") { continue }
+        let fenced = false
+        for t in s.tests { if narrows(t) { fenced = true } }
+        if !fenced { return true }
+    }
+    false
+}
+
+/// Whether the condition ties a request to known people or addresses.
+priv fn narrows(t: Test) -> bool {
+    if t.negated || t.if_exists || t.set == SetRule.ForAll { return false }
+    let k = std.text.ascii_lower_str(t.key)
+    if k == "aws:sourceip" && t.op == Op.Ip {
+        // Addresses that cover a good part of the internet narrow nothing.
+        for v in t.values {
+            let .Some(n) = net_of(v) else { return false }
+            if n.1 < (if v.contains(":") { 32 } else { 104 }) { return false }
+        }
+        return true
+    }
+    if k != "aws:username" && k != "aws:userid" && k != "aws:principalarn" && k != "aws:principalaccount" { return false }
+    if t.op == Op.Null { return false }
+    for v in t.values { if v.contains("*") || v.contains("?") || v.contains("$$") { return false } }
+    true
+}
+
+/// `RestrictPublicBuckets` of the setting `public-access`: a public policy no longer lets in strangers.
+pub fn restricts_public(b: base.Bucket) -> bool { public_access(b, "RestrictPublicBuckets") }
+/// `BlockPublicPolicy` of the setting `public-access`: a public policy must be refused.
+pub fn blocks_public_policy(b: base.Bucket) -> bool { public_access(b, "BlockPublicPolicy") }
+
+/// A setting that can't be read counts as switched on.
+priv fn public_access(b: base.Bucket, name: str) -> bool {
+    let .Some(doc) = setting_of(b, "public-access") else { return false }
+    let s = xml.Scanner.new()
+    s.push(doc)
+    s.finish()
+    let inside = false
+    let root = false
+    let r = try {
+        loop {
+            match s.next()? {
+                .Token { token } => {
+                    match token.kind {
+                        .StartTag => {
+                            if token.named(s.buffer(), "PublicAccessBlockConfiguration") { root = true }
+                            inside = token.named(s.buffer(), name)
+                        }
+                        .EndTag => { inside = false }
+                        .Text => {
+                            if inside { break truth_of(xml.decode(token.content(s.buffer())).trim()) ?? true }
+                        }
+                        _ => {}
+                    }
+                }
+                .NeedMore => break true,
+                .Eof => break !root,
+            }
+        }
+    }
+    r.ok() ?? true
+}

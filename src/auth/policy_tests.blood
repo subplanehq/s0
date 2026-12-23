@@ -1,0 +1,229 @@
+namespace auth
+
+priv const NOW: base.Now = base.Now { mono: 0, wall: 1_798_000_000_000 }
+
+priv fn person(name: str, policies: Vec<str>) -> base.Identity {
+    let docs: Vec<Vec<u8>> = []
+    for p in policies { docs.push(std.bytes.of_str(p)) }
+    base.Identity { user: name.clone(), access: name.clone(), root: name == ROOT, policies: move docs, session_policy: [] }
+}
+
+priv fn bucket_with(policy: str, public_access: str) -> base.Bucket {
+    let settings: Vec<(str, Vec<u8>)> = [("policy", std.bytes.of_str(policy)), ("public-access", std.bytes.of_str(public_access))]
+    base.Bucket { id: 1, name: "b", owner: "ann", created_ms: 0, settings: move settings, versioning: .Never, locks: false }
+}
+
+priv fn may_with(who: base.Identity, action: str, bucket: str, key: str, settings: Option<base.Bucket>, context: Vec<(str, str)>) -> bool {
+    allow(Directory.empty(), who, Ask { action: action.clone(), bucket: bucket.clone(), key: std.bytes.of_str(key), settings: settings.clone(), context: context.clone() })
+}
+priv fn may(who: base.Identity, action: str, bucket: str, key: str, settings: Option<base.Bucket>) -> bool { may_with(who, action, bucket, key, settings, []) }
+
+/// A policy with one statement, written with `'` for `"`.
+priv fn one(effect: str, action: str, resource: str, more: str) -> str {
+    "{'Version':'2012-10-17','Statement':[{'Effect':'$effect','Action':'$action','Resource':'$resource'$more}]}".replace("'", "\"")
+}
+priv const EVERYONE: str = ",'Principal':'*'"
+
+test "nobody gets in without a permission, and a denial wins" {
+    let ann = person("ann", [])
+    assert !may(ann, "s3:GetObject", "b", "k", .None)
+    assert !may(base.Identity.nobody(), "s3:GetObject", "b", "k", .None)
+    assert may(person("root", []), "s3:GetObject", "b", "k", .None)
+    let reader = person("ann", [one("Allow", "s3:Get*", "arn:aws:s3:::b/*", "")])
+    assert may(reader, "s3:GetObject", "b", "k", .None)
+    assert !may(reader, "s3:PutObject", "b", "k", .None)
+    assert !may(reader, "s3:GetObject", "c", "k", .None)
+    assert !may(reader, "s3:GetBucketPolicy", "b", "", .None)
+    let both = person("ann", [one("Allow", "s3:*", "*", ""), one("Deny", "s3:GetObject", "arn:aws:s3:::b/secret*", "")])
+    assert may(both, "s3:GetObject", "b", "k", .None)
+    assert !may(both, "s3:GetObject", "b", "secret/1", .None)
+    // The order doesn't matter, and the bucket's denial binds root too, but root can still repair the policy.
+    let shut = Option<base.Bucket>.Some(bucket_with(one("Deny", "s3:*", "*", EVERYONE), ""))
+    assert !may(both, "s3:GetObject", "b", "k", shut)
+    assert !may(person("root", []), "s3:GetObject", "b", "k", shut)
+    assert may(person("root", []), "s3:DeleteBucketPolicy", "b", "", shut)
+    assert !may(both, "s3:DeleteBucketPolicy", "b", "", shut)
+}
+
+test "a policy that can't be read denies" {
+    let ann = person("ann", [one("Allow", "s3:*", "*", "")])
+    for broken in ["", "{", "[]", "{}", one("Allow", "s3:*", "*", ",'Extra':1")] {
+        let who = ann.clone()
+        who.policies.push(std.bytes.of_str(broken))
+        assert !may(who, "s3:GetObject", "b", "k", .None)
+        if !broken.is_empty() { assert !may(person("root", []), "s3:GetObject", "b", "k", .Some(bucket_with(broken, ""))) }
+        let narrow = person("root", [])
+        narrow.session_policy = std.bytes.of_str(broken)
+        assert may(narrow, "s3:GetObject", "b", "k", .None) == broken.is_empty()
+    }
+}
+
+test "strangers need the bucket policy, and RestrictPublicBuckets keeps them out" {
+    let open_doc = one("Allow", "s3:GetObject", "arn:aws:s3:::b/pub/*", EVERYONE)
+    let nobody = base.Identity.nobody()
+    assert may(nobody, "s3:GetObject", "b", "pub/1", .Some(bucket_with(open_doc, "")))
+    assert !may(nobody, "s3:GetObject", "b", "priv/1", .Some(bucket_with(open_doc, "")))
+    assert !may(nobody, "s3:ListBucketVersions", "b", "", .Some(bucket_with(open_doc, "")))
+    let on = "<PublicAccessBlockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><RestrictPublicBuckets>true</RestrictPublicBuckets><BlockPublicPolicy>false</BlockPublicPolicy></PublicAccessBlockConfiguration>"
+    let off = on.replace("true", "false")
+    assert !may(nobody, "s3:GetObject", "b", "pub/1", .Some(bucket_with(open_doc, on)))
+    assert may(nobody, "s3:GetObject", "b", "pub/1", .Some(bucket_with(open_doc, off)))
+    assert may(person("ann", []), "s3:GetObject", "b", "pub/1", .Some(bucket_with(open_doc, on)))
+    assert !blocks_public_policy(bucket_with(open_doc, on)) && restricts_public(bucket_with(open_doc, on))
+    for broken in ["x", "<a", "<PublicAccessBlockConfiguration><RestrictPublicBuckets>maybe</RestrictPublicBuckets></PublicAccessBlockConfiguration>"] {
+        assert restricts_public(bucket_with(open_doc, broken))
+    }
+}
+
+test "principals" {
+    let who = person("ann", [])
+    for (p, want) in [("'*'", true), ("{'AWS':'*'}", true), ("{'AWS':'arn:aws:iam:::user/ann'}", true), ("{'AWS':['arn:aws:iam::000000000000:user/team/ann']}", true),
+        ("{'AWS':'arn:aws:iam::123456789012:user/ann'}", false), ("{'AWS':'arn:aws:iam:::user/bob'}", false), ("{'AWS':'arn:aws:iam:::root'}", false),
+        ("{'Service':'*'}", false), ("{'CanonicalUser':'ann'}", false)] {
+        let doc = one("Allow", "s3:GetObject", "arn:aws:s3:::b/*", ",'Principal':$p")
+        assert check_policy(std.bytes.of_str(doc), "b").is_none()
+        assert may(who, "s3:GetObject", "b", "k", .Some(bucket_with(doc, ""))) == want
+    }
+    // For a denial, the account means everyone in it.
+    let all = person("ann", [one("Allow", "s3:*", "*", "")])
+    assert !may(all, "s3:GetObject", "b", "k", .Some(bucket_with(one("Deny", "s3:*", "*", ",'Principal':{'AWS':'arn:aws:iam:::root'}"), "")))
+    let but_ann = one("Deny", "s3:*", "*", ",'NotPrincipal':{'AWS':'arn:aws:iam:::user/ann'}")
+    assert may(all, "s3:GetObject", "b", "k", .Some(bucket_with(but_ann, "")))
+    let bob = person("bob", [one("Allow", "s3:*", "*", "")])
+    assert !may(bob, "s3:GetObject", "b", "k", .Some(bucket_with(but_ann, "")))
+}
+
+priv fn if_true(condition: str, context: Vec<(str, str)>) -> bool {
+    let doc = one("Allow", "s3:GetObject", "arn:aws:s3:::b/*", ",'Condition':$condition")
+    assert check_user_policy(std.bytes.of_str(doc)).is_none()
+    may_with(person("ann", [doc]), "s3:GetObject", "b", "k", .None, context)
+}
+
+test "condition operators" {
+    let ip: Vec<(str, str)> = [("aws:SourceIp", "10.1.2.3"), ("aws:CurrentTime", "2026-12-23T22:00:00Z"), ("aws:EpochTime", "1798063200"), ("s3:max-keys", "10"), ("aws:SecureTransport", "false"),
+        ("s3:RequestObjectTagKeys", "a"), ("s3:RequestObjectTagKeys", "b"), ("s3:RequestObjectTag/Color", "Red")]
+    for (c, want) in [
+        ("{'IpAddress':{'aws:SourceIp':'10.0.0.0/8'}}", true), ("{'IpAddress':{'aws:sourceip':['11.0.0.0/8','10.1.2.3']}}", true), ("{'IpAddress':{'aws:SourceIp':'10.1.2.4/31'}}", false),
+        ("{'NotIpAddress':{'aws:SourceIp':'10.0.0.0/8'}}", false), ("{'IpAddress':{'aws:SourceIp':'::/0'}}", true), ("{'IpAddress':{'aws:SourceIp':'2001:db8::/32'}}", false),
+        ("{'DateLessThan':{'aws:CurrentTime':'2026-12-24'}}", true), ("{'DateGreaterThan':{'aws:CurrentTime':'2026-12-23T23:30:00+01:00'}}", false), ("{'DateGreaterThan':{'aws:EpochTime':'2026-12-23T00:00:00Z'}}", true),
+        ("{'NumericLessThan':{'aws:EpochTime':1798063201}}", true), ("{'NumericLessThanEquals':{'s3:max-keys':'9'}}", false), ("{'NumericNotEquals':{'s3:max-keys':'9'}}", true),
+        ("{'Bool':{'aws:SecureTransport':'true'}}", false), ("{'Bool':{'aws:SecureTransport':false}}", true),
+        ("{'StringEquals':{'s3:RequestObjectTag/Color':'Red'}}", true), ("{'StringEquals':{'s3:RequestObjectTag/color':'Red'}}", false), ("{'StringEqualsIgnoreCase':{'s3:RequestObjectTag/Color':'RED'}}", true),
+        ("{'StringLike':{'s3:RequestObjectTag/Color':'R?d*'}}", true), ("{'StringEquals':{'s3:RequestObjectTag/Color':'R*'}}", false),
+        ("{'StringNotEquals':{'s3:prefix':'x'}}", true), ("{'StringEquals':{'s3:prefix':'x'}}", false), ("{'StringEqualsIfExists':{'s3:prefix':'x'}}", true), ("{'StringEqualsIfExists':{'s3:RequestObjectTag/Color':'x'}}", false),
+        ("{'Null':{'s3:prefix':'true'}}", true), ("{'Null':{'s3:prefix':'false'}}", false), ("{'Null':{'s3:max-keys':'false'}}", true),
+        ("{'ForAllValues:StringEquals':{'s3:RequestObjectTagKeys':['a','b','c']}}", true), ("{'ForAllValues:StringEquals':{'s3:RequestObjectTagKeys':['a']}}", false), ("{'ForAnyValue:StringEquals':{'s3:RequestObjectTagKeys':['a']}}", true),
+        ("{'ForAnyValue:StringEquals':{'s3:prefix':['a']}}", false), ("{'StringNotEquals':{'s3:RequestObjectTagKeys':['a']}}", false),
+        // All conditions must hold.
+        ("{'Bool':{'aws:SecureTransport':'false'},'NumericEquals':{'s3:max-keys':'11'}}", false),
+        ("{'StringEquals':{'aws:username':'$${aws:PrincipalType}'}}", false), ("{'StringLike':{'aws:PrincipalArn':'arn:aws:iam::*:user/$${aws:username}'}}", true),
+    ] { assert (c.clone(), if_true(c, ip)) == (c.clone(), want) }
+}
+
+test "a value that can't be judged never opens anything" {
+    let odd: Vec<(str, str)> = [("aws:SourceIp", "unix"), ("s3:max-keys", "many")]
+    for c in ["{'IpAddress':{'aws:SourceIp':'0.0.0.0/0'}}", "{'NotIpAddress':{'aws:SourceIp':'10.0.0.0/8'}}", "{'NumericNotEquals':{'s3:max-keys':'1'}}"] {
+        assert !if_true(c, odd)
+        let deny = one("Deny", "s3:GetObject", "*", ",'Condition':$c")
+        assert !may_with(person("ann", [one("Allow", "s3:*", "*", ""), deny]), "s3:GetObject", "b", "k", .None, odd)
+    }
+}
+
+test "F-COND-KEY-SPOOF: who you are never comes from the request" {
+    let own = one("Allow", "s3:GetObject", "arn:aws:s3:::b/$${aws:username}/*", "")
+    let ann = person("ann", [own.clone()])
+    let lie: Vec<(str, str)> = [("aws:username", "bob"), ("AWS:UserName", "bob"), ("s0:BucketOwner", "ann")]
+    assert may_with(ann, "s3:GetObject", "b", "ann/1", .None, lie)
+    assert !may_with(ann, "s3:GetObject", "b", "bob/1", .None, lie)
+    // A user called `*` gets the folder `*`, not all of them.
+    assert !may(person("*", [own.clone()]), "s3:GetObject", "b", "ann/1", .None)
+    assert may(person("*", [own.clone()]), "s3:GetObject", "b", "*/1", .None)
+    let mine = one("Allow", "s3:*", "*", ",'Condition':{'StringEquals':{'s0:BucketOwner':'$${aws:username}'}}")
+    assert !may_with(person("bob", [mine.clone()]), "s3:GetObject", "b", "k", .Some(bucket_with("", "")), [("s0:BucketOwner", "bob")])
+    assert may(person("ann", [mine.clone()]), "s3:GetObject", "b", "k", .Some(bucket_with("", "")))
+    // And headers only ever become `s3:x-amz-*`.
+    let r = ask_of(.GetObject, [("aws:username", "bob"), ("x-forwarded-for", "10.0.0.1"), ("x-real-ip", "10.0.0.1"), ("x-amz-aws:username", "bob")], [])
+    for x in context(r, NOW) {
+        assert std.text.ascii_lower_str(x.0) != "aws:username"
+        if x.0 == "aws:SourceIp" { assert x.1 == "192.0.2.1" }
+    }
+}
+
+priv fn ask_of(op: base.S3Op, headers: Vec<(str, str)>, args: Vec<(str, str)>) -> base.S3Req {
+    let head = base.Head { method: "GET", path: "/b/k", query: "", headers: headers.clone(), length: .Some(0), peer: "192.0.2.1", tls: true }
+    base.S3Req { op, bucket: "b", key: b"k", vid: .None, args: args.clone(), head: move head, who: person("ann", []), token: "t" }
+}
+
+test "a key is never a path" {
+    // F-COPYSRC-TRAVERSAL and its kin: dots, slashes and backslashes are plain bytes.
+    let ann = person("ann", [one("Allow", "s3:*", "arn:aws:s3:::mine/*", "")])
+    for k in ["../theirs/k", "a/../../theirs/k", "..\\theirs\\k", "//theirs/k"] {
+        assert may(ann, "s3:GetObject", "mine", k, .None)
+        assert !may(ann, "s3:GetObject", "theirs", k, .None)
+    }
+    assert !may(ann, "s3:GetObject", "mine2", "k", .None)
+    let any = person("ann", [one("Allow", "s3:*", "arn:aws:s3:::mine*", "")])
+    assert may(any, "s3:GetObject", "mine2", "k", .None)
+}
+
+test "F-ENDPOINT-AUTH and F-PRIVESC: storage permissions don't reach users or machines" {
+    let ann = person("ann", [one("Allow", "*", "arn:aws:s3:::*", ""), one("Allow", "s3:*", "*", "")])
+    assert may(ann, "s3:ListAllMyBuckets", "", "", .None)
+    assert !may(ann, "iam:CreateUser", "", "user/eve", .None)
+    assert !may(ann, "s0:machine.remove", "", "", .None)
+    let selfish = person("ann", [one("Allow", "iam:CreateAccessKey", "arn:aws:iam::*:user/$${aws:username}", "")])
+    assert may(selfish, "iam:CreateAccessKey", "", "user/ann", .None)
+    assert !may(selfish, "iam:CreateAccessKey", "", "user/root", .None)
+    // A session can only do less.
+    let s = person("ann", [one("Allow", "s3:GetObject", "*", "")])
+    s.session_policy = std.bytes.of_str(one("Allow", "*", "*", ""))
+    assert may(s, "s3:GetObject", "b", "k", .None) && !may(s, "s3:PutObject", "b", "k", .None)
+    s.session_policy = std.bytes.of_str(one("Allow", "s3:PutObject", "*", ""))
+    assert !may(s, "s3:GetObject", "b", "k", .None) && !may(s, "s3:PutObject", "b", "k", .None)
+    let chief = person("root", [])
+    chief.session_policy = std.bytes.of_str(one("Allow", "s3:PutObject", "*", ""))
+    assert !may(chief, "s3:GetObject", "b", "k", .None) && !may(chief, "iam:CreateUser", "", "user/eve", .None)
+}
+
+test "every setting, version and lock has its own action" {
+    // F-BUCKETCONFIG-VIA-WRITE, F-VERSION-ACTION-READ, F-GOVERNANCE-DELETE, F-VERSION-OVERWRITE.
+    for s in SETTINGS {
+        let put = actions(ask_of(.PutBucketSetting, [], [(s.0.clone(), "")]))
+        assert put.len() == 1 && !put.contains("s3:PutObject")
+    }
+    assert actions(ask_of(.PutBucketSetting, [], [("versioning", ""), ("policy", "")])).len() == 2
+    assert actions(ask_of(.PutBucketSetting, [], [("odd", "")])) == ["s0:Unknown"]
+    let old = ask_of(.GetObject, [], [])
+    old.vid = .Some("v1")
+    assert actions(old) == ["s3:GetObjectVersion"]
+    old.op = .DeleteObject
+    old.head.headers.push(("x-amz-bypass-governance-retention", "True"))
+    assert actions(old) == ["s3:DeleteObjectVersion", "s3:BypassGovernanceRetention"]
+    old.op = .PutObject
+    assert actions(old).contains("s3:DeleteObjectVersion")
+}
+
+test "what may be stored as a policy" {
+    let good = one("Allow", "s3:GetObject", "arn:aws:s3:::b/*", EVERYONE)
+    assert check_policy(std.bytes.of_str(good), "b").is_none()
+    assert check_policy(std.bytes.of_str(good), "c").is_some()
+    assert check_policy(std.bytes.of_str(one("Allow", "s3:*", "arn:aws:s3:::*/*", EVERYONE)), "c").is_none()
+    assert check_user_policy(std.bytes.of_str(good)).is_some()
+    for bad_one in [one("Allow", "s3:*", "arn:aws:s3:::b/*", ",'NotPrincipal':{'AWS':'*'}"), one("Maybe", "s3:*", "*", EVERYONE), one("Allow", "iam:*", "*", EVERYONE), one("Allow", "s3:*", "b/*", EVERYONE),
+        one("Allow", "s3:*", "*", ",'Principal':'ann'"), one("Allow", "s3:*", "*", ""), one("Allow", "s3:*", "*", "$EVERYONE,'Condition':{'StringIs':{'s3:prefix':'x'}}"),
+        one("Allow", "s3:*", "*", "$EVERYONE,'Condition':{'StringEquals':{'aws:MadeUp':'x'}}"), one("Allow", "s3:*", "*", "$EVERYONE,'Condition':{'IpAddress':{'aws:SourceIp':'10.0.0.0/33'}}"),
+        one("Allow", "s3:*", "*", "$EVERYONE,'Effect':'Deny'"), good.replace("2012-10-17", "2020-10-17"), "$good x"] {
+        assert check_policy(std.bytes.of_str(bad_one), "b") is .Some(f) && f.code() == "MalformedPolicy"
+    }
+}
+
+test "which policies are public" {
+    for (more, want) in [(EVERYONE, true), (",'Principal':{'AWS':'*'}", true), (",'Principal':{'AWS':'arn:aws:iam::1:root'}", false),
+        ("$EVERYONE,'Condition':{'IpAddress':{'aws:SourceIp':'10.0.0.0/32'}}", false), ("$EVERYONE,'Condition':{'IpAddress':{'aws:SourceIp':'0.0.0.0/0'}}", true),
+        ("$EVERYONE,'Condition':{'NotIpAddress':{'aws:SourceIp':'10.0.0.0/32'}}", true), ("$EVERYONE,'Condition':{'StringLike':{'aws:username':'*'}}", true),
+        ("$EVERYONE,'Condition':{'StringEquals':{'aws:Referer':'x'}}", true)] {
+        assert (more.clone(), is_public(std.bytes.of_str(one("Allow", "s3:GetObject", "arn:aws:s3:::b/*", more)))) == (more.clone(), want)
+    }
+    assert !is_public(std.bytes.of_str(one("Deny", "s3:*", "*", EVERYONE)))
+    assert is_public(b"{")
+}

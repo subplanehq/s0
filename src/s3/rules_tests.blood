@@ -1,0 +1,75 @@
+namespace s3
+
+test "dates of HTTP" {
+    assert http_date(1445412480000) == "Wed, 21 Oct 2015 07:28:00 GMT"
+    assert parse_date("Wed, 21 Oct 2015 07:28:00 GMT") == .Some(1445412480000)
+    assert parse_date("Thu, 29 Feb 2024 00:00:00 GMT") == .Some(1709164800000)
+    assert parse_date("2015-10-21T07:28:00Z") == .Some(1445412480000)
+    assert parse_date("soon").is_none() && parse_date("Wed, 21 Oct 0015 07:28:00 GMT").is_none()
+    verify.property(seed: 1, trials: 300) { mut t =>
+        let s = t.uint_span(0, LAST_MS / 1000)
+        parse_date(http_date(s * 1000)) == .Some(s * 1000)
+    }
+}
+
+test "ranges" {
+    assert range("bytes=0-4", 10) == Range.Part { from: 0, len: 5 }
+    assert range("bytes=4-", 10) == Range.Part { from: 4, len: 6 }
+    assert range("bytes=-3", 10) == Range.Part { from: 7, len: 3 }
+    assert range("bytes=-30", 10) == Range.Part { from: 0, len: 10 }
+    assert range("bytes=5-99999999999", 10) == Range.Part { from: 5, len: 5 }
+    assert range("bytes=10-", 10) == Range.Outside && range("bytes=-0", 10) == Range.Outside && range("bytes=0-0", 0) == Range.Outside
+    for t in ["bytes=4-2", "bytes=1-2,5-6", "bytes=-", "bytes=a-b", "bytes=99999999999999999999-", "lines=1-2", ""] { assert range(t, 10) == Range.Whole }
+}
+
+priv fn read_of(name: str, value: str) -> base.Head { base.Head { method: "GET", path: "/", query: "", headers: [(name.clone(), value.clone())], length: .Some(0), peer: "", tls: false } }
+
+test "conditions of reads" {
+    let day = 1445412480000
+    let date = http_date(day)
+    assert judge_read(read_of("if-match", "\"a\", \"b\""), "", "b", day) is .Go
+    assert judge_read(read_of("if-match", "\"a\""), "", "b", day) is .Failed
+    assert judge_read(read_of("if-none-match", "W/\"b\""), "", "b", day) is .NotModified
+    assert judge_read(read_of("if-modified-since", date), "", "b", day + 999) is .NotModified
+    assert judge_read(read_of("if-modified-since", date), "", "b", day + 1000) is .Go
+    assert judge_read(read_of("if-unmodified-since", date), "", "b", day + 1000) is .Failed
+    assert judge_read(read_of("if-modified-since", "nonsense"), "", "b", day) is .Go
+    assert judge_read(read_of("if-match", "x"), "x-amz-copy-source-", "b", day) is .Go
+}
+
+/// The bytes that a plan names, with blob `n` holding `100 * n + offset`.
+priv fn carry_out(p: Vec<Fetch>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in p {
+        match f {
+            .Here { data } => { for d in data { out.push(d.to_u64()) } }
+            .Blob { blob, off, len, .. } => { for i in 0..len { out.push(100 * blob.id.seq + off + i) } }
+        }
+    }
+    out
+}
+
+test "a plan names exactly the bytes of the range" {
+    verify.property(seed: 2, trials: 500) { mut t =>
+        let body: Vec<base.Extent> = []
+        let all: Vec<u64> = []
+        for i in 0..t.uint_span(0, 5) {
+            let n = t.uint_span(0, 20)
+            let blob = base.BlobRef { id: base.BlobId { session: 1, seq: i + 1 }, group: 0, code: .C44, unit: 0, len: n }
+            if t.pick(3) == 0 {
+                let data: Vec<u8> = []
+                for k in 0..n { data.push(k.to_u8()); all.push(k) }
+                body.push(.Inline { data: move data })
+            } else if t.pick(2) == 0 {
+                body.push(.Whole { blob })
+                for k in 0..n { all.push(100 * (i + 1) + k) }
+            } else {
+                body.push(.Packed { pack: blob, off: 7, len: n, crc: 0 })
+                for k in 0..n { all.push(100 * (i + 1) + 7 + k) }
+            }
+        }
+        let from = t.uint_span(0, all.len())
+        let len = t.uint_span(0, all.len() - from)
+        carry_out(plan(body, from, len)) == all.slice(from, from + len)
+    }
+}
