@@ -1,0 +1,403 @@
+namespace web
+
+priv const DATE: str = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+priv fn local() -> Origin { Origin { ip: .V4(std.sys.Ipv4Addr.LOCALHOST), proxied: false } }
+
+/// What the S3 side sees of one request, with body pieces joined.
+@derive(Eq, Show)
+priv struct Seen { line: str, body: Vec<u8>, ended: bool, gone: bool }
+
+priv struct Rig { f: Flow, seen: Vec<Seen>, wire: std.bytes.Bytes, granted: u64, got: u64, sent: u64, id: u64, over: bool }
+priv fn rig() -> Rig { Rig { f: Flow.new(0, local()), seen: [], wire: std.bytes.Bytes.new(), granted: 0, got: 0, sent: 0, id: 0, over: false } }
+
+/// Takes in the news. `over` if more body came than was granted, or an ID came twice.
+priv fn collect(mut r: Rig) {
+    for n in std.mem.take(mut r.f.news) {
+        match n.1 {
+            .Head { head } => {
+                if n.0 <= r.id { r.over = true }
+                r.id = n.0
+                r.granted = 0
+                r.got = 0
+                r.seen.push(Seen { line: "${head.method} ${head.path}?${head.query}", body: [], ended: false, gone: false })
+            }
+            .Body { data } => {
+                r.got += data.len()
+                if r.got > r.granted || data.is_empty() { r.over = true }
+                let k = r.seen.len() - 1
+                r.seen[k].body.append_copy(data)
+            }
+            .End => { let k = r.seen.len() - 1; r.seen[k].ended = true }
+            .Gone => { let k = r.seen.len() - 1; r.seen[k].gone = true }
+            .Sent { bytes } => { r.sent += bytes }
+        }
+    }
+}
+
+/// Moves up to `most` bytes from the connection to the wire.
+priv fn pull(mut r: Rig, most: u64) {
+    let left = most
+    while left > 0 {
+        let n: u64 = 0
+        if r.f.tx.front() is .Some(s) {
+            n = std.num.min(left, s.data.len() - s.at)
+            r.wire.push_bytes(s.data.view_of()[s.at..s.at + n])
+        }
+        if n == 0 { break }
+        r.f.wrote(n)
+        left -= n
+    }
+    collect(mut r)
+}
+priv fn act(mut r: Rig, move a: base.HttpAct) {
+    if a is .Take { bytes } { r.granted += bytes }
+    let id = r.id
+    r.f.act(id, move a, std.bytes.of_str(DATE))
+    collect(mut r)
+}
+priv fn feed(mut r: Rig, d: [u8]) { r.f.feed(std.slice.to_vec(d)); collect(mut r) }
+priv fn answer(status: u32, body: str) -> base.HttpAct { .Answer { status, headers: [("etag", "\"x\"")], length: .Some(body.len()), body: std.bytes.of_str(body), last: true } }
+priv fn wire(mut r: Rig) -> str {
+    pull(mut r, std.u64.MAX)
+    let s = r.wire.to_str() ?? "not text"
+    r.wire.clear()
+    s
+}
+
+test "a request, its answer, and another on the same connection" {
+    let r = rig()
+    feed(mut r, b"GET /b/k%20x?a=1&b HTTP/1.1\r\nHost: s0\r\nX-Amz-Date:  now \r\n\r\nGET /2 HTTP/1.1\r\n")
+    assert r.seen.len() == 1 && r.seen[0] == Seen { line: "GET /b/k%20x?a=1&b", body: [], ended: true, gone: false }
+    act(mut r, answer(200, "hello"))
+    assert wire(mut r) == "HTTP/1.1 200 OK\r\nServer: s0\r\n${DATE}etag: \"x\"\r\nContent-Length: 5\r\n\r\nhello"
+    feed(mut r, b"Host: s0\r\n\r\n")
+    assert r.seen.len() == 2 && r.seen[1].line == "GET /2?"
+    act(mut r, answer(404, ""))
+    assert wire(mut r).ends_with("Content-Length: 0\r\n\r\n") && r.f.stage == Stage.Head
+}
+
+test "the head reaches S3 with lower-case names and the client's address" {
+    let r = rig()
+    r.f.feed(std.bytes.of_str("PUT /b/k HTTP/1.1\r\nHOST: s0:9000\r\nX-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Proto: https\r\nContent-Length: 3\r\n\r\n"))
+    let .Head { head } = r.f.news[0].1 else { assert false; return }
+    assert head.header("host") == .Some("s0:9000") && head.length == .Some(3)
+    // Nobody named that proxy, so its words count for nothing.
+    assert head.peer == "127.0.0.1" && !head.tls
+}
+
+test "only the last entry of a trusted proxy counts" {
+    let d = b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2\r\nX-Forwarded-For: 3.3.3.3, ::ffff:4.4.4.4\r\nX-Forwarded-Proto: http, https\r\n\r\n"
+    let o = Origin { ip: .V4(std.sys.Ipv4Addr.LOCALHOST), proxied: true }
+    let q = read_head(d, o)?
+    assert q.head.peer == "4.4.4.4" && q.head.tls
+    let bad = read_head(b"GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 1.1.1.1, junk\r\n\r\n", o)?
+    assert bad.head.peer == "127.0.0.1"
+}
+
+test "hostile heads are refused and the connection closes" {
+    let bad: Vec<(str, u32)> = [
+        ("GET / HTTP/1.1\nHost: a\n\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\rHost: a\r\n\r\n", 400),
+        ("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.1 \r\nHost: a\r\n\r\n", 400),
+        ("GET /\r\n\r\n", 400),
+        ("GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET /a#b HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET a HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("G(T / HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/2.0\r\nHost: a\r\n\r\n", 505),
+        ("GET / HTTP/1.1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", 400),
+        ("GET http://b/ HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost : a\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nX: \x01\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nAuthorization: a\r\nauthorization: b\r\n\r\n", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1, 1\r\n\r\nx", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\nx", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\nx", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\nx", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\nx", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", 501),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+        ("PUT / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400),
+        ("PUT / HTTP/1.1\r\nHost: a\r\nExpect: miracles\r\n\r\n", 417),
+    ]
+    for b in bad {
+        let r = rig()
+        feed(mut r, std.bytes.of_str(b.0))
+        assert r.seen.is_empty()
+        let got = wire(mut r)
+        assert got.starts_with("HTTP/1.1 ${b.1} ") && got.contains("Connection: close")
+        assert r.f.stage == Stage.Linger
+    }
+    let long = rig()
+    feed(mut long, b"GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    while long.f.stage == Stage.Head && long.f.wants() > 0 { feed(mut long, std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) }
+    assert wire(mut long).starts_with("HTTP/1.1 431 ")
+}
+
+test "bad chunks end the request" {
+    for b in ["x\r\n", "-1\r\n", "\r\n", "5\nhello\r\n", "5 \r\nhello\r\n", "5\r\nhelloX\r\n", "5\r\nhello\n0\r\n\r\n", "1000000000000000\r\n", "0\r\nbad trailer\r\n\r\n", "5;a\rb\r\nhello"] {
+        let r = rig()
+        feed(mut r, b"PUT / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+        act(mut r, .Take { bytes: 1000 })
+        feed(mut r, std.bytes.of_str(b))
+        assert r.seen.len() == 1 && r.seen[0].gone && !r.seen[0].ended
+        assert wire(mut r).starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "100-continue is sent with the first grant, and never when the answer comes first" {
+    let r = rig()
+    let head = "PUT /k HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+    feed(mut r, std.bytes.of_str(head))
+    assert wire(mut r) == "" && r.f.wants() == 0
+    act(mut r, .Take { bytes: 100 })
+    assert wire(mut r) == "HTTP/1.1 100 Continue\r\n\r\n" && r.f.wants() == 5
+    feed(mut r, b"hello")
+    assert r.seen[0].body == std.bytes.of_str("hello") && r.seen[0].ended
+    act(mut r, answer(200, ""))
+    let _ = wire(mut r)
+    feed(mut r, std.bytes.of_str(head))
+    act(mut r, answer(403, "no"))
+    let got = wire(mut r)
+    // Nobody can tell whether the body will still come.
+    assert got.starts_with("HTTP/1.1 403 ") && got.contains("Connection: close") && r.f.stage == Stage.Linger
+}
+
+test "an early answer keeps the connection only for a short rest" {
+    let r = rig()
+    feed(mut r, b"PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nab")
+    act(mut r, answer(412, "no"))
+    assert !wire(mut r).contains("Connection")
+    feed(mut r, b"cdefGET /next HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert r.seen.len() == 2 && r.seen[0].body.is_empty() && r.seen[1].line == "GET /next?"
+    let big = rig()
+    feed(mut big, b"PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 10000000\r\n\r\n")
+    act(mut big, answer(412, "no"))
+    assert wire(mut big).contains("Connection: close") && big.f.stage == Stage.Linger
+}
+
+test "answers without a body: HEAD, 204 and 304" {
+    for (method, status, length) in [("HEAD", 200u32, true), ("DELETE", 204u32, false), ("GET", 304u32, false)] {
+        let r = rig()
+        feed(mut r, std.bytes.of_str("$method /k HTTP/1.1\r\nHost: a\r\n\r\n"))
+        act(mut r, .Answer { status, headers: [], length: .Some(77), body: [], last: true })
+        let got = wire(mut r)
+        assert got.contains("Content-Length: 77\r\n") == length && got.ends_with("\r\n\r\n") && r.f.stage == Stage.Head
+    }
+}
+
+test "an answer of unknown length is chunked, or ends with the connection for HTTP/1.0" {
+    let r = rig()
+    feed(mut r, b"GET /k HTTP/1.1\r\nHost: a\r\n\r\n")
+    act(mut r, .Answer { status: 200, headers: [], length: .None, body: std.bytes.of_str("0123456789abcdefg"), last: false })
+    act(mut r, .Body { data: std.bytes.of_str("xy"), last: true })
+    let got = wire(mut r)
+    assert got.contains("Transfer-Encoding: chunked\r\n") && got.ends_with("\r\n\r\n11\r\n0123456789abcdefg\r\n2\r\nxy\r\n0\r\n\r\n")
+    let o = rig()
+    feed(mut o, b"GET /k HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    act(mut o, .Answer { status: 200, headers: [], length: .None, body: std.bytes.of_str("xy"), last: true })
+    let old = wire(mut o)
+    assert old.contains("Connection: close\r\n") && old.ends_with("\r\n\r\nxy") && o.f.stage == Stage.Dead
+}
+
+test "an answer that breaks its promise, or carries a line break, cuts the connection" {
+    let acts: Vec<base.HttpAct> = [
+        .Answer { status: 200, headers: [], length: .Some(3), body: std.bytes.of_str("four"), last: true },
+        .Answer { status: 200, headers: [], length: .Some(5), body: std.bytes.of_str("four"), last: true },
+        .Answer { status: 200, headers: [("x-amz-meta-a", "b\r\nSet-Cookie: c")], length: .Some(0), body: [], last: true },
+        .Answer { status: 200, headers: [("a: b\r\nc", "d")], length: .Some(0), body: [], last: true },
+        .Body { data: [1], last: true },
+        .Abort,
+    ]
+    for a in acts {
+        let r = rig()
+        feed(mut r, b"GET /k HTTP/1.1\r\nHost: a\r\n\r\n")
+        act(mut r, a.clone())
+        assert r.f.stage == Stage.Dead && r.seen[0].gone
+    }
+}
+
+test "S3 hears once when the client leaves, and mail for an old request does nothing" {
+    let r = rig()
+    feed(mut r, b"PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n")
+    act(mut r, .Take { bytes: 6 })
+    feed(mut r, b"abc")
+    let id = r.id
+    r.f.ended()
+    collect(mut r)
+    assert r.seen[0].gone && !r.seen[0].ended && r.f.stage == Stage.Dead
+    r.f.act(id, answer(200, "late"), std.bytes.of_str(DATE))
+    r.f.cut()
+    assert r.f.news.is_empty() && r.f.tx.is_empty()
+}
+
+priv const SEC: u64 = 1_000_000
+test "slow clients are cut off, slow answers aren't" {
+    // Idle.
+    let r = rig()
+    r.f.tick(0)
+    r.f.tick(IDLE_US - 1)
+    assert r.f.stage == Stage.Head
+    r.f.tick(IDLE_US)
+    assert r.f.stage == Stage.Dead
+    // A head that comes byte by byte.
+    let h = rig()
+    for s in 0..40u64 { if h.f.stage == Stage.Head { feed(mut h, b"G"); h.f.tick(s * SEC) } }
+    assert wire(mut h).contains("<Code>RequestTimeout</Code>")
+    // S3 takes its time.
+    let w = rig()
+    feed(mut w, b"PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\n")
+    for s in 0..1000u64 { w.f.tick(s * SEC) }
+    assert w.f.stage == Stage.Body
+    // Fast enough, then not.
+    act(mut w, .Take { bytes: 100000 })
+    for s in 1000..1100u64 { feed(mut w, b"0123456789012345678901234567890123456789"); w.f.tick(s * SEC) }
+    assert w.f.stage == Stage.Body && !w.seen[0].gone
+    for s in 1100..1200u64 { if w.f.stage == Stage.Body && !w.seen[0].gone { feed(mut w, b"0"); w.f.tick(s * SEC); collect(mut w) } }
+    assert w.seen[0].gone && wire(mut w).contains("RequestTimeout")
+    // A client that doesn't read.
+    let d = rig()
+    feed(mut d, b"GET /k HTTP/1.1\r\nHost: a\r\n\r\n")
+    act(mut d, .Answer { status: 200, headers: [], length: .Some(9000), body: std.bytes.of_str("abc"), last: false })
+    for s in 0..40u64 { d.f.tick(s * SEC) }
+    collect(mut d)
+    assert d.f.stage == Stage.Dead && d.seen[0].gone
+}
+
+// ---- Any traffic, cut anywhere
+
+@derive(Copy, Eq)
+priv enum Mistake { None, ForgetsGrant, DropsByte }
+
+/// Random requests, sent in random pieces, with random grants and answers: S3 sees what was sent, never
+/// more than it granted, and the client gets the right answers in the right order.
+priv fn any_traffic(mistake: Mistake) -> verify.Proof<()> {
+    verify.check(.{ name: "traffic", seed: 11, trials: 300 }) { mut t =>
+        let sent = std.bytes.Bytes.new()
+        let want: Vec<Seen> = []
+        for i in 0..t.uint_span(1, 5) {
+            let body: Vec<u8> = []
+            for _ in 0..(if t.bool() { t.pick(400) } else { 0 }) { body.push(t.pick(256).to_u8()) }
+            sent.push_str("PUT /$i HTTP/1.1\r\nHost: a\r\n")
+            if t.bool() {
+                sent.push_str("Transfer-Encoding: Chunked\r\n\r\n")
+                let at: u64 = 0
+                while at < body.len() {
+                    let n = t.uint_span(1, body.len() - at)
+                    sent.push_hex(n, hex_digits(n), .Upper)
+                    if t.bool() { sent.push_str(";ext=1") }
+                    sent.push_str("\r\n")
+                    sent.push_bytes(body.view_of()[at..at + n])
+                    sent.push_str("\r\n")
+                    at += n
+                }
+                sent.push_str(if t.bool() { "0\r\nx: y\r\n\r\n" } else { "0\r\n\r\n" })
+            } else { sent.push_str("Content-Length: ${body.len()}\r\n\r\n"); sent.push_bytes(body) }
+            want.push(Seen { line: "PUT /$i?", body: move body, ended: true, gone: false })
+        }
+        let r = rig()
+        let at: u64 = 0
+        let answered: u64 = 0
+        let idle: u64 = 0
+        while answered < want.len() && idle < 2000 {
+            idle += 1
+            let most = std.num.min(r.f.wants(), sent.len() - at)
+            if most > 0 && t.bool() {
+                let n = t.uint_span(1, most)
+                let piece = std.slice.to_vec(sent.view_range(at, at + n))
+                if mistake == Mistake.DropsByte && n > 1 { let _ = try piece.pop() }
+                at += n
+                r.f.feed(move piece)
+                collect(mut r)
+                idle = 0
+            }
+            if r.seen.len() > answered {
+                if t.pick(3) == 0 {
+                    let g = t.uint_span(1, 100)
+                    act(mut r, .Take { bytes: g })
+                    if mistake == Mistake.ForgetsGrant { r.granted -= g }
+                }
+                if r.seen[answered].ended { act(mut r, answer(200, "answer $answered")); answered += 1 }
+            }
+            if t.bool() { pull(mut r, t.uint_span(1, 300)) }
+        }
+        pull(mut r, std.u64.MAX)
+        let should = std.bytes.Bytes.new()
+        for i in 0..want.len() { should.push_str("HTTP/1.1 200 OK\r\nServer: s0\r\n${DATE}etag: \"x\"\r\nContent-Length: 8\r\n\r\nanswer $i") }
+        r.seen == want && !r.over && std.bytes.eq(r.wire.view_of(), should.view_of()) && r.f.stage == Stage.Head
+    }
+}
+test "any cut of any traffic reads the same, and the test notices mistakes" {
+    any_traffic(.None).assert_ok()
+    verify.breaks("counts no grants", any_traffic(.ForgetsGrant), .{}).assert_caught()
+    verify.breaks("loses a byte", any_traffic(.DropsByte), .{}).assert_caught()
+}
+
+/// Whatever we accept, Blood's own HTTP parser reads the same way.
+priv fn same_reading(mistake: bool) -> verify.Proof<()> {
+    let base_heads: Vec<str> = [
+        "PUT /b/k?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nConnection: close\r\n\r\n",
+        "POST /b HTTP/1.1\r\nHost: a:9000\r\nTransfer-Encoding: chunked\r\nX-Amz-Date: 1\r\n\r\n",
+        "GET / HTTP/1.0\r\nhost: a\r\nconnection: keep-alive\r\n\r\n",
+    ]
+    let bits: Vec<str> = ["\r\n", "\n", "\r", " ", "\t", ":", ",", "\0", "0", "Content-Length: 3\r\n", "Transfer-Encoding: chunked\r\n", "\r\n\r\n", "HTTP/1.1", "#", ";", "+"]
+    verify.check(.{ name: "reading", seed: 12, trials: 3000 }) { mut t =>
+        let d = std.bytes.of_str(base_heads[t.pick(base_heads.len())])
+        for _ in 0..t.pick(4) {
+            let at = t.pick(d.len() + 1)
+            let drop = std.num.min(t.pick(4), d.len() - at)
+            let x = std.slice.to_vec(d.view_of()[0..at])
+            x.append_copy(std.bytes.of_str(bits[t.pick(bits.len())]))
+            x.append_copy(d.slice(at + drop, d.len()))
+            d = move x
+        }
+        let s = Scan {}
+        let mine: Option<(Request, u64)> = try {
+            match head_end(d, mut s)? { .Some(end) => .Some((read_head(d.view_of()[0..end], local())?, end)), .None => .None }
+        } catch { _ => .None }
+        match mine {
+            .None => true,
+            // It also wants a Host from HTTP/1.0, which health checks leave out.
+            .Some((q, _)) if q.old && q.head.header("host").is_none() => true,
+            // The other parser only knows the common methods.
+            .Some((q, _)) if q.head.method != "PUT" && q.head.method != "POST" && q.head.method != "GET" => true,
+            .Some((q, end)) => {
+                let scan: u64 = 0
+                match http.next_head(d, mut scan) {
+                    .Whole { head, end: theirs } => {
+                        let len = if q.chunked { 0 } else { q.head.length ?? 0 }
+                        theirs == end && head.chunked == q.chunked && head.content_length == (if mistake { 0 } else { len }) && head.keep_alive == q.keep
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+test "heads we accept mean the same to another parser" {
+    same_reading(false).assert_ok()
+    verify.breaks("ignores the length", same_reading(true), .{}).assert_caught()
+}
+
+test "random bytes never trap" {
+    verify.property(seed: 13, trials: 2000) { mut t =>
+        let r = rig()
+        let bits: Vec<str> = ["GET / HTTP/1.1\r\n", "PUT /a HTTP/1.1\r\n", "Host: a\r\n", "Content-Length: 9\r\n", "Transfer-Encoding: chunked\r\n", "\r\n", "5\r\nhello\r\n", "0\r\n\r\n", "\n", "ffffffffffffffff", "Expect: 100-continue\r\n"]
+        for _ in 0..t.pick(30) {
+            if t.pick(4) == 0 { feed(mut r, [t.pick(256).to_u8()]) } else { feed(mut r, std.bytes.of_str(bits[t.pick(bits.len())])) }
+            if t.pick(3) == 0 { act(mut r, .Take { bytes: t.pick(20) }) }
+            if t.pick(8) == 0 { act(mut r, answer(200, "ok")) }
+            if t.bool() { pull(mut r, t.pick(200)) }
+        }
+        !r.over
+    }
+}

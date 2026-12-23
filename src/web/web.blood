@@ -1,5 +1,327 @@
 /// The HTTP server: sockets, framing, limits. Turns connections into `HttpEv` and `HttpAct` mail.
+///
+/// One `Web` belongs to one loop, next to that loop's S3 lane. The loop does:
+///
+///     w.start(mut poll)?
+///     for e in events { if w.owns(e.token) { w.ready(mut poll, e, now, mut out) } }
+///     // deliver mail, w.send(mut poll, m) for each `HttpAct`, then, before looking for mail again:
+///     w.settle(mut poll, now, mut out)
+///     // every 10 ms
+///     w.on_time(mut poll, now, mut out)
+///
+/// `send` only takes notes. `settle` writes, and may bring new mail. Without `settle`, `on_time` does it.
 namespace web
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// Marks this part's tokens, see docs/build-plan.md "Sockets".
+priv const MINE: u64 = 1 << 62
+priv const OTHERS: u64 = (1 << 63) + (1 << 61) + (1 << 60)
+priv const LISTENER: u64 = MINE | 0xffff
+/// Slots are 16 bits, and the last one is the listener.
+pub const CONNS_MAX: u64 = 65535
+/// Reads and writes on one connection before others get a turn.
+priv const TURN: u64 = 64
+
+/// Who is on the other end of a socket. Blood's `Net` can't say.
+pub shareable service Peers { fn of(fd: std.os.Fd) -> Option<std.sys.IpAddr>; }
+pub layer Peers.Live: Peers needs { std.os.Libc } {
+    fn of(fd: std.os.Fd) -> Option<std.sys.IpAddr> {
+        let a = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let len = std.os.SockLen { len: 128 }
+        try {
+            std.os.Libc.getpeername(fd.borrow().raw_fd(), mut a, mut len)?
+            match std.os.sockaddr_decode(a, len.len)? { .V4 { ip, .. } => .Some(.V4(ip)), .V6 { ip, .. } => .Some(plain(.V6(ip))) }
+        } catch { std.os.Errno { .. } => .None }
+    }
+}
+/// Everyone comes from 127.0.0.1. For tests.
+pub layer Peers.Local: Peers { fn of(_fd: std.os.Fd) -> Option<std.sys.IpAddr> { .Some(.V4(std.sys.Ipv4Addr.LOCALHOST)) } }
+
+pub struct Config {
+    /// The loop this one belongs to. Its mail goes to the S3 lane of the same number.
+    pub lane: u32 = 0
+    pub addr: std.sys.SocketAddr
+    /// Lets every loop listen on the same address. The system spreads the connections.
+    pub reuse_port: bool = false
+    pub max_conns: u64 = 10000
+    /// Addresses or networks (`10.0.0.0/8`) of proxies whose `X-Forwarded-For` and `-Proto` count.
+    pub proxies: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct Net { hi: u64, lo: u64, bits: u64, v4: bool }
+
+priv struct Conn {
+    fd: i32
+    /// The socket's own ID: `born` of a token from before is different.
+    born: u64
+    flow: Flow
+    readable: bool
+    writable: bool
+    noted: bool
+}
+
+pub struct Web {
+    cfg: Config
+    trusted: Vec<Net>
+    listener: i32
+    conns: Vec<Conn>
+    free: Vec<u64>
+    noted: Vec<u64>
+    scratch: std.bytes.Bytes
+    date: [u8; 37]
+    date_s: u64
+    sweep: u64
+}
+
+/// Fails if an address in `proxies` can't be read.
+pub fn Web.new(move cfg: Config) -> Web fails { std.Malformed } {
+    let trusted: Vec<Net> = []
+    for p in cfg.proxies { trusted.push(parse_net(p)?) }
+    cfg.max_conns = std.num.clamp(cfg.max_conns, 1, CONNS_MAX)
+    Web { cfg: move cfg, trusted: move trusted, listener: -1, conns: [], free: [], noted: [], scratch: std.bytes.Bytes.new(),
+        date: http.date_header(std.time.Timestamp { ns: 0 }), date_s: 0, sweep: 0 }
+}
+
+priv fn words(ip: std.sys.IpAddr) -> (u64, u64, bool) {
+    match ip { .V4(v) => (v.bits().to_u64() << 32, 0, true), .V6(v) => (v.hi, v.lo, false) }
+}
+
+priv fn parse_net(s: str) -> Net fails { std.Malformed } {
+    let parts = s.split("/")
+    let .Some(ip) = parse_ip(parts[0]) else { fail std.Malformed { at: 0 } }
+    let (hi, lo, v4) = words(ip)
+    let most: u64 = if v4 { 32 } else { 128 }
+    let bits = if parts.len() == 1 { most } else { try { std.num.parse_u64(parts[1])? } catch { std.Overflow { .. } => fail std.Malformed { at: 0 }, _ => ? } }
+    if parts.len() > 2 || bits > most { fail std.Malformed { at: 0 } }
+    Net { hi, lo, bits, v4 }
+}
+
+priv fn same_front(a: u64, b: u64, bits: u64) -> bool { bits == 0 || (a ^ b) >> 64 - std.num.min(bits, 64) == 0 }
+
+priv fn trusts(nets: [Net], ip: std.sys.IpAddr) -> bool {
+    let (hi, lo, v4) = words(ip)
+    for n in nets { if n.v4 == v4 && same_front(n.hi, hi, n.bits) && same_front(n.lo, lo, if n.bits > 64 { n.bits - 64 } else { 0 }) { return true } }
+    false
+}
+
+pub fn Web.owns(_w: Web, token: std.sys.Token) -> bool { token.raw & MINE != 0 && token.raw & OTHERS == 0 }
+
+priv fn watch() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable).with(.Edge) }
+
+/// Listens. A second call does nothing.
+pub fn Web.start(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if w.listener >= 0 { return }
+    let fd = std.os.into_raw(move std.sys.Net.listen(w.cfg.addr, std.sys.ListenOptions { reuse_port: w.cfg.reuse_port, backlog: 1024 })?)
+    let f = std.os.from_raw(fd)
+    let up = try {
+        std.sys.Net.set_nonblocking(f, true)?
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable).with(.Edge))?
+    }
+    if up is .Err(e) { std.sys.Net.close_quiet(move f); fail e }
+    let _ = std.os.into_raw(move f)
+    w.listener = fd
+}
+
+/// The port it listens on, for tests that ask for port 0.
+pub fn Web.port(w: Web) -> u16 needs { std.sys.Net } {
+    if w.listener < 0 { return 0 }
+    let f = std.os.from_raw(w.listener)
+    let p = std.sys.Net.local_port(f) ?? 0
+    let _ = std.os.into_raw(move f)
+    p
+}
+
+/// Stops listening and lets open requests finish. Once `busy` is 0, nothing is lost by leaving.
+pub fn Web.stop(mut w: Web, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if w.listener >= 0 {
+        let _ = try std.sys.Poll.deregister(mut poll, w.listener)
+        std.sys.Net.close_quiet(move std.os.from_raw(w.listener))
+        w.listener = -1
+    }
+    for i in 0..w.conns.len() { if w.conns[i].fd >= 0 { w.conns[i].flow.finish(); w.note(i) } }
+}
+
+pub fn Web.busy(w: Web) -> u64 { w.conns.len() - w.free.len() }
+
+priv fn Web.note(mut w: Web, i: u64) { if !w.conns[i].noted { w.conns[i].noted = true; w.noted.push(i) } }
+
+pub fn Web.ready(mut w: Web, mut poll: std.sys.Poller, e: std.sys.PollEvent, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, Peers } {
+    w.tell_time(now)
+    if e.token.raw == LISTENER { w.accept(mut poll, now, mut out); return }
+    let i = e.token.raw & 0xffff
+    if i >= w.conns.len() || w.conns[i].fd < 0 || w.conns[i].born != e.token.raw & ~MINE { return }
+    if e.readable || e.hangup || e.error { w.conns[i].readable = true }
+    if e.writable || e.hangup || e.error { w.conns[i].writable = true }
+    w.turn(mut poll, i, mut out)
+}
+
+/// Takes an `HttpAct`. It shows on the wire after `settle`.
+pub fn Web.send(mut w: Web, mut _poll: std.sys.Poller, move m: base.Mail) {
+    let i = m.id & 0xffff
+    let id = m.id
+    if i >= w.conns.len() || w.conns[i].fd < 0 { return }
+    if move m.msg is .HttpAct { a } {
+        let date = w.date
+        w.conns[i].flow.act(id, move a, date)
+        w.note(i)
+    }
+}
+
+/// Writes what `send` left, and reads what it made room for.
+pub fn Web.settle(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
+    w.tell_time(now)
+    for i in std.mem.take(mut w.noted) {
+        w.conns[i].noted = false
+        if w.conns[i].fd >= 0 { w.turn(mut poll, i, mut out) }
+    }
+}
+
+pub fn Web.on_time(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, Peers } {
+    w.settle(mut poll, now, mut out)
+    // Picks up after the system ran out of descriptors.
+    if w.listener >= 0 { w.accept(mut poll, now, mut out) }
+    // Every connection about once a second.
+    let n = w.conns.len()
+    for _ in 0..(n + 99) / 100 {
+        w.sweep = if w.sweep + 1 >= n { 0 } else { w.sweep + 1 }
+        let i = w.sweep
+        if w.conns[i].fd < 0 { continue }
+        w.conns[i].flow.tick(now.mono)
+        // Costs one refused call at most, and heals a missed event.
+        w.conns[i].readable = true
+        w.conns[i].writable = true
+        w.turn(mut poll, i, mut out)
+    }
+}
+
+priv fn Web.tell_time(mut w: Web, now: base.Now) {
+    let s = now.wall / 1000
+    if s != w.date_s { w.date_s = s; w.date = http.date_header(std.time.Timestamp { ns: std.num.min(s, 9_000_000_000).to_i64() * 1_000_000_000 }) }
+}
+
+priv fn Web.accept(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, Peers } {
+    for _ in 0..1024 {
+        let l = std.os.from_raw(w.listener)
+        let got: Result<i32, std.sys.IoError> = try { std.os.into_raw(move std.sys.Net.accept_nonblocking(l)?) }
+        let _ = std.os.into_raw(move l)
+        match got {
+            .Err(e) => {
+                // Someone who left while waiting in line is no reason to stop.
+                if e.kind is .Other { code } { if code == std.os.ECONNABORTED { continue } }
+                return
+            }
+            .Ok(fd) => w.adopt(mut poll, fd, now, mut out),
+        }
+    }
+}
+
+priv fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, Peers } {
+    let f = std.os.from_raw(fd)
+    // Gone already if there's no address.
+    let .Some(ip) = Peers.of(f) else { std.sys.Net.close_quiet(move f); return }
+    if w.busy() >= w.cfg.max_conns && !w.make_room(mut poll, mut out) { std.sys.Net.close_quiet(move f); return }
+    let _ = std.os.into_raw(move f)
+    let i = try { w.free.pop()? } catch { std.NotFound { .. } => {
+        let i = w.conns.len()
+        let id = (w.cfg.lane.to_u64() & 0xff) << 56 | i
+        w.conns.push(Conn { fd: -1, born: 0, flow: Flow.new(id, Origin { ip, proxied: false }), readable: false, writable: false, noted: false })
+        i
+    } }
+    let id = next_id(w.conns[i].flow.id)
+    // The lane isn't part of a token.
+    let born = id & 0xff_ffff_ffff_ffff
+    w.conns[i].flow = Flow.new(id, Origin { ip, proxied: trusts(w.trusted, ip) })
+    w.conns[i].flow.tick(now.mono)
+    w.conns[i].fd = fd
+    w.conns[i].born = born
+    w.conns[i].readable = false
+    w.conns[i].writable = true
+    let up = try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: MINE | born }, watch())
+    if up is .Err(_) { w.conns[i].flow.cut(); w.turn(mut poll, i, mut out) }
+}
+
+/// Full: drops a connection that is only being kept open.
+priv fn Web.make_room(mut w: Web, mut poll: std.sys.Poller, mut out: base.Out) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let n = w.conns.len()
+    for k in 0..std.num.min(n, 256) {
+        let i = (w.sweep + k) % n
+        if w.conns[i].fd >= 0 && w.conns[i].flow.idle() { w.conns[i].flow.cut(); w.turn(mut poll, i, mut out); return true }
+    }
+    false
+}
+
+/// What one socket call did.
+@derive(Copy, Eq)
+priv enum Did { Moved(u64), Blocked, Ended, Broke }
+
+priv fn failed(e: std.sys.IoError) -> Did { if e.kind is .WouldBlock { .Blocked } else { .Broke } }
+
+priv fn recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Did needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Did = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { e => failed(e) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn write(fd: i32, tx: std.VecDeque<Seg>) -> Did needs { std.sys.Net } {
+    let .Some(a) = tx.front() else { return .Moved(0) }
+    let f = std.os.from_raw(fd)
+    let none: Vec<u8> = []
+    let r: Did = try {
+        if tx.get(1) is .Some(b) { .Moved(std.sys.Net.send_vectored2(f, a.data.view_of()[a.at..], b.data.view_of()[b.at..])?) }
+        else { .Moved(std.sys.Net.send_vectored2(f, a.data.view_of()[a.at..], none.view_of())?) }
+    } catch { e => failed(e) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+/// Reads and writes on connection `i` until neither goes further, then passes on the news.
+priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.conns[i].fd
+    let lingered = w.conns[i].flow.stage == Stage.Linger
+    let turns: u64 = 0
+    while w.conns[i].flow.stage != Stage.Dead {
+        let writes = w.conns[i].writable && !w.conns[i].flow.tx.is_empty()
+        let want = if w.conns[i].readable { w.conns[i].flow.wants() } else { 0 }
+        if !writes && want == 0 { break }
+        if turns == TURN { w.note(i); break }
+        turns += 1
+        if writes {
+            match write(fd, w.conns[i].flow.tx) {
+                .Moved(n) => w.conns[i].flow.wrote(n),
+                .Blocked => { w.conns[i].writable = false }
+                _ => w.conns[i].flow.cut(),
+            }
+            continue
+        }
+        w.scratch.clear()
+        match recv(fd, mut w.scratch, want) {
+            .Moved(n) => {
+                // A big read moves on as it is. A small one is copied, so it doesn't keep a big buffer.
+                let data = if n * 2 >= w.scratch.cap() { std.bytes.Bytes.into_vec(std.mem.take(mut w.scratch)) } else { std.slice.to_vec(w.scratch.view_of()) }
+                w.conns[i].flow.feed(move data)
+            }
+            .Blocked => { w.conns[i].readable = false }
+            .Ended => { w.conns[i].readable = false; w.conns[i].flow.ended() }
+            .Broke => w.conns[i].flow.cut(),
+        }
+    }
+    let to = base.at_lane(out.me.node, .S3, w.cfg.lane)
+    for n in move std.mem.take(mut w.conns[i].flow.news) {
+        let (id, e) = move n
+        out.send(to, id, .Read, .HttpEv { e: move e })
+    }
+    if w.conns[i].flow.stage == Stage.Dead {
+        let _ = try std.sys.Poll.deregister(mut poll, fd)
+        std.sys.Net.close_quiet(move std.os.from_raw(fd))
+        w.conns[i].fd = -1
+        w.free.push(i)
+    } else if !lingered && w.conns[i].flow.stage == Stage.Linger {
+        let f = std.os.from_raw(fd)
+        let _ = try std.sys.Net.shutdown_write(f)
+        let _ = std.os.into_raw(move f)
+    }
+}

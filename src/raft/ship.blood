@@ -1,0 +1,80 @@
+/// The leader's log pieces on their way to the blob store. An entry is confirmed only once its piece is safe.
+namespace raft
+
+/// Encoded bytes in one piece, and pieces on their way at a time.
+const PIECE_MAX: u64 = 16_777_216
+const PIECES: u64 = 4
+/// Without an answer for this long, a piece is written again. Doubled pieces do no harm.
+const PIECE_WAIT: u64 = 2_000_000
+const PIECE_AGAIN: u64 = 100_000
+
+priv struct Ship { prev: base.LogPos, to: u64, open: u64, crc: u32, due: u64, done: bool }
+
+/// Starts new pieces for everything that isn't in one. While they are on their way, more entries gather.
+priv fn ship(mut r: Raft, mut out: base.Out) {
+    if r.part != .Leader || !r.store { return }
+    let end = r.log.last().index
+    while r.ships.len() < PIECES && r.ship_next.index < end {
+        let to = r.log.fit(r.ship_next.index, r.piece)
+        r.ships.push(Ship { prev: r.ship_next, to, open: 0, crc: 0, due: 0, done: false })
+        r.ship_next = base.LogPos { term: r.log.term_at(to) ?? 0, index: to }
+        put(mut r, r.ships.len() - 1, mut out)
+    }
+}
+
+priv fn put(mut r: Raft, i: u64, mut out: base.Out) {
+    let id = next_id(mut r)
+    let prev = r.ships[i].prev
+    let p = base.Piece { tag: base.FIRST_TAG, term: r.hard.term, prev, entries: r.log.some(prev.index, r.ships[i].to) }
+    let data = base.encode(p)
+    r.ships[i].open = id
+    r.ships[i].crc = coding.crc32(0, data)
+    r.ships[i].due = r.now.mono + PIECE_WAIT
+    let session = base.leader_session(r.generation, r.hard.term)
+    out.send(base.at(r.me.node, .Blob), id, .Read, .BlobReq { r: .Put { session, kind: .Piece, owner: base.encode(Span.of(p)), data: move data } })
+}
+
+priv fn on_blob(mut r: Raft, id: u64, m: base.BlobRsp, mut out: base.Out) {
+    if r.part != .Leader { return }
+    for i in 0..r.ships.len() {
+        if r.ships[i].open != id { continue }
+        match m {
+            .Stored { crc, .. } if crc == r.ships[i].crc => { r.ships[i].open = 0; r.ships[i].done = true }
+            .Stored { .. } | .Failed { .. } => { r.ships[i].open = 0; r.ships[i].due = r.now.mono + PIECE_AGAIN }
+            _ => return,
+        }
+        break
+    }
+    landed(mut r)
+    ship(mut r, mut out)
+    advance(mut r, mut out)
+}
+
+/// A piece counts only when all earlier ones are there.
+priv fn landed(mut r: Raft) {
+    if r.flaw == .PieceGaps { for s in r.ships { if s.done { r.shipped = std.num.max(r.shipped, s.to) } } }
+    let n: u64 = 0
+    while n < r.ships.len() && (r.ships[n].done || (r.ships[n].to <= r.shipped && r.flaw != .PieceGaps)) {
+        r.shipped = std.num.max(r.shipped, r.ships[n].to)
+        n += 1
+    }
+    r.ships.drop_front(n)
+}
+
+priv fn ship_time(mut r: Raft, mut out: base.Out) {
+    for i in 0..r.ships.len() {
+        if r.ships[i].done || r.now.mono < r.ships[i].due { continue }
+        if r.ships[i].open != 0 { out.send(base.at(r.me.node, .Blob), r.ships[i].open, .Read, .BlobReq { r: .Cancel }) }
+        put(mut r, i, mut out)
+    }
+    ship(mut r, mut out)
+}
+
+/// How far the blob store allows to confirm. Not at all before this leader's own first entry is in a piece:
+/// until then a restore would not count the leader's pieces.
+priv fn ship_limit(r: Raft) -> u64 {
+    if r.flaw == .NoPiece { return std.u64.MAX }
+    // A new cluster has no blob store until its groups are confirmed, and nothing to lose either.
+    if !r.store { return r.log.first_groups() ?? std.u64.MAX }
+    if r.shipped >= r.own { r.shipped } else { 0 }
+}
