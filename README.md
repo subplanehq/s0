@@ -4,7 +4,8 @@
 
 s0 is a distributed, S3-compatible object store. It ships as one binary, is written in pure Blood and is licensed under Apache 2.0.
 
-> **Status, 2026-12-23:** design only. Nothing is built.
+> **Status, 2026-12-23:** the build has started, on med's decision. [docs/build-plan.md](docs/build-plan.md) lists the parts, and replaces sections 1 and 12 below.
+> `src/` holds the shared types and stand-ins. There is no working server yet.
 > The design is in [docs/architecture.md](docs/architecture.md). The first spikes are in [docs/spikes/](docs/spikes/).
 > Text marked *target* is a goal. Text marked *hypothesis* is a proposed design that the spikes must test.
 

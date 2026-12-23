@@ -1,0 +1,59 @@
+/// Is a recorded history of S3 requests one that a single correct store could have produced?
+///
+///     let h = proof.History.new()
+///     let n = h.begin(client, now, key, .Put { val: 7, absent: false })
+///     h.end(n, now, .Ok)          // or .Refused, .Missing, .Saw { val }. Leave it open if the answer was 503.
+///     h.check("name")             // a Proof: assert_ok() it, or hand it to verify.breaks
+namespace proof
+
+/// `val` stands for the body: give every write its own number, and never 0.
+@derive(Copy, Eq, Show)
+pub enum Do { Put { val: u64, absent: bool }, Delete, Get }
+@derive(Copy, Eq, Show)
+pub enum Got { Ok, Refused, Missing, Saw { val: u64 } }
+
+/// One request and its answer. `None` means nobody knows.
+@derive(Copy, Eq, Show)
+pub struct Done { pub what: Do, pub got: Option<Got> }
+
+/// One key. Requests on different keys don't affect each other, so each key is checked alone.
+@derive(Copy)
+pub struct Key {}
+impl verify.Named<Done> for Key {
+    fn action_name(m: Key, a: Done) -> str { let _ = m; match a.what { .Put { .. } => "put", .Delete => "delete", .Get => "get" } }
+}
+impl verify.Model<u64, Done> for Key {
+    fn init(m: Key, mut out: Vec<u64>) { let _ = m; out.push(0) }
+    fn actions(m: Key, s: u64, mut out: Vec<Done>) { let _ = (m, s, out.len()) }
+    fn step(m: Key, s: u64, a: Done) -> Option<u64> {
+        let _ = m
+        let (next, answer): (u64, Got) = match a.what {
+            .Put { val, absent } => if absent && s != 0 { (s, .Refused) } else { (val, .Ok) },
+            .Delete => (0, .Ok),
+            .Get => (s, if s == 0 { .Missing } else { .Saw { val: s } }),
+        }
+        if a.got is .Some(g) && g != answer { .None } else { .Some(next) }
+    }
+}
+
+priv struct Item { client: u16, from: u64, to: Option<u64>, key: u64, done: Done }
+pub struct History { items: Vec<Item> }
+pub fn History.new() -> History { History { items: [] } }
+/// Time only has to rise. A client has one request open at a time: give a request that never got its
+/// answer a client number that isn't used again.
+pub fn History.begin(mut h: History, client: u16, now: u64, key: u64, what: Do) -> u64 {
+    h.items.push(Item { client, from: now, to: .None, key, done: Done { what, got: .None } })
+    h.items.len() - 1
+}
+pub fn History.end(mut h: History, n: u64, now: u64, got: Got) {
+    h.items[n].to = .Some(now)
+    h.items[n].done.got = .Some(got)
+}
+pub fn History.check(h: History, name: str) -> verify.Proof<verify.Call<Done>> {
+    let calls: Vec<verify.Call<Done>> = []
+    for i in h.items {
+        if i.to is .Some(t) { calls.push(verify.Call.completed(i.client, i.from, t, i.key, i.done)) }
+        else { calls.push(verify.Call.indeterminate(i.client, i.from, i.key, i.done)) }
+    }
+    verify.spec<Key, u64, Done>(Key {}).try_linearizable(move calls, .{ name: name.clone() })
+}

@@ -1,0 +1,74 @@
+/// Who sent a request, and may they do this? Pure. The only place in s0 that decides either.
+///
+/// STAND-IN: refuses everyone, unless the directory was made by `Directory.for_tests`. The `auth` part
+/// replaces the insides and keeps the names. No server may listen beyond this machine before that.
+namespace auth
+
+/// Users, keys and policies: the documents of the spaces `user`, `key`, `group` and `policy`.
+pub struct Directory { pub ver: u64, docs: Vec<base.Doc>, testing: bool }
+
+pub fn Directory.empty() -> Directory { Directory { ver: 0, docs: [], testing: false } }
+/// From `MetaRsp.Docs`.
+pub fn Directory.load(move docs: Vec<base.Doc>, ver: u64) -> Directory { Directory { ver, docs: move docs, testing: false } }
+/// Believes the access key without checking the signature. The user `root` may do everything, others nothing.
+pub fn Directory.for_tests() -> Directory { Directory { ver: 0, docs: [], testing: true } }
+
+/// Checks the signature in the header or the query. No signature at all is `Identity.nobody()`.
+/// Every `x-amz-*` header must be signed.
+pub fn authenticate(dir: Directory, h: base.Head, now: base.Now) -> Result<base.Identity, base.Fault> {
+    let _ = now
+    let .Some(a) = h.header("authorization") else { return .Ok(base.Identity.nobody()) }
+    if !dir.testing || !a.contains("Credential=root/") { return .Err(base.s3("InvalidAccessKeyId")) }
+    .Ok(base.Identity { user: "root", access: "root", root: true, policies: [], session_policy: [] })
+}
+
+/// What a request is judged by, besides who sent it.
+pub struct Ask {
+    /// Such as `s3:GetObject` or `s0:machine.remove`.
+    pub action: str
+    pub bucket: str
+    pub key: Vec<u8>
+    /// The bucket policy and public-access setting come from here.
+    pub settings: Option<base.Bucket>
+    /// Condition keys, such as `aws:SourceIp` and `s3:prefix`.
+    pub context: Vec<(str, str)>
+}
+
+/// Private unless something allows it. An explicit denial always wins.
+pub fn allow(dir: Directory, who: base.Identity, ask: Ask) -> bool {
+    let _ = ask
+    dir.testing && who.root
+}
+
+/// The IAM actions an operation needs. All must be allowed.
+pub fn actions(r: base.S3Req) -> Vec<str> {
+    ["s3:${r.op}"]
+}
+
+/// Follows an upload's body: undoes `aws-chunked`, checks chunk signatures, and compares the hash and
+/// checksums the client claimed, in headers or trailers, with what came.
+pub struct Body { count: u64 }
+pub fn Body.new(h: base.Head, who: base.Identity) -> Result<Body, base.Fault> {
+    let _ = who
+    if h.header("content-encoding") is .Some(e) && e.contains("aws-chunked") { return .Err(base.s3("NotImplemented")) }
+    .Ok(Body { count: 0 })
+}
+/// Adds the clean bytes to `out`.
+pub fn Body.feed(mut b: Body, data: [u8], mut out: Vec<u8>) -> Option<base.Fault> {
+    b.count += data.len()
+    out.push_bytes(data)
+    .None
+}
+/// The checksums to store. Fails unless everything the client claimed was right.
+pub fn Body.finish(move b: Body) -> Result<Vec<base.Sum>, base.Fault> {
+    let _ = b.count
+    .Ok([])
+}
+
+/// Signs a request that s0 sends, for replication, migration and the command line.
+pub struct Keys { pub access: str, pub secret: str, pub token: str, pub aws_region: str }
+pub fn sign(mut h: base.Head, k: Keys, payload_sha256: str, now: base.Now) {
+    let _ = payload_sha256
+    let _ = now
+    h.headers.push(("authorization", "AWS4-HMAC-SHA256 Credential=${k.access}/stand-in"))
+}

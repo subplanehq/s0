@@ -1,0 +1,43 @@
+namespace proof
+
+priv fn story(stale: bool) -> History {
+    let h = History.new()
+    let a = h.begin(1, 1, 5, .Put { val: 7, absent: true })
+    h.end(a, 3, .Ok)
+    let b = h.begin(2, 4, 5, .Put { val: 8, absent: true })
+    h.end(b, 5, .Refused)
+    // Nobody knows about this delete, so both answers after it are fine, in this order.
+    let _ = h.begin(3, 6, 5, .Delete)
+    let d = h.begin(1, 7, 5, .Get)
+    h.end(d, 8, .Saw { val: 7 })
+    let e = h.begin(1, 9, 5, .Get)
+    h.end(e, 10, .Missing)
+    if stale {
+        let f = h.begin(2, 11, 5, .Get)
+        h.end(f, 12, .Saw { val: 7 })
+    }
+    h
+}
+
+test "a history with an unknown delete is accepted, a stale read is caught" {
+    story(false).check("s3").assert_ok()
+    verify.breaks("stale read", story(true).check("s3"), .{}).assert_caught()
+}
+
+test "mail inside a machine keeps its order, mail between machines gets there or not" {
+    verify.property(seed: 1, trials: 200) { mut t =>
+        let c = Chaos.new(4, 4)
+        let o = base.Out.new(base.at(0, .S3))
+        for i in 0..6 {
+            o.send(base.at(0, .Meta), i, .Read, .LogReq { r: .Confirm })
+            o.send(base.at(1, .Meta), i, .Read, .LogReq { r: .Confirm })
+        }
+        c.add(move o.mail)
+        let near: u64 = 0
+        let ok = true
+        for _ in 0..200 {
+            if c.next(mut t) is .Some(m) && m.to.node == 0 { ok = ok && m.id == near; near += 1 }
+        }
+        ok && (near == 6 || !c.is_empty())
+    }
+}

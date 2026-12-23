@@ -1,0 +1,121 @@
+/// Blobs and the shards they are made of.
+namespace base
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum BlobKind {
+    /// Object data. The owner is `owner_of(bucket, key)`.
+    Data
+    /// Many small bodies.
+    Pack
+    /// A sorted table of keys.
+    Table
+    /// The table list, retry records and cluster state.
+    Checkpoint
+    /// A stretch of the Raft log. Never on a disk that holds a voter's log or note, if there is a choice.
+    Piece
+}
+
+/// Written into the blob header, so that cleanup can ask about the right key.
+pub fn owner_of(bucket: str, key: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(bucket)
+    b.push_byte(0)
+    b.push_bytes(key)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Sent to `Role.Blob` on the same machine. All mail about one blob has the same `id`.
+///
+/// Write: `Open`, then `Chunk`s, then `Close`. Never send more bytes than `Room` has granted in total.
+/// Answers `Stored` once the synced shards keep the full promise.
+/// Read: `Read`, then `More` to grant bytes. Answers `Data` in order, all of it verified.
+@derive(std.Draw, bind.Pack)
+pub enum BlobReq {
+    /// `size` 0 means unknown. `session` 0 means the blob actor's own. The leader's `Log` and `Meta` pass
+    /// `leader_session(..)`, and both use lane 0 of their machine, so that numbers don't repeat.
+    Open { session: u64, kind: BlobKind, owner: Vec<u8>, size: u64 }
+    Chunk { data: Vec<u8> }
+    Close
+    /// Drops a write or a read. No answer.
+    Cancel
+    /// `Open`, one `Chunk` and `Close` in one, without waiting for room.
+    Put { session: u64, kind: BlobKind, owner: Vec<u8>, data: Vec<u8> }
+    Read { blob: BlobRef, off: u64, len: u64, room: u64 }
+    More { bytes: u64 }
+    /// Only `gc` and `meta` send this, after "fence, then check".
+    Free { blobs: Vec<BlobRef> }
+}
+
+@derive(std.Draw, bind.Pack)
+pub enum BlobRsp {
+    Room { bytes: u64 }
+    /// `crc` is the CRC32 of the whole blob, combined from the stored block checksums.
+    /// Compare it with your own before you commit.
+    Stored { blob: BlobRef, crc: u32 }
+    Data { data: Vec<u8>, last: bool }
+    Freed
+    Failed { fault: Fault }
+}
+
+/// The same in every shard of a blob, apart from `shard`.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct ShardHead {
+    pub blob: BlobRef
+    pub shard: u8
+    pub kind: BlobKind
+    pub owner: Vec<u8>
+    pub map_ver: u64
+    /// CRC32 of each 4 KiB block of this shard.
+    pub own: Vec<u32>
+    /// CRC32 of each 16 KiB block of all data shards, in blob order.
+    pub all: Vec<u32>
+}
+
+/// A disk never holds two shards of one blob. Sent to `Role.Disk`, lane = disk ID. Answers come only after a sync where that matters.
+@derive(std.Draw, bind.Pack)
+pub enum DiskReq {
+    /// A whole shard. Answers `Stored` after the sync.
+    Put { head: ShardHead, data: Vec<u8> }
+    /// A large shard in pieces of at most 256 KiB, in order. `Append` answers `Got`, `Seal` answers `Stored`.
+    Open { id: BlobId, shard: u8, size: u64, map_ver: u64 }
+    Append { id: BlobId, shard: u8, off: u64, data: Vec<u8> }
+    Seal { head: ShardHead }
+    /// Gives up an open shard.
+    Drop { id: BlobId, shard: u8 }
+    /// Answers `Data` with whole blocks, checked against the shard's own checksums.
+    Read { id: BlobId, shard: u8, off: u64, len: u64 }
+    Head { id: BlobId, shard: u8 }
+    Free { ids: Vec<BlobId> }
+    /// Every shard held, committed or not, in ID order after `after`.
+    Holds { after: BlobId, max: u32 }
+    /// From now on, writes with an older map version are refused.
+    SetMap { ver: u64 }
+    Stat
+    /// Reads and checks a shard without sending the data.
+    Check { id: BlobId, shard: u8 }
+}
+
+@derive(std.Draw, bind.Pack)
+pub enum DiskRsp {
+    Stored
+    Got { upto: u64 }
+    /// `off` is the start of the first block sent.
+    Data { off: u64, data: Vec<u8> }
+    Head { head: ShardHead }
+    Ok
+    Holds { shards: Vec<Held>, more: bool }
+    Stat { s: DiskStat }
+    Missing
+    /// Read, but wrong. Never treated as missing.
+    Damaged
+    OldMap { ver: u64 }
+    Full
+    /// The disk is out until it is rewritten.
+    Broken { why: str }
+}
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Held { pub blob: BlobRef, pub shard: u8, pub kind: BlobKind, pub owner: Vec<u8>, pub bytes: u64 }
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub struct DiskStat { pub size: u64, pub used: u64, pub shards: u64, pub damaged: u64, pub slow_ms: u32 }

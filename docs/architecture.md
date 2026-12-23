@@ -1,7 +1,7 @@
 # s0 architecture
 
 **Date:** 2026-12-23
-**Status:** design. No product code exists. This page replaces README section 5 and section 4 of the [options page](architecture-options.md).
+**Status:** design. The code is being built by the [build plan](build-plan.md). This page replaces README section 5 and section 4 of the [options page](architecture-options.md).
 
 s0 stores S3 objects on 1 to about 64 machines as one binary, with no outside services. This page says how the core works, why, and how sure we are. Two pages go with it: [AI workloads](ai-performance.md) and [running s0](operations.md).
 

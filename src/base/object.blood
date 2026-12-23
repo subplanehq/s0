@@ -1,0 +1,116 @@
+/// What s0 remembers about an object. These are stored, so they only change with a new format level.
+namespace base
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum Code {
+    /// `n` plain copies.
+    Copies { n: u32 }
+    /// 4 data and 4 parity shards.
+    C44
+    /// 8 data and 4 parity shards.
+    C84
+}
+pub fn Code.data(c: Code) -> u64 { match c { .Copies { .. } => 1, .C44 => 4, .C84 => 8 } }
+pub fn Code.total(c: Code) -> u64 { match c { .Copies { n } => n.to_u64(), .C44 => 8, .C84 => 12 } }
+
+/// Everything needed to read a blob. `unit` is the bytes one shard holds before the next one goes on.
+/// 0 means equal shards: the blob is cut into `code.data()` pieces, rounded up to 4 KiB.
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub struct BlobRef { pub id: BlobId, pub group: u32, pub code: Code, pub unit: u32, pub len: u64 }
+
+/// A stretch of a body. A body is a list of them, in order.
+@derive(Eq, std.Draw, bind.Pack)
+pub enum Extent {
+    /// In the log or in recent writes. A flush turns it into `Packed`.
+    Inline { data: Vec<u8> }
+    /// Inside a pack that it shares with others. Whole within one shard.
+    Packed { pack: BlobRef, off: u64, len: u64, crc: u32 }
+    Whole { blob: BlobRef }
+}
+pub fn Extent.len(e: Extent) -> u64 { match e { .Inline { data } => data.len(), .Packed { len, .. } => len, .Whole { blob } => blob.len } }
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum SumKind { Crc32, Crc32c, Crc64Nvme, Sha1, Sha256 }
+
+/// A checksum as S3 shows it. `full` is false for a checksum of part checksums.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Sum { pub kind: SumKind, pub value: Vec<u8>, pub full: bool }
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum LockMode { None, Governance, Compliance }
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub struct Lock { pub mode: LockMode, pub until_ms: u64, pub hold: bool }
+pub const NO_LOCK: Lock = Lock { mode: LockMode.None, until_ms: 0, hold: false }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Part { pub n: u32, pub size: u64, pub etag: str, pub modified_ms: u64, pub body: Vec<Extent>, pub sums: Vec<Sum>, pub crypt: Vec<u8> }
+
+/// One version of one key.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Object {
+    /// `null` in a bucket without versioning. The leader fills it in.
+    pub vid: str
+    /// Where it was confirmed. Orders the versions of a key. The leader fills it in.
+    pub pos: u64
+    pub deleted: bool
+    pub size: u64
+    /// Without quotes.
+    pub etag: str
+    pub modified_ms: u64
+    pub owner: str
+    pub body: Vec<Extent>
+    /// `content-type`, `x-amz-meta-*` and so on. Lower-case names, sent back as they came.
+    pub headers: Vec<(str, str)>
+    pub tags: Vec<(str, str)>
+    pub sums: Vec<Sum>
+    pub lock: Lock
+    /// Sizes and checksums of the parts of a multipart upload, with empty bodies.
+    pub parts: Vec<Part>
+    /// The `crypt` part's envelope: method and wrapped key. Empty if not encrypted.
+    pub crypt: Vec<u8>
+}
+
+pub fn Object.new(size: u64, etag: str, move body: Vec<Extent>) -> Object {
+    Object { vid: "null", pos: 0, deleted: false, size, etag: etag.clone(), modified_ms: 0, owner: "", body: move body, headers: [], tags: [],
+        sums: [], lock: NO_LOCK, parts: [], crypt: [] }
+}
+
+/// Conditions of a write, judged by the leader. Empty strings and `None` ask nothing.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Cond {
+    /// An ETag, or `*` for "exists".
+    pub if_match: str
+    /// `*` for "only if absent", or an ETag.
+    pub if_none_match: str
+    pub if_size: Option<u64>
+    pub if_modified_ms: Option<u64>
+}
+pub fn Cond.none() -> Cond { Cond { if_match: "", if_none_match: "", if_size: .None, if_modified_ms: .None } }
+
+/// Whether the condition holds for the current version of the key. A delete mark counts as absent.
+pub fn Cond.holds(c: Cond, etag: Option<str>, size: u64, modified_ms: u64) -> bool {
+    let there = etag.is_some()
+    let tag = etag ?? ""
+    if !c.if_match.is_empty() && (!there || (c.if_match != "*" && c.if_match != tag)) { return false }
+    if !c.if_none_match.is_empty() && there && (c.if_none_match == "*" || c.if_none_match == tag) { return false }
+    if c.if_size is .Some(n) && (!there || n != size) { return false }
+    if c.if_modified_ms is .Some(t) && (!there || t / 1000 != modified_ms / 1000) { return false }
+    true
+}
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Bucket {
+    pub id: u64
+    pub name: str
+    pub owner: str
+    pub created_ms: u64
+    /// Settings by name, as the client sent them: `versioning`, `lifecycle`, `cors`, `policy`, `tagging`,
+    /// `notification`, `replication`, `encryption`, `object-lock`, `public-access`, `quota`.
+    pub settings: Vec<(str, Vec<u8>)>
+    /// Kept apart because the leader needs it on every write.
+    pub versioning: Versioning
+    pub locks: bool
+}
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum Versioning { Never, On, Suspended }

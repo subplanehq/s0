@@ -1,0 +1,129 @@
+/// Cluster state: machines, disks, groups and jobs. It lives in the log, apart from object keys.
+namespace base
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum NodeState { Waiting, Up, Down, Leaving }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Node {
+    pub id: u32
+    pub name: str
+    /// `host:port` for traffic between machines.
+    pub addr: str
+    /// Ed25519. Removing it removes the machine.
+    pub key: Vec<u8>
+    pub zone: str
+    pub release: str
+    pub state: NodeState
+}
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub enum DiskState { Empty, Up, Leaving, Out }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Disk { pub id: u32, pub node: u32, pub path: str, pub serial: str, pub size: u64, pub ssd: bool, pub state: DiskState }
+
+/// A blank log disk always gets a new voter number. Log pieces stay off `log_disk` and `note_disk`.
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub struct Voter { pub id: u32, pub node: u32, pub log_disk: u32, pub note_disk: u32 }
+
+/// `disks[i]` holds shard `i`. While a shard moves, `from[i]` is where it still is, else the same disk.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Group { pub id: u32, pub code: Code, pub disks: Vec<u32>, pub from: Vec<u32> }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Token { pub hash: Vec<u8>, pub left: u32, pub until_ms: u64 }
+
+/// A drain, a replacement, a rebalance and so on. `kind` and `note` are for `control` and people.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Job { pub id: u64, pub kind: str, pub target: str, pub done: u64, pub total: u64, pub paused: bool, pub note: str }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Cluster {
+    /// Random, 16 bytes. Empty before the cluster exists.
+    pub id: Vec<u8>
+    /// Goes up with every metadata restore.
+    pub generation: u64
+    /// Goes up with every change.
+    pub ver: u64
+    /// Goes up when `groups` change.
+    pub map_ver: u64
+    /// Machine losses that never cost a confirmed object.
+    pub promise: u32
+    /// Formats every machine may write.
+    pub level: u32
+    pub nodes: Vec<Node>
+    pub disks: Vec<Disk>
+    pub voters: Vec<Voter>
+    pub groups: Vec<Group>
+    pub tokens: Vec<Token>
+    pub jobs: Vec<Job>
+    /// Settings by name, such as `rebalance-limit`.
+    pub settings: Vec<(str, str)>
+}
+
+pub fn Cluster.empty() -> Cluster {
+    Cluster { id: [], generation: 0, ver: 0, map_ver: 0, promise: 0, level: 1, nodes: [], disks: [], voters: [], groups: [], tokens: [], jobs: [], settings: [] }
+}
+pub fn Cluster.node_of(c: Cluster, disk: u32) -> u32 {
+    for d in c.disks { if d.id == disk { return d.node } }
+    NO_NODE
+}
+pub fn Cluster.group_at(c: Cluster, id: u32) -> Option<u64> {
+    for i in 0..c.groups.len() { if c.groups[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Applied by every machine through `place.apply`.
+@derive(std.Draw, bind.Pack)
+pub enum ClusterOp {
+    Create { id: Vec<u8> }
+    SetNode { node: Node }
+    DropNode { id: u32 }
+    SetDisk { disk: Disk }
+    DropDisk { id: u32 }
+    SetGroups { groups: Vec<Group> }
+    SetPromise { m: u32 }
+    SetToken { token: Token }
+    DropToken { hash: Vec<u8> }
+    SetJob { job: Job }
+    DropJob { id: u64 }
+    SetLevel { level: u32 }
+    Setting { name: str, value: str }
+    Restored { generation: u64 }
+}
+
+/// Between the `Control` roles of machines.
+@derive(std.Draw, bind.Pack)
+pub enum ControlMsg {
+    /// Every machine to the leader, once a second.
+    Report { node: u32, release: str, have: u64, disks: Vec<(u32, DiskStat)> }
+    /// Answer to a report with an old version.
+    Newer { s: Cluster }
+    Join { token: Vec<u8>, node: Node, disks: Vec<Disk> }
+    Joined { node: u32, s: Cluster }
+    Refused { why: str }
+    /// A restore tells the old voters to stop for good, up to and including this generation.
+    /// It goes on only with `Sealed` from a majority of the old voter machines.
+    Seal { generation: u64 }
+    Sealed { node: u32, generation: u64 }
+}
+
+/// From the leader's `Repair` to the one on the machine that receives the shard.
+@derive(std.Draw, bind.Pack)
+pub enum RepairMsg {
+    /// Read the others, or `from` if it is set and still works, and write this shard to `disk`.
+    Build { blob: BlobRef, shard: u8, disk: u32, from: Option<u32> }
+    Built { blob: BlobId, shard: u8, ok: bool, why: str }
+    /// Recompute parity and compare.
+    Scrub { blob: BlobRef }
+    Scrubbed { blob: BlobId, bad: Vec<u8> }
+}
+
+/// An operator's command, such as `status` or `machine.remove`. `who` is already allowed to do it.
+/// Goes to `Role.Control` on the leader. The names are listed in docs/build-plan.md.
+@derive(std.Draw, bind.Pack)
+pub struct AdminReq { pub name: str, pub args: Vec<(str, str)>, pub who: str }
+/// `status` is an HTTP status.
+@derive(std.Draw, bind.Pack)
+pub struct AdminRsp { pub status: u32, pub json: str }

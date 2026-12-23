@@ -1,0 +1,140 @@
+/// The Raft log: what goes in it, and how the parts around it talk.
+namespace base
+
+/// One log entry's content. Every voter applies it the same way, without looking at tables.
+@derive(std.Draw, bind.Pack)
+pub enum Op {
+    /// A new leader's first entry.
+    Noop
+    /// `verdict` is the leader's: `None` takes effect, a fault is remembered as the answer.
+    /// `vid` is the version it assigned, `bucket` the bucket's ID, `at_ms` its clock.
+    Write { req: ReqId, bucket: u64, vid: str, at_ms: u64, verdict: Option<Fault>, change: Change }
+    Session { n: u64, node: u32, lane: u32 }
+    Fence { n: u64 }
+    Edit { e: Edit }
+    Cluster { op: ClusterOp }
+    /// One voter added or removed at a time.
+    Voters { voters: Vec<Voter> }
+    Freed { blobs: Vec<BlobId> }
+}
+
+@derive(std.Draw, bind.Pack)
+pub struct Entry { pub pos: LogPos, pub tag: Tag, pub op: Op }
+
+/// A sorted table. `lo` and `hi` are its own key bounds, both included.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct TableRef { pub blob: BlobRef, pub level: u32, pub lo: Vec<u8>, pub hi: Vec<u8>, pub rows: u64, pub tag: Tag }
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct PackRef { pub blob: BlobRef, pub live: u64, pub total: u64 }
+
+/// A flush or a merge. Takes effect only if the table list is still at version `base`.
+@derive(std.Draw, bind.Pack)
+pub struct Edit {
+    pub base: u64
+    /// Recent writes up to here are now in tables. Unchanged by a merge.
+    pub flushed: LogPos
+    pub add: Vec<TableRef>
+    pub drop: Vec<BlobId>
+    pub packs: Vec<PackRef>
+    pub drop_packs: Vec<BlobId>
+    /// A blob that holds a whole `Checkpoint` as of `flushed`.
+    pub checkpoint: BlobRef
+}
+
+@derive(std.Draw, bind.Pack)
+pub struct Checkpoint {
+    pub ver: u64
+    pub at: LogPos
+    pub tag: Tag
+    pub tables: Vec<TableRef>
+    pub packs: Vec<PackRef>
+    /// Encoded by `meta`: buckets, documents, sessions and retry records, as of `at`.
+    pub rest: Vec<u8>
+    pub cluster: Cluster
+    /// Older checkpoints that are still kept, oldest first.
+    pub kept: Vec<BlobRef>
+}
+
+/// `Meta` and `Control` send these to `Role.Log` on their own machine.
+@derive(std.Draw, bind.Pack)
+pub enum LogReq {
+    /// Appends at once, in this order. No answer: watch `Committed`, or `Lost`.
+    Propose { ops: Vec<Op> }
+    /// Do I still lead? Answers `ReadOk` with this `id`, from a round begun after this mail came.
+    Confirm
+    /// The log before `at` is no longer needed, because `checkpoint` holds it.
+    Trim { at: LogPos, checkpoint: BlobRef }
+    /// Hands leadership over before a planned stop.
+    Handoff
+    /// Replaces the voters. The log takes the steps one at a time.
+    SetVoters { voters: Vec<Voter> }
+}
+
+/// `Role.Log` sends these to `Meta` and `Control` on its own machine, in log order.
+@derive(std.Draw, bind.Pack)
+pub enum LogEv {
+    /// First of all after a start: begin from here. `None` is an empty cluster. Entries follow as `Committed`.
+    /// Also sent to a voter that fell too far behind.
+    Start { checkpoint: Option<BlobRef>, at: LogPos }
+    /// Leads, and its own first entry is confirmed. Everything before it has been sent as `Committed`.
+    /// Only now may anyone serve, judge or clean up.
+    Led { term: u64 }
+    /// No longer leads. What was proposed and not confirmed is unknown.
+    Lost { term: u64, hint: u32 }
+    /// A voter majority has it, and its log piece is safe in the blob store.
+    /// `Control` gets only the entries with `Cluster` and `Voters`.
+    Committed { entries: Vec<Entry> }
+    /// `clock` is the lowest clock of a majority, in milliseconds. Only this one may end a lock.
+    ReadOk { clock: u64 }
+    ReadFailed { hint: u32 }
+}
+
+/// Between the `Log` roles of voters.
+@derive(std.Draw, bind.Pack)
+pub enum RaftMsg {
+    Vote { term: u64, last: LogPos, pre: bool }
+    VoteRsp { term: u64, pre: bool, yes: bool }
+    Append { term: u64, prev: LogPos, entries: Vec<Entry>, commit: u64, round: u64 }
+    /// `wall` is the voter's clock, in milliseconds.
+    AppendRsp { term: u64, ok: bool, upto: u64, round: u64, doubt: bool, wall: u64 }
+    /// For a voter whose log ends before the leader's begins.
+    Install { term: u64, checkpoint: BlobRef, at: LogPos, voters: Vec<Voter>, round: u64 }
+    LeadNow { term: u64 }
+}
+
+/// A stretch of the log as stored in a `Piece` blob. `prev` is the position just before it.
+/// It counts only when every earlier piece since the checkpoint is there too.
+@derive(std.Draw, bind.Pack)
+pub struct Piece { pub tag: Tag, pub term: u64, pub prev: LogPos, pub entries: Vec<Entry> }
+
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub struct Hard { pub term: u64, pub vote: u32 }
+
+/// Kept on a second disk. The order is always log, note, answer.
+@derive(Copy, Eq, Show, std.Draw, bind.Pack)
+pub struct Note { pub hard: Hard, pub last: LogPos, pub doubt: bool }
+
+/// Sent to `Role.Wal` on the same machine.
+@derive(std.Draw, bind.Pack)
+pub enum WalReq {
+    /// Cuts the log after `cut` if set, appends, syncs the log, then syncs the note. Then answers `Saved`.
+    Save { hard: Hard, cut: Option<u64>, entries: Vec<Entry>, doubt: bool }
+    Trim { at: LogPos, checkpoint: BlobRef }
+}
+@derive(std.Draw, bind.Pack)
+pub enum WalRsp {
+    Saved { last: LogPos }
+    Broken { why: str }
+}
+
+/// What a voter's disks say after a start. A damaged entry means "unknown", never "absent".
+@derive(std.Draw, bind.Pack)
+pub struct Found {
+    pub hard: Hard
+    pub start: LogPos
+    pub checkpoint: Option<BlobRef>
+    pub entries: Vec<Entry>
+    /// The log doesn't match the note, an entry was damaged, or the note says so itself.
+    pub doubt: bool
+}

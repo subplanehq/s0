@@ -1,0 +1,55 @@
+namespace place
+
+test "safe counts machines, not shards" {
+    let c = example(3, 4)
+    let g = c.groups[0].clone()
+    let all: Vec<bool> = [true, true, true, true, true, true, true, true]
+    assert g.code == base.Code.C44
+    assert safe(c, g.code, g.disks, all, 1)
+    let less = all.clone()
+    less[0] = false
+    less[3] = false
+    // 6 of 8 synced, but 3 of them share a machine: losing that one leaves 3.
+    assert !safe(c, g.code, g.disks, less, 1)
+}
+
+test "one disk still works" {
+    let c = example(1, 1)
+    assert c.groups[0].code == base.Code.Copies { n: 1 }
+    assert safe(c, c.groups[0].code, c.groups[0].disks, [true], 0)
+}
+
+/// The definition: after losing any one or two machines, enough shards are left.
+priv fn by_hand(c: base.Cluster, code: base.Code, disks: Vec<u32>, synced: Vec<bool>, m: u32) -> bool {
+    for x in c.nodes {
+        for y in c.nodes {
+            if m == 1 && x.id != y.id { continue }
+            let left: u64 = 0
+            for i in 0..disks.len() {
+                let n = c.node_of(disks[i])
+                if synced[i] && n != x.id && n != y.id { left += 1 }
+            }
+            if left < code.data() { return false }
+        }
+    }
+    true
+}
+
+/// `mistake` counts shards, not machines: red-team break B6.
+priv fn agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "safe", seed: 5, trials: 400 }) { mut t =>
+        let c = example(t.uint_span(3, 9).to_u32(), 4)
+        let g = c.groups[t.pick(c.groups.len())].clone()
+        let synced: Vec<bool> = []
+        for _ in g.disks { synced.push(t.pick(5) > 0) }
+        let m = t.uint_span(1, 2).to_u32()
+        let count: u64 = 0
+        for s in synced { if s { count += 1 } }
+        let got = if mistake { count >= g.code.data() + m.to_u64() } else { safe(c, g.code, g.disks, synced, m) }
+        got == by_hand(c, g.code, g.disks, synced, m)
+    }
+}
+test "safe agrees with trying every loss, and the test notices counting shards" {
+    agrees(false).assert_ok()
+    verify.breaks("fixed shard count", agrees(true), .{}).assert_caught()
+}

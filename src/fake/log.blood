@@ -1,0 +1,58 @@
+/// A log with one voter and no disk: everything is confirmed at once. Answers `LogReq`.
+namespace fake
+
+pub struct Log { pub term: u64, pub index: u64, pub leads: bool, started: bool, pub entries: Vec<u64>, pub trimmed: base.LogPos }
+pub fn Log.new() -> Log { Log { term: 1, index: 0, leads: true, started: false, entries: [], trimmed: base.LogPos { term: 0, index: 0 } } }
+
+priv fn both(mut out: base.Out, e: base.LogEv) {
+    out.send(base.at(out.me.node, .Meta), 0, .Read, .LogEv { e: e.clone() })
+    if e is .Committed { entries } {
+        let mine: Vec<base.Entry> = []
+        for x in entries { if x.op is .Cluster { .. } | .Voters { .. } { mine.push(x.clone()) } }
+        if mine.is_empty() { return }
+        out.send(base.at(out.me.node, .Control), 0, .Read, .LogEv { e: .Committed { entries: move mine } })
+        return
+    }
+    out.send(base.at(out.me.node, .Control), 0, .Read, .LogEv { e: e.clone() })
+}
+
+/// Stops leading. What is proposed from now on is lost.
+pub fn Log.depose(mut l: Log, mut out: base.Out) {
+    l.leads = false
+    both(mut out, .Lost { term: l.term, hint: base.NO_NODE })
+}
+pub fn Log.elect(mut l: Log, mut out: base.Out) {
+    l.term += 1
+    l.leads = true
+    l.index += 1
+    both(mut out, .Committed { entries: [base.Entry { pos: base.LogPos { term: l.term, index: l.index }, tag: base.FIRST_TAG, op: .Noop }] })
+    both(mut out, .Led { term: l.term })
+}
+
+impl base.Actor for Log {
+    fn on_mail(mut a: Log, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        let .LogReq { r } = m.msg else { return }
+        match r {
+            .Propose { ops } => {
+                if !a.leads { return }
+                let entries: Vec<base.Entry> = []
+                for op in ops {
+                    a.index += 1
+                    entries.push(base.Entry { pos: base.LogPos { term: a.term, index: a.index }, tag: base.FIRST_TAG, op: op.clone() })
+                }
+                both(mut out, .Committed { entries: move entries })
+            }
+            .Confirm => out.reply(m.from, m.id, .LogEv { e: if a.leads { .ReadOk { clock: now.wall } } else { .ReadFailed { hint: base.NO_NODE } } }),
+            .Trim { at, .. } => { a.trimmed = at }
+            .Handoff | .SetVoters { .. } => {}
+        }
+    }
+    /// The first tick starts the log and elects it.
+    fn on_time(mut a: Log, now: base.Now, mut out: base.Out) {
+        let _ = now.mono
+        if a.started { return }
+        a.started = true
+        both(mut out, .Start { checkpoint: .None, at: base.LogPos { term: 0, index: 0 } })
+        a.elect(mut out)
+    }
+}
