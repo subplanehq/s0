@@ -1,14 +1,16 @@
 #!/bin/bash
+# MINIO_CI_CD lets MinIO use folders on the root disk, for a test only.
 # What can an outside copier read from MinIO? Needs `minio` and `mc` in $BIN, and an empty $DIR.
 set -u
 BIN=${BIN:?} DIR=${DIR:?}
-export MINIO_ROOT_USER=probe-root MINIO_ROOT_PASSWORD=probe-root-secret MC_CONFIG_DIR=$DIR/mc
+export MINIO_CI_CD=1 MINIO_ROOT_USER=probe-root MINIO_ROOT_PASSWORD=probe-root-secret MC_CONFIG_DIR=$DIR/mc
 export HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy= NO_PROXY='*'
 mkdir -p "$DIR"/d{1..4}
 "$BIN/minio" server --address 127.0.0.1:9311 --console-address 127.0.0.1:9312 "$DIR"/d{1...4} > "$DIR/log" 2>&1 &
 PID=$!; trap 'kill $PID' EXIT
 mc() { "$BIN/mc" --quiet "$@"; }
 for _ in $(seq 40); do mc alias set m http://127.0.0.1:9311 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD >/dev/null 2>&1 && break; sleep .5; done
+mc ls m >/dev/null || { echo "MinIO is not up"; exit 1; }
 echo "## version"; "$BIN/minio" --version | head -1
 echo "## 1. keys a and a/b, and what a listing shows"
 mc mb m/plain >/dev/null; printf one > "$DIR/one"; printf two > "$DIR/two"

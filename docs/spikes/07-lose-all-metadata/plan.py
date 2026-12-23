@@ -3,11 +3,12 @@ RUNS = []
 
 
 def add(kind, model, name, what, consts, want, inv):
-    RUNS.append(dict(kind=kind, model=model, name=name, what=what, consts=consts, want=want, inv=list(inv)))
+    RUNS.append(dict(kind=kind, model=model, name=name, what=what, consts=consts, want=want, inv=list(inv),
+                     **({"extra": {"CONSTANT": "N = {m1, m2, m3}", "SYMMETRY": "Alike"}, "timeout": 900} if model in ("Restore", "Ship") else {})))
 
 
-def restore(bug="none", log=2, loss=3):
-    return {"MaxLog": str(log), "MaxLoss": str(loss), "Bug": f'"{bug}"'}
+def restore(bug="none", log=2, loss=3, first=False):
+    return {"ShipFirst": str(first).upper(), "MaxLog": str(log), "MaxLoss": str(loss), "Bug": f'"{bug}"'}
 
 
 RI = ["Honest", "LocksKept", "Bytes", "Salvage", "OneCluster", "OldIsDead", "IdsOnce"]
@@ -33,7 +34,42 @@ for inv, what in [
     ("Never_DeletedReturns", "An incomplete restore brings back a deleted object"),
 ]:
     add("reach", "Restore", inv, what, restore(), inv, [inv])
-add("holds", "Restore", "real_design", "Three voters, up to three lost logs, two restores", restore(), "holds", RI)
+add("holds", "Restore", "real_design", "Shipping every second: three voters, up to three lost logs, two restores", restore(), "holds", RI)
+
+# Added after the owner chose "Never lose anything" (2026-12-23): every change is shipped before it is confirmed.
+for bug, want, what in [
+    ("confirm_before_shipped", "Honest", "A change is confirmed when only the voters have it"),
+    ("one_machine_restores", ["OneCluster", "OldIsDead", "Honest"], "The restore command needs only the machine it runs on"),
+    ("ignore_earlier_restore", "OneCluster", "A second restore ignores what the first one already chose"),
+    ("no_seal", ["OldIsDead", "Honest"], "The restore reads the logs without stopping the old cluster"),
+    ("ids_restart", "IdsOnce", "Blob numbers continue from the restored state, without a new generation"),
+]:
+    add("bug", "Restore", "first_" + bug, what, restore(bug, first=True), want, RI)
+add("reach", "Restore", "first_after_all_lost", "A complete restore after every log is lost, with no planned stop", restore(first=True), "Never_AllLostNoStop", ["Never_AllLostNoStop"])
+add("holds", "Restore", "first_real_design", "The owner's choice: every change shipped before it is confirmed", restore(first=True), "holds", RI)
+
+
+def ship(bug="none", term=3, ids=3, whole=True):
+    return {"Whole": str(whole).upper(), "MaxTerm": str(term), "MaxId": str(ids), "Bug": f'"{bug}"'}
+
+
+SI = ["NothingLost", "RaftAgrees"]
+for bug, want, what in [
+    ("confirm_before_shipped", "NothingLost", "Confirmed by the voters alone"),
+    ("ship_is_enough", "RaftAgrees", "Confirmed by the blob store alone"),
+    ("arrival_order", "NothingLost", "A restore applies pieces in the order they landed, not by term"),
+    ("start_at_own_end", "NothingLost", "A new leader ships only its new entries, without looking at what was shipped"),
+    ("first_piece_in_parts", "NothingLost", "A new leader's first piece is split, so its start replaces entries whose end has not landed"),
+    ("ignore_gaps", "NothingLost", "A later piece landing counts although an earlier one has not"),
+]:
+    add("bug", "Ship", bug, what, ship(bug), want, SI)
+for inv, what in [("Never_LatePiece", "An old leader's piece lands after a newer leader's"), ("Never_Replaced", "A newer leader's piece replaces an unconfirmed old one")]:
+    add("reach", "Ship", inv, what, ship(), inv, [inv])
+# First expected to hold, and it did with two terms, and with three terms and two entries. Three of each broke it.
+add("bug", "Ship", "read_then_continue", "A new leader reads where the shipped log ends and goes on from there; a slower, older leader then replaces what it confirmed", ship(whole=False), "NothingLost", SI)
+add("holds", "Ship", "ship_whole_tail", "A new leader ships its whole unflushed log again. Two terms, three entries", ship(term=2), "holds", SI)
+add("holds", "Ship", "whole_deep", "The same as ship_whole_tail, three terms and three entries", ship(), "holds", SI)
+add("holds", "Ship", "whole_three_terms", "The same as ship_whole_tail, three terms and two entries", ship(ids=2), "holds", SI)
 
 
 def migrate(bug="none", writes=5):
