@@ -6,6 +6,9 @@
 /// alias   = 3 bucket(8) key' version ID             where an old version is, if its ID doesn't say so
 /// upload  = 4 bucket(8) key' upload ID
 /// part    = 5 bucket(8) key' upload ID 0 number(4)
+/// event   = 6 queue(1) number(8)
+/// gone    = 7 log index(8) blob(16)                 a blob that nothing needs since that entry
+/// gone at = 8 blob(16)                              that index
 /// ```
 /// Numbers are big-endian. `key'` is the key with every 0 byte written as 0 255, and 0 1 at the end. So a
 /// key sorts before every longer key that starts with it, just as the plain keys in `current` do.
@@ -16,6 +19,9 @@ pub const HISTORY: u8 = 2
 pub const ALIAS: u8 = 3
 pub const UPLOAD: u8 = 4
 pub const PART: u8 = 5
+pub const EVENT: u8 = 6
+pub const GONE: u8 = 7
+pub const GONE_AT: u8 = 8
 
 /// Longest version or upload ID. With `base.KEY_MAX`, every row key stays below `table.KEY_LIMIT`.
 pub const ID_MAX: u64 = 1024
@@ -75,6 +81,29 @@ pub fn parts(bucket: u64, key: [u8], id: str) -> Vec<u8> {
 pub fn part(bucket: u64, key: [u8], id: str, n: u32) -> Vec<u8> {
     let k = parts(bucket, key, id)
     k.push_u32_be(n)
+    k
+}
+
+pub fn event(q: base.Queue, seq: u64) -> Vec<u8> {
+    let k: Vec<u8> = [EVENT, match q { .Notify => 0, .Replicate => 1 }]
+    k.push_u64_be(seq)
+    k
+}
+/// Whether this is the row of an event that was handled.
+pub fn handled(row: [u8], acked: (u64, u64)) -> bool {
+    row.len() == 10 && row[0] == EVENT && std.bytes.load_u64_be(row, 2) <= (if row[1] == 0 { acked.0 } else { acked.1 })
+}
+pub fn gone(index: u64, b: base.BlobId) -> Vec<u8> {
+    let k: Vec<u8> = [GONE]
+    k.push_u64_be(index)
+    k.push_u64_be(b.session)
+    k.push_u64_be(b.seq)
+    k
+}
+pub fn gone_at(b: base.BlobId) -> Vec<u8> {
+    let k: Vec<u8> = [GONE_AT]
+    k.push_u64_be(b.session)
+    k.push_u64_be(b.seq)
     k
 }
 

@@ -12,6 +12,10 @@ namespace meta
 
 /// How long an answer is remembered for a client that asks again.
 pub const REMEMBER_MS: u64 = 300_000
+/// Less long, if there is more than this to remember. Every checkpoint holds all of it, in one blob.
+pub const REMEMBER_BYTES: u64 = 16777216
+/// What one answer takes besides itself.
+const SEEN_COST: u64 = 64
 
 pub struct Cell { pub pos: u64, pub dead: bool, pub old: Fate, pub val: Vec<u8> }
 
@@ -24,8 +28,8 @@ pub struct Frozen {
     pub mem: Mem
     /// The entry that froze them. Newer entries are not in here.
     pub at: base.LogPos
-    /// Everything else as of then, encoded.
-    pub rest: Vec<u8>
+    /// Everything else as of then.
+    pub rest: Rest
     /// Rows up to this key have settled what they replaced.
     pub settled: Vec<u8>
 }
@@ -38,9 +42,9 @@ pub fn asked(r: base.ReqId) -> Asked {
 @derive(std.Draw, bind.Pack)
 pub struct Seen { pub who: Asked, pub session: u64, pub seq: u64, pub at_ms: u64, pub answer: Vec<u8> }
 
-/// A blob that the newest state doesn't need. It may go once every kept checkpoint is at least this new.
+/// A table or checkpoint that the newest table list doesn't need. It may go once every kept checkpoint is at least this new.
 @derive(Copy, Eq, std.Draw, bind.Pack)
-pub struct Spent { pub blob: base.BlobRef, pub index: u64, pub ver: u64 }
+pub struct Spent { pub blob: base.BlobRef, pub ver: u64 }
 
 @derive(Copy, Eq, std.Draw, bind.Pack)
 pub struct Kept { pub blob: base.BlobRef, pub index: u64, pub ver: u64, pub at_ms: u64 }
@@ -52,7 +56,7 @@ pub struct Session { pub n: u64, pub node: u32, pub lane: u32, pub fenced: bool 
 pub struct Usage { pub bucket: u64, pub objects: u64, pub bytes: u64 }
 
 /// The part of the state in `base.Checkpoint.rest`. `spent` and `kept` are as new as the table list,
-/// everything else is as of the flushed entry.
+/// everything else is as of the flushed entry. `packs` is empty here, because the checkpoint lists them itself.
 @derive(std.Draw, bind.Pack)
 pub struct Rest {
     pub format: u32
@@ -64,12 +68,12 @@ pub struct Rest {
     pub dropped: Vec<(u64, str)>
     pub usage: Vec<Usage>
     pub docs: Vec<base.Doc>
-    pub events: Vec<(base.Queue, base.Event)>
+    /// Events up to here were handled: `Notify`, then `Replicate`.
+    pub acked: (u64, u64)
     pub sessions: Vec<Session>
     /// For each session, the highest number that was forgotten.
     pub floors: Vec<(u64, u64)>
     pub seen: Vec<Seen>
-    pub dead: Vec<Spent>
     pub packs: Vec<base.PackRef>
     pub cluster: base.Cluster
     pub spent: Vec<Spent>
@@ -92,14 +96,14 @@ pub struct State {
     pub dropped: Vec<(u64, str)>
     pub usage: Map<u64, Usage>
     pub docs: std.BTreeMap<(str, str), base.Doc>
-    pub notify: std.VecDeque<base.Event>
-    pub replicate: std.VecDeque<base.Event>
+    pub acked: (u64, u64)
     pub sessions: Map<u64, Session>
     pub floors: Map<u64, u64>
     pub seen: Map<Asked, Seen>
     /// The same, oldest first.
     pub order: std.VecDeque<Asked>
-    pub dead: std.OrderedMap<base.BlobId, Spent>
+    /// Bytes of all answers in `seen`.
+    pub seen_bytes: u64
     pub packs: Map<base.BlobId, base.PackRef>
     pub cluster: base.Cluster
 
@@ -115,15 +119,17 @@ pub struct State {
     pub spent: std.OrderedMap<base.BlobId, Spent>
     /// Oldest first. The last one is the newest.
     pub kept: Vec<Kept>
+    /// What the newest checkpoint says besides its tables. A merge writes the same again.
+    pub base: Option<Rest>
 }
 
 pub fn State.new() -> State {
     let zero = base.LogPos { term: 0, index: 0 }
     State {
         at: zero, pos: 0, at_ms: 0, docs_ver: 1, opened: 0, buckets: std.BTreeMap.new(), dropped: [], usage: Map.new(), docs: std.BTreeMap.new(),
-        notify: std.VecDeque.new(), replicate: std.VecDeque.new(), sessions: Map.new(), floors: Map.new(), seen: Map.new(), order: std.VecDeque.new(),
-        dead: std.OrderedMap.new(), packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
-        ver: 0, flushed: zero, tables: [], spent: std.OrderedMap.new(), kept: [],
+        acked: (0, 0), sessions: Map.new(), floors: Map.new(), seen: Map.new(), order: std.VecDeque.new(),
+        seen_bytes: 0, packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
+        ver: 0, flushed: zero, tables: [], spent: std.OrderedMap.new(), kept: [], base: .None,
     }
 }
 
@@ -136,28 +142,6 @@ pub fn State.earlier(s: State, r: base.ReqId) -> Option<base.MetaRsp> {
     }
     if s.floors.get_view(r.session) is .Some(n) && r.seq <= n { return .Some(base.MetaRsp.Failed { fault: .Unknown }) }
     .None
-}
-
-/// Whether a kept checkpoint may still name it.
-priv fn held(s: State, x: Spent) -> bool {
-    if s.kept.is_empty() { false } else { s.kept[0].index < x.index || s.kept[0].ver < x.ver }
-}
-
-/// Blobs whose bytes may go.
-pub fn State.garbage(s: State, max: u64) -> Vec<base.BlobRef> {
-    let out: Vec<base.BlobRef> = []
-    // Both lists are in the order things died, so the first that is held ends the search.
-    for i in 0..s.spent.len() {
-        let .Some(x) = s.spent.value_view_at(i) else { break }
-        if out.len() >= max { return out }
-        if !held(s, x) { out.push(x.blob) }
-    }
-    for i in 0..s.dead.len() {
-        let .Some(x) = s.dead.value_view_at(i) else { break }
-        if out.len() >= max || held(s, x) { break }
-        out.push(x.blob)
-    }
-    out
 }
 
 // ---- Applying the log
@@ -180,10 +164,7 @@ pub fn State.apply(mut s: State, e: base.Entry) {
         .Edit { e: edit } => edit_tables(mut s, edit),
         .Cluster { op } => place.apply(mut s.cluster, op),
         .Voters { voters } => { s.cluster.voters = voters.clone() }
-        .Freed { blobs } => for b in blobs {
-            let _ = s.dead.remove(b)
-            let _ = s.spent.remove(b)
-        },
+        .Freed { blobs } => for b in blobs { let _ = s.spent.remove(b) },
         .Apply { req, pos, at_ms, answer, effects } => {
             s.pos = pos
             s.at_ms = at_ms
@@ -201,6 +182,7 @@ pub fn State.apply(mut s: State, e: base.Entry) {
 
 priv fn remember(mut s: State, r: base.ReqId, at_ms: u64, answer: Vec<u8>) {
     let who = asked(r)
+    s.seen_bytes += answer.len() + SEEN_COST
     s.seen.insert(who, Seen { who, session: r.session, seq: r.seq, at_ms, answer: answer.clone() })
     s.order.push_back(who)
     // A few at a time, so that no entry takes long.
@@ -208,8 +190,9 @@ priv fn remember(mut s: State, r: base.ReqId, at_ms: u64, answer: Vec<u8>) {
         let .Some(first) = s.order.front() else { return }
         let old = first
         let .Some(x) = s.seen.get_view(old) else { let _ = s.order.pop_front(); continue }
-        if x.at_ms + REMEMBER_MS >= at_ms { return }
-        let (session, seq) = (x.session, x.seq)
+        if x.at_ms + REMEMBER_MS >= at_ms && s.seen_bytes <= REMEMBER_BYTES { return }
+        let (session, seq, cost) = (x.session, x.seq, x.answer.len() + SEEN_COST)
+        s.seen_bytes -= cost
         let _ = s.seen.remove(old)
         let _ = s.order.pop_front()
         if !s.fenced(session) && (s.floors.get_cloned(session) ?? 0) < seq { s.floors.insert(session, seq) }
@@ -240,13 +223,16 @@ priv fn take(mut s: State, x: Effect, at: base.LogPos, pos: u64) {
             s.docs_ver = pos + 1
             let _ = s.docs.remove((space.clone(), name.clone()))
         }
-        .Event { queue, event } => match queue { .Notify => s.notify.push_back(event.clone()), .Replicate => s.replicate.push_back(event.clone()) },
-        .Ack { queue, upto } => match queue { .Notify => ack(mut s.notify, upto), .Replicate => ack(mut s.replicate, upto) },
-        .Dead { extents } => for e in extents { bury(mut s, e, at.index) },
+        .Event { queue, event: e } => put_row(mut s, event(queue, e.seq), base.encode(e), false, false, .Dies, at.index, pos),
+        .Ack { queue, upto: u } => {
+            let upto = std.num.min(u, pos)
+            match queue { .Notify => { s.acked.0 = std.num.max(s.acked.0, upto) } .Replicate => { s.acked.1 = std.num.max(s.acked.1, upto) } }
+        }
+        .Dead { extents } => for e in extents { bury(mut s, e, at.index, pos) },
         .Fewer { bucket, objects, bytes } => fewer(mut s, bucket, objects, bytes),
         .Freeze => {
             if s.frozen.is_some() { return }
-            let rest = base.encode(s.rest())
+            let rest = s.rest()
             s.frozen = .Some(Frozen { mem: std.mem.replace(mut s.mem, Mem.new()), at, rest: move rest, settled: [] })
         }
         .Resolved { upto } => {
@@ -258,17 +244,10 @@ priv fn take(mut s: State, x: Effect, at: base.LogPos, pos: u64) {
             while s.kept.len() > 1 && s.kept[0].ver < ver {
                 let k = s.kept[0]
                 s.kept.drop_front(1)
-                s.spent.insert(k.blob.id, Spent { blob: k.blob, index: 0, ver: 0 })
+                s.spent.insert(k.blob.id, Spent { blob: k.blob, ver: 0 })
             }
         }
-    }
-}
-
-priv fn ack(mut q: std.VecDeque<base.Event>, upto: u64) {
-    while true {
-        let gone = if q.front() is .Some(e) { e.seq <= upto } else { false }
-        if !gone { return }
-        let _ = q.pop_front()
+        .Freed { blobs } => for b in blobs { let _ = s.spent.remove(b) },
     }
 }
 
@@ -279,20 +258,26 @@ priv fn fewer(mut s: State, bucket: u64, objects: u64, bytes: u64) {
     }
 }
 
-/// Nothing needs these bytes any more.
-priv fn bury(mut s: State, e: base.Extent, index: u64) {
+/// Nothing in the newest state needs these bytes any more. They are listed in rows, because a day's worth can be many.
+priv fn bury(mut s: State, e: base.Extent, index: u64, pos: u64) {
     match e {
         .Inline { .. } => {}
-        .Whole { blob } => { if !s.dead.contains(blob.id) { s.dead.insert(blob.id, Spent { blob, index, ver: 0 }) } }
+        .Whole { blob } => list_dead(mut s, blob, index, pos),
         .Packed { pack, len, .. } => {
             let .Some(p0) = s.packs.get_view(pack.id) else { return }
             let live = p0.live - std.num.min(len, p0.live)
             let p = base.PackRef { blob: p0.blob, live, total: p0.total }
             if live > 0 { s.packs.insert(pack.id, move p); return }
             let _ = s.packs.remove(pack.id)
-            s.dead.insert(pack.id, Spent { blob: pack, index, ver: 0 })
+            list_dead(mut s, pack, index, pos)
         }
     }
+}
+priv fn list_dead(mut s: State, blob: base.BlobRef, index: u64, pos: u64) {
+    put_row(mut s, gone(index, blob.id), base.encode(blob), false, false, .Dies, index, pos)
+    let at: Vec<u8> = []
+    at.push_u64_be(index)
+    put_row(mut s, gone_at(blob.id), move at, false, false, .Dies, index, pos)
 }
 
 /// What a row is worth: its body, and what it counts for.
@@ -336,7 +321,7 @@ priv fn put_row(mut s: State, key: Vec<u8>, val: Vec<u8>, dead: bool, born: bool
     }
     s.mem.rows.insert(key.clone(), move cell)
     if gone is .Some(w) {
-        for e in w.extents { bury(mut s, e, index) }
+        for e in w.extents { bury(mut s, e, index, pos) }
         fewer(mut s, w.bucket, w.objects, w.bytes)
     }
 }
@@ -371,30 +356,46 @@ pub fn edited(tables: Vec<base.TableRef>, e: base.Edit) -> Vec<base.TableRef> {
 /// Takes effect only on the list it was made for, so an edit that is replayed over its own checkpoint does nothing.
 priv fn edit_tables(mut s: State, e: base.Edit) {
     if e.base != s.ver { return }
-    for t in s.tables { if e.drop.contains(t.blob.id) { s.spent.insert(t.blob.id, Spent { blob: t.blob, index: 0, ver: e.base + 1 }) } }
+    for t in s.tables { if e.drop.contains(t.blob.id) { s.spent.insert(t.blob.id, Spent { blob: t.blob, ver: e.base + 1 }) } }
     s.tables = edited(s.tables, e)
     s.ver += 1
     for p in e.packs { s.packs.insert(p.blob.id, p.clone()) }
     if e.flushed.index > s.flushed.index {
         // Only what was frozen is in the new tables. Newer writes exist nowhere else.
         s.flushed = e.flushed
-        s.frozen = .None
+        if std.mem.replace(mut s.frozen, .None) is .Some(f) {
+            let r = move f.rest
+            for p in e.packs { r.packs.push(p.clone()) }
+            s.base = .Some(move r)
+        }
     }
     s.kept.push(Kept { blob: e.checkpoint, index: s.flushed.index, ver: s.ver, at_ms: s.at_ms })
 }
 
 // ---- Checkpoints
 
+/// The checkpoint that an edit publishes. `rest` is `State.base`, or that of the frozen rows for a flush.
+/// What else happens before the edit is confirmed comes after `flushed` in the log, so it is done again after a restart.
+pub fn State.sum(s: State, e: base.Edit, rest: Rest) -> base.Checkpoint {
+    let r = rest.clone()
+    r.spent = s.spent.values()
+    for t in s.tables { if e.drop.contains(t.blob.id) { r.spent.push(Spent { blob: t.blob, ver: e.base + 1 }) } }
+    r.kept = s.kept.clone()
+    let packs = std.mem.take(mut r.packs)
+    if e.flushed.index > s.flushed.index { for p in e.packs { packs.push(p.clone()) } }
+    let kept: Vec<base.BlobRef> = []
+    for k in s.kept { kept.push(k.blob) }
+    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: base.encode(r), kept: move kept }
+}
+
 pub fn State.rest(s: State) -> Rest {
     let r = Rest {
         format: FORMAT, pos: s.pos, at_ms: s.at_ms, docs_ver: s.docs_ver, opened: s.opened, buckets: [], dropped: s.dropped.clone(), usage: s.usage.values(), docs: [],
-        events: [], sessions: s.sessions.values(), floors: s.floors.entries(), seen: [], dead: s.dead.values(), packs: s.packs.values(), cluster: s.cluster.clone(),
+        acked: s.acked, sessions: s.sessions.values(), floors: s.floors.entries(), seen: [], packs: s.packs.values(), cluster: s.cluster.clone(),
         spent: s.spent.values(), kept: s.kept.clone(),
     }
     s.buckets.for_each { _, b => r.buckets.push(b.clone()) }
     s.docs.for_each { _, d => r.docs.push(d.clone()) }
-    for i in 0..s.notify.len() { if s.notify.get(i) is .Some(e) { r.events.push((base.Queue.Notify, e.to_owned())) } }
-    for i in 0..s.replicate.len() { if s.replicate.get(i) is .Some(e) { r.events.push((base.Queue.Replicate, e.to_owned())) } }
     for i in 0..s.order.len() { if s.order.get(i) is .Some(k) { if s.seen.get_view(k) is .Some(x) { r.seen.push(x.to_owned()) } } }
     r
 }
@@ -402,6 +403,7 @@ pub fn State.rest(s: State) -> Rest {
 /// The state that a checkpoint holds, which is as of its `at`. `blob` is the checkpoint's own.
 pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.Malformed } {
     let r = base.decode<Rest>(c.rest)?
+    r.packs = c.packs.clone()
     if r.format != FORMAT { fail std.Malformed { at: 0 } }
     let s = State.new()
     s.at = c.at
@@ -413,14 +415,14 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     s.dropped = r.dropped.clone()
     for u in r.usage { s.usage.insert(u.bucket, u) }
     for d in r.docs { s.docs.insert((d.space.clone(), d.name.clone()), d.clone()) }
-    for e in r.events { match e.0 { .Notify => s.notify.push_back(e.1.clone()), .Replicate => s.replicate.push_back(e.1.clone()) } }
+    s.acked = r.acked
     for x in r.sessions { s.sessions.insert(x.n, x) }
     for f in r.floors { s.floors.insert(f.0, f.1) }
     for x in r.seen {
         s.order.push_back(x.who)
+        s.seen_bytes += x.answer.len() + SEEN_COST
         s.seen.insert(x.who, x.clone())
     }
-    for x in r.dead { s.dead.insert(x.blob.id, x) }
     for p in c.packs { s.packs.insert(p.blob.id, p.clone()) }
     s.cluster = c.cluster.clone()
     s.ver = c.ver
@@ -429,5 +431,6 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     for x in r.spent { s.spent.insert(x.blob.id, x) }
     s.kept = r.kept.clone()
     s.kept.push(Kept { blob, index: c.at.index, ver: c.ver, at_ms: r.at_ms })
+    s.base = .Some(move r)
     s
 }
