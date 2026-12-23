@@ -1,0 +1,318 @@
+/// Whole machines on Blood's simulated network: real driver code, virtual time, faults from a seed.
+namespace wire
+
+priv const PORT: u16 = 7000
+
+priv struct Box { wire: Wire, poll: std.sys.Poller, got: Vec<base.Mail>, notes: Vec<str> }
+/// `boxes[i]` may be a restart or a copy of another one. A stopped one is only skipped, as if it hung.
+priv struct Net { boxes: Vec<Box>, now: u64, hung: Vec<u64> }
+
+priv fn key_of(n: u8) -> Vec<u8> { std.crypto.ed25519_public([n; 32]).to_vec() }
+priv fn node(id: u32, seed: u8, port: u16) -> base.Node {
+    base.Node { id, name: "m$id", addr: "127.0.0.1:$port", key: key_of(seed), zone: "", release: "0.1.0", state: .Up }
+}
+/// Machines 1 to `n`, whose seeds are their numbers.
+priv fn cluster(n: u32, ver: u64) -> base.Cluster {
+    let s = base.Cluster.empty()
+    s.id = std.bytes.of_str("0123456789abcdef")
+    s.ver = ver
+    for i in 1..=n { s.nodes.push(node(i, i.to_u8(), PORT + i.to_u16())) }
+    s
+}
+priv fn config(seed: u8, port: u16, move door: Door) -> Config {
+    Config { listen: "127.0.0.1:$port", trusted: false, seed: [seed; 32], release: "0.1.0", level: 1, door: move door }
+}
+
+priv fn Net.new() -> Net { Net { boxes: [], now: SECOND, hung: [] } }
+priv fn Net.add(mut n: Net, move c: Config, s: base.Cluster) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let b = Box { wire: Wire.new(move c, s), poll: std.sys.Poll.open()?, got: [], notes: [] }
+    b.wire.last = n.now
+    b.wire.start(mut b.poll)?
+    n.boxes.push(move b)
+}
+priv fn Net.start(count: u32) -> Net needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let n = Net.new()
+    for i in 1..=count { n.add(config(i.to_u8(), PORT + i.to_u16(), Door.none()), cluster(count, 1))? }
+    n
+}
+priv fn Net.run(mut n: Net, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..ms / 10 {
+        n.now += 10_000
+        std.sim.ClockCtrl.set_mono(n.now * 1000)
+        let now = base.Now { mono: n.now, wall: 0 }
+        for i in 0..n.boxes.len() {
+            if n.hung.contains(i) { continue }
+            let out = base.Out.new(base.at(0, .Client))
+            n.boxes[i].wire.on_time(mut n.boxes[i].poll, now, mut out)
+            for _ in 0..4 {
+                events.clear()
+                let _ = std.sys.Poll.wait(mut n.boxes[i].poll, mut events, .Some(0))?
+                for e in events { assert n.boxes[i].wire.owns(e.token); n.boxes[i].wire.ready(mut n.boxes[i].poll, e, now, mut out) }
+            }
+            n.boxes[i].got.append_move(move out.mail)
+            n.boxes[i].notes.append_move(n.boxes[i].wire.take_notes())
+        }
+    }
+}
+priv fn Net.send(mut n: Net, i: u64, m: base.Mail) needs { std.sys.Poll } { n.boxes[i].wire.send(mut n.boxes[i].poll, m) }
+priv fn Net.kill(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    n.boxes[i].wire.stop(mut n.boxes[i].poll)
+    n.hung.push(i)
+}
+/// Whether every pair of machines that isn't hung has a connection for each class, as both see it.
+priv fn Net.full(n: Net, count: u32) -> bool {
+    for i in 1..=count { for j in 1..=count { if i != j { for k in 0..3u64 { if !n.boxes[i.to_u64() - 1].wire.linked(j, class_at(k)) { return false } } } } }
+    true
+}
+priv fn letter(to: u32, id: u64, class: base.Class, size: u64) -> base.Mail {
+    let m = mail(id, size)
+    m.from = base.at(77, .Blob)
+    m.to = base.at(to, .S3)
+    m.class = class
+    m
+}
+priv fn join(seed: u8) -> base.Mail {
+    base.Mail { from: base.at(base.NO_NODE, .Control), to: base.at(base.NO_NODE, .Control), id: 4, class: .Read, msg: .Control { m: .Join { token: [9], node: node(0, seed, 7005), disks: [] } } }
+}
+priv fn Box.has(b: Box, id: u64, from: u32) -> bool { for m in b.got { if m.id == id && m.from.node == from { return true } }; false }
+priv fn Box.told(b: Box, text: str) -> bool { for x in b.notes { if x.contains(text) { return true } }; false }
+
+test "three machines find each other, and mail carries its real sender" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.start(3)?
+        n.run(300)?
+        assert n.full(3)
+        n.send(0, letter(2, 1, .Read, 10))
+        n.send(0, letter(3, 2, .Upload, 500_000))
+        n.send(2, letter(1, 3, .Background, 70_000))
+        n.send(1, letter(9, 4, .Read, 1))
+        n.run(200)?
+        assert n.boxes[1].has(1, 1) && n.boxes[2].has(2, 1) && n.boxes[0].has(3, 3)
+        assert n.boxes[0].got.len() + n.boxes[1].got.len() + n.boxes[2].got.len() == 3
+        // Nothing is said for a minute, and nothing breaks.
+        n.run(60_000)?
+        assert n.full(3)
+        for b in n.boxes { for x in b.wire.stats() { if x.0 == "wire_links" { assert x.1 == 6 }; if x.0 == "wire_links_lost" { assert x.1 == 0 } } }
+        for i in 0..3u64 { n.kill(i) }
+    }
+}
+
+test "a machine that isn't a member, or is one no longer, gets nowhere" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.start(2)?
+        // It has a copy of the cluster state, with itself added.
+        let forged = cluster(2, 5)
+        forged.nodes.push(node(3, 33, PORT + 3))
+        n.add(config(33, PORT + 3, Door.none()), forged)?
+        n.run(3_000)?
+        n.send(2, letter(1, 1, .Read, 1))
+        n.run(100)?
+        assert n.full(2) && !n.boxes[2].wire.linked(1, .Read) && n.boxes[0].got.is_empty()
+        assert n.boxes[2].told("isn't a member") && n.boxes[0].told("isn't a member")
+        // Machine 2 is removed.
+        let less = cluster(2, 6)
+        let _ = try less.nodes.remove(1)
+        n.boxes[0].wire.set_state(mut n.boxes[0].poll, less)
+        assert !n.boxes[0].wire.linked(2, .Read)
+        n.run(3_000)?
+        n.send(1, letter(1, 2, .Read, 1))
+        n.run(100)?
+        assert !n.boxes[1].wire.linked(1, .Read) && n.boxes[0].got.is_empty()
+        // Older news doesn't bring it back.
+        n.boxes[0].wire.set_state(mut n.boxes[0].poll, cluster(2, 1))
+        n.run(3_000)?
+        assert !n.boxes[0].wire.linked(2, .Read)
+        for i in 0..3u64 { n.kill(i) }
+    }
+}
+
+test "a copy of a running machine is refused, and the original keeps its connections" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.start(3)?
+        n.run(300)?
+        n.add(config(2, PORT + 50, Door.none()), cluster(3, 1))?
+        n.run(5_000)?
+        assert !n.boxes[3].wire.linked(1, .Read) && !n.boxes[3].wire.linked(3, .Read) && n.full(3)
+        assert n.boxes[3].told("same identity") && n.boxes[0].told("same identity")
+        n.send(3, letter(1, 5, .Read, 1))
+        n.send(1, letter(1, 6, .Read, 1))
+        n.run(100)?
+        assert !n.boxes[0].has(5, 2) && n.boxes[0].has(6, 2)
+        for i in 0..4u64 { n.kill(i) }
+    }
+}
+
+test "a machine that restarts, or replaces one that hangs, is let in" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.start(2)?
+        n.run(300)?
+        n.kill(1)
+        n.run(50)?
+        assert !n.boxes[0].wire.linked(2, .Read)
+        n.add(config(2, PORT + 2, Door.none()), cluster(2, 1))?
+        n.run(3_000)?
+        assert n.boxes[0].wire.linked(2, .Read) && n.boxes[2].wire.linked(1, .Read)
+        // Now it hangs with its connections open, and comes back at another address.
+        n.hung.push(2)
+        n.add(config(2, PORT + 60, Door.none()), cluster(2, 1))?
+        n.run(4_000)?
+        assert n.boxes[3].wire.linked(1, .Read)
+        n.send(0, letter(2, 8, .Read, 1))
+        n.run(100)?
+        assert n.boxes[3].has(8, 1)
+        for i in [0u64, 2, 3] { n.kill(i) }
+    }
+}
+
+test "a machine joins with a token, and can say nothing else before that" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.new()
+        let s = cluster(1, 1)
+        n.add(config(1, PORT + 1, Door.none()), s)?
+        let door = Door { hosts: ["127.0.0.1:7099", "127.0.0.1:7001"], keys: [key_of(1)], secret: [] }
+        n.add(config(5, PORT + 5, door.clone()), base.Cluster.empty())?
+        n.run(3_000)?
+        assert n.boxes[1].told("no join token is open")
+        s.ver = 2
+        s.tokens.push(base.Token { hash: [1], left: 1, until_ms: 0 })
+        n.boxes[0].wire.set_state(mut n.boxes[0].poll, s)
+        n.run(5_000)?
+        n.send(1, letter(1, 1, .Read, 1))
+        n.send(1, join(6))
+        n.run(100)?
+        assert n.boxes[0].got.is_empty()
+        n.send(1, join(5))
+        n.run(100)?
+        assert n.boxes[0].got.len() == 1
+        let guest = n.boxes[0].got[0].from
+        assert guest.node >= GUEST && guest.role is .Control
+        // The answer brings the state that makes it a member.
+        s.ver = 3
+        s.nodes.push(node(2, 5, PORT + 5))
+        n.send(0, base.Mail { from: base.at(1, .Control), to: guest, id: 4, class: .Read, msg: .Control { m: .Joined { node: 2, s: s.clone() } } })
+        n.send(0, letter(guest.node, 2, .Read, 1))
+        n.run(100)?
+        assert n.boxes[1].got.len() == 1 && n.boxes[1].got[0].id == 4
+        for i in 0..2u64 { n.boxes[i].wire.set_state(mut n.boxes[i].poll, s) }
+        n.run(3_000)?
+        assert n.full(2)
+        for i in 0..2u64 { n.kill(i) }
+    }
+}
+
+test "with a token for another cluster, or an impostor at the address, joining stops" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.new()
+        let s = cluster(1, 1)
+        s.tokens.push(base.Token { hash: [1], left: 1, until_ms: 0 })
+        n.add(config(1, PORT + 1, Door.none()), s)?
+        n.add(config(5, PORT + 5, Door { hosts: ["127.0.0.1:7001"], keys: [key_of(8)], secret: [] }), base.Cluster.empty())?
+        n.run(3_000)?
+        assert n.boxes[1].wire.door.live == NONE && n.boxes[1].told("another machine answered")
+        for i in 0..2u64 { n.kill(i) }
+    }
+}
+
+test "machines on a list start a cluster with a shared secret" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.new()
+        let secret = std.bytes.of_str("one-time secret of the list")
+        n.add(config(1, PORT + 1, Door { hosts: [], keys: [], secret: secret.clone() }), base.Cluster.empty())?
+        for i in 2..=3u8 { n.add(config(i, PORT + i.to_u16(), Door { hosts: ["127.0.0.1:7001"], keys: [], secret: secret.clone() }), base.Cluster.empty())? }
+        n.add(config(4, PORT + 4, Door { hosts: ["127.0.0.1:7001"], keys: [], secret: std.bytes.of_str("a guess at the secret") }), base.Cluster.empty())?
+        n.run(1_000)?
+        assert n.boxes[1].wire.door.live != NONE && n.boxes[2].wire.door.live != NONE && n.boxes[3].wire.door.live == NONE
+        // Once the cluster exists, the secret opens nothing any more.
+        for i in 0..3u64 { n.boxes[i].wire.set_state(mut n.boxes[i].poll, cluster(3, 1)) }
+        n.run(3_000)?
+        assert n.full(3)
+        n.add(config(6, PORT + 6, Door { hosts: ["127.0.0.1:7001"], keys: [], secret: secret.clone() }), base.Cluster.empty())?
+        n.run(1_000)?
+        assert n.boxes[4].wire.door.live == NONE
+        for i in 0..5u64 { n.kill(i) }
+    }
+}
+
+test "holding a class stops only that class" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.start(2)?
+        n.run(300)?
+        n.boxes[1].wire.hold(mut n.boxes[1].poll, .Upload, true)
+        n.send(0, letter(2, 1, .Upload, 1000))
+        n.send(0, letter(2, 2, .Read, 1000))
+        n.run(200)?
+        assert !n.boxes[1].has(1, 1) && n.boxes[1].has(2, 1)
+        n.boxes[1].wire.hold(mut n.boxes[1].poll, .Upload, false)
+        n.run(200)?
+        assert n.boxes[1].has(1, 1)
+        for i in 0..2u64 { n.kill(i) }
+    }
+}
+
+test "public addresses are refused, for listening and for dialing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let poll = std.sys.Poll.open()?
+        for a in ["0.0.0.0:7000", "8.8.8.8:7000", "example.com:7000", "127.0.0.1"] {
+            let c = config(1, 1, Door.none())
+            c.listen = a.clone()
+            let w = Wire.new(move c, base.Cluster.empty())
+            assert (try w.start(mut poll)).is_err()
+        }
+        let s = cluster(2, 1)
+        s.nodes[1].addr = "8.8.8.8:7002"
+        let w = Wire.new(config(1, PORT + 1, Door.none()), s)
+        w.start(mut poll)?
+        let out = base.Out.new(base.at(1, .Client))
+        w.on_time(mut poll, base.Now { mono: 5 * SECOND, wall: 0 }, mut out)
+        assert w.take_notes()[0].contains("not a private address")
+        // A name is looked up elsewhere, and its answer has to be private too.
+        s.ver = 2
+        s.nodes[1].addr = "s0-2:7002"
+        w.set_state(mut poll, s)
+        w.on_time(mut poll, base.Now { mono: 9 * SECOND, wall: 0 }, mut out)
+        assert w.wanted() == ["s0-2"] && w.wanted().is_empty()
+        w.found("s0-2", ["9.9.9.9"])
+        assert known(w, "s0-2").is_none()
+        w.found("s0-2", ["9.9.9.9", "10.1.1.1"])
+        assert known(w, "s0-2").is_some()
+        w.stop(mut poll)
+    }
+}
+
+/// Machines talk through a network that delays, cuts and resets. Mail may be lost, but what arrives is real,
+/// and once the network is well again everyone is connected.
+test "after any faults the connections come back, and no mail is ever wrong" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        std.sim.Env.seed(seed)
+        let n = Net.start(3)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 9, reset_one_in: 300 + seed * 100, base_delay_ns: 1_000_000, max_jitter_ns: 20_000_000, connect_timeout_one_in: 5 })
+        let id: u64 = 0
+        let k = seed
+        for _ in 0..60 {
+            for i in 0..3u64 {
+                k = std.hash.mix64(k + 1)
+                id += 1
+                n.send(i, letter(((i + 1 + k % 2) % 3 + 1).to_u32(), id * 10 + i, class_at((k >> 8) % 3), (k >> 16) % (if k >> 40 & 7 == 0 { 100_000 } else { 500 })))
+            }
+            n.run(50)?
+        }
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        n.run(9_000)?
+        assert n.full(3)
+        let total: u64 = 0
+        for b in n.boxes {
+            total += b.got.len()
+            let seen: Set<u64> = Set.new()
+            for m in b.got {
+                assert seen.insert(m.id)
+                let sent = letter(m.to.node, m.id, m.class, body_len(m))
+                sent.from.node = (m.id % 10 + 1).to_u32()
+                assert base.encode(m) == base.encode(sent)
+            }
+        }
+        assert total > 0
+        for i in 0..3u64 { n.kill(i) }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
