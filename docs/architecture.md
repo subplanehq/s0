@@ -254,7 +254,7 @@ This answers the question spike 3 left open, and needs no operator (*modelled*, 
 | Data disk or machine dies | The group map moves to a new version. Machines refuse the old version, report every shard they hold, committed or not, then repair starts. Least margin first | Order modelled in Blood. Speed unproven |
 | Bit rot, lost or misplaced write | Caught by checksum or parity check, rebuilt from other shards | Measured, spike 6 |
 | Full power cut | Voters restart from their own disks and elect. Nothing waits for the cluster to be up first | Modelled |
-| Cluster full | New data is refused at 80%. Log and blob space for at least one full flush is reserved, so deletes still work | Reserve modelled. The 80% derived |
+| Cluster full | New data is refused at 80%, counting the declared size of uploads still running: in spike 2, half-written uploads alone filled a disk. Log and blob space for at least one full flush is reserved, so deletes still work | Reserve modelled. The 80% derived |
 | More than `m` whole machines lost | Reads and writes stop. An operator can open what is left read-only | Unproven |
 | All voter disks lost | An operator starts a restore: the newest checkpoint found by scanning disks, plus the log pieces after it. It first seals a majority of the old voter machines, so two clusters can't both be live | Modelled, [spike 7](spikes/07-lose-all-metadata.md). No code yet |
 | Clocks wrong | No effect on order or reads. A lock ends only when the lowest clock of a majority says so | Modelled, one wrong clock of three |
@@ -316,7 +316,7 @@ Add a group when the leader stays above about 70% of its network, CPU or log lim
 
 **MD5 is the largest CPU cost of an upload,** at 1.6 core-seconds per GB against about 0.3 for CRC32 and coding together (*derived* from spike 2). S3 clients expect it as the ETag of a plain PUT, so it stays on by default.
 
-**Waiting for spike 2:** the long run with 2,000 slow clients. It decides whether the event-loop design and the fixed memory per upload hold for hours. Nothing else here depends on it.
+**Uploads for hours are still open.** With 2,000 slow clients for 30 minutes, the event-loop server cut off no upload, and its peak memory grew 2.3% (*measured*, spike 2). The planned 8 hours were not run. If memory turns out to grow, only the gateway's upload code changes, not this design.
 
 ---
 
