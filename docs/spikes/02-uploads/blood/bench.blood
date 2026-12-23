@@ -1,0 +1,100 @@
+/// Spike 2: Blood kernels, one core, 256 MiB input fed in 1 MiB steps, same data and checks as
+/// ../c/kern_ref.c. Disposable.
+namespace up.bench
+
+priv const TOTAL: u64 = 268435456
+
+@overflow(wrap) priv fn fill(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let s: u64 = 88172645463325252
+    for _ in 0..n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        v.push((s & 255).to_u8())
+    }
+    v
+}
+
+priv fn line(name: str, t: [u64], at: u64, chk: u64) -> str {
+    let lo: Vec<u64> = []
+    for r in 0..5 { lo.push(t[at + r]) }
+    lo.sort()
+    let mbps = TOTAL * 1000 / lo[2]
+    let s = std.bytes.Bytes.new()
+    s.push_str("blood ${name} ${mbps} MB/s  min ${TOTAL * 1000 / lo[4]} max ${TOTAL * 1000 / lo[0]}  chk ")
+    s.push_hex(chk, 16, .Lower)
+    s.push_str("\n")
+    s.to_str() ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = fill(TOTAL)
+    let par: Vec<u8> = Vec.with_capacity<u8>(up.MB / 2)
+    for _ in 0..up.MB / 2 { par.push(0) }
+    let t32 = up.ec_tables(8, 4)
+    let t64 = up.ec_tables64(8, 4)
+    let times: Vec<u64> = []
+    for _ in 0..35 { times.push(0) }
+    let chks: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    for run in 0..5 {
+        let t0 = std.perf.now_ns()
+        let q: u64 = 0
+        let o: u64 = 0
+        while o < TOTAL { q = up.crc64nvme(q, d.view_of()[o..o + up.MB]); o += up.MB }
+        times[0 * 5 + run] = std.perf.now_ns() - t0; chks[0] = q
+
+        let t1 = std.perf.now_ns()
+        q = 0; o = 0
+        while o < TOTAL { q = up.crc64nvme8(q, d.view_of()[o..o + up.MB]); o += up.MB }
+        times[1 * 5 + run] = std.perf.now_ns() - t1; chks[1] = q
+
+        let t2 = std.perf.now_ns()
+        let c: u32 = 0
+        o = 0
+        while o < TOTAL { c = std.hash.crc32_from(c, d.view_of()[o..o + up.MB]); o += up.MB }
+        times[2 * 5 + run] = std.perf.now_ns() - t2; chks[2] = c.to_u64()
+
+        let t3 = std.perf.now_ns()
+        let h = up.Md5.new()
+        o = 0
+        while o < TOTAL { h.update(d.view_of()[o..o + up.MB]); o += up.MB }
+        let dg = h.finish()
+        times[3 * 5 + run] = std.perf.now_ns() - t3; chks[3] = std.bytes.load_u64_le(dg, 0)
+
+        let t4 = std.perf.now_ns()
+        c = 0; o = 0
+        while o < TOTAL {
+            up.ec_encode32(t32, d.view_of()[o..o + up.MB], mut par, 8, 4, up.SH)
+            c = std.hash.crc32_from(c, par)
+            o += up.MB
+        }
+        times[4 * 5 + run] = std.perf.now_ns() - t4; chks[4] = c.to_u64()
+
+        let t5 = std.perf.now_ns()
+        c = 0; o = 0
+        while o < TOTAL {
+            up.ec_encode64(t64, d.view_of()[o..o + up.MB], mut par, 8, 4, up.SH)
+            c = std.hash.crc32_from(c, par)
+            o += up.MB
+        }
+        times[5 * 5 + run] = std.perf.now_ns() - t5; chks[5] = c.to_u64()
+
+        let t6 = std.perf.now_ns()
+        c = 0; o = 0
+        while o < TOTAL {
+            up.ec_encode64x4(t64, d.view_of()[o..o + up.MB], mut par, up.SH)
+            c = std.hash.crc32_from(c, par)
+            o += up.MB
+        }
+        times[6 * 5 + run] = std.perf.now_ns() - t6; chks[6] = c.to_u64()
+    }
+    std.sys.Stdio.write_out(line("crc64nvme      ", times, 0, chks[0]))?
+    std.sys.Stdio.write_out(line("crc64nvme-8lane", times, 5, chks[1]))?
+    std.sys.Stdio.write_out(line("crc32          ", times, 10, chks[2]))?
+    std.sys.Stdio.write_out(line("md5            ", times, 15, chks[3]))?
+    std.sys.Stdio.write_out(line("ec8+4 (u8x32)  ", times, 20, chks[4]))?
+    std.sys.Stdio.write_out(line("ec8+4 (u8x64)  ", times, 25, chks[5]))?
+    std.sys.Stdio.write_out(line("ec8+4 (u8x64x4)", times, 30, chks[6]))?
+    0
+}

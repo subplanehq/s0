@@ -1,0 +1,47 @@
+namespace up
+
+priv fn hex16(d: [u8]) -> str {
+    let s = std.bytes.Bytes.new()
+    for i in 0..d.len() { s.push_hex(d[i].to_u64(), 2, .Lower) }
+    s.to_str() ?? ""
+}
+
+test "crc64nvme check value" {
+    assert crc64nvme(0, "123456789") == 0xae8b14860a799888
+    assert crc64nvme8(0, "123456789") == 0xae8b14860a799888
+}
+
+test "crc64 lanes agree and chain" {
+    let v = Vec.with_capacity<u8>(5000)
+    for i in 0..5000 { v.push(((i * 131 + 7) & 255).to_u8()) }
+    let whole = crc64nvme(0, v)
+    assert crc64nvme8(0, v) == whole
+    assert crc64nvme(crc64nvme(0, v.view_of()[0..1777]), v.view_of()[1777..5000]) == whole
+    assert crc64nvme8(crc64nvme8(0, v.view_of()[0..300]), v.view_of()[300..5000]) == whole
+}
+
+test "streaming md5 matches one-shot" {
+    let v = Vec.with_capacity<u8>(3000)
+    for i in 0..3000 { v.push(((i * 17 + 3) & 255).to_u8()) }
+    for cut in [0u64, 1, 55, 56, 63, 64, 65, 1000, 2999, 3000] {
+        let s = Md5.new()
+        s.update(v.view_of()[0..cut])
+        s.update(v.view_of()[cut..3000])
+        assert hex16(s.finish()) == hex16(std.crypto.md5(v))
+    }
+    let e = Md5.new()
+    assert hex16(e.finish()) == "d41d8cd98f00b204e9800998ecf8427e"
+}
+
+test "ec 256 and 512-bit kernels agree" {
+    let sh: u64 = 4096
+    let d = Vec.with_capacity<u8>(8 * sh)
+    for i in 0..8 * sh { d.push(((i * 29 + (i >> 9)) & 255).to_u8()) }
+    let p1: Vec<u8> = Vec.with_capacity<u8>(4 * sh)
+    let p2: Vec<u8> = Vec.with_capacity<u8>(4 * sh)
+    for _ in 0..4 * sh { p1.push(0); p2.push(0) }
+    ec_encode32(ec_tables(8, 4), d, mut p1, 8, 4, sh)
+    ec_encode64(ec_tables64(8, 4), d, mut p2, 8, 4, sh)
+    assert std.hash.crc32(p1) == std.hash.crc32(p2)
+    assert p1[0] != 0 || p1[1] != 0
+}
