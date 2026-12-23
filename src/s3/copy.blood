@@ -177,27 +177,3 @@ priv fn copied(mut a: S3, mut o: Op, move h: Vec<(str, str)>, mut out: base.Out)
     if o.src is .Some(s) && s.settings is .Some(b) && !(b.versioning is .Never) && s.obj is .Some(old) { h.push(("x-amz-copy-source-version-id", old.vid.clone())) }
     reply(mut a, mut o, base.Answer { status: 200, headers: move h, body: x.finish() }, mut out)
 }
-
-// ---- Checksums that s0 computes itself
-
-priv struct Summer { kind: base.SumKind, crc: u64, sha1: std.crypto.Sha1, sha256: std.crypto.Sha256 }
-priv fn new_summer(kind: base.SumKind) -> Summer { Summer { kind, crc: 0, sha1: std.crypto.Sha1.new(), sha256: std.crypto.Sha256.new() } }
-priv fn sum_add(mut s: Summer, d: [u8]) {
-    match s.kind {
-        .Crc32 => { s.crc = coding.crc32(s.crc.to_u32(), d).to_u64() }
-        .Crc32c => { s.crc = coding.crc32c(s.crc.to_u32(), d).to_u64() }
-        .Crc64Nvme => { s.crc = coding.crc64nvme(s.crc, d) }
-        .Sha1 => s.sha1.update(d),
-        .Sha256 => s.sha256.update(d),
-    }
-}
-priv fn sum_end(move s: Summer) -> base.Sum {
-    let n: u64 = match s.kind { .Crc64Nvme => 8, _ => 4 }
-    let value: Vec<u8> = []
-    match s.kind {
-        .Sha1 => { value = s.sha1.finish().to_vec() }
-        .Sha256 => { value = s.sha256.finish().to_vec() }
-        _ => { for i in 0..n { value.push((s.crc >> ((n - 1 - i) * 8) & 255).to_u8()) } }
-    }
-    base.Sum { kind: s.kind, value: move value, full: true }
-}
