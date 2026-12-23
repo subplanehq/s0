@@ -1,0 +1,223 @@
+/// The real actor against `fake.Meta`: the same random requests must get the same answers.
+namespace meta
+
+/// One machine: the actor, and stand-ins for its log and blob store.
+priv struct Rig { b: fake.Bench, a: Meta, n: u64 }
+const ME: base.Addr = base.Addr { node: 0, role: base.Role.Meta, lane: 0 }
+const ASKER: base.Addr = base.Addr { node: 0, role: base.Role.Client, lane: 0 }
+
+priv fn rig() -> Rig {
+    let r = Rig { b: fake.Bench.new(), a: Meta.new(ME, 1), n: 0 }
+    // The first tick starts the log and elects it.
+    r.b.wait(mut r.a, ME, 10)
+    r
+}
+/// The actor's answer. `None` if there is none yet.
+priv fn ask(mut r: Rig, q: base.MetaReq) -> Option<base.MetaRsp> {
+    r.n += 1
+    r.b.send(mut r.a, ME, ASKER, r.n, .MetaReq { r: q.clone() })
+    answer(mut r)
+}
+priv fn answer(mut r: Rig) -> Option<base.MetaRsp> {
+    let got: Option<base.MetaRsp> = .None
+    for m in std.mem.take(mut r.b.out) {
+        if m.id == r.n && m.msg is .MetaRsp { r: x } && !(x is .Early { .. }) { got = .Some(x.clone()) }
+    }
+    got
+}
+
+/// What must be equal. The place to go on only counts if there is more, and documents have no order.
+priv fn plain(x: base.MetaRsp) -> base.MetaRsp {
+    match x {
+        .Page { page } => {
+            let p = page.clone()
+            if !p.more { p.next = []; p.next_id = "" }
+            .Page { page: move p }
+        }
+        .Docs { docs, ver } => {
+            let d = docs.clone()
+            d.sort_by { a, b => a.name.cmp(b.name) }
+            .Docs { docs: move d, ver }
+        }
+        _ => x.clone(),
+    }
+}
+
+priv const KEYS: [str; 6] = ["a", "a/b", "a/b/c", "a\0", "a0", "b"]
+
+priv fn text(d: Vec<u8>) -> str { std.text.from_utf8_lossy(d) }
+
+/// Version IDs that may exist: the newest few numbers, imported ones and `null`.
+priv fn some_vid(mut t: std.Tape, pos: u64) -> Option<str> {
+    match t.pick(6) {
+        0 | 1 => .None,
+        2 => .Some("null"),
+        3 => .Some("old${t.pick(2)}"),
+        _ => .Some("v${pos - std.num.min(pos, t.pick(12))}"),
+    }
+}
+priv fn some_cond(mut t: std.Tape) -> base.Cond {
+    let c = base.Cond.none()
+    match t.pick(10) {
+        0 => { c.if_match = "e${t.pick(3)}" }
+        1 => { c.if_match = "*" }
+        2 => { c.if_none_match = "*" }
+        3 => { c.if_none_match = "e${t.pick(3)}" }
+        4 => { c.if_size = .Some(t.pick(3)) }
+        _ => {}
+    }
+    c
+}
+priv fn some_body(mut t: std.Tape) -> Vec<base.Extent> {
+    let out: Vec<base.Extent> = []
+    for _ in 0..t.pick(3) {
+        if t.pick(2) == 0 { out.push(.Inline { data: t.bytes(20) }) }
+        else { out.push(.Whole { blob: base.BlobRef { id: base.BlobId { session: 5, seq: t.draw<u64>() }, group: 1, code: .C44, unit: 0, len: 100000 } }) }
+    }
+    out
+}
+priv fn some_object(mut t: std.Tape) -> base.Object {
+    let o = base.Object.new(t.pick(3), "e${t.pick(3)}", some_body(mut t))
+    if t.pick(4) == 0 { o.headers.push(("content-type", "x")) }
+    o
+}
+/// The size that lets a part be any but the last.
+priv const BIG: u64 = 5242880
+
+priv fn some_change(mut t: std.Tape, pos: u64, wall: u64) -> base.Change {
+    let bucket: str = if t.pick(8) == 0 { "y" } else { "x" }
+    let key = std.bytes.of_str(KEYS[t.pick(KEYS.len())])
+    let mode: base.LockMode = match t.pick(3) { 0 => .None, 1 => .Governance, _ => .Compliance }
+    let until = match t.pick(3) { 0 => 0, 1 => wall + 20, _ => wall + 100000 }
+    match t.pick(30) {
+        0 => .CreateBucket { name: move bucket, owner: "o${t.pick(2)}", locks: t.pick(2) == 0 },
+        1 => .DropBucket { name: move bucket },
+        2 | 3 => .SetBucket { name: move bucket, setting: "versioning", doc: std.bytes.of_str(if t.pick(3) == 0 { "Suspended" } else { "Enabled" }) },
+        4 => {
+            let what: str = match t.pick(4) { 0 => "object-lock", 1 => "notification", 2 => "replication", _ => "migrate" }
+            .SetBucket { name: move bucket, setting: move what, doc: if t.pick(3) == 0 { [] } else { [1] } }
+        }
+        5 | 6 | 7 | 8 | 9 | 10 | 11 => .Put { bucket: move bucket, key: move key, obj: some_object(mut t), cond: some_cond(mut t), import: false },
+        12 => {
+            let o = some_object(mut t)
+            o.vid = some_vid(mut t, 0) ?? ""
+            if o.vid.starts_with("v") { o.vid = "null" }
+            o.modified_ms = 77
+            .Put { bucket: move bucket, key: move key, obj: move o, cond: some_cond(mut t), import: true }
+        }
+        13 | 14 | 15 | 16 | 17 => .Delete { bucket: move bucket, key: move key, vid: some_vid(mut t, pos), cond: some_cond(mut t), bypass: t.pick(2) == 0 },
+        18 => .SetTags { bucket: move bucket, key: move key, vid: some_vid(mut t, pos), tags: [("k", "${t.pick(9)}")] },
+        19 => .SetLock { bucket: move bucket, key: move key, vid: some_vid(mut t, pos), lock: base.Lock { mode, until_ms: until, hold: t.pick(3) == 0 }, bypass: t.pick(2) == 0 },
+        20 => .SetRetention { bucket: move bucket, key: move key, vid: some_vid(mut t, pos), mode, until_ms: until, bypass: t.pick(2) == 0 },
+        21 => .SetHold { bucket: move bucket, key: move key, vid: some_vid(mut t, pos), hold: t.pick(3) == 0 },
+        // Each upload ID is started once, as the gateway's are.
+        22 => .StartUpload { bucket: move bucket, key: move key, upload: "u${pos}", obj: bare(some_object(mut t)) },
+        23 | 24 | 25 => .PutPart { bucket: move bucket, key: move key, upload: "u${pos - std.num.min(pos, t.pick(12))}",
+            part: base.Part { n: 1 + t.pick(3).to_u32(), size: if t.pick(4) == 0 { 7 } else { BIG }, etag: "p", modified_ms: 0, body: some_body(mut t), sums: [], crypt: [] } },
+        26 => {
+            let list: Vec<(u32, str)> = []
+            for n in 1..4 { if t.pick(2) == 0 { list.push((n.to_u32(), "p")) } }
+            .Complete { bucket: move bucket, key: move key, upload: "u${pos - std.num.min(pos, t.pick(12))}", parts: move list, etag: "e${t.pick(3)}", sums: [], cond: some_cond(mut t) }
+        }
+        27 => .Abort { bucket: move bucket, key: move key, upload: "u${pos - std.num.min(pos, t.pick(12))}" },
+        28 => .PutDoc { space: "user", name: "n${t.pick(2)}", body: t.bytes(4), if_ver: match t.pick(3) { 0 => .Some(0), 1 => .Some(pos), _ => .None } },
+        _ => if t.pick(2) == 0 { .DropDoc { space: "user", name: "n${t.pick(2)}" } } else { .AckEvents { queue: .Notify, upto: pos - std.num.min(pos, 3) } },
+    }
+}
+
+priv fn some_question(mut t: std.Tape, pos: u64) -> base.MetaReq {
+    let bucket: str = if t.pick(8) == 0 { "y" } else { "x" }
+    let key = std.bytes.of_str(KEYS[t.pick(KEYS.len())])
+    match t.pick(12) {
+        0 | 1 | 2 => .Lookup { bucket: move bucket, key: move key, vid: some_vid(mut t, pos), docs: if t.pick(5) == 0 { 1 } else { 0 } },
+        3 => .GetBucket { name: move bucket },
+        4 => .ListBuckets { after: if t.pick(2) == 0 { "" } else { "x" }, max: t.pick(3).to_u32() },
+        5 => .GetUpload { bucket: move bucket, key: move key, upload: "u${pos - std.num.min(pos, t.pick(12))}" },
+        6 => .ListDocs { space: "user" },
+        7 => .Events { queue: if t.pick(2) == 0 { .Notify } else { .Replicate }, after: pos - std.num.min(pos, t.pick(9)), max: 3 },
+        _ => .List { q: base.ListReq {
+            kind: match t.pick(3) { 0 => .Keys, 1 => .Versions, _ => .Uploads }, bucket: move bucket,
+            prefix: std.bytes.of_str(match t.pick(4) { 0 => "a", 1 => "a/", _ => "" }), delimiter: if t.pick(2) == 0 { [47] } else { [] },
+            after: [], after_id: "", max: 1 + t.pick(4).to_u32() }, docs: 0 },
+    }
+}
+
+priv fn say_object(o: base.Object) -> str { "${o.vid}@${o.pos} del=${o.deleted} ${o.size} ${o.etag} ${o.modified_ms} body=${o.body.len()} parts=${o.parts.len()} tags=${o.tags.len()} ${o.lock}" }
+priv fn say(x: base.MetaRsp) -> str {
+    match x {
+        .Done { vid, pos, obj } => "Done $vid $pos ${if obj is .Some(o) { say_object(o) } else { "" }}",
+        .Found { obj, latest, .. } => "Found ${say_object(obj)} $latest",
+        .Failed { fault } => "$fault",
+        .Page { page } => {
+            let s = "Page more=${page.more} next=${text(page.next)} ${page.next_id}:"
+            for r in page.rows { s.push(" [${text(r.key)} ${r.id} ${r.latest} ${say_object(r.obj)}]") }
+            for q in page.prefixes { s.push(" ${text(q)}*") }
+            s
+        }
+        .Bucket { bucket } => "Bucket ${bucket.name} ${bucket.id} ${bucket.locks} ${bucket.versioning} ${bucket.settings.len()}",
+        .Buckets { buckets, more } => "Buckets ${buckets.len()} $more",
+        .Upload { obj, parts } => "Upload ${say_object(obj)} ${parts.len()}",
+        .Docs { docs, ver } => "Docs ${docs.len()} $ver",
+        .Events { events } => { let s = "Events"; for e in events { s.push(" ${e.seq} ${e.name} ${e.vid}") }; s }
+        _ => "other",
+    }
+}
+priv fn say_q(q: base.MetaReq) -> str {
+    match q {
+        .Commit { req, change, .. } => { let c: str = match change {
+            .Put { key, cond, import, obj, .. } => "Put ${text(key)} $import vid=${obj.vid} ${cond.if_match}/${cond.if_none_match}",
+            .Delete { key, vid, .. } => "Delete ${text(key)} ${vid ?? "-"}",
+            .Complete { key, upload: u, parts: p, .. } => "Complete ${text(key)} $u ${p.len()}",
+            .SetTags { key, vid, .. } => "SetTags ${text(key)} ${vid ?? "-"}",
+            .SetLock { key, vid, .. } => "SetLock ${text(key)} ${vid ?? "-"}",
+            .SetRetention { key, vid, .. } => "SetRetention ${text(key)} ${vid ?? "-"}",
+            .CreateBucket { name, .. } => "CreateBucket $name",
+            .DropBucket { name } => "DropBucket $name",
+            _ => "other",
+        }
+        "Commit ${req.seq} $c" }
+        .Lookup { key, vid, .. } => "Lookup ${text(key)} ${vid ?? "-"}",
+        .List { q: l, .. } => "List ${l.kind} pre=${text(l.prefix)} d=${text(l.delimiter)} after=${text(l.after)} ${l.after_id} max=${l.max}",
+        _ => "other",
+    }
+}
+
+/// Asks both and compares. Follows a listing to its end.
+priv fn same(mut r: Rig, q: base.MetaReq) -> bool {
+    let want = plain(r.b.ask(q))
+    let got: Option<base.MetaRsp> = ask(mut r, q)
+    let .Some(g) = got else { dbg("no answer"); return false }
+    if base.encode(plain(g)) != base.encode(want) {
+        dbg("${say_q(q)} ;; got ${say(plain(g))} ;; want ${say(want)}")
+        return false
+    }
+    if want is .Page { page } && page.more && q is .List { q: l, docs } {
+        let next = l.clone()
+        next.after = page.next.clone()
+        next.after_id = page.next_id.clone()
+        return same(mut r, .List { q: move next, docs })
+    }
+    true
+}
+
+priv fn session(mut t: std.Tape, steps: u64) -> bool {
+    let r = rig()
+    let _ = same(mut r, .Commit { req: base.ReqId { session: 1, seq: 1, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "x", owner: "o0", locks: t.pick(3) == 0 } })
+    let last: Option<base.MetaReq> = .None
+    for i in 0..steps {
+        r.b.now.wall += t.pick(20)
+        let pos = r.b.meta.pos
+        let q: base.MetaReq = match t.pick(12) {
+            0 | 1 | 2 => some_question(mut t, pos),
+            3 => if last is .Some(x) { x.clone() } else { .GetBucket { name: "x" } },
+            _ => .Commit { req: base.ReqId { session: 1, seq: i + 2, client: (0, 0) }, docs: 0, change: some_change(mut t, pos, r.b.now.wall) },
+        }
+        if !same(mut r, q) { return false }
+        if q is .Commit { .. } { last = .Some(q.clone()) }
+    }
+    true
+}
+
+test "answers are those of the stand-in" {
+    verify.property(seed: 41, trials: 300) { mut t => session(mut t, 60) }
+}

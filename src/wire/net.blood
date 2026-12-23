@@ -1,0 +1,718 @@
+/// The sockets between machines: listening, dialing, reconnecting, and one connection for each other
+/// machine and class. The `server` calls it from one thread and owns the poller.
+///
+/// Mail is lost when no connection is up, when a queue is full, or when a connection breaks. That is
+/// allowed between machines: whoever asked sets its own time limit.
+namespace wire
+
+priv const NONE: u32 = 0xffffffff
+/// Bit 61 marks our tokens. Below it: 29 bits of generation, 32 bits of slot.
+priv const MINE: u64 = 1 << 61
+priv const GENS: u32 = 0x1fffffff
+
+priv const SECOND: u64 = 1_000_000
+/// Say something if nothing was heard for this long, and give up after `DEAD`.
+priv const QUIET: u64 = SECOND
+priv const DEAD: u64 = 5 * SECOND
+/// A handshake has to be over by then.
+priv const HANDSHAKE: u64 = 5 * SECOND
+/// How long the older of two machines with one identity has to show that it is alive.
+priv const PROBE: u64 = SECOND
+priv const GUEST_STAY: u64 = 60 * SECOND
+priv const RETRY_MIN: u64 = SECOND / 10
+priv const RETRY_MAX: u64 = 2 * SECOND
+
+/// Connections that haven't proved anything yet, and machines that want to join.
+pub const STRANGERS_MAX: u64 = 256
+pub const GUESTS_MAX: u64 = 16
+/// Mail waiting for one connection, in bytes. More is dropped.
+pub const QUEUE_MAX: u64 = 268435456
+/// What one call reads or writes on one connection, so that no connection keeps the others waiting.
+priv const TURN: u64 = 1048576
+/// Both sides dialed at once. Nothing to tell anyone about.
+priv const ALREADY: str = "already connected"
+priv const NOTES_MAX: u64 = 100
+
+pub struct Config {
+    /// `host:port` to listen on, with an IP address. Has to be private unless `trusted`.
+    pub listen: str
+    /// The operator says that nobody else can reach this network, whatever its addresses look like.
+    pub trusted: bool
+    /// Ed25519 seed of this machine. Never leaves it.
+    pub seed: [u8; 32]
+    pub release: str
+    /// The highest cluster `level` that this build can read.
+    pub level: u32
+    /// How to reach the cluster before this machine is a member.
+    pub door: Door
+}
+
+pub struct Door {
+    /// `host:port` of members, or for a first start from a list, of the machine that creates the cluster.
+    pub hosts: Vec<str>
+    /// With a join token: the keys of its members, 32 bytes each.
+    pub keys: Vec<Vec<u8>>
+    /// For a first start from a list: the shared one-time secret, at least 16 random bytes.
+    pub secret: Vec<u8>
+}
+pub fn Door.none() -> Door { Door { hosts: [], keys: [], secret: [] } }
+
+priv struct Conn {
+    /// -1 when the slot is free.
+    fd: i32
+    gen: u32
+    link: Link
+    /// The TCP connection isn't up yet.
+    connecting: bool
+    watching: bool
+    writing: bool
+    /// Another member, a guest number, or `NO_NODE`: not judged yet, or our door to the cluster.
+    peer: u32
+    key: Vec<u8>
+    boot: u64
+    live: bool
+    /// Waits until the other machine with this key has answered, or hasn't.
+    asked: Option<u64>
+    since: u64
+    heard: u64
+    pinged: u64
+    /// The number in the newest answer to a ping.
+    pong: u64
+}
+
+/// One class of one member.
+@derive(Copy)
+priv struct Way3 { live: u32, trying: u32, next: u64, wait: u64 }
+priv struct Peer { node: u32, key: Vec<u8>, addr: str, ways: [Way3; 3] }
+priv struct Name { ip: Option<std.sys.IpAddr>, want: bool }
+
+@derive(Copy)
+priv struct Counts { sent: u64, received: u64, dropped: u64, unread: u64, refused: u64, lost: u64 }
+
+pub struct Wire {
+    c: Config
+    me: Me
+    /// Our number, or `NO_NODE` before we are a member.
+    node: u32
+    state: base.Cluster
+    listener: i32
+    listening: bool
+    conns: Vec<Conn>
+    free: Vec<u32>
+    peers: Vec<Peer>
+    door: Way3
+    door_at: u64
+    names: Map<str, Name>
+    next_guest: u32
+    held: [bool; 3]
+    last: u64
+    counts: Counts
+    notes: Vec<str>
+}
+
+pub fn Wire.new(move c: Config, state: base.Cluster) -> Wire {
+    let key = std.crypto.ed25519_public(c.seed)
+    let me = Me { seed: c.seed, key, card: Card { cluster: [], boot: 0, release: c.release.clone(), level: c.level }, secret: c.door.secret.clone() }
+    let t = Wire { c: move c, me: move me, node: base.NO_NODE, state: base.Cluster.empty(), listener: -1, listening: false, conns: [], free: [], peers: [], door: fresh_way(0), door_at: 0,
+        names: Map.new(), next_guest: 0, held: [false; 3], last: 0, counts: Counts { sent: 0, received: 0, dropped: 0, unread: 0, refused: 0, lost: 0 }, notes: [] }
+    t.adopt(state)
+    t
+}
+priv fn fresh_way(next: u64) -> Way3 { Way3 { live: NONE, trying: NONE, next, wait: RETRY_MIN } }
+
+/// Ed25519 public key of this machine, for `Node.key`.
+pub fn Wire.key(t: Wire) -> Vec<u8> { t.me.key.to_vec() }
+
+priv fn class_no(c: base.Class) -> u64 { match c { .Read => 0, .Upload => 1, .Background => 2 } }
+priv fn class_at(i: u64) -> base.Class { match i { 0 => .Read, 1 => .Upload, _ => .Background } }
+
+priv fn Wire.note(mut t: Wire, move text: str) { if t.notes.len() < NOTES_MAX { t.notes.push(move text) } }
+/// What an operator should know, oldest first. Holds no secrets.
+pub fn Wire.take_notes(mut t: Wire) -> Vec<str> { std.mem.take(mut t.notes) }
+/// Totals since the start, for `Observe`.
+pub fn Wire.stats(t: Wire) -> Vec<(str, u64)> {
+    let live: u64 = 0
+    for c in t.conns { if c.live { live += 1 } }
+    let n = t.counts
+    [("wire_links", live), ("wire_mail_sent", n.sent), ("wire_mail_received", n.received), ("wire_mail_dropped", n.dropped),
+        ("wire_mail_unreadable", n.unread), ("wire_links_refused", n.refused), ("wire_links_lost", n.lost)]
+}
+/// Whether mail of this class to this member would leave now.
+pub fn Wire.linked(t: Wire, node: u32, class: base.Class) -> bool {
+    for p in t.peers { if p.node == node { return p.ways[class_no(class)].live != NONE } }
+    false
+}
+
+// --- Sockets ---
+
+priv enum Moved { Bytes(u64), Blocked, Ended }
+priv fn moved_of(e: std.sys.IoError) -> Moved { if e.kind is .WouldBlock { .Blocked } else { .Ended } }
+priv fn recv_raw(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Moved = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max)?
+        if n == 0 { .Ended } else { .Bytes(n) }
+    } catch { e => moved_of(e) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+priv fn send_raw(fd: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Moved = try { .Bytes(std.sys.Net.send_from(f, tx, from)?) } catch { e => moved_of(e) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+priv fn connected_raw(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = (try std.sys.Net.connect_finish(f)).is_ok()
+    let _ = std.os.into_raw(move f)
+    ok
+}
+priv fn random32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => return .None }
+    if v.len() != 32 { return .None }
+    .Some(bytes32(v))
+}
+priv fn token_of(slot: u32, gen: u32) -> std.sys.Token { std.sys.Token { raw: MINE | (gen.to_u64() << 32) | slot.to_u64() } }
+
+/// Listens. Fails with `Invalid` for an address that others could reach, unless the operator allowed it.
+pub fn Wire.start(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let place = try { place_of(t.c.listen)? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "${t.c.listen} is not an address and a port") }
+    let ip = try { std.sys.IpAddr.parse(place.host)? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "${place.host} is not an IP address") }
+    if !t.c.trusted && !is_private(ip) { fail std.sys.io(.Invalid, "${place.host} is not a private address, and traffic between machines stays on a private network") }
+    let boot = std.sys.Random.bytes(8) ?? []
+    if boot.len() != 8 { fail std.sys.io(.Invalid, "no random numbers") }
+    t.me.card.boot = std.bytes.load_u64_le(boot, 0)
+    let fd = std.os.into_raw(move std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, place.port), std.sys.ListenOptions { backlog: 1024 })?)
+    t.listener = fd
+    let f = std.os.from_raw(fd)
+    let ready = try std.sys.Net.set_nonblocking(f, true)
+    let _ = std.os.into_raw(move f)
+    if ready is .Err(e) { fail std.sys.io(e.kind, e.path) }
+    std.sys.Poll.register(mut poll, fd, token_of(NONE, 0), std.sys.Interest.of(.Readable))?
+    t.listening = true
+}
+/// The port it listens on, for tests that ask for port 0.
+pub fn Wire.port(t: Wire) -> u16 needs { std.sys.Net } {
+    if t.listener < 0 { return 0 }
+    let f = std.os.from_raw(t.listener)
+    let p = std.sys.Net.local_port(f) ?? 0
+    let _ = std.os.into_raw(move f)
+    p
+}
+/// Closes everything.
+pub fn Wire.stop(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..t.conns.len() { t.close(mut poll, i.to_u32()) }
+    if t.listener >= 0 {
+        let _ = try std.sys.Poll.deregister(mut poll, t.listener)
+        std.sys.Net.close_quiet(move std.os.from_raw(t.listener))
+    }
+    t.listener = -1
+    t.listening = false
+}
+
+pub fn Wire.owns(t: Wire, token: std.sys.Token) -> bool { let _ = t.node; token.raw >> 61 == 1 }
+
+/// Watches for what this connection needs now.
+priv fn Wire.watch(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { std.sys.Poll } {
+    let i = slot.to_u64()
+    if t.conns[i].fd < 0 { return }
+    let read = !t.conns[i].connecting && !(t.conns[i].live && t.held[class_no(t.conns[i].link.class())])
+    let write = t.conns[i].connecting || t.conns[i].link.has_work()
+    let want = std.sys.Interest.empty()
+    if read { want = want.with(.Readable) }
+    if write { want = want.with(.Writable) }
+    let fd = t.conns[i].fd
+    let token = token_of(slot, t.conns[i].gen)
+    if want.is_empty() {
+        if t.conns[i].watching { let _ = try std.sys.Poll.deregister(mut poll, fd) }
+        t.conns[i].watching = false
+    } else if t.conns[i].watching {
+        let _ = try std.sys.Poll.modify(mut poll, fd, token, want)
+    } else {
+        t.conns[i].watching = (try std.sys.Poll.register(mut poll, fd, token, want)).is_ok()
+    }
+    t.conns[i].writing = write
+}
+
+priv fn Wire.open_slot(mut t: Wire, mut poll: std.sys.Poller, fd: i32, move link: Link, connecting: bool, now: u64) -> u32 needs { std.sys.Poll } {
+    let c = Conn { fd, gen: 0, link: move link, connecting, watching: false, writing: false, peer: base.NO_NODE, key: [], boot: 0, live: false, asked: .None, since: now, heard: now, pinged: now, pong: 0 }
+    let slot: u32 = NONE
+    if (try t.free.pop()) is .Ok(s) {
+        slot = s
+        c.gen = (t.conns[s.to_u64()].gen + 1) & GENS
+        t.conns[s.to_u64()] = move c
+    } else {
+        slot = t.conns.len().to_u32()
+        t.conns.push(move c)
+    }
+    t.watch(mut poll, slot)
+    slot
+}
+
+/// Closes a connection and plans the next try.
+priv fn Wire.close(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    let fd = t.conns[i].fd
+    if fd < 0 { return }
+    if t.conns[i].watching { let _ = try std.sys.Poll.deregister(mut poll, fd) }
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    t.conns[i].fd = -1
+    if t.conns[i].live { t.counts.lost += 1 }
+    t.conns[i].live = false
+    t.conns[i].link.wipe()
+    t.conns[i].link = Link.empty()
+    t.free.push(slot)
+    let now = t.last
+    let salt = t.me.card.boot ^ now
+    let node = t.node
+    for p in mut t.peers { for w in mut p.ways { release_way(mut w, slot, now, salt, node < p.node) } }
+    release_way(mut t.door, slot, now, salt, true)
+}
+priv fn release_way(mut w: Way3, slot: u32, now: u64, salt: u64, first: bool) {
+    if w.live == slot {
+        w.live = NONE
+        // The lower number calls first, so that both rarely do at once.
+        w.next = now + (if first { 0 } else { SECOND })
+        w.wait = RETRY_MIN
+    }
+    if w.trying == slot {
+        w.trying = NONE
+        w.next = now + w.wait + std.hash.mix64(salt ^ slot.to_u64()) % w.wait
+        w.wait = std.num.min(w.wait * 2, RETRY_MAX)
+    }
+}
+
+/// Sends what is ready. Closes the connection if it is broken or done.
+priv fn Wire.flush(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    if t.conns[i].fd < 0 || t.conns[i].connecting { return }
+    let total: u64 = 0
+    while total < TURN {
+        t.conns[i].link.fill()
+        if t.conns[i].link.tx.is_empty() { break }
+        match send_raw(t.conns[i].fd, t.conns[i].link.tx, 0) {
+            .Bytes(n) => {
+                t.conns[i].link.tx.consume(n)
+                total += n
+            }
+            .Blocked => break,
+            .Ended => {
+                t.close(mut poll, slot)
+                return
+            }
+        }
+    }
+    if t.conns[i].link.is_closing() && t.conns[i].link.tx.is_empty() { t.close(mut poll, slot); return }
+    if t.conns[i].link.has_work() != t.conns[i].writing { t.watch(mut poll, slot) }
+}
+
+// --- Cluster state ---
+
+/// The newest cluster state. The server calls this with every `Msg.State` it sees. Machines that are gone
+/// from it lose their connections now.
+pub fn Wire.set_state(mut t: Wire, mut poll: std.sys.Poller, s: base.Cluster) needs { std.sys.Net, std.sys.Poll } {
+    if !t.state.id.is_empty() && (s.id != t.state.id || (s.generation, s.ver) < (t.state.generation, t.state.ver)) { return }
+    t.adopt(s)
+    for i in 0..t.conns.len() {
+        let c = t.conns[i].peer
+        if t.conns[i].fd < 0 || c >= GUEST { continue }
+        let still = false
+        for p in t.peers { if p.node == c && p.key == t.conns[i].key { still = true } }
+        if !still { t.close(mut poll, i.to_u32()) }
+    }
+    if t.node != base.NO_NODE && t.door.live != NONE { t.close(mut poll, t.door.live) }
+}
+priv fn Wire.adopt(mut t: Wire, s: base.Cluster) {
+    t.state = s.clone()
+    t.me.card.cluster = s.id.clone()
+    t.node = base.NO_NODE
+    for n in s.nodes { if n.key.view_of() == t.me.key { t.node = n.id } }
+    let old = std.mem.take(mut t.peers)
+    for n in s.nodes {
+        if n.id == t.node { continue }
+        let ways: [Way3; 3] = [fresh_way(if t.node < n.id { 0 } else { t.last + SECOND }); 3]
+        for p in old { if p.node == n.id && p.key == n.key { ways = p.ways } }
+        t.peers.push(Peer { node: n.id, key: n.key.clone(), addr: n.addr.clone(), ways })
+    }
+}
+
+// --- Names ---
+
+/// Host names to look up, away from this thread, since that can take seconds. Give the answers to `found`.
+pub fn Wire.wanted(mut t: Wire) -> Vec<str> {
+    let out: Vec<str> = []
+    t.names.for_each { k, v => if v.want { out.push(k.clone()) } }
+    for k in out { t.names.insert(k.clone(), Name { ip: known(t, k), want: false }) }
+    out
+}
+/// `ips` is empty if the lookup failed.
+pub fn Wire.found(mut t: Wire, host: str, ips: Vec<str>) {
+    for x in ips {
+        let ip = try { std.sys.IpAddr.parse(x)? } catch { std.Malformed { .. } => continue }
+        if t.c.trusted || is_private(ip) {
+            t.names.insert(host.clone(), Name { ip: .Some(ip), want: false })
+            return
+        }
+    }
+    if !ips.is_empty() { t.note("$host has no private address, so nothing is sent there") }
+}
+pub fn look_up(host: str) -> Vec<str> needs { std.sys.Dns } { std.sys.Dns.resolve(host) ?? [] }
+
+priv fn known(t: Wire, host: str) -> Option<std.sys.IpAddr> { if t.names.get_view(host) is .Some(n) { n.ip } else { .None } }
+
+/// Where to dial. A name that isn't known yet is asked for, and so is a known one, in case it moved.
+priv fn Wire.address(mut t: Wire, addr: str) -> Option<std.sys.SocketAddr> {
+    let place = try { place_of(addr)? } catch { std.Malformed { .. } => return .None }
+    let ip: std.sys.IpAddr = try { std.sys.IpAddr.parse(place.host)? } catch {
+        std.Malformed { .. } => {
+            let was = known(t, place.host)
+            t.names.insert(place.host.clone(), Name { ip: was, want: true })
+            let .Some(x) = was else { return .None }
+            x
+        }
+    }
+    if !t.c.trusted && !is_private(ip) {
+        t.note("$addr is not a private address, so nothing is sent there")
+        return .None
+    }
+    .Some(std.sys.SocketAddr.from_ip(ip, place.port))
+}
+
+/// Starts a connection. `NONE` if it can't even start.
+priv fn Wire.dial(mut t: Wire, mut poll: std.sys.Poller, addr: str, class: base.Class, mode: Mode) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(to) = t.address(addr) else { return NONE }
+    let .Some(eph) = random32() else { return NONE }
+    let connecting = false
+    let fd: i32 = try {
+        match move std.sys.Net.connect_start(to)? {
+            .Connected { fd } => std.os.into_raw(move fd),
+            .InProgress { fd } => {
+                connecting = true
+                std.os.into_raw(move fd)
+            }
+        }
+    } catch { std.sys.IoError { .. } => return NONE }
+    t.open_slot(mut poll, fd, Link.dial(eph, class, mode), connecting, t.last)
+}
+
+// --- Judging ---
+
+priv fn Wire.on_proved(mut t: Wire, mut poll: std.sys.Poller, slot: u32, who: Who, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    let dialer = t.conns[i].link.dialer()
+    let wanted: Vec<Vec<u8>> = []
+    if dialer {
+        if t.door.trying == slot { wanted = t.c.door.keys.clone() }
+        for p in t.peers { for w in p.ways { if w.trying == slot { wanted.push(p.key.clone()) } } }
+    }
+    match judge(t.state, t.me, dialer, t.conns[i].link.mode(), wanted, who) {
+        .No { why } => t.turn_away(slot, why),
+        .Guest => {
+            let guests: u64 = 0
+            for c in t.conns { if c.fd >= 0 && c.peer >= GUEST && c.peer != base.NO_NODE { guests += 1 } }
+            if !dialer {
+                if guests >= GUESTS_MAX { t.turn_away(slot, "too many machines are joining, try again"); return }
+                if !(t.conns[i].link.class() is .Read) { t.turn_away(slot, "a machine that joins has one connection"); return }
+                t.conns[i].peer = GUEST + t.next_guest
+                t.next_guest = (t.next_guest + 1) % 0xfff0
+                t.conns[i].link.mail_max = GUEST_MAIL
+            }
+            t.conns[i].key = who.key.clone()
+            t.conns[i].link.welcome(t.me, mut heard)
+        }
+        .Member { node } => {
+            t.conns[i].peer = node
+            t.conns[i].key = who.key.clone()
+            t.conns[i].boot = who.card.boot
+            t.settle(mut poll, slot, mut heard)
+        }
+    }
+}
+priv fn Wire.turn_away(mut t: Wire, slot: u32, why: str) {
+    let i = slot.to_u64()
+    t.counts.refused += 1
+    t.note("refused a connection: $why")
+    t.conns[i].link.refuse(t.me, why)
+}
+
+/// Live connections to this member from another start of its process than `boot`.
+priv fn Wire.rivals(t: Wire, node: u32, boot: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..t.conns.len() { if t.conns[i].live && t.conns[i].peer == node && t.conns[i].boot != boot { out.push(i.to_u32()) } }
+    out
+}
+
+/// A member proved itself. If another process with the same key is connected, it is either dead, and this is
+/// its restart, or alive, and one of the two is a copy. Asking the older one tells which.
+priv fn Wire.settle(mut t: Wire, mut poll: std.sys.Poller, slot: u32, mut heard: Vec<Heard>) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    let node = t.conns[i].peer
+    let others = t.rivals(node, t.conns[i].boot)
+    if !others.is_empty() {
+        let .Some(asked) = t.conns[i].asked else {
+            t.conns[i].asked = .Some(t.last)
+            for o in others {
+                t.conns[o.to_u64()].link.ping(t.last)
+                t.flush(mut poll, o)
+            }
+            return
+        }
+        let alive = false
+        for o in others { if t.conns[o.to_u64()].pong >= asked || t.held[class_no(t.conns[o.to_u64()].link.class())] { alive = true } }
+        if alive {
+            t.turn_away(slot, "machine $node is already connected, and this one has the same identity. If it is a copy, give it a new data folder and let it join")
+            t.flush(mut poll, slot)
+            return
+        }
+        if t.last < asked + PROBE { return }
+        for o in others { t.close(mut poll, o) }
+    }
+    t.conns[i].asked = .None
+    if !t.outranks(slot) {
+        t.conns[i].link.refuse(t.me, ALREADY)
+        t.flush(mut poll, slot)
+        return
+    }
+    t.conns[i].link.welcome(t.me, mut heard)
+}
+/// Whether this connection replaces the live one of its class, if there is one.
+priv fn Wire.outranks(t: Wire, slot: u32) -> bool {
+    let c = t.conns[slot.to_u64()].peer
+    let k = class_no(t.conns[slot.to_u64()].link.class())
+    for p in t.peers {
+        if p.node == c && p.ways[k].live != NONE {
+            return keep_new(t.node, c, t.conns[p.ways[k].live.to_u64()].link.dialer(), t.conns[slot.to_u64()].link.dialer())
+        }
+    }
+    true
+}
+
+/// Mail may flow. The newer of two connections takes the place of the older.
+priv fn Wire.on_open(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    let node = t.conns[i].peer
+    if node >= GUEST {
+        if t.door.trying == slot {
+            t.door = fresh_way(0)
+            t.door.live = slot
+        }
+        t.conns[i].live = true
+        return
+    }
+    // While the welcome was on its way, another connection may have won, or another process appeared.
+    if !t.rivals(node, t.conns[i].boot).is_empty() || !t.outranks(slot) { t.close(mut poll, slot); return }
+    let k = class_no(t.conns[i].link.class())
+    for n in 0..t.peers.len() {
+        if t.peers[n].node != node { continue }
+        let old = t.peers[n].ways[k].live
+        if old != NONE { t.close(mut poll, old) }
+        let trying = t.peers[n].ways[k].trying
+        t.peers[n].ways[k] = fresh_way(0)
+        t.peers[n].ways[k].live = slot
+        if trying != slot { t.peers[n].ways[k].trying = trying }
+        t.conns[i].live = true
+        return
+    }
+    t.close(mut poll, slot)
+}
+
+// --- Mail ---
+
+/// Sends mail to another machine. It leaves with the next `ready`, together with what else is waiting.
+pub fn Wire.send(mut t: Wire, mut poll: std.sys.Poller, m: base.Mail) needs { std.sys.Poll } {
+    let slot = t.route(m)
+    if slot == NONE { t.counts.dropped += 1; return }
+    let i = slot.to_u64()
+    let bytes = base.encode(m)
+    if bytes.len() > MAX_FRAME || bytes.len() + t.conns[i].link.queued() > QUEUE_MAX { t.counts.dropped += 1; return }
+    t.conns[i].link.post(move bytes)
+    t.counts.sent += 1
+    if !t.conns[i].writing { t.watch(mut poll, slot) }
+}
+priv fn Wire.route(t: Wire, m: base.Mail) -> u32 {
+    if m.to.node >= GUEST && m.to.node != base.NO_NODE {
+        for i in 0..t.conns.len() { if t.conns[i].live && t.conns[i].peer == m.to.node { return i.to_u32() } }
+        return NONE
+    }
+    if t.node == base.NO_NODE { return t.door.live }
+    for p in t.peers { if p.node == m.to.node { return p.ways[class_no(m.class)].live } }
+    NONE
+}
+
+/// Checks who sent it and stamps that on it, so no machine can speak for another.
+priv fn Wire.accept(mut t: Wire, slot: u32, move m: base.Mail, mut out: base.Out) {
+    let i = slot.to_u64()
+    let peer = t.conns[i].peer
+    let ok = t.conns[i].live
+    if peer == base.NO_NODE { ok = ok && t.node == base.NO_NODE && host_may_send(m); m.to.node = t.node }
+    else if peer >= GUEST { ok = ok && guest_may_send(m, t.conns[i].key); m.from.node = peer; m.to.node = t.node }
+    else { m.from.node = peer; ok = ok && m.to.node == t.node }
+    if !ok { t.counts.dropped += 1; return }
+    t.counts.received += 1
+    out.mail.push(move m)
+}
+
+priv fn Wire.handle(mut t: Wire, mut poll: std.sys.Poller, slot: u32, move heard: Vec<Heard>, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    let more: Vec<Heard> = []
+    for h in move heard {
+        if t.conns[i].fd < 0 { return }
+        match move h {
+            .Proved { who } => t.on_proved(mut poll, slot, who, mut more),
+            .Open => t.on_open(mut poll, slot),
+            .Mail { m } => t.accept(slot, move m, mut out),
+            .Strange => t.counts.unread += 1,
+            .Refused { why } => {
+                if why != ALREADY {
+                    t.counts.refused += 1
+                    t.note("was refused: $why")
+                }
+                t.close(mut poll, slot)
+            }
+            .Pong { n } => t.conns[i].pong = std.num.max(t.conns[i].pong, n),
+        }
+    }
+    for h in more { if h is .Open && t.conns[i].fd >= 0 { t.on_open(mut poll, slot) } }
+}
+
+/// One event of the poller whose token is ours. Mail that arrived goes into `out`, with its real sender.
+pub fn Wire.ready(mut t: Wire, mut poll: std.sys.Poller, e: std.sys.PollEvent, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    t.last = std.num.max(t.last, now.mono)
+    let slot = (e.token.raw & 0xffffffff).to_u32()
+    if slot == NONE { t.take_calls(mut poll); return }
+    let i = slot.to_u64()
+    if i >= t.conns.len() || t.conns[i].fd < 0 || token_of(slot, t.conns[i].gen).raw != e.token.raw { return }
+    if t.conns[i].connecting {
+        if !connected_raw(t.conns[i].fd) { t.close(mut poll, slot); return }
+        t.conns[i].connecting = false
+        t.watch(mut poll, slot)
+    }
+    if e.readable || e.hangup || e.error {
+        let total: u64 = 0
+        while total < TURN && t.conns[i].fd >= 0 {
+            let ended = false
+            match recv_raw(t.conns[i].fd, mut t.conns[i].link.rx, 262144) {
+                .Bytes(n) => total += n,
+                .Blocked => break,
+                .Ended => ended = true,
+            }
+            t.conns[i].heard = t.last
+            let heard: Vec<Heard> = []
+            let bad = try { t.conns[i].link.feed(t.me, mut heard)?; "" } catch { Bad { why } => why }
+            t.handle(mut poll, slot, move heard, mut out)
+            if t.conns[i].fd < 0 { return }
+            if !bad.is_empty() {
+                t.note("closed a connection: $bad")
+                let _ = send_raw(t.conns[i].fd, t.conns[i].link.tx, 0)
+                ended = true
+            }
+            if ended { t.close(mut poll, slot); return }
+        }
+    }
+    t.flush(mut poll, slot)
+}
+
+priv fn Wire.take_calls(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if t.listener < 0 { return }
+    let strangers: u64 = 0
+    for c in t.conns { if c.fd >= 0 && !c.live && !c.link.dialer() { strangers += 1 } }
+    for _ in 0..64 {
+        let l = std.os.from_raw(t.listener)
+        let got: Result<i32, bool> = try { .Ok(std.os.into_raw(move std.sys.Net.accept_nonblocking(l)?)) } catch { e => .Err(e.kind is .WouldBlock) }
+        let _ = std.os.into_raw(move l)
+        match got {
+            .Ok(fd) => {
+                let eph = random32()
+                if strangers >= STRANGERS_MAX || eph.is_none() { std.sys.Net.close_quiet(move std.os.from_raw(fd)); continue }
+                let .Some(x) = eph else { continue }
+                strangers += 1
+                let _ = t.open_slot(mut poll, fd, Link.listen(x), false, t.last)
+            }
+            .Err(empty) => {
+                // Out of descriptors, perhaps. Stop listening until the next tick, or the poller would spin.
+                if !empty {
+                    let _ = try std.sys.Poll.deregister(mut poll, t.listener)
+                    t.listening = false
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Stops or resumes reading one class from all machines, for a server whose own queues are full.
+/// TCP then slows the senders down, and the other classes go on.
+pub fn Wire.hold(mut t: Wire, mut poll: std.sys.Poller, class: base.Class, on: bool) needs { std.sys.Poll } {
+    if t.held[class_no(class)] == on { return }
+    t.held[class_no(class)] = on
+    for i in 0..t.conns.len() {
+        if t.conns[i].live && t.conns[i].link.class() == class {
+            t.conns[i].heard = t.last
+            t.watch(mut poll, i.to_u32())
+        }
+    }
+}
+
+/// Every 10 ms or so: dials, asks quiet machines, and gives up on dead ones.
+pub fn Wire.on_time(mut t: Wire, mut poll: std.sys.Poller, now: base.Now, mut out: base.Out) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    // If this thread itself stood still, nobody else is to blame.
+    let gap = if t.last == 0 || now.mono < t.last { 0 } else { now.mono - t.last }
+    if gap > SECOND { for c in mut t.conns { c.heard += gap; c.since += gap; if c.asked is .Some(a) { c.asked = .Some(a + gap) } } }
+    t.last = std.num.max(t.last, now.mono)
+    if !t.listening && t.listener >= 0 { t.listening = (try std.sys.Poll.register(mut poll, t.listener, token_of(NONE, 0), std.sys.Interest.of(.Readable))).is_ok() }
+    for i in 0..t.conns.len() { t.tend(mut poll, i.to_u32(), mut out) }
+    if t.node == base.NO_NODE {
+        let n = t.c.door.hosts.len()
+        if n > 0 && t.door.live == NONE && t.door.trying == NONE && t.door.next <= t.last {
+            let host = t.c.door.hosts[t.door_at % n].clone()
+            t.door_at += 1
+            let mode: Mode = if t.c.door.keys.is_empty() { .Bootstrap } else { .Join }
+            let slot = t.dial(mut poll, host, .Read, mode)
+            t.door.trying = slot
+            if slot == NONE { put_off(mut t.door, t.last) }
+        }
+        return
+    }
+    for p in 0..t.peers.len() {
+        for k in 0..3u64 {
+            let w = t.peers[p].ways[k]
+            if w.live != NONE || w.trying != NONE || w.next > t.last { continue }
+            let addr = t.peers[p].addr.clone()
+            let slot = t.dial(mut poll, addr, class_at(k), .Member)
+            t.peers[p].ways[k].trying = slot
+            if slot == NONE { put_off(mut t.peers[p].ways[k], t.last) }
+        }
+    }
+}
+priv fn put_off(mut w: Way3, now: u64) {
+    w.next = now + w.wait
+    w.wait = std.num.min(w.wait * 2, RETRY_MAX)
+}
+
+priv fn Wire.tend(mut t: Wire, mut poll: std.sys.Poller, slot: u32, mut out: base.Out) needs { std.sys.Net, std.sys.Poll } {
+    let i = slot.to_u64()
+    if t.conns[i].fd < 0 { return }
+    if t.conns[i].asked.is_some() {
+        let heard: Vec<Heard> = []
+        t.settle(mut poll, slot, mut heard)
+        t.handle(mut poll, slot, move heard, mut out)
+        if t.conns[i].fd < 0 { return }
+        t.flush(mut poll, slot)
+        if t.conns[i].fd < 0 { return }
+    }
+    if !t.conns[i].live {
+        if t.last > t.conns[i].since + HANDSHAKE { t.close(mut poll, slot) }
+        return
+    }
+    let peer = t.conns[i].peer
+    if peer >= GUEST && peer != base.NO_NODE && t.last > t.conns[i].since + GUEST_STAY { t.close(mut poll, slot); return }
+    if t.held[class_no(t.conns[i].link.class())] { return }
+    let quiet = if t.last > t.conns[i].heard { t.last - t.conns[i].heard } else { 0 }
+    if quiet > DEAD { t.close(mut poll, slot); return }
+    if quiet >= QUIET && t.last >= t.conns[i].pinged + QUIET {
+        t.conns[i].pinged = t.last
+        t.conns[i].link.ping(t.last)
+        t.flush(mut poll, slot)
+    }
+}

@@ -6,6 +6,7 @@ namespace blob
 priv enum Health { Good, Missing, Damaged, Broken }
 
 /// One shard, as this read sees it.
+@derive(Copy)
 priv struct View {
     /// 0 is where the group map has it. 1 is where it still is while it moves.
     place: u64
@@ -376,25 +377,28 @@ priv fn finish(mut a: Blob, mut r: Read, i: u64) {
     let one = r.blob.code.data() == 1
     for g in q.got {
         if !g.right || (!one && g.shard != q.shard) || g.from > q.at || g.from + g.data.len() < q.at + q.len { continue }
-        r.parts[i].ready = .Some(g.data.slice(q.at - g.from, q.at - g.from + q.len))
+        r.parts[i].ready = .Some(part_of(g.data, q.at - g.from, q.at - g.from + q.len))
         return
     }
     if !q.wide || one { return }
+    let there: u64 = 0
+    for g in q.got { if g.right && g.from <= q.from && g.from + g.data.len() >= q.to { there += 1 } }
+    if there < r.blob.code.data() { return }
     let have: Vec<(u8, Vec<u8>)> = []
     for g in q.got {
         if !g.right || g.from > q.from || g.from + g.data.len() < q.to { continue }
-        have.push((g.shard, g.data.slice(q.from - g.from, q.to - g.from)))
+        have.push((g.shard, part_of(g.data, q.from - g.from, q.to - g.from)))
     }
-    if have.len() < r.blob.code.data() { return }
     let data = coding.rebuild(r.blob.code, have, q.shard) ?? []
     let (from, at, len, shard) = (q.from, q.at, q.len, q.shard)
     a.rebuilt += 1
     if data.is_empty() || !check_rebuilt(r.blob, shard, from, data, agreed(a, r.blob.id, have)) {
         // Every source was right by its own checksums, so the blob was wrong from the start.
         for v in mut r.views { v.health = .Damaged }
+        r.parts[i].got = []
         return
     }
-    r.parts[i].ready = .Some(data.slice(at - from, at - from + len))
+    r.parts[i].ready = .Some(part_of(data, at - from, at - from + len))
 }
 
 /// The checksums of all data blocks, as most of the given shards have them.
