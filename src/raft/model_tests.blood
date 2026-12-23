@@ -1,0 +1,286 @@
+/// A model of the rules, searched to the end: doubt, log pieces and changing voters.
+///
+/// Up to four machines, of which 0, 1 and 2 are the first voters. Machine 0's log disk may lie, once.
+/// These shortcuts leave fewer states, and none of them hides a loss:
+/// - An election is one step. A failed one only raises terms, and that only forbids things.
+/// - An entry counts as confirmed at the first moment its leader could say so. Any later one asks for less.
+/// - A crash of an honest machine loses nothing that is synced, so it's the same as falling silent.
+/// - A copy, its sync and the answer are one step. `src/wal` has its own model for what lies between.
+/// Not in the model: trimming, reads and time. The random runs in `cluster_tests.blood` have them.
+namespace raft
+
+/// A log is a number with six bits per entry, the first one lowest: two for the term, and four for the
+/// voters, one bit for each. Those are zero in a normal entry.
+@derive(Copy, Eq, Hash, Show)
+priv struct World {
+    term: [u8; 4]
+    log: [u32; 4]
+    /// Which machines lead. An older leader goes on until it hears of a newer one.
+    lead: u8
+    /// How far each other machine has answered this leader, in four bits each.
+    acks: [u32; 4]
+    /// How far this leader's pieces reach.
+    sent: [u8; 4]
+    doubt: bool
+    claim: u8
+    claim_term: u8
+    lied: bool
+    /// The old copy of machine 0's log disk.
+    kept: bool
+    copy: u32
+    /// What clients may have been told, and what a restore would make of the pieces.
+    done: u32
+    back: u32
+    back_term: u8
+    /// Two different entries were confirmed at one place.
+    split: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Step {
+    /// `votes` has a bit for each voter that says yes.
+    Elect { who: u8, term: u8, votes: u8 }
+    Write { who: u8 }
+    /// The leader writes this set of voters.
+    Change { who: u8, to: u8 }
+    Copy { from: u8, to: u8, upto: u8 }
+    Ship { who: u8, upto: u8 }
+    KeepCopy
+    OldDisk
+    /// The log disk had dropped everything after this entry.
+    LoseWrites { left: u8 }
+}
+
+@derive(Copy)
+priv struct Rules { machines: u8, terms: u8, len: u8, lies: bool, pieces: bool, changes: bool, writes: bool, flaw: Slip }
+
+@derive(Copy, Eq)
+priv enum Slip {
+    None, IgnoreDoubt, DoubtEndsEarly, CountOldTerms, NoPiece, PieceFromEnd, CountPiecesEarly, ChangeEarly, TwoChanges, SwapVoters
+    /// Not mistakes: the search must be able to reach these.
+    ThirdLeaderConfirms, DoubtEnds, RemovedOneLeads
+}
+
+const EMPTY: World = World { term: [0, 0, 0, 0], log: [0, 0, 0, 0], lead: 0, acks: [0, 0, 0, 0], sent: [0, 0, 0, 0], doubt: false, claim: 0, claim_term: 0, lied: false, kept: false, copy: 0, done: 0, back: 0, back_term: 0, split: false }
+
+priv fn len_of(l: u32) -> u8 { let n: u8 = 0; while n < 5 && (l >> (6 * n).to_u32()) & 3 != 0 { n += 1 }; n }
+priv fn slot(l: u32, i: u8) -> u32 { if i == 0 { 0 } else { (l >> (6 * (i - 1)).to_u32()) & 63 } }
+priv fn term_in(l: u32, i: u8) -> u8 { (slot(l, i) & 3).to_u8() }
+priv fn top(l: u32, n: u8) -> u32 { l & ((1u32 << (6 * n).to_u32()) - 1) }
+priv fn begins(l: u32, with: u32) -> bool { top(l, len_of(with)) == with }
+priv fn plus(l: u32, term: u8, set: u8) -> u32 { l | ((term.to_u32() | (set.to_u32() << 2)) << (6 * len_of(l)).to_u32()) }
+priv fn alike(a: u32, b: u32) -> u8 { let n: u8 = 0; while n < 5 && slot(a, n + 1) != 0 && slot(a, n + 1) == slot(b, n + 1) { n += 1 }; n }
+priv fn bit(n: u8) -> u8 { 1u8 << n }
+priv fn ones(x: u8) -> u8 { (x & 1) + ((x >> 1) & 1) + ((x >> 2) & 1) + ((x >> 3) & 1) }
+/// Where the newest set of voters is, or 0.
+priv fn set_at(l: u32) -> u8 { let i = len_of(l); while i > 0 && slot(l, i) >> 2 == 0 { i -= 1 }; i }
+priv fn set_of(l: u32) -> u8 { let i = set_at(l); if i == 0 { 7 } else { (slot(l, i) >> 2).to_u8() } }
+
+priv fn ack(s: World, l: u8, n: u8) -> u8 { if l == n { len_of(s.log[l]) } else { ((s.acks[l] >> (4 * n).to_u32()) & 15).to_u8() } }
+priv fn leads(s: World, n: u8) -> bool { s.lead & bit(n) != 0 }
+priv fn rests(move s: World, n: u8) -> World {
+    s.lead = s.lead & (bit(n) ^ 15)
+    s.acks[n] = 0
+    s.sent[n] = 0
+    s
+}
+
+/// The highest entry that leader `l` can confirm.
+priv fn sure_to(m: Rules, s: World, l: u8) -> u8 {
+    let all = set_of(s.log[l])
+    let k = len_of(s.log[l])
+    while k > 0 {
+        let have: u8 = 0
+        for n in 0..m.machines { if ack(s, l, n) >= k { have = have | bit(n) } }
+        let shipped = !m.pieces || s.sent[l] >= k || m.flaw == .NoPiece
+        let own = term_in(s.log[l], k) == s.term[l] || m.flaw == .CountOldTerms
+        if ones(have & all) * 2 > ones(all) && shipped && own { return k }
+        k -= 1
+    }
+    0
+}
+priv fn confirmed(m: Rules, move s: World, l: u8) -> World {
+    let new = top(s.log[l], sure_to(m, s, l))
+    if begins(new, s.done) { s.done = new } else if !begins(s.done, new) { s.split = true }
+    s
+}
+
+/// Whether the logs allow `n` to vote for `c`.
+priv fn newer(c: u32, n: u32) -> bool {
+    let a = term_in(c, len_of(c))
+    let b = term_in(n, len_of(n))
+    a > b || a == b && len_of(c) >= len_of(n)
+}
+
+priv fn restarted(m: Rules, move s: World, disk: u32) -> World {
+    let was = s.log[0]
+    s = rests(s, 0)
+    s.log[0] = disk
+    s.lied = true
+    s.kept = false
+    s.copy = 0
+    // The note still names the end of the newest log.
+    if !begins(disk, was) && m.flaw != .IgnoreDoubt {
+        s.doubt = true
+        s.claim = len_of(was)
+        s.claim_term = term_in(was, s.claim)
+    }
+    s
+}
+
+impl verify.Model<World, Step> for Rules {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(EMPTY) }
+
+    fn actions(m: Self, s: World, mut out: Vec<Step>) {
+        for n in 0..m.machines {
+            let all = set_of(s.log[n])
+            // Machines 1 and 2 are alike until one has done something, and so are the voters it asks.
+            let fresh = s == EMPTY
+            // A machine outside the set may stand. The real rule allows that only while it doesn't know better.
+            let can = !(n == 0 && s.doubt) && (all & bit(n) != 0 || s.log[n] != 0) && len_of(s.log[n]) < m.len && !(fresh && n > 1)
+            if can {
+                for q in 1u8..16 {
+                    if q & all != q || ones(q) != ones(all) / 2 + 1 || all & bit(n) != 0 && q & bit(n) == 0 { continue }
+                    let low = s.term[n]
+                    let fine = true
+                    for v in 0..m.machines {
+                        if q & bit(v) == 0 || v == n { continue }
+                        fine = fine && !(v == 0 && s.doubt) && newer(s.log[n], s.log[v])
+                        low = std.num.max(low, s.term[v])
+                    }
+                    if fine { for term in low + 1..=m.terms { out.push(.Elect { who: n, term, votes: q }) } }
+                }
+            }
+            if !leads(s, n) { continue }
+            let end = len_of(s.log[n])
+            if end < m.len {
+                if m.writes { out.push(.Write { who: n }) }
+                let known = sure_to(m, s, n)
+                let own = known > 0 && term_in(s.log[n], known) == s.term[n] || m.flaw == .ChangeEarly
+                if m.changes && own && (set_at(s.log[n]) <= known || m.flaw == .TwoChanges || m.flaw == .ChangeEarly) {
+                    for to in 1u8..bit(m.machines) {
+                        let apart = ones(to ^ all)
+                        if apart == 1 || m.flaw == .SwapVoters && apart == 2 && ones(to) == ones(all) { out.push(.Change { who: n, to }) }
+                    }
+                }
+            }
+            if m.pieces { for k in s.sent[n] + 1..=end { out.push(.Ship { who: n, upto: k }) } }
+            for to in 0..m.machines {
+                if to == n || s.term[to] > s.term[n] { continue }
+                for k in alike(s.log[n], s.log[to])..=end { out.push(.Copy { from: n, to, upto: k }) }
+            }
+        }
+        if m.lies && !s.lied {
+            if !s.kept && s.log[0] != 0 { out.push(.KeepCopy) }
+            if s.kept && s.copy != s.log[0] { out.push(.OldDisk) }
+            for k in 0..len_of(s.log[0]) { out.push(.LoseWrites { left: k }) }
+        }
+    }
+
+    fn step(m: Self, s: World, a: Step) -> Option<World> {
+        let t = s
+        match a {
+            .Elect { who, term, votes } => {
+                for v in 0..m.machines {
+                    if votes & bit(v) == 0 && v != who { continue }
+                    t = rests(t, v)
+                    t.term[v] = term
+                }
+                t.lead = t.lead | bit(who)
+                t.log[who] = plus(t.log[who], term, 0)
+                t = confirmed(m, t, who)
+            }
+            .Write { who } => { t.log[who] = plus(t.log[who], t.term[who], 0); t = confirmed(m, t, who) }
+            .Change { who, to } => { t.log[who] = plus(t.log[who], t.term[who], to); t = confirmed(m, t, who) }
+            .Copy { from, to, upto } => {
+                if t.term[to] < t.term[from] { t = rests(t, to) }
+                t.term[to] = t.term[from]
+                let got = top(t.log[from], upto)
+                if !begins(t.log[to], got) { t.log[to] = got }
+                if to == 0 && t.doubt {
+                    let own = term_in(got, upto) == t.term[from]
+                    let whole = t.claim_term != t.term[from] || upto >= t.claim || m.flaw == .DoubtEndsEarly
+                    if own && whole { t.doubt = false; t.claim = 0; t.claim_term = 0 }
+                }
+                if !(to == 0 && t.doubt) && upto > ack(t, from, to) {
+                    let at = (4 * to).to_u32()
+                    t.acks[from] = (t.acks[from] & ((15u32 << at) ^ 0xffff)) | (upto.to_u32() << at)
+                    t = confirmed(m, t, from)
+                }
+            }
+            .Ship { who, upto } => {
+                t.sent[who] = upto
+                let log = t.log[who]
+                let term = t.term[who]
+                let whole = m.flaw != .PieceFromEnd || term_in(log, 1) == term
+                let counts = term_in(log, upto) == term || m.flaw == .CountPiecesEarly
+                if whole && counts && term >= t.back_term { t.back = top(log, upto); t.back_term = term }
+                t = confirmed(m, t, who)
+            }
+            .KeepCopy => { t.kept = true; t.copy = t.log[0] }
+            .OldDisk => { t = restarted(m, t, s.copy) }
+            .LoseWrites { left } => { t = restarted(m, t, top(s.log[0], left)) }
+        }
+        if t == s { .None } else { .Some(t) }
+    }
+
+    fn check(m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let last = term_in(s.done, len_of(s.done))
+        let bad: Option<str> = .None
+        for n in 0..m.machines {
+            if !leads(s, n) { continue }
+            if s.term[n] >= last && !begins(s.log[n], s.done) { bad = .Some("leader_lacks_confirmed") }
+            for k in n + 1..m.machines { if leads(s, k) && s.term[k] == s.term[n] { bad = .Some("two_leaders") } }
+            if m.flaw == .RemovedOneLeads && set_of(s.log[n]) & bit(n) == 0 && term_in(s.log[n], set_at(s.log[n])) < s.term[n] { bad = .Some("reached") }
+        }
+        if s.split { bad = .Some("confirmed_twice") }
+        if m.pieces && !begins(s.back, s.done) { bad = .Some("pieces_lack_confirmed") }
+        if m.flaw == .ThirdLeaderConfirms && term_in(s.done, 1) == 1 && term_in(s.done, 2) == 2 && last == 3 { bad = .Some("reached") }
+        if m.flaw == .DoubtEnds && s.lied && !s.doubt && last == 3 && begins(s.log[0], s.done) { bad = .Some("reached") }
+        if bad is .Some(why) { broken.push(verify.FailureId.invariant("raft", .Custom(why))) }
+    }
+}
+
+impl verify.Named<Step> for Rules { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+
+priv fn searched(m: Rules) -> verify.Proof<Step> { verify.spec<Rules, World, Step>(m).try_explore(.{ name: "raft", max_states: .Some(40_000_000) }).verdict }
+priv const LIES: Rules = Rules { machines: 3, terms: 3, len: 3, lies: true, pieces: true, changes: false, writes: true, flaw: Slip.None }
+priv const MOVES: Rules = Rules { machines: 4, terms: 3, len: 3, lies: false, pieces: false, changes: true, writes: false, flaw: Slip.None }
+
+test "model: three leaders in a row, a lying log disk" { searched(Rules { pieces: false, ..LIES }).assert_proved() }
+test "model: three leaders in a row, log pieces" { searched(Rules { lies: false, ..LIES }).assert_proved() }
+test "model: three leaders in a row, changing voters" { searched(MOVES).assert_proved() }
+
+priv fn slips(m: Rules, flaw: Slip, move why: str) -> verify.BreakVerdict {
+    verify.breaks(why.clone(), searched(Rules { flaw, ..m }), op: .Some("raft"), kind: .Some(.Custom(why)))
+}
+test "model: every planted mistake is caught" {
+    verify.assert_all_break([
+        slips(LIES, .IgnoreDoubt, "leader_lacks_confirmed"),
+        slips(LIES, .DoubtEndsEarly, "leader_lacks_confirmed"),
+        slips(LIES, .CountOldTerms, "pieces_lack_confirmed"),
+        slips(LIES, .NoPiece, "pieces_lack_confirmed"),
+        slips(LIES, .PieceFromEnd, "pieces_lack_confirmed"),
+        slips(LIES, .CountPiecesEarly, "pieces_lack_confirmed"),
+        slips(MOVES, .ChangeEarly, "leader_lacks_confirmed"),
+        slips(MOVES, .TwoChanges, "leader_lacks_confirmed"),
+        slips(MOVES, .SwapVoters, "two_leaders"),
+    ])
+}
+test "model: the search gets to the hard cases" {
+    verify.assert_all_break([
+        slips(LIES, .ThirdLeaderConfirms, "reached"),
+        slips(LIES, .DoubtEnds, "reached"),
+        slips(MOVES, .RemovedOneLeads, "reached"),
+    ])
+}
+
+/// The larger searches need 4 GB and a minute:
+/// `S0_LONG=1 blood test src/raft -k "model, long" --release --timeout 300`. Without that they do nothing.
+priv fn long(m: Rules) needs { std.test.Asserts, std.sys.Env } {
+    if std.sys.Env.var("S0_LONG") == .Some("1") { searched(m).assert_proved() }
+}
+test "model, long: everything at once" { provide { std.sys.SystemEnv } { long(Rules { lies: true, pieces: true, ..MOVES }) } }
+test "model, long: lying disk and pieces, four entries" { provide { std.sys.SystemEnv } { long(Rules { len: 4, ..LIES }) } }
+test "model, long: changing voters, four entries" { provide { std.sys.SystemEnv } { long(Rules { len: 4, ..MOVES }) } }
+test "model, long: lying disk, four leaders" { provide { std.sys.SystemEnv } { long(Rules { pieces: false, terms: 4, len: 4, ..LIES }) } }

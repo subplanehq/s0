@@ -1,0 +1,38 @@
+/// How big the file system under a directory is. The standard library can't say.
+namespace disk
+
+pub shareable extern service Volume {
+    fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
+}
+
+/// Bytes that are free for s0 on the file system that holds `dir`. `None` if the system won't say.
+pub fn free_in(dir: str) -> Option<u64> needs { Volume } {
+    // `struct statvfs` starts with block size, fragment size, blocks, free blocks and free blocks for users.
+    // Linux has 8 bytes for each. On a Mac the last three have 4.
+    let b = std.bytes.Bytes.zeroed(256)
+    let path = std.bytes.Bytes.new()
+    path.push_str(dir)
+    // C reads up to the first zero.
+    path.resize(path.len() + 1, 0)
+    let out = b.slice_mut(0, 256)
+    if (try Volume.statvfs(path.view_of(), mut out)).ok().is_none() { return .None }
+    let blocks = if std.os.target() is .MacOs { std.bytes.load_u32_le(b.view_of(), 24).to_u64() } else { std.bytes.load_u64_le(b.view_of(), 32) }
+    .Some(blocks * std.bytes.load_u64_le(b.view_of(), 8))
+}
+
+/// Opens the disk in `dir`, or makes a new one there that may fill the whole file system.
+/// Two disks on one file system would both count on the same space, so give those a size with `open_with`.
+pub fn open(dir: str, id: u32) -> Disk needs { std.sys.Fs, std.sys.Random, Volume } fails { std.sys.IoError, NotOurs } {
+    std.sys.Fs.make_dir_all(dir)?
+    let .Some(free) = free_in(dir) else { fail NotOurs { why: "can't find out how big the disk under $dir is" } }
+    let own: u64 = 0
+    for name in ["log", "large", "super"] {
+        let p = std.path.join(dir, name)
+        if !std.sys.Fs.exists(p)? { continue }
+        let fd = std.sys.Fs.open(p, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        own += std.sys.Fs.size(fd)?
+    }
+    // The file system needs a little for itself.
+    open_with(dir, id, Config.for_size((own + free) / 100 * 98))?
+}

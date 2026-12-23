@@ -1,0 +1,220 @@
+namespace disk
+
+// ---- helpers for all test files ----
+
+priv const SMALL: Config = Config { capacity: 1048576, segment: 32768, large: 8192 }
+
+priv fn mix(x: u64) -> u64 { std.hash.mix64(x.wrapping_add(0x9e3779b97f4a7c15)) }
+priv fn bid(n: u64) -> base.BlobId { base.BlobId { session: 1 + n % 5, seq: n } }
+
+/// The only bytes blob `n` ever has.
+priv fn bytes_of(n: u64, len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len + 8)
+    let i: u64 = 0
+    while b.len() < len { b.push_u64_le(mix(n * 1000003 + i)); i += 1 }
+    b.truncate(len)
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn head_of(n: u64, shard: u8, data: Vec<u8>) -> base.ShardHead {
+    let blob = base.BlobRef { id: bid(n), group: 3, code: .C44, unit: 0, len: data.len() * 4 }
+    base.ShardHead { blob, shard, kind: .Data, owner: base.owner_of("b", [1, 2, (n % 256).to_u8()]), map_ver: 0, own: coding.block_sums(data, base.BLOCK), all: [7, 8, 9] }
+}
+priv fn put(n: u64, len: u64) -> base.DiskReq { let data = bytes_of(n, len); .Put { head: head_of(n, 0, data), data } }
+priv fn one(c: Cell, r: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } { let a = c.write([r.clone()]); a[0].clone() }
+priv fn all_ok(a: Vec<base.DiskRsp>) -> bool { a.all({ x => x is .Stored | .Ok | .Got { .. } }) }
+
+/// Whether blob `n` is there in full.
+priv fn whole(c: Cell, n: u64, len: u64) -> bool needs { std.sys.Fs } {
+    let r = read(c, .Read { id: bid(n), shard: 0, off: 0, len })
+    if r is .Data { off, data } { off == 0 && data == bytes_of(n, len) } else { false }
+}
+
+/// Everything in memory against what the disk says. Returns what is wrong.
+priv fn audit(c: Cell) -> Option<str> needs { std.sys.Fs } { try { audit_files(c)? } catch { std.sys.IoError { .. } => .Some("can't read") } }
+priv fn audit_files(c: Cell) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.open(c.site.log, .Read)?
+    defer std.sys.Fs.close_quiet(move log)
+    Shared.with_mutex(c.w) { mut w => Shared.with_mutex(c.v) { mut v =>
+        let live: u64 = 0
+        let n: u64 = 0
+        let used: u64 = 1
+        for g in 0..w.segs.len() {
+            if w.segs[g].state is .Free { if w.segs[g].live != 0 { return .Some("a free segment has live records") }; continue }
+            let es = load(c.site, log, g).entries
+            let here: u64 = 0
+            for e in es {
+                if e.kind is .Freed { continue }
+                if !v.index.is_at(hash_of(e.id), g * c.site.units() + e.at.to_u64()) { continue }
+                here += e.units.to_u64()
+                n += 1
+                if extent(e) is .Some((at, k)) { used += k; if !w.space.all(at, k) { return .Some("blocks in use are marked free") } }
+            }
+            if here != w.segs[g].live { return .Some("segment $g has $here live units, not ${w.segs[g].live}") }
+            live += here
+        }
+        for x in w.coming { if x.ext is .Some((_, k)) { used += k } }
+        if live != w.live || n != v.index.len() { return .Some("$n shards and $live units, not ${v.index.len()} and ${w.live}") }
+        if used != w.space.used() { return .Some("$used blocks in use, not ${w.space.used()}") }
+        .None
+    } }
+}
+
+priv fn listed(c: Cell, page: u32) -> Vec<base.BlobId> needs { std.sys.Fs } {
+    let out: Vec<base.BlobId> = []
+    let after = NO_BLOB
+    loop {
+        let .Holds { shards, more } = read(c, .Holds { after, max: page }) else { return [] }
+        for s in shards { out.push(s.blob.id); after = s.blob.id }
+        if !more { break }
+    }
+    out
+}
+
+// ---- plain use ----
+
+test "shards of every size are stored, read, listed and freed, also after a restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let sizes: [u64; 8] = [1, 500, 4096, 5000, 8191, 8192, 12288, 20001]
+        let c = Cell.of(open_with("/d", 4, SMALL)?)
+        for i in 0..8 { assert one(c, put(i + 1, sizes[i])) is .Stored }
+        for round in 0..2 {
+            for i in 0..8 {
+                assert whole(c, i + 1, sizes[i])
+                assert read(c, .Check { id: bid(i + 1), shard: 0 }) is .Ok
+                assert read(c, .Read { id: bid(i + 1), shard: 1, off: 0, len: 1 }) is .Missing
+                assert read(c, .Head { id: bid(i + 1), shard: 0 }) is .Head { head } && head == head_of(i + 1, 0, bytes_of(i + 1, sizes[i]))
+            }
+            let part = read(c, .Read { id: bid(8), shard: 0, off: 5000, len: 4000 })
+            assert part is .Data { off: 4096, data } && data == bytes_of(8, 20001).slice(4096, 12288)
+            assert listed(c, 3).len() == 8
+            assert audit(c) == .None
+            if round == 0 { Cell.done(move c); c = Cell.of(open_with("/d", 4, SMALL)?) }
+        }
+        assert one(c, .Free { ids: [bid(1), bid(8), bid(99)] }) is .Ok
+        assert read(c, .Read { id: bid(8), shard: 0, off: 0, len: 1 }) is .Missing
+        Cell.done(move c)
+        c = Cell.of(open_with("/d", 4, SMALL)?)
+        assert listed(c, 100).len() == 6 && !whole(c, 1, 1) && audit(c) == .None
+        Cell.done(move c)
+        let other: Option<Disk> = try open_with("/d", 5, SMALL)
+        assert other.is_none()
+    }
+}
+
+test "a shard in pieces, with odd sizes, gaps, repeats and a wrong checksum" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let c = Cell.of(open_with("/d", 1, SMALL)?)
+        for (n, len, size) in [(1u64, 20001u64, 30000u64), (2, 3000, 4000), (3, 16384, 16384), (4, 9000, 9000)] {
+            let data = bytes_of(n, len)
+            assert one(c, .Append { id: bid(n), shard: 0, off: 0, data: [1] }) is .Missing
+            assert one(c, .Open { id: bid(n), shard: 0, size, map_ver: 0 }) is .Got { upto: 0 }
+            assert one(c, .Open { id: bid(n), shard: 0, size, map_ver: 0 }) is .Got { upto: 0 }
+            let at: u64 = 0
+            let step: u64 = if n == 3 { 4096 } else { 1357 }
+            while at < len {
+                let to = std.num.min(at + step, len)
+                assert one(c, .Append { id: bid(n), shard: 0, off: at, data: data.slice(at, to) }) is .Got { upto } && upto == to
+                // Sent twice, and one that comes too early.
+                assert one(c, .Append { id: bid(n), shard: 0, off: at, data: data.slice(at, to) }) is .Got { upto } && upto == to
+                assert one(c, .Append { id: bid(n), shard: 0, off: to + 9, data: [1] }) is .Got { upto } && upto == to
+                at = to
+            }
+            assert read(c, .Head { id: bid(n), shard: 0 }) is .Missing
+            let head = head_of(n, 0, data)
+            if n == 4 { head.own[1] = head.own[1] ^ 1 }
+            let r = one(c, .Seal { head: head.clone() })
+            if n == 4 { assert (r is .Damaged) && !whole(c, n, len) } else { assert (r is .Stored) && whole(c, n, len) }
+            // The answer got lost, and the sender asks again.
+            if n != 4 { assert one(c, .Seal { head }) is .Stored }
+            assert audit(c) == .None
+        }
+        assert one(c, .Open { id: bid(5), shard: 0, size: 9000, map_ver: 0 }) is .Got { .. }
+        assert one(c, .Drop { id: bid(5), shard: 0 }) is .Ok
+        assert audit(c) == .None
+        Cell.done(move c)
+    }
+}
+
+test "an older map version is refused, also after a restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let c = Cell.of(open_with("/d", 1, SMALL)?)
+        assert one(c, .SetMap { ver: 5 }) is .Ok
+        assert one(c, .SetMap { ver: 3 }) is .Ok
+        assert one(c, put(1, 10)) is .OldMap { ver: 5 }
+        Cell.done(move c)
+        c = Cell.of(open_with("/d", 1, SMALL)?)
+        assert one(c, .Open { id: bid(1), shard: 0, size: 9, map_ver: 4 }) is .OldMap { ver: 5 }
+        assert one(c, .Open { id: bid(1), shard: 0, size: 9, map_ver: 5 }) is .Got { .. }
+        Cell.done(move c)
+    }
+}
+
+test "a full disk refuses new shards, still frees, and has room again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let cfg = Config { capacity: 4194304, segment: 131072, large: 8192 }
+        for len in [2000u64, 9000] {
+            let c = Cell.of(open_with("/d$len", 1, cfg)?)
+            let n: u64 = 0
+            loop {
+                let r = one(c, put(n + 1, len))
+                if r is .Full { break }
+                assert r is .Stored
+                n += 1
+            }
+            // Between 55 and 80% of the disk is data. Shards in `large` take whole blocks.
+            let took = n * (if len < cfg.large { len } else { up(len, base.BLOCK) })
+            assert took > cfg.capacity * 55 / 100 && took <= cfg.capacity * 8 / 10
+            assert audit(c) == .None
+            for i in 0..n { assert whole(c, i + 1, len) }
+            for i in 0..n { if i % 2 == 0 { assert one(c, .Free { ids: [bid(i + 1)] }) is .Ok } }
+            for i in 0..n / 3 { assert one(c, put(1000000 + i, len)) is .Stored }
+            while c.idle() {}
+            for i in 0..n { assert whole(c, i + 1, len) == (i % 2 == 1) }
+            assert audit(c) == .None
+            Cell.done(move c)
+            c = Cell.of(open_with("/d$len", 1, cfg)?)
+            for i in 0..n / 3 { assert whole(c, 1000000 + i, len) }
+            assert audit(c) == .None
+            Cell.done(move c)
+        }
+    }
+}
+
+test "the service answers for its disks, on the real file system" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("s0-disk")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = Config.for_size(268435456)
+        let a = open_with(t.join("a"), 1, cfg)?
+        let b = open_with(t.join("b"), 2, cfg)?
+        provide { Drives.Live([move a, move b]) } {
+            assert all_ok(base.Drives.write(2, [put(1, 4096), put(2, 100000)]))
+            assert base.Drives.read(2, .Read { id: bid(2), shard: 0, off: 0, len: 100000 }) is .Data { off: 0, data } && data == bytes_of(2, 100000)
+            assert base.Drives.read(1, .Read { id: bid(2), shard: 0, off: 0, len: 1 }) is .Missing
+            assert base.Drives.read(9, .Stat) is .Broken { .. }
+            assert !base.Drives.idle(1)
+            let r = base.Drives.write(2, [.Stat, .Free { ids: [bid(1)] }, .Stat])
+            assert r[0] is .Stat { s } && s.shards == 2
+            assert r[2] is .Stat { s } && s.shards == 1
+        }
+        let d = Cell.of(open_with(t.join("b"), 2, cfg)?)
+        assert whole(d, 2, 100000) && listed(d, 10).len() == 1
+        Cell.done(move d)
+    }
+}
+
+test "a disk finds out how big it is, and opens again" {
+    provide { std.sys.Host, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-disk")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("new")?
+        assert free_in(dir).is_none()
+        for i in 0u64..2 {
+            let c = Cell.of(open(dir, 7)?)
+            assert whole(c, 1, 70000) == (i == 1)
+            assert one(c, put(1, 70000)) is .Stored
+            assert one(c, .Stat) is .Stat { s } && s.size > 1048576 && s.used >= 70000 && s.used < 200000
+            Cell.done(move c)
+        }
+    }
+}
