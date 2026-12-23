@@ -1,0 +1,213 @@
+/// Spike 4: shared types for three machines running one Raft group. Disposable spike code.
+///
+/// Times are microseconds. An erasure-coded blob is 8 shards of which any 4 rebuild it. The coding
+/// arithmetic is left out: every shard file carries the whole table, and readers still refuse to
+/// use it until they hold 4 different shards.
+namespace three
+
+pub const NODES: u64 = 3
+pub const NOBODY: u64 = 9
+/// Blob ids are `term * ID_SPAN + sequence`. A term has one leader, so ids are never reused.
+pub const ID_SPAN: u64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Noop, Put, PutNew, Del, Edit, Get, Scan }
+
+/// One deliberate mistake at a time.
+@derive(Copy, Eq, Show)
+pub enum Bug {
+    None,
+    /// A follower reports entries as stored before its sync finishes.
+    AckBeforeSync,
+    /// A vote is sent without being written to disk.
+    ForgetVote,
+    /// The leader answers reads without asking anyone whether it still leads.
+    ReadUnconfirmed,
+    /// Red-team break B10: a confirmation round already under way counts for a new read.
+    ReadOldRound,
+    /// The leader commits entries of older terms by counting copies (Raft paper, figure 8).
+    CommitOldTerm,
+    /// A new leader serves before its first own entry is applied.
+    ServeEarly,
+    /// A follower cuts its log at the end of every append, even a late, stale one.
+    CutOnStaleAppend,
+    /// On a table edit, a follower drops all recent writes, not just those the table holds.
+    DropAllRecent,
+    /// A flush includes entries that aren't committed yet.
+    FlushUncommitted,
+    /// Red-team break B7: a new leader sweeps unlisted blobs before its first entry is applied.
+    SweepEarly,
+    /// Red-team break B8: old tables are deleted when the edit is sent, not when it commits.
+    DeleteBeforeCommit,
+    /// Red-team break B5: the record of applied requests is not kept with the table edit.
+    LoseSessions,
+    /// Red-team break B6: a blob counts as safe at a fixed 6 of 8 shards.
+    FixedShardCount,
+    /// A shard is acknowledged before its sync finishes.
+    ShardBeforeSync,
+    /// Each replica judges "only if absent" itself, from the recent writes it happens to hold.
+    JudgeOnReplica,
+    /// Not a safety bug: the leader ignores its own hung disk.
+    NoWatchdog,
+    /// Not a protocol bug: message delays depend on a counter shared by the whole process.
+    HiddenCounter,
+}
+
+@derive(Copy)
+pub struct Cfg {
+    pub bug: Bug = Bug.None
+    pub beat: u64 = 100_000
+    pub elect_lo: u64 = 1_000_000
+    pub elect_hi: u64 = 2_000_000
+    /// A disk operation older than this makes a leader hand over.
+    pub watchdog: u64 = 500_000
+    pub flush_every: u64 = 150
+    pub compact_at: u64 = 4
+    /// Most entries in one message.
+    pub batch: u64 = 64
+}
+
+@derive(Copy, Eq)
+pub struct Row {
+    pub key: u64
+    pub idx: u64
+    pub val: u64
+    pub dead: bool
+}
+
+@derive(Copy, Eq)
+pub struct TableRef {
+    pub id: u64
+    pub lo: u64
+    pub hi: u64
+    pub rows: u64
+}
+
+/// The newest applied request of one client, and what it was told.
+@derive(Copy, Eq)
+pub struct Sess {
+    pub client: u64
+    pub seq: u64
+    pub idx: u64
+    pub ok: bool
+}
+
+/// Everything a replica needs besides its log: which tables exist, and the log position they cover.
+pub struct Manifest {
+    pub ver: u64
+    pub f_idx: u64
+    pub f_term: u64
+    pub tables: Vec<TableRef>
+    pub sess: Vec<Sess>
+}
+
+pub fn Manifest.empty() -> Manifest {
+    Manifest { ver: 0, f_idx: 0, f_term: 0, tables: [], sess: [] }
+}
+
+pub fn Manifest.has(m: Manifest, id: u64) -> bool {
+    for t in m.tables {
+        if t.id == id { return true }
+    }
+    false
+}
+
+/// `ok` is the leader's verdict on a conditional write. `man` is set on an `Edit` and applies only
+/// if the manifest is still at version `base`.
+pub struct Entry {
+    pub idx: u64
+    pub term: u64
+    pub kind: Kind
+    pub client: u64 = 0
+    pub seq: u64 = 0
+    pub key: u64 = 0
+    pub val: u64 = 0
+    pub ok: bool = true
+    pub base: u64 = 0
+    pub blob: u64 = 0
+    pub man: Option<Manifest> = .None
+}
+
+pub enum Msg {
+    Vote { term: u64, last_idx: u64, last_term: u64, pre: bool }
+    VoteR { term: u64, pre: bool, yes: bool }
+    App { term: u64, prev_idx: u64, prev_term: u64, ents: Vec<Entry>, commit: u64, round: u64 }
+    AppR { term: u64, ok: bool, m: u64, round: u64 }
+    Inst { term: u64, man: Manifest, round: u64 }
+    TimeoutNow { term: u64 }
+    ShPut { id: u64, mask: u64, rows: Vec<Row> }
+    ShAck { id: u64, mask: u64 }
+    ShGet { id: u64 }
+    ShData { id: u64, mask: u64, rows: Vec<Row> }
+    BlobDel { id: u64 }
+    ListReq
+    ListR { ids: Vec<u64> }
+    Req { client: u64, seq: u64, kind: Kind, key: u64, val: u64 }
+}
+
+/// `pos` is the log position the answer was true at. The checker holds the leader to it.
+pub struct Resp {
+    pub client: u64
+    pub seq: u64
+    pub refused: bool = false
+    pub hint: u64 = 9
+    pub ok: bool = true
+    pub val: u64 = 0
+    pub pos: u64 = 0
+    pub rows: Vec<Row> = []
+}
+
+pub struct Shard {
+    pub id: u64
+    pub mask: u64
+    pub rows: Vec<Row>
+}
+
+/// One disk write: log bytes, shard files and removals, made durable by one sync.
+pub struct Batch {
+    pub wal: std.bytes.Bytes
+    pub rotate: bool
+    pub shards: Vec<Shard>
+    pub dels: Vec<u64>
+}
+
+pub enum Act {
+    Send { to: u64, msg: Msg }
+    Io { b: Batch }
+    Read { id: u64, to: u64 }
+    Reply { r: Resp }
+    Applied { e: Entry, took: bool }
+    Led { term: u64 }
+    /// The machine noticed a state that must never happen, and refuses to go on.
+    Halt { why: str }
+}
+
+pub enum Ev {
+    Tick
+    Net { from: u64, msg: Msg }
+    IoDone
+    ReadDone { id: u64, to: u64, mask: u64, rows: Vec<Row> }
+    /// The operator asks this machine to give up leadership before a planned restart.
+    Handoff
+}
+
+/// What a machine finds on its disk when it starts.
+pub struct Found {
+    pub term: u64 = 0
+    pub voted: u64 = 9
+    pub man: Manifest
+    pub log: Vec<Entry> = []
+    pub blobs: Vec<(u64, u64)> = []
+}
+
+@overflow(wrap) pub fn mix(h: u64, x: u64) -> u64 { std.hash.mix64((h ^ x) + 11400714819323198485) }
+
+pub fn bits(m: u64) -> u64 {
+    let n: u64 = 0
+    let x: u64 = m
+    while x > 0 {
+        n += x & 1
+        x = x >> 1
+    }
+    n
+}

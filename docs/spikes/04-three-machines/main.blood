@@ -1,0 +1,123 @@
+/// Command line for the spike.
+///
+///     three run SCENE BUG FROM COUNT     totals over many seeds
+///     three hash SCENE BUG FROM COUNT    one hash per seed, each run twice
+///     three trace SCENE BUG SEED         the story of one seed
+namespace three
+
+const SCENES: [Scene; 14] = [
+    .KillLeader, .HangLeaderDisk, .SlowLeaderDisk, .CutLeader, .LeaderDeaf, .LeaderMute, .PauseLeader,
+    .PlannedRestart, .KillFollower, .HangFollowerDisk, .CutFollower, .PauseFollower, .PowerCut, .Chaos,
+]
+
+const BUGS: [Bug; 18] = [
+    .None, .AckBeforeSync, .ForgetVote, .ReadUnconfirmed, .ReadOldRound, .CommitOldTerm, .ServeEarly,
+    .CutOnStaleAppend, .DropAllRecent, .FlushUncommitted, .SweepEarly, .DeleteBeforeCommit, .LoseSessions,
+    .FixedShardCount, .ShardBeforeSync, .JudgeOnReplica, .NoWatchdog, .HiddenCounter,
+]
+
+pub fn scene_named(name: str) -> Scene {
+    for s in SCENES {
+        if "$s".ends_with(name) { return s }
+    }
+    .Chaos
+}
+
+pub fn bug_named(name: str) -> Bug {
+    for b in BUGS {
+        if "$b".ends_with(name) { return b }
+    }
+    .None
+}
+
+priv fn ms(us: u64) -> u64 { us / 1000 }
+
+priv fn pct(sorted: Vec<u64>, p: u64) -> u64 { ms(sorted[(sorted.len() - 1) * p / 100]) }
+
+priv fn spread(name: str, xs0: Vec<u64>) -> str {
+    let xs = xs0.clone()
+    xs.sort()
+    "$name p50=${pct(xs, 50)} p99=${pct(xs, 99)} max=${pct(xs, 100)}"
+}
+
+priv fn totals(scene: Scene, bug: Bug, from: u64, count: u64) -> str {
+    let w: Vec<u64> = []
+    let r: Vec<u64> = []
+    let slow: Vec<u64> = []
+    let lead: Vec<u64> = []
+    let t = Report {}
+    let bad: u64 = 0
+    let over: u64 = 0
+    let first = ""
+    let worst: u64 = 0
+    let worst_seed: u64 = 0
+    for seed in from..from + count {
+        let got = run_one(scene, Cfg { bug }, seed, false)
+        let x = got.0.clone()
+        if x.bad.len() > 0 {
+            bad += 1
+            if first.len() == 0 { first = "seed $seed: ${x.bad}" }
+        } else {
+            w.push(x.write_gap)
+            r.push(x.read_gap)
+            slow.push(x.slowest)
+            lead.push(x.lead_after)
+            let m = std.num.max(x.slowest, std.num.max(x.write_gap, x.read_gap))
+            if m >= 5_000_000 { over += 1 }
+            if m > worst {
+                worst = m
+                worst_seed = seed
+            }
+        }
+        t.events += x.events
+        t.answers += x.answers
+        t.leaders += x.leaders
+        t.entries += x.entries
+        t.edits += x.edits
+        t.stale_edits += x.stale_edits
+        t.installs += x.installs
+        t.peak_mem = std.num.max(t.peak_mem, x.peak_mem)
+        t.wal_bytes += x.wal_bytes
+        t.shard_bytes += x.shard_bytes
+    }
+    let out = "$scene bug=$bug seeds=$from..${from + count} broken=$bad over5s=$over"
+    if w.len() > 0 {
+        out.push(" | ms: ${spread("write_gap", w)}, ${spread("read_gap", r)}, ${spread("slowest", slow)}, ${spread("new_leader", lead)} worst_seed=$worst_seed")
+    }
+    out.push(" | events=${t.events} answers=${t.answers} leaders=${t.leaders} entries=${t.entries} edits=${t.edits} stale_edits=${t.stale_edits} installs=${t.installs} peak_recent=${t.peak_mem} wal_bytes=${t.wal_bytes} shard_bytes=${t.shard_bytes}")
+    if first.len() > 0 { out.push(" | first: $first") }
+    out.push("\n")
+    out
+}
+
+priv fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    let out = ""
+    if a.len() == 5 && a[0] == "run" {
+        out = totals(scene_named(a[1]), bug_named(a[2]), num(a[3]), num(a[4]))
+    } else if a.len() == 5 && a[0] == "hash" {
+        let differ: u64 = 0
+        for seed in num(a[3])..num(a[3]) + num(a[4]) {
+            let cfg = Cfg { bug: bug_named(a[2]) }
+            let x = run_one(scene_named(a[1]), cfg, seed, false)
+            let y = run_one(scene_named(a[1]), cfg, seed, false)
+            if x.0.hash != y.0.hash { differ += 1 }
+            out.push("$seed ${x.0.hash} ${x.0.events} ${x.0.bad}\n")
+        }
+        out.push("differ=$differ\n")
+    } else if a.len() == 4 && a[0] == "trace" {
+        let x = run_one(scene_named(a[1]), Cfg { bug: bug_named(a[2]) }, num(a[3]), true)
+        for line in x.1 { out.push("$line\n") }
+        out.push("broken: ${x.0.bad}\nms: write_gap=${ms(x.0.write_gap)} read_gap=${ms(x.0.read_gap)} slowest=${ms(x.0.slowest)} new_leader=${ms(x.0.lead_after)}\n")
+    } else {
+        out = "usage: three run|hash SCENE BUG FROM COUNT, or three trace SCENE BUG SEED\n"
+    }
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
