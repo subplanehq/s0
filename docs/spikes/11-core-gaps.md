@@ -22,7 +22,7 @@ cd docs/spikes/05-shard-store && ./run_tests.sh > crash_tests.txt
 cd ../11-core-gaps && python3 run.py --jar tla2tools.jar
 ```
 
-**Result: passed.** 16 of 16 planted bugs in the models were caught, and the rare events they need all happen. The design held in every run. CUTNOTE
+**Result: passed.** 16 of 16 planted bugs in the models were caught, and the rare events they need all happen. The design held in all 14 runs, each searched to the end. That took one correction, in part 2.
 
 ## 1. The store that wouldn't start
 
@@ -45,12 +45,13 @@ Each voter keeps a note on a second disk: term, vote, and the length and last te
 
 | Run of the real design | States | Result |
 |---|---|---|
-| Last log write lost, one voter down | 1,985,216 | Holds |
-| Old log disk put back, one voter down | 8,773,252 | Holds |
-| Last log write lost, and a full power cut | 2,097,210 | Holds |
-| Honest disks, full power cut, one voter down | 2,876,816 | Holds |
-| Three leaders, last log write lost | 3,793,075 | Holds |
-| Three leaders, old log disk | OLD3 | OLD3R |
+| Last log write lost, one voter down | 1,981,808 | Holds |
+| Old log disk put back, one voter down | 8,759,916 | Holds |
+| Last log write lost, and a full power cut | 2,083,140 | Holds |
+| Honest disks, full power cut, one voter down | 2,861,192 | Holds |
+| Three leaders, last log write lost | 3,767,338 | Holds |
+| Three leaders, old log disk | 23,287,817 | Holds |
+| The same with a shorter log, where the first rule broke | 3,244,753 | Holds |
 
 All 8 planted bugs were caught, among them "both disks old", a known limit.
 
@@ -80,7 +81,7 @@ One voter is added or removed at a time. A machine uses the newest set of voters
 |---|---|---|
 | One voter added or removed, two leaders | 716,442 | Holds |
 | One voter grows to three, three leaders | 252,998 | Holds |
-| A voter replaced in two steps, two leaders | REPL | REPLR |
+| A voter replaced in two steps, two leaders | 11,717,347 | Holds |
 | Five machines, a change before and after a leader is cut off | 11,566,872 | Holds |
 | Five machines, two changes in a row | 1,529,111 | Holds |
 
@@ -90,7 +91,7 @@ All 3 rules were tested by breaking them, and so was swapping two voters in one 
 
 ## What this does not show
 
-- **Small bounds:** three to five machines, two or three leaders, one fault.
+- **Small bounds:** three to five machines, two or three leaders, one fault. The flaw in part 2 showed only with three leaders, so a larger model could still find more.
 - **Models are not code,** except the shard store.
 - The models are separate. None combines a changing set of voters with a lying disk.
 - The extra log piece that every write waits for is modelled with the [self-hosting design](../operations.md), not here.

@@ -78,6 +78,6 @@ add("reach", "Members", "Never_Replaced", "a voter is replaced by another in two
 add("reach", "Members", "Never_NewLeader", "the machine that joined becomes leader", members(), "Never_NewLeader", ["Never_NewLeader"])
 add("holds", "Members", "one_change", "Real design: one voter added or removed, two leaders", members(), "holds", MI)
 add("holds", "Members", "small_groups", "Real design: 1 voter grows, up to two changes, three leaders", members(first="{1}", n=3, terms=3, log=4, changes=2), LONG, MI, timeout=200)
-add("holds", "Members", "replace", "Real design: replace a voter in two steps, two leaders", members(log=4, changes=2), LONG, MI, timeout=200)
+add("holds", "Members", "replace", "Real design: replace a voter in two steps, two leaders", members(log=4, changes=2), LONG, MI, timeout=600)
 add("holds", "Members", "early_change", "Real design in the setting of change_before_own_entry", members(**EARLY), LONG, MI, timeout=200)
 add("holds", "Members", "two_in_a_row", "Real design in the setting of two_changes_at_once", members(**TWICE), LONG, MI, timeout=200)
