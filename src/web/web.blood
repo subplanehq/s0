@@ -57,6 +57,8 @@ priv struct Conn {
     flow: Flow
     readable: bool
     writable: bool
+    /// The other side has hung up. What it sent before is still in the socket.
+    ending: bool
     noted: bool
 }
 
@@ -150,6 +152,7 @@ pub fn Web.ready(mut w: Web, mut poll: std.sys.Poller, e: std.sys.PollEvent, now
     if e.token.raw == LISTENER { w.accept(mut poll, now, mut out); return }
     let i = e.token.raw & 0xffff
     if i >= w.conns.len() || w.conns[i].fd < 0 || w.conns[i].born != e.token.raw & ~MINE { return }
+    if e.hangup || e.error { w.conns[i].ending = true }
     if e.readable || e.hangup || e.error { w.conns[i].readable = true }
     if e.writable || e.hangup || e.error { w.conns[i].writable = true }
     w.turn(mut poll, i, mut out)
@@ -224,7 +227,7 @@ priv fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, 
     let i = try { w.free.pop()? } catch { std.NotFound { .. } => {
         let i = w.conns.len()
         let id = (w.cfg.lane.to_u64() & 0xff) << 56 | i
-        w.conns.push(Conn { fd: -1, born: 0, flow: Flow.new(id, Origin { ip, proxied: false }), readable: false, writable: false, noted: false })
+        w.conns.push(Conn { fd: -1, born: 0, flow: Flow.new(id, Origin { ip, proxied: false }), readable: false, writable: false, ending: false, noted: false })
         i
     } }
     let id = next_id(w.conns[i].flow.id)
@@ -236,6 +239,7 @@ priv fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, 
     w.conns[i].born = born
     w.conns[i].readable = false
     w.conns[i].writable = true
+    w.conns[i].ending = false
     let up = try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: MINE | born }, watch())
     if up is .Err(_) { w.conns[i].flow.cut(); w.turn(mut poll, i, mut out) }
 }
@@ -300,6 +304,9 @@ priv fn Web.turn(mut w: Web, mut poll: std.sys.Poller, i: u64, mut out: base.Out
         w.scratch.clear()
         match recv(fd, mut w.scratch, want) {
             .Moved(n) => {
+                // Less than asked for means the socket is empty, which saves asking again. If the end came
+                // along with the bytes, `ready` keeps `ending`.
+                if n < want && !w.conns[i].ending { w.conns[i].readable = false }
                 // A big read moves on as it is. A small one is copied, so it doesn't keep a big buffer.
                 let data = if n * 2 >= w.scratch.cap() { std.bytes.Bytes.into_vec(std.mem.take(mut w.scratch)) } else { std.slice.to_vec(w.scratch.view_of()) }
                 w.conns[i].flow.feed(move data)
