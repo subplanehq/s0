@@ -1,0 +1,48 @@
+namespace server
+
+priv fn why(args: [str]) -> str { try { let _ = parse(args, 4)?; "" } catch { BadSetting { why } => why } }
+
+test "arguments" {
+    let s = parse(["--memory"], 4)?
+    assert s.memory && s.gates == 4 && s.listen.text() == "127.0.0.1:9000" && s.domain == ""
+    let s = parse(["--memory", "--listen", "[::1]:81", "--gateways", "2", "--domain", "S3.Local"], 4)?
+    assert s.listen.port() == 81 && s.gates == 2 && s.domain == "s3.local"
+    assert parse(["--memory"], 0)?.gates == 1
+}
+
+test "refused arguments say why" {
+    for bad in ["0.0.0.0:9000", "10.0.0.1:9000", "[::]:9000", "[::ffff:10.0.0.1]:9000", "192.168.1.127:80", "127.0.0.1", "localhost", "127.0.0.1:0", ""] {
+        assert why(["--memory", "--listen", bad.clone()]).starts_with("--listen")
+    }
+    assert why([]).contains("--memory")
+    assert why(["--memory", "--listen"]).contains("needs a value")
+    assert why(["--memory", "--wat"]).contains("--wat")
+    for n in ["0", "65", "x", "-1"] { assert why(["--memory", "--gateways", n.clone()]).contains("1 to 64") }
+}
+
+test "the root key" {
+    let noise: Vec<u8> = []
+    for i in 0..32 { noise.push(i.to_u8()) }
+    let k = root_key(.None, .None, noise)?
+    assert k.made && k.access.len() == 20 && k.secret.len() == 40
+    assert auth.first_docs(k.access, k.secret, noise).is_ok()
+    // The secret shares no byte with the access key, which is not secret.
+    let shown = std.text.ascii_lower_str(k.access.replace("S0", ""))
+    assert !k.secret.contains(shown)
+    let k = root_key(.Some("me"), .Some("longsecret"), noise)?
+    assert !k.made && k.access == "me" && k.secret == "longsecret"
+    for (a, s) in [("me", ""), ("", "x"), ("minioadmin", "minioadmin"), ("me", "minioadmin")] {
+        let bad = try { let _ = root_key(.Some(a.clone()), .Some(s.clone()), noise)?; false } catch { BadSetting { .. } => true }
+        assert bad
+    }
+}
+
+test "any arguments are taken or refused, never trapped on" {
+    verify.property(seed: 9, trials: 300) { mut t =>
+        let words: [str; 8] = ["--memory", "--listen", "--gateways", "--domain", "127.0.0.1:1", "[::1]:x", "7", ""]
+        let args: Vec<str> = []
+        for _ in 0..t.pick(6) { args.push(words[t.pick(8)].clone()) }
+        // Whatever is taken listens on this machine only.
+        try { let s = parse(args, 2)?; is_local(s.listen) && s.memory && s.gates >= 1 } catch { BadSetting { why } => !why.is_empty() }
+    }
+}
