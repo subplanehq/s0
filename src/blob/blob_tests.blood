@@ -220,3 +220,70 @@ test "a blob whose parity was wrong from the start is damaged, not wrong bytes" 
     assert read(mut b, mut a, 1, blob, 0, 100) == Result<Vec<u8>, base.Fault>.Err(.Damaged)
     assert read(mut b, mut a, 2, blob, 20000, 100) == Result<Vec<u8>, base.Fault>.Ok(data.slice(20000, 20100))
 }
+
+test "a copy that was added after the write is read when the first one is lost, and freed too" {
+    let b = fake.Bench.new()
+    let c = place.example(3, 1)
+    // As if the blob had been written when there was one machine: one copy, in a group of its own.
+    let alone = base.Group { id: 900, code: .Copies { n: 1 }, disks: [0], from: [0] }
+    c.groups.push(alone)
+    let a = Blob.new(ME, c.clone(), 1)
+    let data = noise(300000, 1)
+    let blob = base.BlobRef { id: base.BlobId { session: 9, seq: 9 }, group: 900, code: .Copies { n: 1 }, unit: 0, len: data.len() }
+    // The group has two copies now, and repair has made the second.
+    c.groups[c.groups.len() - 1] = base.Group { id: 900, code: .Copies { n: 2 }, disks: [0, 100], from: [0, 0xffffffff] }
+    c.ver += 1
+    c.map_ver += 1
+    b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
+    let head = base.ShardHead { blob, shard: 1, kind: .Data, owner: [], map_ver: 9, own: coding.block_sums(data, base.BLOCK), all: coding.block_sums(data, WIDE) }
+    let to = base.at_lane(1, .Disk, 100)
+    let o = base.Out.new(to)
+    b.disks.on_mail(b.now, base.Mail { from: ME, to, id: 1, class: .Read, msg: .DiskReq { r: .Put { head, data: data.clone() } } }, mut o)
+    b.disks.dead.push(0)
+    assert read(mut b, mut a, 1, blob, 1000, 280000) == Result<Vec<u8>, base.Fault>.Ok(data.slice(1000, 281000))
+    b.disks.dead = []
+    b.send(mut a, ME, ASKER, 2, .BlobReq { r: .Free { blobs: [blob] } })
+    assert last_of(mut b) is .Freed && !b.disks.has(100, blob.id, 1)
+}
+
+test "an old place that is no disk, or a lost one, isn't asked" {
+    for gone in [0xffffffffu32, 4_000_000u32] {
+        let b = fake.Bench.new()
+        let c = place.example(6, 2)
+        let a = Blob.new(ME, c.clone(), 1)
+        let data = noise(400000, 4)
+        let .Stored { blob, .. } = put(mut b, mut a, 1, .Data, data) else { assert false; return }
+        let i = c.group_at(blob.group) ?? 0
+        c.groups[i].from[0] = gone
+        c.ver += 1
+        c.map_ver += 1
+        b.disks.wipe(c.groups[i].disks[0])
+        b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
+        assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
+        // Nobody else has the shard, so it has to be rebuilt.
+        assert b.taken(.Repair).len() == 1
+    }
+}
+
+test "new blobs use the cluster's newest code, and an old one only if nothing else is left" {
+    let b = fake.Bench.new()
+    let c = place.example(3, 4)
+    for g in mut c.groups { g.id += 10000 }
+    let new = place.example(6, 4)
+    let old = c.groups.len()
+    c.nodes = new.nodes.clone()
+    c.disks = new.disks.clone()
+    c.promise = 1
+    c.groups.append_cloned(new.groups)
+    let a = Blob.new(ME, c.clone(), 1)
+    for i in 0..30 {
+        let .Stored { blob, .. } = put(mut b, mut a, i + 1, if i % 2 == 0 { .Data } else { .Piece }, noise(3000, i)) else { assert false; return }
+        assert blob.code == base.Code.C84
+    }
+    // The new groups are all beyond use.
+    for i in old..c.groups.len() { for d in mut c.groups[i].disks { d = 4_000_000 } }
+    c.ver += 1
+    b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
+    let .Stored { blob, .. } = put(mut b, mut a, 99, .Data, noise(3000, 1)) else { assert false; return }
+    assert blob.code == base.Code.C44
+}

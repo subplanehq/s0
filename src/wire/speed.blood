@@ -1,0 +1,123 @@
+/// How fast two machines talk over this computer's own network, both on one thread. Run `src/wire/speed.sh`.
+/// Reads are measured alone, and again while uploads fill their connection.
+namespace wire.speed
+
+priv const MIB: u64 = 1048576
+
+priv struct Side { w: wire.Wire, poll: std.sys.Poller, got: u64, bytes: u64 }
+
+priv fn now() -> base.Now needs { std.sys.Clock } { base.Now { mono: std.sys.Clock.now() / 1000, wall: 0 } }
+
+priv fn side(n: u8, port: u16, s: base.Cluster) -> Side needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let c = wire.Config { listen: "127.0.0.1:$port", trusted: false, seed: [n; 32], release: "speed", level: 1, door: wire.Door.none() }
+    let x = Side { w: wire.Wire.new(move c, s), poll: std.sys.Poll.open()?, got: 0, bytes: 0 }
+    x.w.start(mut x.poll)?
+    x
+}
+/// One turn of a server's loop. Returns the `id` of every read that arrived.
+priv fn Side.turn(mut x: Side, mut events: Vec<std.sys.PollEvent>, mut reads: Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut x.poll, mut events, .Some(0))?
+    let out = base.Out.new(base.at(0, .Client))
+    let t = now()
+    for e in events { x.w.ready(mut x.poll, e, t, mut out) }
+    x.w.on_time(mut x.poll, t, mut out)
+    for m in out.mail {
+        x.got += 1
+        if m.msg is .HttpEv { e } { if e is .Body { data } { x.bytes += data.len() } }
+        if m.class is .Read { reads.push(m.id) }
+    }
+}
+priv fn letter(to: u32, id: u64, class: base.Class, data: Vec<u8>) -> base.Mail {
+    base.Mail { from: base.at(0, .Client), to: base.at(to, .Client), id, class, msg: .HttpEv { e: .Body { data: data.clone() } } }
+}
+
+priv struct Two { a: Side, b: Side, events: Vec<std.sys.PollEvent>, ra: Vec<u64>, rb: Vec<u64> }
+
+priv fn Two.turn(mut t: Two) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    t.a.turn(mut t.events, mut t.ra)?
+    t.b.turn(mut t.events, mut t.rb)?
+}
+priv fn body(size: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..size { v.push((i * 31 & 255).to_u8()) }
+    v
+}
+
+/// Bulk: 1 MiB mail, 16 MiB of it on its way at any time. In MB/s.
+priv fn bulk(mut t: Two, count: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let big = body(MIB)
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    while t.b.bytes < count * MIB {
+        while sent < count && sent < t.b.bytes / MIB + 16 { t.a.w.send(mut t.a.poll, letter(2, sent, .Upload, big)); sent += 1 }
+        t.turn()?
+    }
+    t.b.bytes * 1000 / (std.sys.Clock.now() - start)
+}
+/// Mail of 200 bytes a second, 256 on their way at any time.
+priv fn small(mut t: Two, count: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let data = body(200)
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    t.b.got = 0
+    while t.b.got < count {
+        while sent < count && sent < t.b.got + 256 { t.a.w.send(mut t.a.poll, letter(2, sent, .Read, data)); sent += 1 }
+        t.turn()?
+    }
+    count * 1_000_000_000 / (std.sys.Clock.now() - start)
+}
+/// Sorted times of a question of 200 bytes and its answer, in ns.
+priv fn ask(mut t: Two, count: u64, loaded: bool) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let big = body(MIB)
+    let data = body(200)
+    let took: Vec<u64> = []
+    let sent: u64 = 0
+    let before = t.b.bytes / MIB
+    for n in 0..count {
+        t.ra.clear()
+        t.rb.clear()
+        let start = std.sys.Clock.now()
+        t.a.w.send(mut t.a.poll, letter(2, n, .Read, data))
+        let answered = false
+        while t.ra.is_empty() {
+            while loaded && sent < t.b.bytes / MIB - before + 16 { t.a.w.send(mut t.a.poll, letter(2, 0, .Upload, big)); sent += 1 }
+            t.turn()?
+            if !answered && !t.rb.is_empty() {
+                answered = true
+                t.b.w.send(mut t.b.poll, letter(1, n, .Read, data))
+            }
+        }
+        took.push(std.sys.Clock.now() - start)
+    }
+    took.sort()
+    took
+}
+priv fn show(name: str, took: Vec<u64>) needs { std.sys.Stdio } {
+    let n = took.len()
+    std.sys.Stdio.eprintln("question and answer $name: median ${took[n / 2] / 1000} us, p99 ${took[n * 99 / 100] / 1000} us, worst ${took[n - 1] / 1000} us")
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = base.Cluster.empty()
+    s.id = [1, 2, 3]
+    for i in 1..=2u64 {
+        let seed: [u8; 32] = [i.to_u8(); 32]
+        s.nodes.push(base.Node { id: i.to_u32(), name: "", addr: "127.0.0.1:${17000 + i}", key: std.crypto.ed25519_public(seed).to_vec(), zone: "", release: "", state: .Up })
+    }
+    let t = Two { a: side(1, 17001, s)?, b: side(2, 17002, s)?, events: [], ra: [], rb: [] }
+    let start = std.sys.Clock.now()
+    while !(t.a.w.linked(2, .Read) && t.a.w.linked(2, .Upload) && t.b.w.linked(1, .Read)) { t.turn()? }
+    std.sys.Stdio.eprintln("connected after ${(std.sys.Clock.now() - start) / 1000} us")
+    let rate = bulk(mut t, 4096)?
+    std.sys.Stdio.eprintln("bulk, both ends on one core: $rate MB/s")
+    let mails = small(mut t, 500_000)?
+    std.sys.Stdio.eprintln("mail of 200 bytes, both ends on one core: $mails a second")
+    show("alone", ask(mut t, 5_000, false)?)
+    show("during bulk", ask(mut t, 5_000, true)?)
+    t.a.w.stop(mut t.a.poll)
+    t.b.w.stop(mut t.b.poll)
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+}

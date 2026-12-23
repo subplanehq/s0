@@ -1,0 +1,234 @@
+namespace place
+
+/// A machine with `disks` disks of `size` each. Disk IDs are `id * 100 + n`.
+priv fn add(mut c: base.Cluster, id: u32, zone: str, disks: u32, size: u64) {
+    apply(mut c, .SetNode { node: base.Node { id, name: "m$id", addr: "", key: [], zone: zone.clone(), release: "", state: .Up } })
+    for d in 0..disks { apply(mut c, .SetDisk { disk: base.Disk { id: id * 100 + d, node: id, path: "/d$d", serial: "", size, ssd: true, state: .Up } }) }
+}
+priv fn mark(mut c: base.Cluster, id: u32, state: base.NodeState) {
+    for n in c.nodes { if n.id == id { apply(mut c, .SetNode { node: base.Node { state, ..n.clone() } }); return } }
+}
+priv fn few(gone: Vec<u32>, flaw: Flaw) -> Options { Options { gone: gone.clone(), per_disk: 24, even: true, flaw } }
+
+/// Publishes a plan as `control` does. `None` if it breaks a rule on the way.
+priv fn publish(mut c: base.Cluster, p: Plan, gone: Vec<u32>) -> Option<str> {
+    let before = c.clone()
+    let put: Vec<base.Group> = []
+    for g in p.groups { if p.changed.contains(g.id) { put.push(g.clone()) } }
+    apply(mut c, .PutGroups { groups: move put })
+    let alive = alive(before, gone)
+    for g in c.groups {
+        for i in 0..g.disks.len() { for j in 0..i { if g.disks[i] == g.disks[j] && g.disks[i] != NOWHERE { return .Some("two shards on disk ${g.disks[i]}") } } }
+        for i in 0..g.disks.len() { for j in 0..g.from.len() { if i != j && g.disks[i] == g.from[j] && g.disks[i] != NOWHERE && !before.groups.any({ o => o.id == g.id && o.disks[i] == g.disks[i] }) { return .Some("disk ${g.disks[i]} still has shard $j") } } }
+        let .Some(k) = before.group_at(g.id) else { continue }
+        let old = before.groups[k].clone()
+        for i in 0..old.disks.len() {
+            // Every place that may hold a good shard is still named.
+            if g.from[i] != old.from[i] { return .Some("group ${g.id} forgot where shard $i is") }
+            if g.disks[i] != old.disks[i] && old.disks[i] != old.from[i] && alive.contains(old.disks[i]) { return .Some("group ${g.id} moved shard $i on its way") }
+        }
+    }
+    .None
+}
+priv fn arrive(mut c: base.Cluster) { apply(mut c, .Settled { groups: c.groups.clone() }) }
+
+/// Loses every set of `m` machines and counts what is left: the definition of the promise.
+priv fn survives(c: base.Cluster, m: u32) -> bool {
+    let nodes: Vec<u32> = []
+    for n in c.nodes { nodes.push(n.id) }
+    // The same machine twice stands for losing fewer.
+    let n = nodes.len()
+    let homes = homes(c)
+    for g in c.groups {
+        for part in 0..2 {
+            let on: Vec<u32> = []
+            for d in if part == 0 { g.disks } else { g.from } { on.push(if homes.lookup(d) is .Some(h) && h.1 { h.0 } else { base.NO_NODE }) }
+            for x in 0..if m > 0 { n } else { 1 } {
+                for y in x..if m > 1 { n } else { x + 1 } {
+                    for z in y..if m > 2 { n } else { y + 1 } {
+                        let left: u64 = 0
+                        for o in on { if o != base.NO_NODE && (m == 0 || (o != nodes[x] && o != nodes[y] && o != nodes[z])) { left += 1 } }
+                        if left < g.code.data() { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Grows or shrinks by one step, checking the promise in force before, during and after.
+priv fn step(mut c: base.Cluster) {
+    let p = plan_with(c, few([], .None))
+    assert !p.short && p.stuck == 0
+    assert publish(mut c, p, []) == .None
+    assert survives(c, c.promise)
+    arrive(mut c)
+    // Limits may allow more only once the first moves have arrived.
+    let q = plan_with(c, few([], .None))
+    assert publish(mut c, q, []) == .None
+    assert survives(c, c.promise)
+    arrive(mut c)
+    assert survives(c, q.promise) && kept(c) is .Some(k) && k >= q.promise
+    if q.promise > c.promise { apply(mut c, .SetPromise { m: q.promise }) }
+}
+
+priv fn grow_and_shrink(per: u32) {
+    let c = base.Cluster.empty()
+    let last: u32 = 0
+    for n in [1u32, 3, 4, 6, 12] {
+        for id in last..n { add(mut c, id, "", per, 1 << 40) }
+        last = n
+        step(mut c)
+        assert c.promise == promise_of(n.to_u64())
+    }
+    for n in [6u32, 4, 3, 1] {
+        // Lower the promise first, or leaving is refused.
+        for id in n..last { mark(mut c, id, .Leaving) }
+        assert plan_with(c, few([], .None)).short == (promise_of(n.to_u64()) < c.promise)
+        apply(mut c, .Setting { name: "promise", value: "${promise_of(n.to_u64())}" })
+        apply(mut c, .SetPromise { m: promise_of(n.to_u64()) })
+        step(mut c)
+        for g in c.groups { for d in g.disks { assert c.node_of(d) < n } }
+        for id in n..last { apply(mut c, .DropNode { id }) }
+        last = n
+        assert survives(c, c.promise)
+    }
+}
+test "growing 1, 3, 4, 6, 12 and back keeps the promise: 12 disks each" { grow_and_shrink(12) }
+test "growing with 1 disk each: copies get wider" {
+    let c = base.Cluster.empty()
+    // From 5 to 6 machines this costs space, so the operator has to ask for it.
+    apply(mut c, .Setting { name: "promise", value: "3" })
+    for n in 0..12u32 {
+        add(mut c, n, "", 1, 1 << 40)
+        if n == 1 { mark(mut c, n, .Waiting); continue }
+        mark(mut c, 1, .Up)
+        step(mut c)
+        assert c.promise == promise_of(n.to_u64() + 1)
+    }
+    assert plan(c).code == base.Code.C84
+}
+
+test "a dead machine: healed at 5 machines, waits for a new one at 3" {
+    for n in [3u32, 5] {
+        let c = example(n, if n == 3 { 3 } else { 4 })
+        let p = plan_with(c, few([0], .None))
+        assert p.short == (n == 3) && (p.stuck > 0) == (n == 3)
+        assert publish(mut c, p, [0]) == .None
+        if n == 5 { arrive(mut c); mark(mut c, 0, .Down); assert survives(c, 1); continue }
+        // Its replacement takes over.
+        add(mut c, 7, "", 3, 1 << 40)
+        let q = plan_with(c, few([0], .None))
+        assert !q.short && q.stuck == 0
+        assert publish(mut c, q, [0]) == .None
+        arrive(mut c)
+        apply(mut c, .DropNode { id: 0 })
+        assert survives(c, 1)
+    }
+}
+
+test "a blank disk is refilled" {
+    let c = example(3, 4)
+    for d in c.disks { if d.id == 101 { apply(mut c, .SetDisk { disk: base.Disk { state: .Out, ..d.clone() } }); break } }
+    apply(mut c, .SetDisk { disk: base.Disk { id: 150, node: 1, path: "/d1", serial: "", size: 1 << 40, ssd: true, state: .Up } })
+    let p = plan_with(c, few([], .None))
+    assert p.stuck == 0 && publish(mut c, p, []) == .None
+    let n: u64 = 0
+    for g in c.groups { assert !g.disks.contains(101); if g.disks.contains(150) { n += 1 } }
+    assert n > 10
+}
+
+test "zones: any one zone can go if there are three" {
+    let c = base.Cluster.empty()
+    for n in 0..6u32 { add(mut c, n, "z${n % 3}", 4, 1 << 40) }
+    let p = plan_with(c, few([], .None))
+    assert p.promise == 2 && p.code == base.Code.C84
+    for g in p.groups { for z in 0..3u32 { let k: u64 = 0; for d in g.disks { if c.node_of(d) % 3 == z { k += 1 } }; assert k <= 4 } }
+    let seen: Vec<u32> = []
+    for v in choose_voters(c, [], 3) { seen.push(v.node % 3); assert v.note_disk != v.log_disk }
+    seen.sort()
+    assert seen == [0, 1, 2]
+}
+
+test "a higher promise that costs space waits for the operator" {
+    let c = base.Cluster.empty()
+    for n in 0..5u32 { add(mut c, n, "", 4, if n < 3 { 1 << 40 } else { 8 << 40 }) }
+    apply(mut c, .Setting { name: "code", value: "8+4" })
+    step(mut c)
+    assert c.promise == 1
+    add(mut c, 5, "", 4, 8 << 40)
+    let p = plan_with(c, few([], .None))
+    assert p.promise == 1 && p.could == .Some(2)
+    apply(mut c, .Setting { name: "promise", value: "2" })
+    let q = plan_with(c, few([], .None))
+    assert q.usable < p.usable && q.could == .None
+    step(mut c)
+    assert c.promise == 2
+}
+
+test "usable space matches docs/operations.md" {
+    // Two decimals of the table under "Grow", in units of one machine.
+    let table: Vec<(u32, u64, u64)> = [(3, 0, 150), (4, 0, 200), (8, 0, 533), (12, 0, 800), (8, 25, 550), (8, 400, 640), (12, 400, 873)]
+    for row in table {
+        let c = base.Cluster.empty()
+        for n in 0..row.0 { add(mut c, n, "", 12, 1 << 40) }
+        if row.1 > 0 { add(mut c, row.0, "", 12, (1 << 40) / 100 * row.1) }
+        let got = plan_with(c, few([], .None)).usable / ((12 << 40) / 1000)
+        assert (got + 5) / 10 == row.2
+    }
+}
+
+test "disks fill evenly, by size" {
+    let c = base.Cluster.empty()
+    for n in 0..8u32 { add(mut c, n, "", 6, if n % 2 == 0 { 1 << 40 } else { 2 << 40 }) }
+    let p = plan(c)
+    let small: Vec<u64> = []
+    let big: Vec<u64> = []
+    for d in c.disks { let k: u64 = 0; for g in p.groups { if g.disks.contains(d.id) { k += 1 } }; if d.node % 2 == 0 { small.push(k) } else { big.push(k) } }
+    small.sort()
+    big.sort()
+    // 96 on average: 64 on the small ones, 128 on the large.
+    assert small[0] >= 60 && small[23] <= 68 && big[0] >= 122 && big[23] <= 134
+}
+
+/// Random clusters that gain and lose machines and disks while shards are still on their way.
+priv fn rules(flaw: Flaw, trials: u64) -> verify.Proof<()> {
+    verify.check(.{ name: "plan", seed: 11, trials }) { mut t =>
+        let c = base.Cluster.empty()
+        let next: u32 = 0
+        for _ in 0..t.uint_span(1, 7) { add(mut c, next, "z${t.pick(3)}", t.uint_span(1, 5).to_u32(), t.uint_span(1, 8) << 38); next += 1 }
+        let gone: Vec<u32> = []
+        let good = true
+        for _ in 0..t.uint_span(2, 6) {
+            let p = plan_with(c, few(gone, flaw))
+            let again = plan_with(c, few(gone, flaw))
+            if publish(mut c, p, gone) != .None || again.groups != p.groups { good = false; break }
+            // New places never hold more on one machine than the promise in force allows, unless nothing else did before.
+            if gone.is_empty() && !p.short && p.stuck == 0 && !survives(c, c.promise) { good = false; break }
+            if t.pick(2) == 0 {
+                arrive(mut c)
+                if gone.is_empty() && p.stuck == 0 && p.promise > c.promise && kept(c) is .Some(k) && k >= p.promise { apply(mut c, .SetPromise { m: p.promise }) }
+                if p.stuck == 0 && !p.short { for g in gone { apply(mut c, .DropNode { id: g }) }; gone = [] }
+            }
+            if !gone.is_empty() { continue }
+            match t.pick(4) {
+                0 | 1 => { add(mut c, next, "z${t.pick(3)}", t.uint_span(1, 5).to_u32(), t.uint_span(1, 8) << 38); next += 1 }
+                2 => gone.push(c.nodes[t.pick(c.nodes.len())].id),
+                _ => mark(mut c, c.nodes[t.pick(c.nodes.len())].id, .Leaving),
+            }
+        }
+        good
+    }
+}
+test "plans keep the promise in force, and forget no shard" { rules(.None, 400).assert_ok() }
+test "mistake: any number of shards on a machine" { verify.breaks("NoLimit", rules(.NoLimit, 400), .{}).assert_caught() }
+test "mistake: a shard on its way is sent elsewhere" { verify.breaks("MoveTwice", rules(.MoveTwice, 400), .{}).assert_caught() }
+test "mistake: the old place is forgotten" { verify.breaks("ForgetFrom", rules(.ForgetFrom, 400), .{}).assert_caught() }
+
+test "64 machines with 12 disks each" {
+    let c = example(63, 12)
+    add(mut c, 63, "", 12, 1 << 40)
+    let p = plan(c)
+    assert p.stuck == 0 && p.promise == 3
+}

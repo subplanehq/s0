@@ -29,6 +29,8 @@ pub const GUESTS_MAX: u64 = 16
 pub const QUEUE_MAX: u64 = 268435456
 /// What one call reads or writes on one connection, so that no connection keeps the others waiting.
 priv const TURN: u64 = 1048576
+priv const TURN_BULK: u64 = 262144
+priv fn turn_of(c: base.Class) -> u64 { if c is .Read { TURN } else { TURN_BULK } }
 /// Both sides dialed at once. Nothing to tell anyone about.
 priv const ALREADY: str = "already connected"
 priv const NOTES_MAX: u64 = 100
@@ -288,7 +290,8 @@ priv fn Wire.flush(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { std
     let i = slot.to_u64()
     if t.conns[i].fd < 0 || t.conns[i].connecting { return }
     let total: u64 = 0
-    while total < TURN {
+    let most = turn_of(t.conns[i].link.class())
+    while total < most {
         t.conns[i].link.fill()
         if t.conns[i].link.tx.is_empty() { break }
         match send_raw(t.conns[i].fd, t.conns[i].link.tx, 0) {
@@ -590,7 +593,8 @@ pub fn Wire.ready(mut t: Wire, mut poll: std.sys.Poller, e: std.sys.PollEvent, n
     }
     if e.readable || e.hangup || e.error {
         let total: u64 = 0
-        while total < TURN && t.conns[i].fd >= 0 {
+        let most = turn_of(t.conns[i].link.class())
+        while total < most && t.conns[i].fd >= 0 {
             let ended = false
             match recv_raw(t.conns[i].fd, mut t.conns[i].link.rx, 262144) {
                 .Bytes(n) => total += n,

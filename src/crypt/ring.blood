@@ -1,0 +1,154 @@
+/// The server's keys, and the file they come from.
+///
+/// ```text
+/// s0-keys 1
+/// # name version source ...
+/// s0      1 raw   BASE64-OF-32-BYTES
+/// payroll 1 vault KEY-IN-VAULT vault:v1:...
+/// payroll 2 raw   BASE64-OF-32-BYTES next
+/// ```
+namespace crypt
+
+/// The key for `AES256`. Any other name is a key that clients choose with `aws:kms`.
+pub const SERVER_KEY: str = "s0"
+
+priv struct Key { name: str, version: u32, next: bool, secret: [u8; 32] }
+
+/// The server's keys, unwrapped, held in memory only.
+pub struct Ring {
+    priv keys: Vec<Key>
+    /// Encrypts with the server key when neither the request nor the bucket asks for anything.
+    pub always: bool
+    /// Accepts customer keys over plain HTTP. Only for a network declared private.
+    pub plain_http: bool
+    /// Refuses customer keys unless the bucket's `BlockedEncryptionTypes` is `NONE`, as new AWS buckets do.
+    pub customer_opt_in: bool
+}
+/// Without server keys. Customer keys still work.
+pub fn Ring.none() -> Ring { Ring { keys: [], always: false, plain_http: false, customer_opt_in: false } }
+
+/// Never holds a secret, so it can be logged.
+@derive(Eq, Show)
+pub struct BadKeys { pub line: u64, pub why: str }
+
+/// The version that new objects use: the highest one that isn't marked `next`.
+priv fn current_key(r: Ring, name: str) -> Option<Key> {
+    let best: Option<Key> = .None
+    for k in r.keys {
+        if k.name != name || k.next { continue }
+        if best is .Some(b) && b.version > k.version { continue }
+        best = .Some(k.clone())
+    }
+    best
+}
+priv fn find_key(r: Ring, name: str, version: u32) -> Option<Key> {
+    for k in r.keys { if k.name == name && k.version == version { return .Some(k.clone()) } }
+    .None
+}
+
+/// A key as an operator may see it. Machines whose prints differ hold different keys.
+@derive(Eq, Show)
+pub struct Print { pub name: str, pub version: u32, pub next: bool, pub print: str }
+pub fn Ring.prints(r: Ring) -> Vec<Print> {
+    let out: Vec<Print> = []
+    for k in r.keys {
+        out.push(Print { name: k.name.clone(), version: k.version, next: k.next, print: std.enc.hex_str(derive([], k.secret, b"s0 print v1", 8)) })
+    }
+    out
+}
+
+/// Where a key's bytes come from.
+priv enum Source { Raw { secret: [u8; 32] }, Vault { key: str, sealed: str } }
+priv struct Line { at: u64, name: str, version: u32, next: bool, source: Source }
+
+priv fn good_name(t: str) -> bool {
+    if t.is_empty() || t.len() > NAME_MAX { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':' || c == '/') { return false }
+    }
+    true
+}
+
+priv fn lines(text: str) -> Vec<Line> fails { BadKeys } {
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    let begun = false
+    for raw in text.lines() {
+        at += 1
+        let w: Vec<str> = []
+        for p in raw.replace("\t", " ").replace("\r", " ").split(" ") { if !p.is_empty() { w.push(p.clone()) } }
+        if w.is_empty() || w[0].starts_with("#") { continue }
+        if !begun {
+            if w.len() != 2 || w[0] != "s0-keys" || w[1] != "1" { fail BadKeys { line: at, why: "the first line must be: s0-keys 1" } }
+            begun = true
+            continue
+        }
+        if w.len() < 4 { fail BadKeys { line: at, why: "expected: name version source key" } }
+        if !good_name(w[0]) { fail BadKeys { line: at, why: "a name has 1 to $NAME_MAX letters, digits and -_.:/" } }
+        let v = try { std.num.parse_u64(w[1])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if v == 0 || v > 0xffffffff { fail BadKeys { line: at, why: "a version is a number from 1" } }
+        let next = w[w.len() - 1] == "next"
+        let count = if next { w.len() - 1 } else { w.len() }
+        let source = if w[2] == "raw" && count == 4 {
+            let b = decode(w[3])
+            if b.len() != 32 { fail BadKeys { line: at, why: "a raw key is 32 bytes in base64" } }
+            Source.Raw { secret: first32(b) }
+        } else if w[2] == "vault" && count == 5 && good_name(w[3]) && w[4].starts_with("vault:") {
+            Source.Vault { key: w[3].clone(), sealed: w[4].clone() }
+        } else { fail BadKeys { line: at, why: "a source is: raw KEY, or: vault NAME vault:v1:..." } }
+        for l in out { if l.name == w[0] && l.version.to_u64() == v { fail BadKeys { line: at, why: "this version is already on line ${l.at}" } } }
+        out.push(Line { at, name: w[0].clone(), version: v.to_u32(), next, source: move source })
+    }
+    if !begun { fail BadKeys { line: 1, why: "the first line must be: s0-keys 1" } }
+    for l in out {
+        let usable = false
+        for o in out { if o.name == l.name && !o.next { usable = true } }
+        if !usable { fail BadKeys { line: l.at, why: "every version of ${l.name} is marked next" } }
+    }
+    out
+}
+
+/// A line for the file. `seed` is 32 fresh random bytes. The operator keeps a copy: without its key,
+/// an object can never be read again.
+pub fn new_line(name: str, version: u32, seed: [u8]) -> str requires seed.len() == 32 && good_name(name) && version > 0 {
+    "$name $version raw ${std.enc.base64_str(seed, .Standard)}"
+}
+
+/// Vault's address and token. OpenBao speaks the same protocol.
+pub struct Vault { pub url: str, pub token: str }
+
+/// Reads a key file. Keys that Vault wrapped are unwrapped now, so Vault isn't asked again until the next
+/// load: if it goes down, a running server goes on. All keys load, or none.
+pub fn load(text: str, vault: Option<Vault>) -> Ring needs { base.Outbound } fails { BadKeys, base.Unreachable } {
+    let r = Ring.none()
+    for l in lines(text)? {
+        let secret: [u8; 32] = match l.source {
+            .Raw { secret } => secret,
+            .Vault { key, sealed } => {
+                let .Some(v) = vault else { fail BadKeys { line: l.at, why: "this key needs Vault, but no address is set" } }
+                unwrap_with(v, key, sealed, l.at)?
+            }
+        }
+        let zero: [u8; 32] = [0; 32]
+        if std.crypto.ct_eq(secret, zero) { fail BadKeys { line: l.at, why: "the key is all zeros" } }
+        r.keys.push(Key { name: l.name.clone(), version: l.version, next: l.next, secret })
+    }
+    r
+}
+
+priv fn unwrap_with(v: Vault, key: str, sealed: str, line: u64) -> [u8; 32] needs { base.Outbound } fails { BadKeys, base.Unreachable } {
+    let path = "/v1/transit/decrypt/$key"
+    let text = "{\"ciphertext\":${std.json.encode(sealed)}}"
+    let body = std.bytes.of_str(text)
+    let head = base.Head { method: "POST", path: path.clone(), query: "", headers: [("content-type", "application/json"), ("x-vault-token", v.token.clone())],
+        length: .Some(body.len()), peer: "", tls: v.url.starts_with("https://") }
+    let a = base.Outbound.call(base.HttpCall { url: "${v.url}$path", head, body: move body, timeout_ms: 10000 })?
+    // Vault says 503 while it is sealed. That passes, unlike a refusal.
+    if a.status >= 500 { fail base.Unreachable { why: "Vault answered ${a.status}" } }
+    if a.status != 200 { fail BadKeys { line, why: "Vault refused to unwrap this key: ${a.status}" } }
+    let plain = try { std.json.Cursor.new(a.body).field("data")?.field("plaintext")?.as_str()? } catch { std.json.Bad { .. } => "" }
+    let b = decode(plain)
+    if b.len() != 32 { fail BadKeys { line, why: "Vault's answer isn't a key of 32 bytes" } }
+    first32(b)
+}

@@ -123,7 +123,7 @@ The shard size and code are fields in the blob header, so they can change later.
 
 ### Conditions, retries and multipart
 
-- **The leader judges conditions** such as "only if absent", and writes the verdict into the entry. It judges only when no earlier write to that key is still unapplied. Followers can't judge, because they have no tables.
+- **The leader judges conditions** such as "only if absent", and writes the answer and the resulting rows into the entry. It judges only when no earlier write to that key is still unapplied. Followers can't judge, because they have no tables.
 - **Refusals are remembered like successes.** Otherwise a late copy of a refused PUT could succeed after its data was freed.
 - **Each gateway start is a session** with a number from the log. Blob IDs are `session.sequence`, so creating one asks nobody. The number includes a restore generation, so IDs don't repeat after a restore.
 - **Client retries** that carry the same request ID (`amz-sdk-invocation-id`) take effect once and get the first answer, for 5 minutes. The window is *unproven*. At 65,000 writes/s it costs about 470 MB of memory (*derived* at 24 bytes each).
@@ -347,7 +347,7 @@ We go on with the recommendation until med says otherwise.
 - **Protecting reads while a checkpoint is saved** works for the processor but not yet for the disk. Test this first on a real NVMe drive.
 - **Upgrades with mixed versions** have no model.
 - **Placing shards of 16 to 64 KB directly,** outside the shard log. It would cut both cleaning and index memory, for up to 25% padding. Worth a test before the format is fixed.
-- **Encryption at rest.** Encrypted blocks break the free link to the client's checksum, so it needs its own design.
+- **Encryption at rest** has its own page: [encryption.md](encryption.md).
 - **Several sites**, two-way replication and event notifications.
 - **The protocol between machines** and how machines prove who they are to each other. [Running s0](operations.md) covers joining.
 - **The whole design** hasn't been attacked by a red team since these changes.
