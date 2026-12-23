@@ -4,35 +4,97 @@ namespace auth
 priv const MAX_LINE: u64 = 1024
 priv const MAX_TRAILERS: u64 = 16
 
-priv struct Summer { kind: base.SumKind, crc: u64, sha1: std.crypto.Sha1, sha256: std.crypto.Sha256, want: Vec<u8> }
+/// One running checksum: only the state its kind needs.
+priv enum Running {
+    Crc { crc: u64 }
+    Md5 { h: coding.Md5 }
+    Sha1 { h: std.crypto.Sha1 }
+    Sha256 { h: std.crypto.Sha256 }
+    Sha512 { h: std.crypto.Sha512 }
+    Xxh64 { h: std.hash.Xxh64 }
+    /// Both `Xxh3` and `Xxh128`.
+    Xxh3 { h: Xxh3 }
+}
+/// A checksum of bytes as they come. `s3` computes with it what no client claimed.
+pub struct Summer { kind: base.SumKind, run: Running, want: Vec<u8> }
+pub fn Summer.new(kind: base.SumKind) -> Summer { sum_start(kind, []) }
+pub fn Summer.add(mut s: Summer, d: [u8]) { sum_add(mut s, d) }
+pub fn Summer.finish(move s: Summer) -> base.Sum {
+    let kind = s.kind
+    base.Sum { kind, value: sum_finish(move s), full: true }
+}
+
+priv const KINDS: [base.SumKind; 10] = [.Crc32, .Crc32c, .Crc64Nvme, .Sha1, .Sha256, .Md5, .Sha512, .Xxh64, .Xxh3, .Xxh128]
 
 priv fn sum_name(k: base.SumKind) -> str {
-    match k { .Crc32 => "x-amz-checksum-crc32", .Crc32c => "x-amz-checksum-crc32c", .Crc64Nvme => "x-amz-checksum-crc64nvme", .Sha1 => "x-amz-checksum-sha1", .Sha256 => "x-amz-checksum-sha256" }
+    match k {
+        .Crc32 => "x-amz-checksum-crc32", .Crc32c => "x-amz-checksum-crc32c", .Crc64Nvme => "x-amz-checksum-crc64nvme",
+        .Sha1 => "x-amz-checksum-sha1", .Sha256 => "x-amz-checksum-sha256", .Sha512 => "x-amz-checksum-sha512", .Md5 => "x-amz-checksum-md5",
+        .Xxh64 => "x-amz-checksum-xxhash64", .Xxh3 => "x-amz-checksum-xxhash3", .Xxh128 => "x-amz-checksum-xxhash128",
+    }
 }
-priv fn sum_len(k: base.SumKind) -> u64 { match k { .Crc32 => 4, .Crc32c => 4, .Crc64Nvme => 8, .Sha1 => 20, .Sha256 => 32 } }
+priv fn sum_len(k: base.SumKind) -> u64 {
+    match k { .Crc32 | .Crc32c => 4, .Crc64Nvme | .Xxh64 | .Xxh3 => 8, .Md5 | .Xxh128 => 16, .Sha1 => 20, .Sha256 => 32, .Sha512 => 64 }
+}
 priv fn sum_kind(name: str) -> Option<base.SumKind> {
-    for k in [base.SumKind.Crc32, base.SumKind.Crc32c, base.SumKind.Crc64Nvme, base.SumKind.Sha1, base.SumKind.Sha256] { if sum_name(k) == name { return .Some(k) } }
+    for k in KINDS { if sum_name(k) == name { return .Some(k) } }
     .None
 }
 
-priv fn sum_start(kind: base.SumKind, move want: Vec<u8>) -> Summer { Summer { kind, crc: 0, sha1: std.crypto.Sha1.new(), sha256: std.crypto.Sha256.new(), want: move want } }
+priv fn sum_start(kind: base.SumKind, move want: Vec<u8>) -> Summer {
+    let run: Running = match kind {
+        .Crc32 | .Crc32c | .Crc64Nvme => Running.Crc { crc: 0 },
+        .Md5 => .Md5 { h: coding.Md5.new() },
+        .Sha1 => .Sha1 { h: std.crypto.Sha1.new() },
+        .Sha256 => .Sha256 { h: std.crypto.Sha256.new() },
+        .Sha512 => .Sha512 { h: std.crypto.Sha512.new() },
+        .Xxh64 => .Xxh64 { h: std.hash.Xxh64.new(0) },
+        .Xxh3 | .Xxh128 => .Xxh3 { h: xxh_start() },
+    }
+    Summer { kind, run: move run, want: move want }
+}
 priv fn sum_add(mut s: Summer, d: [u8]) {
-    match s.kind {
-        .Crc32 => { s.crc = coding.crc32(s.crc.to_u32(), d).to_u64() }
-        .Crc32c => { s.crc = coding.crc32c(s.crc.to_u32(), d).to_u64() }
-        .Crc64Nvme => { s.crc = coding.crc64nvme(s.crc, d) }
-        .Sha1 => s.sha1.update(d),
-        .Sha256 => s.sha256.update(d),
+    let kind = s.kind
+    // Taken out and put back: a match can't change a payload in place.
+    s.run = match std.mem.replace(mut s.run, .Crc { crc: 0 }) {
+        .Crc { crc } => .Crc { crc: match kind { .Crc32 => coding.crc32(crc.to_u32(), d).to_u64(), .Crc32c => coding.crc32c(crc.to_u32(), d).to_u64(), _ => coding.crc64nvme(crc, d) } },
+        .Md5 { h } => { let g = move h; g.update(d); Running.Md5 { h: move g } }
+        .Sha1 { h } => { let g = move h; g.update(d); Running.Sha1 { h: move g } }
+        .Sha256 { h } => { let g = move h; g.update(d); Running.Sha256 { h: move g } }
+        .Sha512 { h } => { let g = move h; g.update(d); Running.Sha512 { h: move g } }
+        .Xxh64 { h } => { let g = move h; g.update(d); Running.Xxh64 { h: move g } }
+        .Xxh3 { h } => { let g = move h; xxh_add(mut g, d); Running.Xxh3 { h: move g } }
     }
 }
-/// Big-endian, as S3 shows them.
-priv fn sum_finish(mut s: Summer) -> Vec<u8> {
-    if s.kind is .Sha1 { return s.sha1.finish().to_vec() }
-    if s.kind is .Sha256 { return s.sha256.finish().to_vec() }
-    let n = sum_len(s.kind)
+priv fn big_endian(n: u64, len: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    for i in 0..n { out.push((s.crc >> ((n - 1 - i) * 8)).to_u8()) }
+    for i in 0..len { out.push((n >> ((len - 1 - i) * 8)).to_u8()) }
     out
+}
+/// Big-endian, as S3 shows them.
+priv fn sum_finish(move s: Summer) -> Vec<u8> {
+    let kind = s.kind
+    match move s.run {
+        .Crc { crc } => big_endian(crc, sum_len(kind)),
+        .Md5 { h } => (move h).finish().to_vec(),
+        .Sha1 { h } => { let g = move h; g.finish().to_vec() },
+        .Sha256 { h } => { let g = move h; g.finish().to_vec() },
+        .Sha512 { h } => { let g = move h; g.finish().to_vec() },
+        .Xxh64 { h } => big_endian(h.finish(), 8),
+        .Xxh3 { h } => {
+            if kind is .Xxh3 { return big_endian(xxh_64(h), 8) }
+            let (hi, lo) = xxh_128(h)
+            let out = big_endian(hi, 8)
+            out.push_bytes(big_endian(lo, 8))
+            out
+        }
+    }
+}
+/// The checksum of bytes that are all at hand. `listing` makes checksums of part checksums with it.
+pub fn sum_of(kind: base.SumKind, d: [u8]) -> Vec<u8> {
+    let s = sum_start(kind, [])
+    sum_add(mut s, d)
+    sum_finish(move s)
 }
 
 priv fn sum_value(k: base.SumKind, text: str) -> Vec<u8> fails { base.Fault } {
@@ -273,8 +335,7 @@ priv fn finish_body(move b: Body) -> Vec<base.Sum> fails { base.Fault } {
     let out: Vec<base.Sum> = []
     if std.mem.replace(mut b.sum, .None) is .Some(s) {
         let kind = s.kind
-        let h = s.clone()
-        let got = sum_finish(mut h)
+        let got = sum_finish(s.clone())
         if got != s.want { fail bad("BadDigest", "The ${sum_name(kind)} you specified did not match the calculated checksum.") }
         out.push(base.Sum { kind, value: move got, full: true })
     }
