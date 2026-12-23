@@ -1,0 +1,221 @@
+/// For the tests: a disk that lies, as a layer over any `std.sys.Fs`. From spike 6.
+/// Exactly one planned lie is told per run, so every position can be tried in turn.
+namespace wal
+
+@derive(Copy, Eq)
+pub enum Lie {
+    Honest
+    /// Reported as done, never stored.
+    LostWrite
+    /// Reads see the new bytes until the next `reboot`, then the old ones are back.
+    LostAtReboot
+    /// Stored `by` bytes later (or earlier, if `back`).
+    Misplaced { by: u64, back: bool }
+    /// Only the first (or last) half is stored.
+    Torn { last: bool }
+    /// A read answers with the bytes `by` further on (or back).
+    WrongRead { by: u64, back: bool }
+    /// The sync fails and the unsaved bytes are gone at once, as `SimFs` models it.
+    SyncDrops
+    /// The sync fails, reads still see the new bytes, a second sync succeeds, and `reboot` loses them.
+    SyncForgets
+}
+
+pub struct Old {
+    pub path: str
+    pub at: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct LieState {
+    pub lie: Lie
+    /// The write, read or sync (counted from 1) that lies. 0: never.
+    pub nth: u64
+    pub writes: u64
+    pub reads: u64
+    pub syncs: u64
+    pub told: bool
+    pub paths: Map<i32, str>
+    /// What each write since the last sync replaced.
+    pub unsynced: Vec<Old>
+    /// What `reboot` brings back.
+    pub doomed: Vec<Old>
+}
+
+fn LieState.fresh() -> LieState {
+    LieState { lie: .Honest, nth: 0, writes: 0, reads: 0, syncs: 0, told: false, paths: Map.new(), unsynced: [], doomed: [] }
+}
+
+pub shareable service Lies {
+    fn arm(lie: Lie, nth: u64);
+    fn counts() -> (u64, u64, u64);
+    /// Whether the planned lie was told. A misdirected read counts only if it returned different bytes.
+    fn told() -> bool;
+    fn tell();
+    fn opened(raw: i32, path: str);
+    fn path_of(raw: i32) -> str;
+    fn next_write() -> Lie;
+    fn next_read() -> Lie;
+    fn next_sync() -> Lie;
+    fn wrote(old: Old, doom: bool);
+    fn synced(path: str, forget: bool) -> Vec<Old>;
+    fn take_doomed() -> Vec<Old>;
+    fn gone(path: str);
+}
+
+fn overlaps(a: Old, b: Old) -> bool {
+    a.path == b.path && a.at < b.at + b.bytes.len() && b.at < a.at + a.bytes.len()
+}
+
+pub layer Lies.Live(): Lies {
+    let s: Shared<Mutex<LieState>> = Shared.new_mutex<LieState>(LieState.fresh())
+    fn arm(lie: Lie, nth: u64) {
+        Shared.with_mutex<LieState, ()>(s) { mut m =>
+            m = LieState { lie, nth, ..LieState.fresh() }
+        }
+    }
+    fn counts() -> (u64, u64, u64) {
+        Shared.with_mutex<LieState, (u64, u64, u64)>(s) { mut m => (m.writes, m.reads, m.syncs) }
+    }
+    fn told() -> bool { Shared.with_mutex<LieState, bool>(s) { mut m => m.told } }
+    fn tell() { Shared.with_mutex<LieState, ()>(s) { mut m => m.told = true } }
+    fn opened(raw: i32, path: str) {
+        Shared.with_mutex<LieState, ()>(s) { mut m => m.paths.insert(raw, path.clone()) }
+    }
+    fn path_of(raw: i32) -> str {
+        Shared.with_mutex<LieState, str>(s) { mut m => m.paths.lookup(raw) ?? "" }
+    }
+    fn next_write() -> Lie {
+        Shared.with_mutex<LieState, Lie>(s) { mut m =>
+            m.writes += 1
+            let mine = m.lie is .LostWrite | .LostAtReboot | .Misplaced { .. } | .Torn { .. }
+            if mine && m.writes == m.nth {
+                m.told = true
+                m.lie
+            } else { Lie.Honest }
+        }
+    }
+    fn next_read() -> Lie {
+        Shared.with_mutex<LieState, Lie>(s) { mut m =>
+            m.reads += 1
+            if (m.lie is .WrongRead { .. }) && m.reads == m.nth {
+                m.lie
+            } else { Lie.Honest }
+        }
+    }
+    fn next_sync() -> Lie {
+        Shared.with_mutex<LieState, Lie>(s) { mut m =>
+            m.syncs += 1
+            if (m.lie is .SyncDrops | .SyncForgets) && m.syncs == m.nth {
+                m.told = true
+                m.lie
+            } else { Lie.Honest }
+        }
+    }
+    fn wrote(old: Old, doom: bool) {
+        Shared.with_mutex<LieState, ()>(s) { mut m =>
+            // A later good write over the same place replaces what a reboot would bring back.
+            m.doomed.retain { d => !overlaps(d, old) }
+            if doom { m.doomed.push(old.clone()) } else { m.unsynced.push(old.clone()) }
+        }
+    }
+    fn synced(path: str, forget: bool) -> Vec<Old> {
+        Shared.with_mutex<LieState, Vec<Old>>(s) { mut m =>
+            let mine: Vec<Old> = m.unsynced.filter { o => o.path == path }
+            m.unsynced.retain { o => o.path != path }
+            if forget { for o in mine { m.doomed.push(o.clone()) } }
+            mine
+        }
+    }
+    fn take_doomed() -> Vec<Old> {
+        Shared.with_mutex<LieState, Vec<Old>>(s) { mut m => std.mem.take(mut m.doomed) }
+    }
+    fn gone(path: str) {
+        Shared.with_mutex<LieState, ()>(s) { mut m =>
+            m.doomed.retain { o => o.path != path }
+            m.unsynced.retain { o => o.path != path }
+        }
+    }
+}
+
+fn eio(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EIO, path) }
+
+pub layer std.sys.Fs.Lying: std.sys.Fs needs { std.sys.Fs, Lies } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        Lies.opened(fd.borrow().raw_fd(), path)
+        fd
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let lie = Lies.next_write()
+        let n = bytes.len()
+        if lie is .LostWrite { return n }
+        let from: u64 = 0
+        let to: u64 = n
+        let pos = at
+        if lie is .Misplaced { by, back } {
+            if back && by > at { return n }
+            pos = if back { at - by } else { at + by }
+            if pos + n > std.sys.Fs.size(fd)? { return n }
+        }
+        if lie is .Torn { last } {
+            if last { from = n / 2 } else { to = n / 2 }
+        }
+        let old = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, pos + from, to - from, mut old)?
+        // Past the file's old end, losing the write leaves zeros.
+        old.resize(to - from, 0)
+        let _ = std.sys.Fs.write_at(fd, pos + from, bytes[from..to])?
+        Lies.wrote(Old { path: Lies.path_of(fd.borrow().raw_fd()), at: pos + from, bytes: std.bytes.Bytes.into_vec(move old) }, lie is .LostAtReboot)
+        n
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let lie = Lies.next_read()
+        let pos = at
+        if lie is .WrongRead { by, back } {
+            if back { if by <= at { pos = at - by } } else if at + by + len <= std.sys.Fs.size(fd)? { pos = at + by }
+        }
+        if pos != at {
+            let right = std.bytes.Bytes.new()
+            let wrong = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, at, len, mut right)?
+            let _ = std.sys.Fs.read_at(fd, pos, len, mut wrong)?
+            if !right.view_of().eq(wrong.view_of()) { Lies.tell() }
+        }
+        std.sys.Fs.read_at(fd, pos, len, mut into)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let lie = Lies.next_sync()
+        let path = Lies.path_of(fd.borrow().raw_fd())
+        let olds = Lies.synced(path, lie is .SyncForgets)
+        if lie is .SyncDrops {
+            for i in 0..olds.len() {
+                let o = olds.get_cloned(olds.len() - 1 - i) ?? Old { path: "", at: 0, bytes: [] }
+                let _ = std.sys.Fs.write_at(fd, o.at, o.bytes)?
+            }
+        }
+        std.sys.Fs.sync(fd, how)?
+        if lie is .SyncDrops | .SyncForgets { fail eio(path) }
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        Lies.gone(path)
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Power off and on: whatever the disk only pretended to keep goes back to what it was.
+pub fn reboot() needs { std.sys.Fs, Lies } fails { std.sys.IoError } {
+    let olds = Lies.take_doomed()
+    Lies.arm(.Honest, 0)
+    for i in 0..olds.len() {
+        let o = olds.get_cloned(olds.len() - 1 - i) ?? Old { path: "", at: 0, bytes: [] }
+        // A power cut may have taken the whole file.
+        if !std.sys.Fs.exists(o.path)? { continue }
+        let fd = std.sys.Fs.open(o.path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, o.at, o.bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+}
