@@ -1,0 +1,235 @@
+/// One actor and hand-written mail, for orders of events that random runs hardly ever find.
+namespace raft
+
+priv struct One { a: Raft, now: base.Now, sent: Vec<base.Mail> }
+
+priv const SELF: base.Voter = base.Voter { id: 1, node: 1, log_disk: 0, note_disk: 0 }
+
+priv fn one(found: base.Found, state: base.Cluster, flaw: Flaw) -> One {
+    let a = Raft.new(SELF, found, state, 1)
+    a.flaw = flaw
+    One { a: move a, now: base.Now { mono: 1_000_000, wall: 5000 }, sent: [] }
+}
+
+/// Delivers mail and everything its disks and the blob store answer at once.
+priv fn give(mut o: One, move m: base.Mail) {
+    let queue: Vec<base.Mail> = [move m]
+    let seq: u64 = 0
+    while !queue.is_empty() {
+        let .Ok(x) = try queue.remove(0) else { return }
+        let out = base.Out.new(base.at(1, .Log))
+        o.a.on_mail(o.now, move x, mut out)
+        answer(mut o, mut queue, move out.mail, mut seq)
+    }
+}
+priv fn answer(mut o: One, mut queue: Vec<base.Mail>, move mail: Vec<base.Mail>, mut seq: u64) {
+    for y in move mail {
+        let back: base.Msg = match y.msg {
+            .WalReq { r } => .WalRsp { r: .Saved { last: NIL } },
+            .BlobReq { r } => if r is .Put { data, .. } {
+                seq += 1
+                .BlobRsp { r: .Stored { blob: base.BlobRef { id: base.BlobId { session: 1, seq }, group: 0, code: .C44, unit: 0, len: 0 }, crc: coding.crc32(0, data) } }
+            } else { continue },
+            _ => { o.sent.push(move y); continue }
+        }
+        queue.push(base.Mail { from: y.to, to: y.from, id: y.id, class: .Read, msg: move back })
+    }
+}
+priv fn wait(mut o: One, ms: u64) {
+    for _ in 0..ms / 10 {
+        o.now = base.Now { mono: o.now.mono + 10_000, wall: o.now.wall + 10 }
+        let out = base.Out.new(base.at(1, .Log))
+        o.a.on_time(o.now, mut out)
+        let queue: Vec<base.Mail> = []
+        let seq: u64 = 0
+        answer(mut o, mut queue, move out.mail, mut seq)
+        for m in move queue { give(mut o, move m) }
+    }
+}
+priv fn hear(mut o: One, from: u32, move m: base.RaftMsg) {
+    give(mut o, base.Mail { from: base.at(from, .Log), to: base.at(1, .Log), id: (1 << 32) | from.to_u64(), class: .Read, msg: .Raft { m: move m } })
+}
+priv fn req(mut o: One, id: u64, move r: base.LogReq) {
+    give(mut o, base.Mail { from: base.at(1, .Meta), to: base.at(1, .Log), id, class: .Read, msg: .LogReq { r: move r } })
+}
+priv fn yes(mut o: One, from: u32, upto: u64, round: u64) {
+    hear(mut o, from, .AppendRsp { term: o.a.hard.term, ok: true, upto, round, doubt: false, wall: 4000 + from.to_u64() })
+}
+priv fn events(o: One) -> Vec<base.LogEv> {
+    let out: Vec<base.LogEv> = []
+    for m in o.sent { if m.to.role == base.Role.Meta && m.msg is .LogEv { e } { out.push(e.clone()) } }
+    out
+}
+priv fn trio() -> Vec<base.Voter> { [voter(1, 1), voter(2, 2), voter(3, 3)] }
+
+/// Makes it a candidate, and gives it voter 2's vote.
+priv fn elect(mut o: One) {
+    for _ in 0..300 { if o.a.part != .Asking { wait(mut o, 10) } }
+    hear(mut o, 2, .VoteRsp { term: o.a.hard.term + 1, pre: true, yes: true })
+    hear(mut o, 2, .VoteRsp { term: o.a.hard.term, pre: false, yes: true })
+}
+
+/// Returns the clock of a read that was asked while an older round was on its way.
+priv fn late_round(flaw: Flaw) -> (bool, u64) {
+    let o = one(first(trio()), state([]), flaw)
+    elect(mut o)
+    yes(mut o, 2, 2, 1)
+    wait(mut o, 100)
+    let old = o.a.round
+    o.sent.clear()
+    req(mut o, 9, .Confirm)
+    yes(mut o, 2, 2, old)
+    let early = events(o).len() > 0
+    yes(mut o, 2, 2, o.a.round)
+    let clock: u64 = 0
+    for e in events(o) { if e is .ReadOk { clock: c } { clock = c } }
+    (early, clock)
+}
+test "an answer to an older round doesn't confirm a read" {
+    let (early, clock) = late_round(.None)
+    assert !early && clock == 4002
+    assert late_round(.OldRound).0
+}
+
+/// Whether an older leader's entry is confirmed by copies alone. A later leader could still replace it.
+priv fn old_term(flaw: Flaw) -> bool {
+    let f = first(trio())
+    f.entries.push(base.Entry { pos: base.LogPos { term: 2, index: 2 }, tag: base.FIRST_TAG, op: .Noop })
+    f.hard.term = 3
+    let o = one(f, state([]), flaw)
+    elect(mut o)
+    yes(mut o, 2, 2, 1)
+    let early = o.a.commit > 0
+    yes(mut o, 2, 3, 1)
+    early || o.a.commit != 3
+}
+test "older entries are confirmed only below one of the leader's own" { assert !old_term(.None) && old_term(.CountOldTerms) }
+
+priv fn fence(term: u64, index: u64) -> base.Entry { base.Entry { pos: base.LogPos { term, index }, tag: base.FIRST_TAG, op: .Fence { n: index } } }
+
+/// A voter that lost entry 3, which it had confirmed to this leader. Is it still in doubt with 2, and then with 3?
+priv fn doubts(flaw: Flaw) -> (bool, bool) {
+    let f = first(trio())
+    f.hard.term = 3
+    f.doubt = true
+    f.noted = base.LogPos { term: 3, index: 3 }
+    let o = one(f, state([]), flaw)
+    hear(mut o, 2, .Append { term: 3, prev: base.LogPos { term: 1, index: 1 }, entries: [fence(3, 2)], commit: 1, round: 1 })
+    let a = o.a.doubt
+    hear(mut o, 2, .Append { term: 3, prev: base.LogPos { term: 3, index: 2 }, entries: [fence(3, 3)], commit: 1, round: 1 })
+    (a, o.a.doubt)
+}
+test "doubt lasts until everything confirmed to this leader is back" {
+    assert doubts(.None) == (true, false)
+    assert !doubts(.DoubtEndsEarly).0
+}
+
+test "a voter in doubt neither votes nor stands" {
+    let f = first(trio())
+    f.doubt = true
+    let o = one(f, state([]), .None)
+    wait(mut o, 5000)
+    hear(mut o, 2, .Vote { term: 5, last: base.LogPos { term: 4, index: 9 }, pre: false })
+    for m in o.sent { assert !(m.msg is .Raft { m: x } && (x is .Vote { .. } || x is .VoteRsp { yes: true, .. })) }
+    assert o.a.hard.vote == base.NO_NODE
+}
+
+priv fn nothing() -> base.Found {
+    base.Found { hard: base.Hard { term: 0, vote: base.NO_NODE }, start: NIL, checkpoint: .None, entries: [], doubt: false, noted: NIL }
+}
+
+test "a new cluster of one starts at once, and confirms up to its first groups without a blob store" {
+    let s = base.Cluster { voters: [SELF], ..base.Cluster.empty() }
+    let o = one(nothing(), s, .None)
+    wait(mut o, 10)
+    assert o.a.led && o.a.commit == 2 && (voters(o.a) ?? []) == [SELF]
+    let g = base.Group { id: 0, code: .Copies { n: 1 }, disks: [1], from: [1] }
+    req(mut o, o.a.hard.term, .Propose { ops: [.Cluster { op: .SetGroups { groups: [g.clone()] } }, .Fence { n: 1 }] })
+    assert o.a.commit == 3 && o.a.shipped == 0
+    let all = base.Cluster { groups: [move g], ..base.Cluster.empty() }
+    give(mut o, base.Mail { from: base.at(1, .Control), to: base.at(1, .Log), id: 0, class: .Read, msg: .State { s: move all } })
+    assert o.a.commit == 4 && o.a.shipped == 4
+    // Judged under an older leader: refused.
+    req(mut o, 77, .Propose { ops: [.Fence { n: 2 }] })
+    assert o.a.log.last().index == 4
+}
+
+test "a machine that joins with an empty log waits to be asked" {
+    let o = one(nothing(), state(trio()), .None)
+    wait(mut o, 5000)
+    assert o.a.hard.term == 0
+}
+
+test "a broken log disk silences the voter" {
+    let o = one(first(trio()), state([]), .None)
+    elect(mut o)
+    yes(mut o, 2, 2, 1)
+    assert o.a.led
+    give(mut o, base.Mail { from: base.at(1, .Wal), to: base.at(1, .Log), id: 99, class: .Read, msg: .WalRsp { r: .Broken { why: "sync" } } })
+    let ev = events(o)
+    assert o.a.broken && ev[ev.len() - 1] is .Lost { .. }
+    // It asked voter 2 to take over.
+    assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .LeadNow { .. } })
+    o.sent.clear()
+    wait(mut o, 3000)
+    assert !o.sent.any({ m => m.msg is .Raft { .. } })
+}
+
+test "nonsense from another machine never traps" {
+    verify.property(seed: 3, trials: 2000) { mut t =>
+        let o = one(first(trio()), state([]), .None)
+        if t.pick(2) == 0 { elect(mut o) }
+        for _ in 0..12 {
+            let m = t.draw<base.RaftMsg>()
+            // Half of the time, small numbers that nearly fit.
+            if t.pick(2) == 0 { m = near(mut t) }
+            hear(mut o, t.pick(4).to_u32(), move m)
+            if t.pick(3) == 0 { wait(mut o, 100) }
+        }
+        o.a.log.last().index >= o.a.commit
+    }
+}
+priv fn near(mut t: std.Tape) -> base.RaftMsg {
+    let term = t.pick(6)
+    let at = base.LogPos { term: t.pick(6), index: t.pick(6) }
+    match t.pick(6) {
+        0 => .Vote { term, last: at, pre: t.bool() },
+        1 => .VoteRsp { term, pre: t.bool(), yes: t.bool() },
+        2 => .AppendRsp { term, ok: t.bool(), upto: t.pick(9), round: t.pick(9), doubt: t.bool(), wall: 0 },
+        3 => .Install { term, checkpoint: base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C44, unit: 0, len: 0 }, at, voters: [], round: 1 },
+        4 => .LeadNow { term },
+        _ => {
+            let entries: Vec<base.Entry> = []
+            for i in 0..t.pick(4) { entries.push(fence(t.pick(6), at.index + i + 1)) }
+            .Append { term, prev: at, entries: move entries, commit: t.pick(9), round: t.pick(9) }
+        }
+    }
+}
+
+test "a log in memory does what a plain list does" {
+    verify.property(seed: 4, trials: 2000) { mut t =>
+        let s = Slots.new(NIL)
+        let all: Vec<base.Entry> = []
+        let gone: u64 = 0
+        let fine = true
+        for k in 0..30 {
+            let end = gone + all.len()
+            match t.pick(5) {
+                0 => { let i = gone + t.pick(all.len() + 1); s.cut(i); all.truncate(i - gone) }
+                1 => {
+                    let i = gone + t.pick(all.len() + 1)
+                    if i > gone { s.trim(all[i - gone - 1].pos); all.drop_front(i - gone); gone = i }
+                }
+                _ => { let e = fence(k, end + 1); s.push(e.clone()); all.push(move e) }
+            }
+            end = gone + all.len()
+            let from = gone + t.pick(all.len() + 1)
+            let to = from + t.pick(end - from + 1)
+            let max = t.pick(100)
+            let fit = s.fit(from, max)
+            fine = fine && s.last().index == end && base.encode(s.some(from, to)) == base.encode(all.slice(from - gone, to - gone))
+            fine = fine && (fit == end || s.bytes(from, fit + 1) > max) && (s.bytes(from, fit) <= max || fit == from + 1)
+        }
+        fine
+    }
+}

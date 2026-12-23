@@ -1,0 +1,512 @@
+/// Whole clusters of the real actor, on a network that loses, doubles, delays and reorders mail. Machines crash,
+/// are cut off and come back, one log disk lies, pieces arrive late or not at all, and voters change.
+/// `Sim.judge` compares everything the actors say with one list of confirmed entries.
+namespace raft
+
+/// Both disks of a voter, as `src/wal` keeps them. A request is done at once or, after a crash, never.
+priv struct Disk { hard: base.Hard, start: base.LogPos, checkpoint: Option<base.BlobRef>, entries: Vec<base.Entry>, note: base.Note }
+
+priv fn blank() -> Disk {
+    let hard = base.Hard { term: 0, vote: base.NO_NODE }
+    Disk { hard, start: NIL, checkpoint: .None, entries: [], note: base.Note { hard, last: NIL, doubt: false } }
+}
+priv fn disk_last(d: Disk) -> base.LogPos { if d.entries.is_empty() { d.start } else { d.entries[d.entries.len() - 1].pos } }
+priv fn disk_term(d: Disk, index: u64) -> Option<u64> {
+    if index == d.start.index { return .Some(d.start.term) }
+    for e in d.entries { if e.pos.index == index { return .Some(e.pos.term) } }
+    .None
+}
+
+/// Returns what was wrong with the request, if anything.
+priv fn disk_do(mut d: Disk, q: base.WalReq) -> str {
+    match q {
+        .Save { hard, cut, entries, doubt } => {
+            if hard.term < d.hard.term { return "the term went back" }
+            if hard.term == d.hard.term && !none(d.hard.vote) && hard.vote != d.hard.vote { return "the vote changed" }
+            if cut is .Some(c) {
+                if c < d.start.index { return "cut before the start" }
+                d.entries.retain { e => e.pos.index <= c }
+                if !d.note.doubt && d.note.last.index > c { d.note.last = disk_last(d) }
+            }
+            for e in entries {
+                if e.pos.index != disk_last(d).index + 1 { return "a gap in the log" }
+                d.entries.push(e.clone())
+            }
+            d.hard = hard
+            d.note = base.Note { hard, last: if doubt { d.note.last } else { disk_last(d) }, doubt }
+        }
+        .Trim { at, checkpoint } => {
+            if at.index <= d.start.index { return "" }
+            if disk_term(d, at.index) == .Some(at.term) { d.entries.retain { e => e.pos.index > at.index } }
+            else { d.entries.clear(); if !d.note.doubt { d.note.last = at } }
+            d.start = at
+            d.checkpoint = .Some(checkpoint)
+        }
+    }
+    ""
+}
+
+/// What `wal.open` reports.
+priv fn disk_open(mut d: Disk) -> base.Found {
+    let n = d.note
+    if n.hard.term > d.hard.term || (n.hard.term == d.hard.term && !none(n.hard.vote)) { d.hard = n.hard }
+    let doubt = n.doubt || (n.last.index > d.start.index && disk_term(d, n.last.index) != .Some(n.last.term))
+    d.note = base.Note { hard: d.hard, last: if doubt { n.last } else { disk_last(d) }, doubt }
+    base.Found { hard: d.hard, start: d.start, checkpoint: d.checkpoint, entries: d.entries.clone(), doubt, noted: d.note.last }
+}
+
+priv struct Machine {
+    me: base.Voter
+    actor: Raft
+    disk: Disk
+    old: Option<Disk>
+    up: bool
+    life: u64
+    /// Confirmed entries it was told, and whether it was told that it leads.
+    told: u64
+    led: u64
+    skew: u64
+}
+priv struct Flying { node: u32, life: u64, id: u64, piece: base.Piece, owner: Vec<u8>, crc: u32 }
+priv struct Reading { node: u32, life: u64, id: u64, need: u64, clock: u64 }
+
+@derive(Copy)
+priv struct Plan { voters: u32, flaw: Flaw, lie: u8, steps: u64, moves: bool, trims: bool, faults: bool, rage: u64, small: bool }
+priv const PLAN: Plan = Plan { voters: 3, flaw: Flaw.None, lie: 0, steps: 4000, moves: true, trims: true, faults: true, rage: 1, small: true }
+
+priv struct Sim {
+    plan: Plan
+    net: proof.Chaos
+    now: base.Now
+    machines: Vec<Machine>
+    /// Every confirmed entry, by index.
+    truth: Vec<base.Entry>
+    /// The newest checkpoint.
+    at: base.LogPos
+    leaders: Map<u64, u32>
+    pieces: Vec<base.Piece>
+    flying: Vec<Flying>
+    /// Not on disk yet.
+    writes: Vec<base.Mail>
+    reading: Vec<Reading>
+    stamp: u64
+    voter: u32
+    lied: bool
+    bad: str
+    // How often interesting things happened
+    reads: u64
+    doubts: u64
+    installs: u64
+    changes: u64
+}
+
+priv fn voter(id: u32, node: u32) -> base.Voter { base.Voter { id, node, log_disk: 0, note_disk: 0 } }
+
+priv fn state(voters: Vec<base.Voter>) -> base.Cluster {
+    base.Cluster { voters: voters.clone(), groups: [base.Group { id: 0, code: .C44, disks: [], from: [] }], ..base.Cluster.empty() }
+}
+
+priv fn machine(me: base.Voter, move disk: Disk, seed: u64, p: Plan) -> Machine {
+    let flaw = p.flaw
+    let actor = Raft.new(me, disk_open(mut disk), state([]), seed)
+    actor.flaw = flaw
+    // Small enough that a few entries need several messages and pieces.
+    if p.small { actor.batch = 60; actor.piece = 90 }
+    if flaw == .IgnoreDoubt { actor.doubt = false; actor.doubt_done = false }
+    Machine { me, actor: move actor, disk: move disk, old: .None, up: true, life: 0, told: 0, led: 0, skew: me.node.to_u64() * 50 }
+}
+
+priv fn sim(plan: Plan) -> Sim {
+    let voters: Vec<base.Voter> = []
+    for i in 1..=plan.voters { voters.push(voter(i, i)) }
+    let machines: Vec<Machine> = []
+    let f = first(voters)
+    for k in 1..=5 {
+        let i = k.to_u32()
+        let d = blank()
+        if i <= plan.voters { d.hard = f.hard; d.entries = f.entries.clone(); d.note = base.Note { hard: f.hard, last: f.noted, doubt: false } }
+        machines.push(machine(voter(i, i), move d, k * 77, plan))
+    }
+    Sim { plan, net: proof.Chaos.new(if plan.faults { 20 } else { 0 }, if plan.faults { 20 } else { 0 }), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, truth: [], at: NIL,
+        leaders: Map.new(), pieces: [], flying: [], writes: [], reading: [], stamp: 0, voter: 5, lied: false, bad: "", reads: 0, doubts: 0, installs: 0, changes: 0 }
+}
+
+priv fn fail_with(mut s: Sim, why: str) { if s.bad.is_empty() { s.bad = why.clone() } }
+
+/// Would a restore from pieces alone bring back every confirmed entry?
+priv fn restores(mut s: Sim) {
+    if s.plan.flaw == .IgnoreDoubt { return }
+    let got = join(s.at, s.pieces)
+    for i in s.at.index..s.truth.len() {
+        let k = i - s.at.index
+        if k >= got.len() || got[k].pos != s.truth[i].pos { fail_with(mut s, "a restore misses confirmed entry ${i + 1}"); return }
+    }
+}
+
+priv fn judge(mut s: Sim, i: u64, id: u64, e: base.LogEv) {
+    match e {
+        .Start { at, .. } => {
+            if at.index > s.truth.len() || (at.index > 0 && s.truth[at.index - 1].pos != at) { fail_with(mut s, "started at something unconfirmed") }
+            if s.machines[i].told > 0 { s.installs += 1 }
+            s.machines[i].told = at.index
+        }
+        .Committed { entries } => {
+            let news = false
+            for e in entries {
+                if e.pos.index != s.machines[i].told + 1 { fail_with(mut s, "confirmed out of order"); return }
+                s.machines[i].told += 1
+                if e.pos.index > s.truth.len() { s.truth.push(e.clone()); news = true; if e.op is .Voters { .. } { s.changes += 1 } }
+                else if base.encode(e) != base.encode(s.truth[e.pos.index - 1]) { fail_with(mut s, "machine ${i + 1} confirmed another entry ${e.pos.index}") }
+            }
+            if news { restores(mut s) }
+        }
+        .Led { term } => {
+            if s.leaders.lookup(term) is .Some(n) && n != s.machines[i].me.id { fail_with(mut s, "two leaders in term $term") }
+            s.leaders.insert(term, s.machines[i].me.id)
+            if s.machines[i].told < s.truth.len() { fail_with(mut s, "leads without every confirmed entry") }
+            s.machines[i].led = term
+        }
+        .Lost { .. } => { s.machines[i].led = 0 }
+        .ReadOk { clock } => {
+            for r in s.reading {
+                if r.node != s.machines[i].me.node || r.life != s.machines[i].life || r.id != id { continue }
+                if s.machines[i].told < r.need { fail_with(mut s, "a stale read") }
+                // Clocks differ by at most 250 ms here, and answers may be older than that.
+                if clock > s.now.wall + 250 { fail_with(mut s, "a clock from the future") }
+                s.reads += 1
+            }
+        }
+        .ReadFailed { .. } => {}
+    }
+}
+
+/// Hands one message to whoever it is for.
+priv fn deliver(mut s: Sim, move m: base.Mail) {
+    let i = (m.to.node - 1).to_u64()
+    if !s.machines[i].up { return }
+    match m.to.role {
+        .Log => {
+            let out = base.Out.new(m.to)
+            let now = base.Now { mono: s.now.mono, wall: s.now.wall + s.machines[i].skew }
+            s.machines[i].actor.on_mail(now, move m, mut out)
+            s.net.add(move out.mail)
+        }
+        .Wal => s.writes.push(move m),
+        .Blob => {
+            if m.msg is .BlobReq { r } && r is .Put { data, owner, .. } {
+                let .Ok(piece) = try base.decode<base.Piece>(data) else { fail_with(mut s, "a piece can't be read"); return }
+                s.flying.push(Flying { node: m.to.node, life: s.machines[i].life, id: m.id, piece: move piece, owner: owner.clone(), crc: coding.crc32(0, data) })
+            }
+        }
+        .Meta => if m.msg is .LogEv { e } { judge(mut s, i, m.id, e) },
+        _ => {}
+    }
+}
+
+priv fn ask_log(mut s: Sim, i: u64, id: u64, move r: base.LogReq) {
+    let node = s.machines[i].me.node
+    deliver(mut s, base.Mail { from: base.at(node, .Meta), to: base.at(node, .Log), id, class: .Read, msg: .LogReq { r: move r } })
+}
+
+priv fn tick(mut s: Sim, ms: u64) {
+    s.now = base.Now { mono: s.now.mono + ms * 1000, wall: s.now.wall + ms }
+    for i in 0..s.machines.len() {
+        if !s.machines[i].up { continue }
+        let out = base.Out.new(base.at(s.machines[i].me.node, .Log))
+        s.machines[i].actor.on_time(base.Now { mono: s.now.mono, wall: s.now.wall + s.machines[i].skew }, mut out)
+        s.net.add(move out.mail)
+    }
+}
+
+/// A disk finishes the oldest write of some machine.
+priv fn sync(mut s: Sim, mut t: std.Tape) {
+    if s.writes.is_empty() { return }
+    let node = s.writes[t.pick(s.writes.len())].to.node
+    let k = s.writes.find_index({ m => m.to.node == node }) ?? 0
+    let .Ok(m) = try s.writes.remove(k) else { return }
+    let i = (node - 1).to_u64()
+    let .WalReq { r } = m.msg else { return }
+    let why = disk_do(mut s.machines[i].disk, r)
+    if !why.is_empty() { fail_with(mut s, why) }
+    let out = base.Out.new(m.to)
+    out.reply(m.from, m.id, .WalRsp { r: .Saved { last: disk_last(s.machines[i].disk) } })
+    s.net.add(move out.mail)
+}
+
+/// A piece reaches the blob store, or gets lost on the way. It may come long after its leader is gone.
+priv fn land(mut s: Sim, mut t: std.Tape) {
+    if s.flying.is_empty() { return }
+    let .Ok(f) = try s.flying.remove(t.pick(s.flying.len())) else { return }
+    let ok = !s.plan.faults || t.pick(10) > 0
+    let span = Span.of(f.piece)
+    if base.encode(span) != f.owner { fail_with(mut s, "the owner doesn't say what the piece holds") }
+    if ok && span.last.index > s.at.index { s.pieces.push(f.piece.clone()); restores(mut s) }
+    let i = (f.node - 1).to_u64()
+    if !s.machines[i].up || s.machines[i].life != f.life { return }
+    let out = base.Out.new(base.at(f.node, .Blob))
+    let blob = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C44, unit: 0, len: 0 }
+    out.reply(base.at(f.node, .Log), f.id, .BlobRsp { r: if ok { .Stored { blob, crc: f.crc } } else { .Failed { fault: .Unprotected } } })
+    s.net.add(move out.mail)
+}
+
+priv fn stop(mut s: Sim, i: u64) {
+    s.machines[i].up = false
+    s.machines[i].led = 0
+    let node = s.machines[i].me.node
+    s.net.crash(node)
+    s.writes.retain { m => m.to.node != node }
+}
+
+priv fn start(mut s: Sim, i: u64) {
+    let m = s.machines[i].clone()
+    let new = machine(m.me, m.disk.clone(), s.now.mono + i, s.plan)
+    new.old = m.old.clone()
+    new.life = m.life + 1
+    new.skew = m.skew
+    if new.actor.doubt { s.doubts += 1 }
+    s.machines[i] = move new
+}
+
+/// The log disk of machine 1 lies once. The second disk is honest.
+priv fn lie(mut s: Sim, mut t: std.Tape) {
+    if s.lied || s.plan.lie == 0 { return }
+    if s.plan.lie == 2 {
+        // Last week's disk is put back.
+        if s.machines[0].old.is_none() { s.machines[0].old = .Some(s.machines[0].disk.clone()); return }
+        let .Some(o) = s.machines[0].old.clone() else { return }
+        if t.pick(4) > 0 { return }
+        stop(mut s, 0)
+        s.machines[0].disk = Disk { note: s.machines[0].disk.note, ..o }
+    } else {
+        let n = s.machines[0].disk.entries.len()
+        if n < 2 { return }
+        stop(mut s, 0)
+        s.machines[0].disk.entries.truncate(n - 1 - t.pick(std.num.min(3, n - 1)))
+    }
+    s.lied = true
+    start(mut s, 0)
+}
+
+priv fn leading(s: Sim) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.machines.len() {
+        if s.machines[i].led == 0 || !s.machines[i].up { continue }
+        if best is .Some(b) && s.machines[b].led > s.machines[i].led { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn write(mut s: Sim, i: u64, n: u64) {
+    let ops: Vec<base.Op> = []
+    for _ in 0..n { s.stamp += 1; ops.push(.Fence { n: s.stamp }) }
+    ask_log(mut s, i, s.machines[i].led, .Propose { ops: move ops })
+}
+
+/// The voters of the newest confirmed set.
+priv fn members(s: Sim) -> Vec<base.Voter> {
+    for k in 0..s.truth.len() { if s.truth[s.truth.len() - 1 - k].op is .Voters { voters } { return voters.clone() } }
+    first_set(s.plan)
+}
+priv fn first_set(p: Plan) -> Vec<base.Voter> {
+    let v: Vec<base.Voter> = []
+    for i in 1..=p.voters { v.push(voter(i, i)) }
+    v
+}
+
+/// The leader is asked for another set: one voter more, one less, or one swapped for the voter of another machine.
+priv fn change(mut s: Sim, mut t: std.Tape) {
+    let .Some(l) = leading(s) else { return }
+    let now = members(s)
+    let want = now.clone()
+    let k = t.pick(3)
+    if k > 0 && want.len() > 1 { want.truncate(want.len() - 1); if t.pick(2) == 0 && want.len() > 1 { want.reverse() } }
+    if k != 1 {
+        for m in s.machines { if !has(now, m.me.id) && want.len() < 5 { want.push(m.me); break } }
+    }
+    // Two voters can't do without one that is in doubt.
+    if want.len() < if s.plan.lie > 0 { 3 } else { 2 } { return }
+    ask_log(mut s, l, 0, .SetVoters { voters: move want })
+}
+
+/// Takes a machine out that is no voter, wipes its disks and gives it a new number.
+priv fn renew(mut s: Sim, i: u64) {
+    // Only one that is confirmed as removed, and that nobody still counts.
+    if has(members(s), s.machines[i].me.id) { return }
+    for m in s.machines { if voters(m.actor) is .Some(v) && has(v, s.machines[i].me.id) { return } }
+    if i == 0 && s.plan.lie > 0 { return }
+    // Nor one that is about to be added.
+    for m in s.machines { for p in m.actor.peers { if p.voter.id == s.machines[i].me.id { return } } }
+    stop(mut s, i)
+    s.voter += 1
+    s.machines[i].me = voter(s.voter, s.machines[i].me.node)
+    s.machines[i].disk = blank()
+    start(mut s, i)
+}
+
+priv fn fault(mut s: Sim, mut t: std.Tape) {
+    let n = s.machines.len()
+    match t.pick(12) {
+        0 | 1 => { let i = t.pick(n); if s.machines[i].up { stop(mut s, i) } }
+        2 | 3 | 4 => for i in 0..n { if !s.machines[i].up { start(mut s, i); break } },
+        // Leaders have the most to lose.
+        5 | 6 => if leading(s) is .Some(i) { stop(mut s, i); if t.pick(2) == 0 { start(mut s, i) } },
+        7 => { s.net.cut = if s.net.cut.is_empty() { [t.pick(n).to_u32() + 1] } else { [] } }
+        8 => if leading(s) is .Some(i) { s.net.cut = [s.machines[i].me.node] },
+        9 => { s.net.cut = [] }
+        10 => lie(mut s, mut t),
+        _ => if t.pick(8) == 0 {
+            for i in 0..n { stop(mut s, i) }
+            for i in 0..n { start(mut s, i) }
+        } else if s.plan.moves { renew(mut s, t.pick(n)) },
+    }
+}
+
+priv fn step(mut s: Sim, mut t: std.Tape) {
+    match t.pick(16) {
+        0 | 1 => tick(mut s, 10),
+        2 => if t.pick(2) == 0 { land(mut s, mut t) } else { sync(mut s, mut t) },
+        4 | 5 => sync(mut s, mut t),
+        3 => {
+            match t.pick(12) {
+                0 | 1 | 2 | 3 => if leading(s) is .Some(i) { write(mut s, i, 1 + t.pick(3)) },
+                4 | 5 => {
+                    // Any machine that thinks it leads may be asked to read.
+                    let i = t.pick(s.machines.len())
+                    if s.machines[i].led == 0 || !s.machines[i].up { return }
+                    s.stamp += 1
+                    s.reading.push(Reading { node: s.machines[i].me.node, life: s.machines[i].life, id: s.stamp, need: s.truth.len(), clock: s.now.wall })
+                    ask_log(mut s, i, s.stamp, .Confirm)
+                }
+                6 => if s.plan.trims {
+                    if leading(s) is .Some(i) && t.pick(3) == 0 && s.machines[i].told > s.at.index + 2 {
+                        s.at = s.truth[s.machines[i].told - 1 - t.pick(2)].pos
+                        let at = s.at
+                        s.pieces.retain { p => Span.of(p).last.index > at.index }
+                    }
+                    let blob = base.BlobRef { id: base.BlobId { session: 2, seq: s.at.index }, group: 0, code: .C44, unit: 0, len: 0 }
+                    for i in 0..s.machines.len() {
+                        if s.at.index > 0 && s.machines[i].told >= s.at.index { ask_log(mut s, i, 0, .Trim { at: s.at, checkpoint: blob }) }
+                    }
+                },
+                7 => if s.plan.moves { change(mut s, mut t) },
+                8 | 9 => for _ in 0..s.plan.rage { if s.plan.faults { fault(mut s, mut t) } },
+                10 => if s.plan.faults && t.pick(4) == 0 && leading(s) is .Some(i) { ask_log(mut s, i, 0, .Handoff) },
+                _ => tick(mut s, 200),
+            }
+        }
+        _ => if s.net.next(mut t) is .Some(m) { deliver(mut s, move m) },
+    }
+}
+
+/// Ends all faults. The cluster has to find a leader, confirm something new and bring everyone up to date.
+priv fn settle(mut s: Sim, mut t: std.Tape) {
+    s.plan.faults = false
+    s.net.lose = 0
+    s.net.repeat = 0
+    s.net.cut = []
+    for i in 0..s.machines.len() { if !s.machines[i].up { start(mut s, i) } }
+    let goal: u64 = 0
+    for round in 0..600 {
+        tick(mut s, 10)
+        for _ in 0..400 {
+            if s.net.is_empty() && s.flying.is_empty() && s.writes.is_empty() { break }
+            if s.net.next(mut t) is .Some(m) { deliver(mut s, move m) }
+            while !s.writes.is_empty() { sync(mut s, mut t) }
+            while !s.flying.is_empty() { land(mut s, mut t) }
+        }
+        if !s.bad.is_empty() { return }
+        if goal == 0 && round > 300 && leading(s) is .Some(i) { goal = s.truth.len() + 1; write(mut s, i, 1) }
+    }
+    if goal == 0 || s.truth.len() < goal { fail_with(mut s, "stuck: ${s.truth.len()} of $goal ${picture(s)}"); return }
+    for m in s.machines {
+        if has(members(s), m.me.id) && (m.told != s.truth.len() || m.actor.doubt) { fail_with(mut s, "voter ${m.me.id} was left behind at ${m.told} of ${s.truth.len()}") }
+    }
+}
+
+priv fn picture(s: Sim) -> str {
+    let out = ""
+    for m in s.machines {
+        let a = m.actor
+        let ids = ""
+        for v in voters(a) ?? [] { ids.push("${v.id},") }
+        out.push("\n  voter ${m.me.id} node ${m.me.node} ${a.part} term ${a.hard.term} last ${a.log.last().term}.${a.log.last().index} start ${a.log.start.index} confirmed ${a.commit} doubt ${a.doubt} broken ${a.broken} led ${m.led} own ${a.own} shipped ${a.shipped} durable ${a.durable} voters $ids")
+        for p in a.peers { out.push(" [${p.voter.id} next ${p.next} have ${p.have} ${p.probing}]") }
+    }
+    out
+}
+
+priv fn play(plan: Plan, mut t: std.Tape) -> Sim {
+    let s = sim(plan)
+    for _ in 0..plan.steps {
+        step(mut s, mut t)
+        if !s.bad.is_empty() { return move s }
+    }
+    settle(mut s, mut t)
+    s
+}
+
+/// `n` random runs. Fails if anything was wrong in one of them.
+priv fn runs(name: str, plan: Plan, seed: u64, n: u64) -> verify.Proof<()> {
+    verify.check(.{ name: name.clone(), seed, trials: n, shrink_replays: 8 }) { mut t =>
+        let s = play(plan, mut t)
+        t.show("why", s.bad)
+        s.bad.is_empty()
+    }
+}
+
+priv struct Seen { leaders: u64, three: u64, reads: u64, doubts: u64, installs: u64, changes: u64 }
+
+/// Runs that must hold. Also counts whether the hard cases came up at all.
+priv fn holds(name: str, plan: Plan, seed: u64, n: u64) -> Seen needs { std.test.Asserts } {
+    let c = Seen { leaders: 0, three: 0, reads: 0, doubts: 0, installs: 0, changes: 0 }
+    verify.check(.{ name: name.clone(), seed, trials: n }) { mut t =>
+        let s = play(plan, mut t)
+        c.leaders += s.leaders.len()
+        if s.leaders.len() >= 3 { c.three += 1 }
+        c.reads += s.reads
+        c.doubts += s.doubts
+        c.installs += s.installs
+        c.changes += s.changes
+        t.show("why", s.bad)
+        s.bad.is_empty()
+    }.assert_ok()
+    c
+}
+
+test "three voters: nothing confirmed is lost, also with three leaders and more in a row" {
+    let c = holds("three", PLAN, 11, 1000)
+    assert c.three > 500 && c.reads > 500 && c.installs > 30 && c.changes > 1500
+}
+test "five voters, more faults" {
+    let c = holds("five", Plan { voters: 5, rage: 3, ..PLAN }, 12, 1000)
+    assert c.three > 500
+}
+test "one voter grows" {
+    let c = holds("one", Plan { voters: 1, ..PLAN }, 13, 500)
+    assert c.changes > 500
+}
+test "big messages and pieces" {
+    let c = holds("big", Plan { small: false, ..PLAN }, 14, 500)
+    assert c.three > 250
+}
+test "a log disk that loses its last writes" {
+    let c = holds("lost write", Plan { lie: 1, ..PLAN }, 15, 1000)
+    assert c.doubts > 500 && c.three > 500
+}
+test "an old log disk is put back" {
+    let c = holds("old disk", Plan { lie: 2, ..PLAN }, 16, 1000)
+    assert c.doubts > 200 && c.three > 500
+}
+
+priv fn caught(name: str, plan: Plan) needs { std.test.Asserts } { verify.breaks(name, runs(name, plan, 5, 4000), .{}).assert_caught() }
+
+test "mistake: confirmations before the sync" { caught("AckEarly", Plan { flaw: .AckEarly, ..PLAN }) }
+test "mistake: votes that aren't saved" { caught("ForgetVote", Plan { flaw: .ForgetVote, ..PLAN }) }
+test "mistake: an old log disk is trusted" { caught("IgnoreDoubt", Plan { flaw: .IgnoreDoubt, lie: 1, ..PLAN }) }
+test "mistake: confirmed without a log piece" { caught("NoPiece", Plan { flaw: .NoPiece, ..PLAN }) }
+test "mistake: a new leader's pieces go on from the end" { caught("PieceFromEnd", Plan { flaw: .PieceFromEnd, ..PLAN }) }
+test "mistake: a missing piece is overlooked" { caught("PieceGaps", Plan { flaw: .PieceGaps, ..PLAN }) }
+test "mistake: voters change before the leader's own entry" { caught("ChangeEarly", Plan { flaw: .ChangeEarly, voters: 4, ..PLAN }) }
+test "mistake: voters are swapped at once" { caught("SwapVoters", Plan { flaw: .SwapVoters, ..PLAN }) }
+test "mistake: a late message cuts the log" { caught("CutOnLate", Plan { flaw: .CutOnLate, ..PLAN }) }
