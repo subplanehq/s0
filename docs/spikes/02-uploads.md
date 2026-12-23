@@ -6,18 +6,17 @@
 
 ## Answer
 
-**Not yet.** The Blood upload server is fast enough (83-96% of the C server with disk writes on), handles 5 GiB uploads, keeps memory per upload flat and returned no bad data. Two marks fail: **CRC64NVME in Blood runs at 25% of C**, and in the slow-client run **the Blood server closed 224 uploads mid-body** while the C server closed none (cause not found yet). The cause is in Blood: `std.u64.clmul` returns only the low 64 bits of the carry-less product, so each 128-bit fold needs six multiplies instead of two. The 8-hour run was not done: this session ran 9 minutes before the owner asked to merge.
-
+**Not yet.** The Blood upload server is fast enough (83-96% of the C server with disk writes on), handles 5 GiB uploads and 2,000 slow clients, keeps memory flat and returned no bad data. One mark fails: **CRC64NVME in Blood runs at 25% of C**. The cause is in Blood: `std.u64.clmul` returns only the low 64 bits of the carry-less product, so each 128-bit fold needs six multiplies instead of two. The 8-hour mark was not reached: the longest run lasted 30 minutes, 7.5 hours short. 
 | # | Mark | Result | Verdict |
 |---|---|---|---|
 | P1 | Each step at least 70% of C | MD5 100%, CRC32 71%, 8+4 71%, **CRC64NVME 25%** | **Fail** (CRC64NVME) |
 | P2 | Upload path at least 70% of C server | 83% (1 conn), 85% (16), 87% (256), 96% (2,000) with disk | Pass |
 | P3 | 5 GiB uploads work | 5,368,709,120-byte PUT on both servers, digests and rebuilt shards match | Pass |
 | P4 | Memory per upload bounded, not tied to object size | Blood RSS 8 MiB for 64 MiB and for 5 GiB. 2,032 MiB with 2,000 open uploads (limit 4,256) | Pass |
-| P5 | Memory flat over the long run | Flat for 9 minutes (2,033 to 2,038 MiB). Too short to judge | Not measured |
-| P6 | No corruption | 0 bad digests in every Blood run and 0 bad shard rebuilds in the server runs. Checker caught all four kinds of planted fault | Pass for what ran |
-| P7 | No crash, no unplanned connection errors | Blood server stayed up, but **closed 224 uploads mid-body** in the 9-minute slow-client run; C closed none | **Fail**, cause not found |
-| P8 | 8 hours, 2,000 slow clients | 9 minutes only | **Not run** |
+| P5 | Memory flat over the long run | +2.3% peak RSS from first to last quarter of a 30-minute run (limit 10%). Too short to stand in for 8 hours | Pass for 30 minutes only |
+| P6 | No corruption | 0 bad digests and 0 bad shard rebuilds in every Blood run. Checker caught all four kinds of planted fault | Pass for what ran |
+| P7 | No crash, no unplanned connection errors | Blood server stayed up and cut off no upload in any run that fit the disk. The 224 drops in the first run were a full disk | Pass for what ran |
+| P8 | 8 hours, 2,000 slow clients | 30 minutes with 2,000 slow clients, 7.5 hours short | **Not met** |
 
 ## Setup
 
@@ -59,31 +58,35 @@ The C CRC64NVME and memcpy (10,588) are close, so the C side is limited by memor
 - Peak RSS: C 5-95 MiB up to 256 connections, Blood 8-72 MiB. Both about 2,035 MiB with 2,000 open uploads, almost all of it the 1 MiB stripe buffer each.
 - 5 GiB upload: C 340 MB/s, Blood 291 MB/s. Peak RSS C 5 MiB, Blood 8 MiB, the same as for a 64 MiB upload.
 
-### Slow clients (measured, `results/soak-blood.txt`)
+### Slow clients (measured, `results/soak-*.txt`)
 
-2,000 slow clients (16-256 KiB/s, 16-61 MiB objects, 5% abort on purpose) plus 2 fast clients (5 GiB, 1 GiB and 512 MiB objects).
+2,000 slow clients (16-256 KiB/s, 5% abort mid-body on purpose) plus 2 fast clients (5 GiB, 1 GiB and 512 MiB objects). 1 in 40 objects is kept and rebuilt from 8 of its 12 shards.
 
-| | Blood, 540 s | C, 180 s |
-|---|---|---|
-| Uploads completed, digests correct | 2,684 | 476 |
-| Bad digests | 0 | 0 |
-| Planned aborts | 201 | 72 |
-| **Connections the server closed mid-upload** | **224** | **0** |
-| Average MB/s | 395 | 511 |
-| RSS, first and last sample | 2,033 and 2,038 MiB | 2,029 and 2,029 MiB |
-| Server alive at the end | yes | yes |
+**Change from the plan:** slow objects are 4-19 MiB, not 16-64 MiB. With 2,000 uploads in flight at once, the planned sizes need about 60 GB of partly written files, and this machine has 61 GB free. The first runs used the planned sizes and filled the disk (see below). Fast-client sizes and all pass marks are unchanged.
 
-- **The Blood server dropped 224 uploads it should have finished** (slow and 5 GiB ones alike, `results/soak-blood.err`). The C server, with the same design, dropped none. I did not find the cause in the time left: it may be a bug in my Blood server code (for example an error path in `begin`, `put` or `rd` that treats a passing condition as fatal) or in Blood. Until that is known, P7 is a fail for Blood.
-- RSS stayed flat over 9 minutes, which says nothing about 8 hours.
-- **Harness bug:** in this mode the keep counter only fires on odd counts, and 40 is even, so no object was rebuilt from shards during these two runs. Digests were still checked on every upload. Shard rebuilds were checked in the server runs above (`KEEP=3` and `KEEP=50`).
+| | C, 540 s | Blood, 540 s | Blood, long run |
+|---|---|---|---|
+| Uploads completed, digests correct | 11,462 | 11,177 | 40,215 |
+| Bad digests | 0 | 0 | 0 |
+| Objects rebuilt from 8 of 12 shards, correct / wrong | 286 / 0 | 277 / 0 | 1,008 / 0 |
+| Planned aborts | 577 | 616 | 2,113 |
+| Uploads the server cut off | 0 | 0 | 0 |
+| Average MB/s | 582 | 392 | 522 |
+| Peak RSS | 1,983 MiB | 2,055 MiB | 2,100 MiB |
+| Server alive at the end | yes | yes | yes (stopped by hand) |
+
+- The long run was planned for 2 hours and **stopped by hand after 1,822 s (30 minutes)** at the owner's request, so its last line is a 10-second sample rather than a final summary. RSS peaked at 2,052 MiB in the first quarter and 2,100 MiB in the last quarter (+2.3%). Rebuild checks were still running when it was stopped (0 pending at the last sample).
+
+- **Throughput under this mix:** Blood moved 67% as many bytes as C in the same 9 minutes. Most bytes come from the two fast clients, whose uploads share reactor threads with 2,000 slow connections. This is a diagnostic, not P2, which was measured separately above and passed.
+
+**Why the first runs cut off uploads.** With the planned 16-61 MiB slow objects, the Blood server closed 224 uploads in 9 minutes while the C server closed none in 3. Logging each drop showed every one was `pwrite` failing with errno 28 (no space left on device): about 56 GB of partly written objects had filled the disk. The C run was too short to fill it. Neither Blood nor the server code was at fault. Raw output from those runs is kept in `results/soak-blood.*` and `results/soak-c.*`.
 
 ## Decision
 
-- **Blocker for Blood, needs the owner:** a full 128-bit carry-less multiply (or a CRC64 intrinsic like the one Blood already has for CRC32). Without it, CRC64NVME stays near a quarter of C. SDKs send CRC32 by default (report 06), so CRC32 matters more today, but S3 computes CRC64NVME itself when a client sends no checksum.
+- **Blocker for Blood, needs the owner:** a full 128-bit carry-less multiply (or a CRC64 intrinsic like the one Blood already has for CRC32). Without it, CRC64NVME stays near a quarter of C. Nothing has been filed with the Blood project. A request could read: *"`std.u64.clmul` returns only the low 64 bits of the carry-less product. Please add the high half (for example `clmul_hi`, or a `u64 x u64 -> (lo, hi)` form that lowers to one `pclmulqdq`/`pmull`), so CRC-64 folding needs one multiply per 64-bit word instead of three. Measured effect: CRC-64/NVME at 25% of ISA-L on a Sapphire Rapids VM."* SDKs send CRC32 by default (report 06), so CRC32 matters more today, but S3 computes CRC64NVME itself when a client sends no checksum.
 - **8+4 and CRC32 pass by 1 point.** On a quieter machine they could land on either side. A GFNI intrinsic would likely put 8+4 well clear.
 - **The reactor design works in Blood** with `std.sys.Poll`, `std.os` sockets and one pool thread per reactor (`BLOOD_THREADS`). It held 2,000 connections with no special work. Report 01's blocked-thread limit was not hit, because nothing blocks except `fdatasync`.
-- **Find why the Blood server closes uploads** under 2,000 slow clients, before the long run. Log the reason for each drop in `srv.blood`.
-- **Still owed for spike 2:** the 8-hour run with 2,000 slow clients on a machine that stays up (P5, P8), and a rerun of P1 after the CRC64 fix.
+- **Still owed for spike 2:** the 8-hour run on a machine that stays up (P5, P8), and a rerun of P1 after any CRC64 fix.
 
 ## Rejected
 
@@ -110,7 +113,8 @@ gcc -O3 -march=native c/kern_ref.c -lisal -lcrypto -o c/kern_ref
 gcc -O3 -march=native c/srv_ref.c -lisal -lcrypto -lpthread -o c/srv_ref
 gcc -O2 -march=native c/load.c -lisal -lcrypto -lpthread -o c/load
 (cd blood && blood pkg fetch && blood test && BLOOD_CPU=native blood build up.bench.main -o kb-native && BLOOD_CPU=native blood build up.srv.main -o srv)
-./run_kern.sh; ./run_srv.sh; ./run_soak.sh blood 28800
+./run_kern.sh; ./run_srv.sh
+SLOW_MIB_MIN=4 SLOW_MIB_STEP=1 ./run_soak.sh blood 28800 blood-8h
 ```
 
 Needs `libisal-dev` and `libssl-dev`. Writes to `/home/user/s0data`.
