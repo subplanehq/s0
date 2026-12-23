@@ -29,6 +29,8 @@ Sure(n) == ~doubt[n]
 Notes(n) == n = 1 \/ MaxCuts > 0         \* only voters that can restart in this run need their note tracked
 Zero == [k \in V |-> 0]                  \* a voter that stops leading forgets who had what
 NoteLog(n, l) == [note[n] EXCEPT !.len = Len(l), !.last = LastT(l)]
+Same(a, b) ==                           \* how many entries from the start two logs share
+   Cardinality({i \in 1..Min(Len(a), Len(b)) : \A j \in 1..i : a[j] = b[j]})
 Covers(n) == note[n].len = Len(log[n]) /\ note[n].last = LastT(log[n])
 
 (* ---- elections. Term and vote are synced on both disks before the answer leaves ---- *)
@@ -70,16 +72,18 @@ Copy(l, n) ==                           \* n syncs a prefix of the leader's log.
             cut == ~keep /\ ~grows IN
         /\ ~keep
         (* entries are thrown away: the note must stop claiming them BEFORE the log changes *)
-        /\ cut /\ Bug # "note_lowered_late" => note[n].len = 0 \/ doubt[n]
+        /\ cut /\ Bug # "note_lowered_late" => note[n].len <= Same(log[l], log[n]) \/ doubt[n]
         /\ log' = [log EXCEPT ![n] = new]
         /\ com' = [com EXCEPT ![n] = Max(Min(com[l], k), IF @ > k THEN k ELSE @)]
    /\ tm' = [tm EXCEPT ![n] = tm[l]] /\ vote' = [vote EXCEPT ![n] = IF tm[n] = tm[l] THEN @ ELSE 0]
    /\ role' = [role EXCEPT ![n] = "f"] /\ votes' = [votes EXCEPT ![n] = {}] /\ match' = [match EXCEPT ![n] = Zero]
    /\ UNCHANGED <<note, done, doubt, saved, lies, down, apps, cuts>>
-Lower(l, n) ==                          \* a leader's log disagrees with n's, so the entries above are not confirmed
-   /\ l # n /\ Up(l) /\ Up(n) /\ role[l] = "l" /\ tm[l] >= tm[n] /\ note[n].len > 0 /\ Sure(n)
-   /\ \E i \in 1..Min(Len(log[l]), Len(log[n])) : log[l][i] # log[n][i]
-   /\ note' = [note EXCEPT ![n].len = 0, ![n].last = 0]
+Lower(l, n) ==                          \* a leader's log disagrees with n's, so the entries above that point are not confirmed
+   LET k == Same(log[l], log[n])
+       to == IF Bug = "note_lowered_to_zero" THEN 0 ELSE k IN      \* what both share may be confirmed: the note must keep claiming it
+   /\ l # n /\ Up(l) /\ Up(n) /\ role[l] = "l" /\ tm[l] >= tm[n] /\ Sure(n)
+   /\ k < Min(Len(log[l]), Len(log[n])) /\ note[n].len > k
+   /\ note' = [note EXCEPT ![n].len = to, ![n].last = LastT(SubSeq(log[n], 1, to))]
    /\ UNCHANGED <<tm, vote, log, role, votes, match, com, done, doubt, saved, lies, down, apps, cuts>>
 Prefix(a, b) == Len(a) <= Len(b) /\ SubSeq(b, 1, Len(a)) = a
 Answer(l, n) ==                         \* n syncs the note, then tells the leader (the leader counts itself this way too)

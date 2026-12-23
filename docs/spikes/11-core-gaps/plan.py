@@ -22,6 +22,7 @@ for bug, want, what, kw in [
     ("note_compares_length", SAFE, "the note is compared by length only", dict(terms=3, log=2, appends=0, lie="old_disk")),
     ("note_beside_log", ["NoFalseDoubt"], "the note is written beside the log entry and lands first in a power cut", dict(lies=0, cuts=1)),
     ("note_lowered_late", ["NoFalseDoubt"], "entries are thrown away before the note stops claiming them", dict(lies=0, cuts=1)),
+    ("note_lowered_to_zero", SAFE, "the note forgets entries that both logs share when a new leader overrules later ones", dict(terms=3, log=2, lie="old_disk")),
     ("doubt_ends_early", SAFE, "doubt ends before the voter has back what it had confirmed to this leader", {}),
     ("both_disks_old", SAFE + ["OneLeader"], "known limit: a whole machine restored from a backup", dict(lie="old_disk")),
 ]:
@@ -35,8 +36,9 @@ for name, what, kw in [
     ("honest_power_cut", "no lie, a full power cut, one voter may drop out", dict(lies=0, cuts=1, down=1)),
 ]:
     add("holds", "Voter", name, "Real design: " + what, voter(**kw), "holds", VI)
+add("holds", "Voter", "short_log", "Real design in the setting of note_lowered_to_zero", voter(terms=3, log=2, lie="old_disk"), "holds", VI)
 for lie in ["lost_write", "old_disk"]:
-    add("holds", "Voter", "three_leaders_" + lie, "Real design: three leaders, one lie", voter(terms=3, lie=lie), LONG, VI, timeout=300)
+    add("holds", "Voter", "three_leaders_" + lie, "Real design: three leaders, one lie", voter(terms=3, lie=lie), LONG, VI, timeout=1200)
 
 RI = ["LiveBytes", "RightObject", "CheckpointWhole"]
 

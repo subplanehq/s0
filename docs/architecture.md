@@ -234,6 +234,7 @@ Blobs are written with direct I/O, in pieces of 256 KiB or less. Through the pag
 
 - If the log doesn't match the note, the voter is in doubt and doesn't vote. The doubt itself is written in the note.
 - Doubt ends when the current leader has given it that leader's own entry, and everything it had confirmed to that same leader.
+- When a new leader overrules unconfirmed entries, the note is lowered first, and only to the point where both logs agree. Lowering it to zero lost a confirmed write in the model.
 
 This answers the question spike 3 left open, and needs no operator (*modelled*, [spike 11](spikes/11-core-gaps.md)). It does **not** cover a machine with one disk, or a whole machine restored from a backup. The first gets a health warning. The second must rejoin as a new machine.
 
