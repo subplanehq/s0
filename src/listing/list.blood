@@ -1,0 +1,160 @@
+/// The four listings of a bucket. They differ in names and markers, and share everything else.
+namespace listing
+
+@derive(Copy, Eq)
+priv enum Form { V1, V2, Versions, Uploads }
+
+/// What the client asked for.
+priv struct Want { prefix: str, delimiter: str, after: Vec<u8>, after_id: str, max: u64, url: bool }
+
+/// A listing stops after this many rounds, with what it has. A bucket full of delete marks can't hold a request forever.
+const ROUNDS: u64 = 50
+
+priv fn wanted(r: base.S3Req, form: Form) -> Result<Want, base.Fault> {
+    let max: u64 = 1000
+    if r.arg(if form is .Uploads { "max-uploads" } else { "max-keys" }) is .Some(t) && !t.is_empty() {
+        // A number too large for 32 bits is refused, as in S3. Anything above 1000 counts as 1000.
+        let n = std.num.parse_u64(t) ?? std.u64.MAX
+        if n > 0x7fffffff { return .Err(bucket.fault("InvalidArgument", "The number of results must be 0 to 2147483647")) }
+        max = std.num.min(n, 1000)
+    }
+    let url = false
+    if r.arg("encoding-type") is .Some(t) && !t.is_empty() {
+        if t != "url" { return .Err(bucket.fault("InvalidArgument", "Invalid Encoding Method specified in Request")) }
+        url = true
+    }
+    let w = Want { prefix: r.arg("prefix") ?? "", delimiter: r.arg("delimiter") ?? "", after: [], after_id: "", max, url }
+    match form {
+        .V1 => w.after = std.bytes.of_str(r.arg("marker") ?? ""),
+        .V2 => {
+            let t = r.arg("continuation-token") ?? ""
+            if t.is_empty() { w.after = std.bytes.of_str(r.arg("start-after") ?? "") } else {
+                let .Some(k) = bucket.from_token(t) else { return .Err(bucket.fault("InvalidArgument", "The continuation token provided is incorrect")) }
+                w.after = move k
+            }
+        }
+        .Versions | .Uploads => {
+            w.after = std.bytes.of_str(r.arg("key-marker") ?? "")
+            let id = r.arg(if form is .Versions { "version-id-marker" } else { "upload-id-marker" }) ?? ""
+            if !w.after.is_empty() { w.after_id = id } else if (form is .Versions) && !id.is_empty() {
+                return .Err(bucket.fault("InvalidArgument", "A version-id marker cannot be specified without a key marker."))
+            }
+        }
+    }
+    .Ok(w)
+}
+
+priv fn list(r: base.S3Req, form: Form, seen: Vec<base.MetaRsp>) -> base.Step {
+    let w = match wanted(r, form) { .Ok(w) => w.clone(), .Err(f) => return bucket.refuse(r, f) }
+    if bucket.failed(r, seen) is .Some(s) { return s }
+    let all = base.Page { rows: [], prefixes: [], more: false, next: w.after.clone(), next_id: w.after_id.clone() }
+    if w.max == 0 {
+        if seen.is_empty() { return bucket.find(r) }
+        return show(r, form, w, all)
+    }
+    for s in seen {
+        let .Page { page } = s else { return bucket.refuse(r, base.s3("InternalError")) }
+        for x in page.rows { all.rows.push(x.clone()) }
+        // A page may end inside a common prefix, and the next one then names it again.
+        for p in page.prefixes { if !all.prefixes.contains(p) { all.prefixes.push(p.clone()) } }
+        all.more = page.more
+        all.next = page.next.clone()
+        all.next_id = page.next_id.clone()
+    }
+    let have = all.rows.len() + all.prefixes.len()
+    if seen.is_empty() || (all.more && have < w.max && seen.len() < ROUNDS) {
+        let kind: base.ListKind = match form { .V1 | .V2 => .Keys, .Versions => .Versions, .Uploads => .Uploads }
+        let q = base.ListReq { kind, bucket: r.bucket.clone(), prefix: std.bytes.of_str(w.prefix), delimiter: std.bytes.of_str(w.delimiter),
+            after: all.next.clone(), after_id: all.next_id.clone(), max: (w.max - have).to_u32() }
+        return .Ask { asks: [base.MetaReq.List { q: move q, docs: 0 }] }
+    }
+    show(r, form, w, all)
+}
+
+/// A key as text. With `url`, everything but letters, digits and `-_.~/` is percent-encoded.
+/// Without it, bytes that aren't UTF-8 can't be shown and are replaced.
+priv fn shown(w: Want, k: [u8]) -> str {
+    if !w.url { return std.text.from_utf8_lossy(k) }
+    let out = std.bytes.Bytes.new()
+    for c in k {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/'
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn show(r: base.S3Req, form: Form, w: Want, p: base.Page) -> base.Step {
+    let x = base.Xml.new()
+    let root = match form { .V1 | .V2 => "ListBucketResult", .Versions => "ListVersionsResult", .Uploads => "ListMultipartUploadsResult" }
+    let max = if form is .Uploads { "MaxUploads" } else { "MaxKeys" }
+    x.open("$root ${bucket.XMLNS}")
+    x.leaf(if form is .Uploads { "Bucket" } else { "Name" }, r.bucket)
+    x.leaf("Prefix", shown(w, std.bytes.of_str(w.prefix)))
+    if !w.delimiter.is_empty() { x.leaf("Delimiter", shown(w, std.bytes.of_str(w.delimiter))) }
+    x.leaf(max, "${w.max}")
+    if w.url { x.leaf("EncodingType", "url") }
+    x.leaf("IsTruncated", if p.more { "true" } else { "false" })
+    match form {
+        .V1 => {
+            x.leaf("Marker", shown(w, w.after))
+            // S3 gives it only with a delimiter: otherwise the last key is the marker. That fails if no key came.
+            if p.more && (!w.delimiter.is_empty() || p.rows.is_empty()) { x.leaf("NextMarker", shown(w, p.next)) }
+        }
+        .V2 => {
+            x.leaf("KeyCount", "${p.rows.len() + p.prefixes.len()}")
+            if r.arg("continuation-token") is .Some(t) { x.leaf("ContinuationToken", t) }
+            if r.arg("start-after") is .Some(t) { x.leaf("StartAfter", shown(w, std.bytes.of_str(t))) }
+            if p.more { x.leaf("NextContinuationToken", bucket.to_token(p.next)) }
+        }
+        .Versions | .Uploads => {
+            let id = if form is .Versions { "VersionIdMarker" } else { "UploadIdMarker" }
+            x.leaf("KeyMarker", shown(w, w.after))
+            x.leaf(id, w.after_id)
+            if p.more {
+                x.leaf("NextKeyMarker", shown(w, p.next))
+                if !p.next_id.is_empty() { x.leaf("Next$id", p.next_id) }
+            }
+        }
+    }
+    for row in p.rows { one(mut x, r, form, w, row) }
+    for c in p.prefixes {
+        x.open("CommonPrefixes")
+        x.leaf("Prefix", shown(w, c))
+        x.close("CommonPrefixes")
+    }
+    x.close(root)
+    bucket.xml_reply(move x)
+}
+
+priv fn one(mut x: base.Xml, r: base.S3Req, form: Form, w: Want, row: base.ListRow) {
+    let o = row.obj.clone()
+    let tag = match form { .V1 | .V2 => "Contents", .Versions => if o.deleted { "DeleteMarker" } else { "Version" }, .Uploads => "Upload" }
+    x.open(tag)
+    x.leaf("Key", shown(w, row.key))
+    if form is .Versions {
+        x.leaf("VersionId", row.id)
+        x.leaf("IsLatest", if row.latest { "true" } else { "false" })
+    }
+    if form is .Uploads {
+        x.leaf("UploadId", row.id)
+        bucket.owner(mut x, "Initiator", o.owner)
+    }
+    x.leaf(if form is .Uploads { "Initiated" } else { "LastModified" }, bucket.iso(o.modified_ms))
+    if !(form is .Uploads) && !o.deleted {
+        x.leaf("ETag", "\"${o.etag}\"")
+        for s in o.sums { x.leaf("ChecksumAlgorithm", kind_name(s.kind)) }
+        if !o.sums.is_empty() { x.leaf("ChecksumType", if o.sums[0].full { "FULL_OBJECT" } else { "COMPOSITE" }) }
+        x.leaf("Size", "${o.size}")
+    }
+    if !(form is .V2) || r.arg("fetch-owner") == .Some("true") { bucket.owner(mut x, "Owner", o.owner) }
+    if !o.deleted { x.leaf("StorageClass", "STANDARD") }
+    x.close(tag)
+}
+
+pub fn kind_name(k: base.SumKind) -> str {
+    match k { .Crc32 => "CRC32", .Crc32c => "CRC32C", .Crc64Nvme => "CRC64NVME", .Sha1 => "SHA1", .Sha256 => "SHA256" }
+}
