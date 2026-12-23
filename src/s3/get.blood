@@ -105,6 +105,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
     let from: u64 = 0
     let len = x.size
     let status: u32 = 200
+    let sums_wanted = (o.r.head.header("x-amz-checksum-mode") ?? "") == "ENABLED"
     if o.r.arg("partNumber") is .Some(_) {
         if o.r.head.header("range").is_some() { fail refuse("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
         let n = part_number(o)?.to_u64()
@@ -116,7 +117,12 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
             let at: u64 = 0
             // Parts keep the numbers they were uploaded with, but are counted from 1 here, as in S3.
             for i in 0..x.parts.len() {
-                if i + 1 == n { from = at; len = x.parts[i].size; found = true }
+                if i + 1 == n {
+                    from = at
+                    len = x.parts[i].size
+                    found = true
+                    if sums_wanted && x.parts.len() > 1 { part_sums(x, i, mut h) }
+                }
                 at += x.parts[i].size
             }
             if !found { fail refuse("InvalidPart", "The requested partnumber is not satisfiable") }
@@ -135,7 +141,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
         }
     }
     if status == 206 && len > 0 { h.push(("content-range", "bytes $from-${from + len - 1}/${x.size}")) }
-    if (o.r.head.header("x-amz-checksum-mode") ?? "") == "ENABLED" && len == x.size { sum_headers(x.sums, x.parts.len(), mut h) }
+    if sums_wanted && len == x.size { sum_headers(x.sums, x.parts.len(), mut h) }
 
     let d = no_down()
     d.status = status
@@ -157,6 +163,12 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
     if len == 0 { return give(mut a, mut o, [], true, now, mut out)? }
     if o.down.fetch.is_empty() { fail .Damaged }
     fetch_next(mut a, mut o, now, mut out)?
+}
+
+/// The checksums of one part, with the type of the whole object's.
+priv fn part_sums(x: base.Object, i: u64, mut h: Vec<(str, str)>) {
+    if x.sums.is_empty() { return }
+    for s in x.parts[i].sums { sum_headers([base.Sum { kind: s.kind, value: s.value.clone(), full: x.sums[0].full }], 0, mut h) }
 }
 
 /// `If-Range`: the range only counts if the object is still the one the client knows.
