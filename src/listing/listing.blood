@@ -77,7 +77,7 @@ pub fn describe(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Obj
             let parts: Vec<str> = []
             for p in h.1.split(",") { if p.trim() != "aws-chunked" && !p.trim().is_empty() { parts.push(p.trim()) } }
             if parts.is_empty() { continue }
-            v = std.text.join(parts, ",")
+            v = std.text.join(parts, ", ")
         }
         o.headers.push((h.0.clone(), v))
     }
@@ -195,16 +195,10 @@ priv fn put_retention(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.M
     if !seen.is_empty() { return changed(r, seen, 200) }
     let n = try { bucket.read(body)? } catch { std.Malformed { .. } => return bucket.refuse(r, malformed()) }
     if n.name != "Retention" || !n.shaped(["Mode", "RetainUntilDate"], []) { return bucket.refuse(r, malformed()) }
-    let mode: base.LockMode = .None
-    let until: u64 = 0
-    // An empty document removes the retention, if the leader allows it.
-    if !n.kids.is_empty() {
-        let .Some(m) = bucket.mode_of(n.get_text("Mode") ?? "") else { return bucket.refuse(r, malformed()) }
-        let .Some(t) = bucket.parse_time(n.get_text("RetainUntilDate") ?? "") else { return bucket.refuse(r, malformed()) }
-        if t <= now.wall { return bucket.refuse(r, bucket.fault("InvalidArgument", "The retain until date must be in the future!")) }
-        mode = m
-        until = t
-    }
+    // An empty document is refused too. Someone who may bypass can shorten the retention instead.
+    let .Some(mode) = bucket.mode_of(n.get_text("Mode") ?? "") else { return bucket.refuse(r, malformed()) }
+    let .Some(until) = bucket.parse_time(n.get_text("RetainUntilDate") ?? "") else { return bucket.refuse(r, malformed()) }
+    if until <= now.wall { return bucket.refuse(r, bucket.fault("InvalidArgument", "The retain until date must be in the future!")) }
     let bypass = says_true(r, "x-amz-bypass-governance-retention")
     bucket.commit(.SetRetention { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), mode, until_ms: until, bypass })
 }

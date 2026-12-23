@@ -44,10 +44,35 @@ priv fn wanted(r: base.S3Req, form: Form) -> Result<Want, base.Fault> {
     .Ok(w)
 }
 
-priv fn list(r: base.S3Req, form: Form, seen: Vec<base.MetaRsp>) -> base.Step {
+/// The leader wants to know where a version is, as `ID@POS`. Clients only get to see `ID`, so its place is
+/// looked up first. If the version is gone, everything of the key is listed again: a client that
+/// deletes as it goes sees a version twice then, but never misses one.
+priv fn placed(id: str, a: base.MetaRsp) -> Option<str> {
+    match a {
+        .Found { obj, .. } => .Some("$id@${obj.pos}"),
+        .Failed { fault } if fault.code() == "NoSuchVersion" || fault.code() == "NoSuchKey" => .Some("$id@${id_pos(id)}"),
+        _ => .None,
+    }
+}
+/// s0's own IDs hold the position. For others, one behind everything.
+priv fn id_pos(id: str) -> u64 {
+    if !id.starts_with("v") { return std.u64.MAX }
+    std.num.parse_u64(id[1..]) ?? std.u64.MAX
+}
+
+priv fn list(r: base.S3Req, form: Form, all_seen: Vec<base.MetaRsp>) -> base.Step {
     let w = match wanted(r, form) { .Ok(w) => w.clone(), .Err(f) => return bucket.refuse(r, f) }
+    let seen: Vec<base.MetaRsp> = []
+    for s in all_seen { if !(s is .Early { .. }) { seen.push(s.clone()) } }
+    let from_id = w.after_id.clone()
+    if (form is .Versions) && w.max > 0 && !from_id.is_empty() && !from_id.contains("@") {
+        if seen.is_empty() { return .Ask { asks: [base.MetaReq.Lookup { bucket: r.bucket.clone(), key: w.after.clone(), vid: .Some(from_id), docs: 0 }] } }
+        let .Some(id) = placed(from_id, seen[0]) else { return bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")) }
+        from_id = id
+        seen = seen.slice(1, seen.len())
+    }
     if bucket.failed(r, seen) is .Some(s) { return s }
-    let all = base.Page { rows: [], prefixes: [], more: false, next: w.after.clone(), next_id: w.after_id.clone() }
+    let all = base.Page { rows: [], prefixes: [], more: false, next: w.after.clone(), next_id: move from_id }
     if w.max == 0 {
         if seen.is_empty() { return bucket.find(r) }
         return show(r, form, w, all)
@@ -116,7 +141,10 @@ priv fn show(r: base.S3Req, form: Form, w: Want, p: base.Page) -> base.Step {
             x.leaf(id, w.after_id)
             if p.more {
                 x.leaf("NextKeyMarker", shown(w, p.next))
-                if !p.next_id.is_empty() { x.leaf("Next$id", p.next_id) }
+                // `ID@POS` is for the leader. `@POS` alone comes when it stopped between versions, and goes out as it is.
+                let at = p.next_id.find("@") ?? p.next_id.len()
+                let next = if at == 0 { p.next_id.clone() } else { p.next_id[..at].clone() }
+                if !next.is_empty() { x.leaf("Next$id", next) }
             }
         }
     }
