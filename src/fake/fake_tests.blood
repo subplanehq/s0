@@ -70,6 +70,21 @@ test "versions, delete marks and locks" {
     assert gone is .Failed { .. }
 }
 
+test "a hold and a retention don't undo each other" {
+    let b = Bench.new()
+    let _ = b.change(.CreateBucket { name: "b", owner: "root", locks: true })
+    put(mut b, "k")
+    let until = b.now.wall + 1000
+    assert b.change(.SetHold { bucket: "b", key: [107], vid: .None, hold: true }) is .Done { .. }
+    assert b.change(.SetRetention { bucket: "b", key: [107], vid: .None, mode: .Governance, until_ms: until, bypass: false }) is .Done { .. }
+    let .Found { obj, .. } = b.ask(.Lookup { bucket: "b", key: [107], vid: .None, docs: 0 }) else { assert false; return }
+    assert obj.lock == base.Lock { mode: .Governance, until_ms: until, hold: true }
+    assert b.change(.SetRetention { bucket: "b", key: [107], vid: .None, mode: .None, until_ms: 0, bypass: false }) is .Failed { .. }
+    assert b.change(.SetRetention { bucket: "b", key: [107], vid: .None, mode: .None, until_ms: 0, bypass: true }) is .Done { .. }
+    assert b.change(.SetHold { bucket: "b", key: [107], vid: .None, hold: false }) is .Done { .. }
+    assert b.change(.SetBucket { name: "b", setting: "versioning", doc: std.bytes.of_str("<Status>Suspended</Status>") }) is .Failed { .. }
+}
+
 test "a small operation can be driven to its answer" {
     let b = Bench.new()
     let a = b.small(request(.ListBuckets, "", "", []), [], refuse)
