@@ -1,0 +1,126 @@
+/// Copies of whole objects and into parts.
+namespace s3
+
+priv fn between(t: str, a: str, b: str) -> str {
+    let i = std.text.find(t, a) ?? (return "")
+    let rest = cut(t, i + a.len(), t.len())
+    cut(rest, 0, std.text.find(rest, b) ?? 0)
+}
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+test "copy sources are read as clients write them" {
+    for t in [("box/a", "a", ""), ("/box/a%20b+c", "a b+c", ""), ("box/a/b?versionId=v1", "a/b", "v1"), ("box/%3FversionId", "?versionId", ""), ("box%2Fa%3Fb", "a?b", ""), ("box//a", "/a", "")] {
+        let r: Result<Source, base.Fault> = try read_source(t.0)
+        assert r is .Ok(s) && s.bucket == "box" && s.key == bytes(t.1) && (s.vid ?? "") == t.2
+    }
+    for t in ["", "/", "box", "box/", "/box/", "box/a?versionId=", "box/a?x=1", "box/%zz", "bo x/a", "box/a?versionId=%2"] {
+        let r: Result<Source, base.Fault> = try read_source(t)
+        assert r is .Err(_)
+    }
+}
+
+test "copy ranges are exact or refused" {
+    let ok: Result<(u64, u64), base.Fault> = try copy_range("bytes=2-4", 5)
+    assert ok is .Ok(p) && p.0 == 2 && p.1 == 3
+    for t in ["0-2", "bytes=0", "bytes=hello-world", "bytes=0-bar", "bytes=hello-", "bytes=0-2,3-5", "bytes=-3", "bytes=3-", "bytes=3-2"] {
+        let r: Result<(u64, u64), base.Fault> = try copy_range(t, 100)
+        assert r is .Err(f) && f.code() == "InvalidArgument"
+    }
+    let far: Result<(u64, u64), base.Fault> = try copy_range("bytes=0-5", 5)
+    assert far is .Err(f) && f.code() == "InvalidRange"
+}
+
+test "copies of every size carry data, headers and tags" {
+    let r = rig_with_bucket(false)
+    assert call(mut r, "PUT", "/other", [], []).status == 200
+    for n in [0u64, 1, 16385, 524289, 3000000] {
+        let data = noise(n, n)
+        let p = call(mut r, "PUT", "/box/a%20b", [("content-type", "audio/ogg"), ("x-amz-meta-k", "v"), ("x-amz-tagging", "t=1")], data)
+        let c = call(mut r, "PUT", "/other/c", [("x-amz-copy-source", "/box/a%20b")], [])
+        assert c.status == 200 && c.text().contains("<CopyObjectResult ") && between(c.text(), "<ETag>&quot;", "&quot;") == bare_tag(p.header("etag"))
+        let g = call(mut r, "GET", "/other/c", [], [])
+        assert g.body == data && g.header("content-type") == "audio/ogg" && g.header("x-amz-meta-k") == "v" && g.header("x-amz-tagging-count") == "1"
+        let d = call(mut r, "PUT", "/other/d", [("x-amz-copy-source", "box/a%20b"), ("x-amz-metadata-directive", "REPLACE"), ("x-amz-tagging-directive", "REPLACE"), ("x-amz-meta-n", "w")], [])
+        assert d.status == 200
+        let h = call(mut r, "HEAD", "/other/d", [], [])
+        assert h.length == n && h.header("x-amz-meta-n") == "w" && h.header("x-amz-meta-k") == "" && h.header("content-type") == "binary/octet-stream" && h.header("x-amz-tagging-count") == ""
+    }
+}
+
+test "a copy onto itself must change something" {
+    let r = rig_with_bucket(false)
+    assert call(mut r, "PUT", "/box/k", [], bytes("foo")).status == 200
+    let same = call(mut r, "PUT", "/box/k", [("x-amz-copy-source", "box/k")], [])
+    assert same.status == 400 && same.text().contains("InvalidRequest")
+    assert call(mut r, "PUT", "/box/k", [("x-amz-copy-source", "box/k"), ("x-amz-metadata-directive", "REPLACE"), ("x-amz-meta-foo", "bar")], []).status == 200
+    let g = call(mut r, "GET", "/box/k", [], [])
+    assert g.text() == "foo" && g.header("x-amz-meta-foo") == "bar"
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("x-amz-metadata-directive", "replace")], []).status == 400
+}
+
+test "conditions and missing sources of copies" {
+    let r = rig_with_bucket(false)
+    let tag = call(mut r, "PUT", "/box/k", [], bytes("foo")).header("etag")
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("x-amz-copy-source-if-match", "abc")], []).status == 412
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("x-amz-copy-source-if-none-match", tag.clone())], []).status == 412
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("if-match", tag.clone())], []).status == 404
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/none")], []).text().contains("NoSuchKey")
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "none/k")], []).text().contains("NoSuchBucket")
+    assert call(mut r, "PUT", "/none/j", [("x-amz-copy-source", "box/k")], []).text().contains("NoSuchBucket")
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("x-amz-source-expected-bucket-owner", "else")], []).status == 403
+    assert call(mut r, "GET", "/box/j", [], []).status == 404
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("x-amz-copy-source-if-match", tag.clone()), ("if-none-match", "*")], []).status == 200
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k"), ("if-none-match", "*")], []).status == 412
+}
+
+test "a copy brings an old version back" {
+    let r = rig_with_bucket(true)
+    let one = call(mut r, "PUT", "/box/k", [], [1]).header("x-amz-version-id")
+    assert call(mut r, "PUT", "/box/k", [], [2]).status == 200
+    let c = call(mut r, "PUT", "/box/k", [("x-amz-copy-source", "box/k?versionId=$one")], [])
+    assert c.status == 200 && c.header("x-amz-copy-source-version-id") == one && c.header("x-amz-version-id") != one
+    assert call(mut r, "GET", "/box/k", [], []).body == [1]
+    let mark = call(mut r, "DELETE", "/box/k", [], []).header("x-amz-version-id")
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k")], []).status == 404
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k?versionId=$mark")], []).status == 400
+}
+
+test "an upload of a sent part and a copied one, with a checksum" {
+    let r = rig_with_bucket(false)
+    let data = noise(6_000_000, 5)
+    assert call(mut r, "PUT", "/box/src", [], data).status == 200
+    let start = call(mut r, "POST", "/box/big?uploads", [("x-amz-checksum-algorithm", "CRC32"), ("x-amz-meta-a", "b")], [])
+    let id = between(start.text(), "<UploadId>", "</UploadId>")
+    assert start.status == 200 && id.len() == 32
+    let wrong = call(mut r, "PUT", "/box/big?partNumber=1&uploadId=$id", [("x-amz-checksum-sha256", std.enc.base64_str(std.crypto.sha256(data), .Standard))], data)
+    assert wrong.status == 400 && wrong.text().contains("InvalidRequest")
+    let one = call(mut r, "PUT", "/box/big?partNumber=1&uploadId=$id", [], data)
+    assert one.status == 200 && !one.header("x-amz-checksum-crc32").is_empty()
+    let two = call(mut r, "PUT", "/box/big?partNumber=2&uploadId=$id", [("x-amz-copy-source", "box/src"), ("x-amz-copy-source-range", "bytes=10-1000009")], [])
+    let etag = between(two.text(), "<ETag>&quot;", "&quot;")
+    assert two.status == 200 && two.text().contains("<CopyPartResult ") && etag == std.enc.hex_str(std.crypto.md5(data.slice(10, 1_000_010)))
+    assert call(mut r, "PUT", "/box/big?partNumber=2&uploadId=$id", [("x-amz-copy-source", "box/src"), ("x-amz-copy-source-range", "bytes=0-6000000")], []).status == 416
+    assert call(mut r, "PUT", "/box/big?partNumber=3&uploadId=none", [], [1]).status == 404
+    assert call(mut r, "PUT", "/box/big?partNumber=0&uploadId=$id", [], [1]).status == 400
+    let list = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${one.header("etag")}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$etag</ETag></Part></CompleteMultipartUpload>"
+    let done = call(mut r, "POST", "/box/big?uploadId=$id", [], bytes(list))
+    assert done.status == 200
+    let g = call(mut r, "GET", "/box/big", [("x-amz-checksum-mode", "ENABLED")], [])
+    let whole = data.clone()
+    whole.push_bytes(data.slice(10, 1_000_010))
+    assert g.body == whole && g.header("etag").ends_with("-2\"") && g.header("x-amz-meta-a") == "b" && g.header("x-amz-checksum-crc32").ends_with("-2")
+    let part = call(mut r, "GET", "/box/big?partNumber=2", [], [])
+    assert part.status == 206 && part.length == 1_000_000 && part.header("x-amz-mp-parts-count") == "2" && part.body == data.slice(10, 1_000_010)
+    // A copy of it is one piece, with an ETag and a checksum of its own.
+    assert call(mut r, "PUT", "/box/flat", [("x-amz-copy-source", "box/big")], []).status == 200
+    let f = call(mut r, "GET", "/box/flat", [("x-amz-checksum-mode", "ENABLED")], [])
+    assert f.body == whole && f.header("etag") == "\"${std.enc.hex_str(std.crypto.md5(whole))}\"" && f.header("x-amz-checksum-type") == "FULL_OBJECT"
+}
+
+test "a copy that ends early leaves nothing behind" {
+    let r = rig_with_bucket(false)
+    assert call(mut r, "PUT", "/box/k", [], noise(3_000_000, 1)).status == 200
+    r.b.blob.fail_next = 1
+    assert call(mut r, "PUT", "/box/j", [("x-amz-copy-source", "box/k")], []).status == 503
+    assert call(mut r, "GET", "/box/j", [], []).status == 404
+}
