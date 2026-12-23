@@ -1,0 +1,169 @@
+namespace blob
+
+priv const ME: base.Addr = base.Addr { node: 0, role: base.Role.Blob, lane: 0 }
+priv const ASKER: base.Addr = base.Addr { node: 0, role: base.Role.S3, lane: 0 }
+
+/// Writes in one go and gives the answer.
+priv fn put(mut b: fake.Bench, mut a: Blob, id: u64, kind: base.BlobKind, data: Vec<u8>) -> base.BlobRsp {
+    b.send(mut a, ME, ASKER, id, .BlobReq { r: .Put { session: 7, kind, owner: [1], data: data.clone() } })
+    last_of(mut b)
+}
+priv fn last_of(mut b: fake.Bench) -> base.BlobRsp {
+    let all = b.taken(.S3)
+    if all.is_empty() { return .Failed { fault: .Unknown } }
+    if all[all.len() - 1] is .BlobRsp { r } { r.clone() } else { .Freed }
+}
+priv fn read(mut b: fake.Bench, mut a: Blob, id: u64, blob: base.BlobRef, off: u64, len: u64) -> Result<Vec<u8>, base.Fault> {
+    b.send(mut a, ME, ASKER, id, .BlobReq { r: .Read { blob, off, len, room: 300000 } })
+    let out: Vec<u8> = []
+    for _ in 0..3000 {
+        for m in b.taken(.S3) {
+            let .BlobRsp { r } = m else { continue }
+            match r {
+                .Data { data, last } => {
+                    out.append_copy(data)
+                    if last { return .Ok(move out) }
+                    b.send(mut a, ME, ASKER, id, .BlobReq { r: .More { bytes: data.len() } })
+                }
+                .Failed { fault } => return .Err(fault.clone()),
+                _ => {}
+            }
+        }
+        b.wait(mut a, ME, 10)
+    }
+    .Err(.Unknown)
+}
+
+test "blobs of every size and code come back, whole and in part" {
+    for (machines, per) in [(1u32, 1u32), (1, 12), (3, 1), (3, 4), (6, 2)] {
+        let b = fake.Bench.new()
+        let a = Blob.new(ME, place.example(machines, per), 1)
+        let id: u64 = 0
+        for n in [0u64, 1, 4096, 20000, 131073, 1048576, 1048577, 2500000] {
+            for kind in [base.BlobKind.Data, base.BlobKind.Table] {
+                id += 10
+                let data = noise(n, n + 3)
+                let .Stored { blob, crc } = put(mut b, mut a, id, kind, data) else { assert false; return }
+                assert blob.len == n && crc == coding.crc32(0, data)
+                assert blob.unit == coding.unit_for(kind, n) || n == 0 || blob.code.data() == 1
+                assert read(mut b, mut a, id + 1, blob, 0, n) == Result<Vec<u8>, base.Fault>.Ok(data.clone())
+                if n > 100 { assert read(mut b, mut a, id + 2, blob, n / 3, n / 2) == Result<Vec<u8>, base.Fault>.Ok(data.slice(n / 3, n / 3 + n / 2)) }
+            }
+        }
+        assert a.busy() == 0 && a.names.is_empty() && a.asks.is_empty()
+    }
+}
+
+test "a streamed blob gets room as it goes, and holds no more than its window" {
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(6, 2), 1)
+    let data = noise(20_000_000, 9)
+    b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Open { session: 7, kind: .Data, owner: [], size: 0 } })
+    let room: u64 = 0
+    let sent: u64 = 0
+    let most: u64 = 0
+    while sent < data.len() {
+        for m in b.taken(.S3) { if m is .BlobRsp { r } && r is .Room { bytes } { room += bytes } }
+        assert room > 0
+        let n = std.num.min(std.num.min(room, 200000), data.len() - sent)
+        b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Chunk { data: data.slice(sent, sent + n) } })
+        room -= n
+        sent += n
+        most = std.num.max(most, a.held())
+    }
+    b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Close })
+    let .Stored { blob, crc } = last_of(mut b) else { assert false; return }
+    assert crc == coding.crc32(0, data) && most <= WINDOW
+    assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
+}
+
+test "more than was granted is refused, and a cancelled write leaves nothing" {
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(3, 4), 1)
+    b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Open { session: 7, kind: .Data, owner: [], size: 3000000 } })
+    b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Chunk { data: noise(1500000, 1) } })
+    b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Cancel })
+    b.send(mut a, ME, ASKER, 2, .BlobReq { r: .Open { session: 7, kind: .Data, owner: [], size: 0 } })
+    b.send(mut a, ME, ASKER, 2, .BlobReq { r: .Chunk { data: noise(WINDOW + 1, 1) } })
+    assert last_of(mut b) is .Failed { .. }
+    assert a.busy() == 0 && a.asks.is_empty()
+    for d in a.state.disks { for s in 0u8..8u8 { for n in 1..3 { assert !b.disks.has(d.id, base.BlobId { session: 7, seq: n }, s) } } }
+}
+
+test "a freed blob is gone, and that is not called damage" {
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(3, 4), 1)
+    let .Stored { blob, .. } = put(mut b, mut a, 1, .Data, noise(50000, 1)) else { assert false; return }
+    b.send(mut a, ME, ASKER, 2, .BlobReq { r: .Free { blobs: [blob] } })
+    assert last_of(mut b) is .Freed
+    assert read(mut b, mut a, 3, blob, 0, 50000) == Result<Vec<u8>, base.Fault>.Err(.Gone)
+}
+
+test "a free that a disk doesn't answer isn't reported as done" {
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(3, 4), 1)
+    let .Stored { blob, .. } = put(mut b, mut a, 1, .Data, noise(50000, 1)) else { assert false; return }
+    b.disks.hung.push(a.state.groups[a.state.group_at(blob.group) ?? 0].disks[2])
+    b.send(mut a, ME, ASKER, 2, .BlobReq { r: .Free { blobs: [blob] } })
+    b.wait(mut a, ME, 6000)
+    let failed = false
+    for m in b.taken(.S3) { if m is .BlobRsp { r } && r is .Failed { .. } { failed = true } }
+    assert failed
+}
+
+test "a write with session 0 asks for a session of its own" {
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(3, 4), 1)
+    b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Put { session: 0, kind: .Data, owner: [], data: [1, 2, 3] } })
+    let .Stored { blob, .. } = last_of(mut b) else { assert false; return }
+    assert blob.id.session != 0 && blob.id.session == a.session
+}
+
+test "damaged and missing shards are read around, and their machines are asked to rebuild them" {
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(6, 2), 1)
+    let data = noise(900000, 4)
+    let .Stored { blob, .. } = put(mut b, mut a, 1, .Data, data) else { assert false; return }
+    let g = a.state.groups[a.state.group_at(blob.group) ?? 0].clone()
+    let _ = b.taken(.Repair)
+    assert b.disks.damage(g.disks[0], blob.id, 0, 100)
+    b.disks.wipe(g.disks[3])
+    assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(data.clone())
+    let asked: Vec<u8> = []
+    for m in b.taken(.Repair) { if m is .Repair { m: x } && x is .Build { shard, disk, .. } { assert disk == g.disks[shard.to_u64()]; asked.push(shard) } }
+    asked.sort()
+    assert asked == [0u8, 3u8]
+}
+
+test "a shard that is moving is found in its old place" {
+    let b = fake.Bench.new()
+    let c = place.example(6, 3)
+    let a = Blob.new(ME, c.clone(), 1)
+    let data = noise(400000, 4)
+    let .Stored { blob, .. } = put(mut b, mut a, 1, .Data, data) else { assert false; return }
+    let gs = c.groups.clone()
+    for g in mut gs {
+        if g.id != blob.group { continue }
+        for i in 0..5 { for d in c.disks { if !g.disks.contains(d.id) && !g.from.contains(d.id) { g.disks[i] = d.id; break } } }
+    }
+    place.apply(mut c, .SetGroups { groups: move gs })
+    b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
+    assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
+    // Moving is not a fault, so nobody is asked to rebuild anything.
+    assert b.taken(.Repair).is_empty()
+}
+
+test "log pieces stay off the voters' disks when they can" {
+    let b = fake.Bench.new()
+    let c = place.example(6, 4)
+    // Every group whose first disk is on machine 0 to 2 holds at least one of these.
+    for n in 0u32..3u32 { c.voters.push(base.Voter { id: n, node: n, log_disk: n * 100, note_disk: n * 100 + 1 }) }
+    let a = Blob.new(ME, c.clone(), 1)
+    for i in 0..40 {
+        let .Stored { blob, .. } = put(mut b, mut a, i + 1, .Piece, noise(30000, i)) else { assert false; return }
+        let g = c.groups[c.group_at(blob.group) ?? 0].clone()
+        let apart: u64 = 0
+        for s in 0..g.disks.len() { if g.disks[s] % 100 > 1 || g.disks[s] >= 300 { if b.disks.has(g.disks[s], blob.id, s.to_u8()) { apart += 1 } } }
+        assert apart >= blob.code.data()
+    }
+}

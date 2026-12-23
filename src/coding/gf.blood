@@ -111,35 +111,51 @@ priv fn parity_tables() -> [u8; 4096] {
 
 /// `out = sum of mix[r] * src[r]` over the chosen shards `have[sel[r]]`, all `size` bytes long.
 @overflow(wrap) priv fn mix_into(mix: [u64], have: [(u8, Vec<u8>)], sel: [u64], mut out: [u8], size: u64)
-    requires mix.len() == sel.len() && out.len() == size
+    requires (mix.len() == 4 || mix.len() == 8) && mix.len() == sel.len() && out.len() == size
 {
     let n = mix.len()
-    let t = Vec.with_capacity<u8>(n * 128)
+    let t = Vec.with_capacity<u8>(8 * 128)
     for c in mix { gf_table_into(c, mut t) }
-    let tv: [u8] = t
-    let mask = std.simd.u8x64.splat(15)
-    let i: u64 = 0
-    while i + 128 <= size {
-        let a0 = std.simd.u8x64.splat(0)
-        let a1 = std.simd.u8x64.splat(0)
-        for r in 0..n {
-            let src: [u8] = have[sel[r]].1
-            let lo = std.simd.u8x64.load_slice(tv, r * 128)
-            let hi = std.simd.u8x64.load_slice(tv, r * 128 + 64)
-            let x0 = std.simd.u8x64.load_slice(src, i)
-            let x1 = std.simd.u8x64.load_slice(src, i + 64)
-            a0 = a0 ^ std.simd.u8x64.swizzle(lo, x0 & mask) ^ std.simd.u8x64.swizzle(hi, (x0 >> 4) & mask)
-            a1 = a1 ^ std.simd.u8x64.swizzle(lo, x1 & mask) ^ std.simd.u8x64.swizzle(hi, (x1 >> 4) & mask)
-        }
-        std.simd.u8x64.store_slice(a0, mut out, i)
-        std.simd.u8x64.store_slice(a1, mut out, i + 64)
-        i += 128
-    }
+    // With four inputs, the last four views repeat the first and are never read.
+    let j = if n == 8 { 4 } else { 0 }
+    mix8(t, have[sel[0]].1, have[sel[1]].1, have[sel[2]].1, have[sel[3]].1,
+        have[sel[j]].1, have[sel[j + 1]].1, have[sel[j + 2]].1, have[sel[j + 3]].1, n, mut out, size)
+    let i = size & ~63u64
     while i < size {
         let x: u64 = 0
         for r in 0..n { x = x ^ gf_mul(mix[r], have[sel[r]].1[i].to_u64()) }
         out[i] = x.to_u8()
         i += 1
+    }
+}
+
+@inline(always) @overflow(wrap) priv fn mul64(t: [u8], r: u64, x: simd<u8, 64>) -> simd<u8, 64> {
+    let mask = std.simd.u8x64.splat(15)
+    std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, r * 128), x & mask) ^ std.simd.u8x64.swizzle(std.simd.u8x64.load_slice(t, r * 128 + 64), (x >> 4) & mask)
+}
+
+/// The whole 64-byte steps of `mix_into`, with the shards as separate views so the loop reads no
+/// tables of views.
+@overflow(wrap) priv fn mix8(t: [u8], s0: [u8], s1: [u8], s2: [u8], s3: [u8], s4: [u8], s5: [u8], s6: [u8], s7: [u8],
+    n: u64, mut out: [u8], size: u64)
+{
+    let i: u64 = 0
+    if n == 8 {
+        while i + 64 <= size {
+            let a = mul64(t, 0, std.simd.u8x64.load_slice(s0, i)) ^ mul64(t, 1, std.simd.u8x64.load_slice(s1, i))
+                ^ mul64(t, 2, std.simd.u8x64.load_slice(s2, i)) ^ mul64(t, 3, std.simd.u8x64.load_slice(s3, i))
+                ^ mul64(t, 4, std.simd.u8x64.load_slice(s4, i)) ^ mul64(t, 5, std.simd.u8x64.load_slice(s5, i))
+                ^ mul64(t, 6, std.simd.u8x64.load_slice(s6, i)) ^ mul64(t, 7, std.simd.u8x64.load_slice(s7, i))
+            std.simd.u8x64.store_slice(a, mut out, i)
+            i += 64
+        }
+    } else {
+        while i + 64 <= size {
+            let a = mul64(t, 0, std.simd.u8x64.load_slice(s0, i)) ^ mul64(t, 1, std.simd.u8x64.load_slice(s1, i))
+                ^ mul64(t, 2, std.simd.u8x64.load_slice(s2, i)) ^ mul64(t, 3, std.simd.u8x64.load_slice(s3, i))
+            std.simd.u8x64.store_slice(a, mut out, i)
+            i += 64
+        }
     }
 }
 
