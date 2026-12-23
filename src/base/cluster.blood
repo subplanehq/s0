@@ -28,6 +28,8 @@ pub struct Disk { pub id: u32, pub node: u32, pub path: str, pub serial: str, pu
 pub struct Voter { pub id: u32, pub node: u32, pub log_disk: u32, pub note_disk: u32 }
 
 /// `disks[i]` holds shard `i`. While a shard moves, `from[i]` is where it still is, else the same disk.
+/// `from[i]` can name a disk that is lost, or `place.NOWHERE`. Then the shard has to be rebuilt.
+/// A `Copies` group can get more copies. Its blobs then have as many as the group, not as their own `code` says.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Group { pub id: u32, pub code: Code, pub disks: Vec<u32>, pub from: Vec<u32> }
 
@@ -46,7 +48,7 @@ pub struct Cluster {
     pub generation: u64
     /// Goes up with every change.
     pub ver: u64
-    /// Goes up when `groups` change.
+    /// Goes up when the disks of `groups` change.
     pub map_ver: u64
     /// Machine losses that never cost a confirmed object.
     pub promise: u32
@@ -91,6 +93,11 @@ pub enum ClusterOp {
     SetLevel { level: u32 }
     Setting { name: str, value: str }
     Restored { generation: u64 }
+    /// Replaces the groups with these numbers, or adds them. New blobs go to `disks` from here on.
+    PutGroups { groups: Vec<Group> }
+    /// Every shard of these groups has arrived on `disks`, so nothing is needed on `from` any more.
+    /// Skipped for a group whose `disks` have changed since. `map_ver` stays, because writes don't change.
+    Settled { groups: Vec<Group> }
 }
 
 /// Between the `Control` roles of machines.
@@ -107,6 +114,13 @@ pub enum ControlMsg {
     /// It goes on only with `Sealed` from a majority of the old voter machines.
     Seal { generation: u64 }
     Sealed { node: u32, generation: u64 }
+    /// `Repair` to `Control` on the leader: under this map, every shard of these groups is on `disks`, so `from`
+    /// is no longer needed. Repeated until the state shows it. Ignore it if `map_ver` isn't the current one.
+    Settled { map_ver: u64, groups: Vec<u32> }
+    /// `Repair` to `Control` on the leader: how far a job is, such as a scrub.
+    JobAt { id: u64, done: u64, total: u64, note: str, over: bool }
+    /// To the leader: this disk answered `Broken`. It is out until it is wiped.
+    DiskOut { node: u32, disk: u32, why: str }
 }
 
 /// From the leader's `Repair` to the one on the machine that receives the shard.

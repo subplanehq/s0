@@ -1,0 +1,212 @@
+/// Who may ask for what, key files, and documents.
+namespace crypt
+
+priv fn start_code(r: Ring, b: base.Bucket, hs: Vec<(str, str)>) -> str {
+    match begin(r, b, head(hs), seed32(1)) {
+        .Ok(s) => { if s is .Some(x) { headers(x.envelope)[0].1.clone() } else { "plain" } }
+        .Err(f) => fault_code(f),
+    }
+}
+priv fn rule(inside: str) -> str { "<ServerSideEncryptionConfiguration><Rule>$inside</Rule></ServerSideEncryptionConfiguration>" }
+priv fn by_default(inside: str) -> str { rule("<ApplyServerSideEncryptionByDefault>$inside</ApplyServerSideEncryptionByDefault>") }
+
+test "what a request asks for is what it gets, or it is refused" {
+    let r = ring_of(KEYS)
+    let k = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+    let m = std.enc.base64_str(std.crypto.md5(b"00000000000000000000000000000000"), .Standard)
+    let ca = (CUSTOMER_ALGORITHM, "AES256")
+    let ck = (CUSTOMER_KEY, k)
+    let cm = (CUSTOMER_MD5, m)
+    let cases: Vec<(Vec<(str, str)>, str)> = [
+        ([], "plain"),
+        ([(SSE, "AES256")], "AES256"),
+        ([(SSE, "aws:kms"), (KEY_ID, "payroll")], "aws:kms"),
+        ([ca.clone(), ck.clone(), cm.clone()], "AES256"),
+        ([(SSE, "")], "InvalidArgument"),
+        ([(SSE, "aes:kms"), (KEY_ID, "payroll")], "InvalidArgument"),
+        ([(SSE, "aws:kms:dsse")], "NotImplemented"),
+        ([(SSE, "aws:kms")], "InvalidArgument"),
+        ([(SSE, "aws:kms"), (KEY_ID, "other")], "KMS.NotFoundException"),
+        ([(SSE, "aws:kms"), (KEY_ID, SERVER_KEY)], "InvalidArgument"),
+        ([(KEY_ID, "payroll")], "InvalidArgument"),
+        ([(SSE, "AES256"), (KEY_ID, "payroll")], "InvalidArgument"),
+        ([(SSE, "AES256"), (SSE, "aws:kms")], "InvalidArgument"),
+        ([(SSE, "AES256"), ca.clone(), ck.clone(), cm.clone()], "InvalidArgument"),
+        ([(SSE, "aws:kms"), (KEY_ID, "payroll"), ca.clone(), ck.clone(), cm.clone()], "InvalidArgument"),
+        ([(SSE, "AES256"), ("x-amz-server-side-encryption-context", "e30=")], "NotImplemented"),
+        ([ca.clone()], "InvalidArgument"),
+        ([ca.clone(), ck.clone()], "InvalidArgument"),
+        ([ck.clone(), cm.clone()], "InvalidArgument"),
+        ([(CUSTOMER_ALGORITHM, "AES128"), ck.clone(), cm.clone()], "InvalidEncryptionAlgorithmError"),
+        ([ca.clone(), ck.clone(), (CUSTOMER_MD5, "AAAAAAAAAAAAAAAAAAAAAA==")], "InvalidArgument"),
+        ([ca.clone(), (CUSTOMER_KEY, "c2hvcnQ="), cm.clone()], "InvalidArgument"),
+    ]
+    for c in cases { assert start_code(r, box(""), c.0) == c.1 }
+    assert start_code(Ring.none(), box(""), [(SSE, "AES256")]) == "NotImplemented"
+    // Without TLS the key would cross the network in the open.
+    let h = head([ca.clone(), ck.clone(), cm.clone()])
+    h.tls = false
+    assert begin(r, box(""), h, seed32(1)) is .Err(_)
+    r.plain_http = true
+    assert begin(r, box(""), h, seed32(1)) is .Ok(_)
+}
+
+test "the bucket's default holds, and an unreadable one never means plain" {
+    let r = ring_of(KEYS)
+    let kms = by_default("<SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>payroll</KMSMasterKeyID>")
+    assert start_code(r, box(by_default("<SSEAlgorithm>AES256</SSEAlgorithm>")), []) == "AES256"
+    assert start_code(r, box(kms), []) == "aws:kms"
+    assert start_code(r, box(kms), [(SSE, "aws:kms")]) == "aws:kms"
+    assert start_code(r, box(kms), [(SSE, "AES256")]) == "AES256"
+    assert start_code(r, box(by_default("<SSEAlgorithm>aws:kms</SSEAlgorithm>")), []) == "InvalidArgument"
+    assert start_code(Ring.none(), box(kms), []) == "KMS.NotFoundException"
+    for bad in ["<", "<a/>", by_default("<SSEAlgorithm>rot13</SSEAlgorithm>")] { assert start_code(r, box(bad), []) == "InternalError" }
+    r.always = true
+    assert start_code(r, box(""), []) == "AES256" && start_code(r, box(kms), []) == "aws:kms"
+}
+
+test "a bucket can block customer keys" {
+    let r = ring_of(KEYS)
+    let block = rule("<BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes>")
+    let allow = rule("<BlockedEncryptionTypes><EncryptionType>NONE</EncryptionType></BlockedEncryptionTypes>")
+    let c = customer_head(1).headers
+    assert start_code(r, box(""), c) == "AES256" && start_code(r, box(block), c) == "AccessDenied" && start_code(r, box(allow), c) == "AES256"
+    r.customer_opt_in = true
+    assert start_code(r, box(""), c) == "AccessDenied" && start_code(r, box(allow), c) == "AES256"
+}
+
+/// `mistake`: the check forgets key IDs that come without an algorithm.
+priv fn never_plain(mistake: bool) -> verify.Proof<()> {
+    let r = ring_of(KEYS)
+    verify.check(.{ name: "never plain", seed: 34, trials: 600 }) { mut t =>
+        let names = [SSE, KEY_ID, CUSTOMER_ALGORITHM, CUSTOMER_KEY, CUSTOMER_MD5, "x-amz-server-side-encryption-context"]
+        let values = ["", "AES256", "aws:kms", "payroll", "true", "s0", "AAAA"]
+        let hs: Vec<(str, str)> = [("host", "x")]
+        for _ in 0..t.uint_span(1, 3) { hs.push((names[t.pick(names.len())].clone(), values[t.pick(values.len())].clone())) }
+        if mistake { hs.retain { h => h.0 == "host" || h.0 != KEY_ID } }
+        start_code(r, box(""), hs) != "plain"
+    }
+}
+test "a request that mentions encryption is never stored plainly" {
+    never_plain(false).assert_ok()
+    verify.breaks("dropped header", never_plain(true), .{}).assert_caught()
+}
+
+priv fn read_code(r: Ring, e: [u8], h: base.Head) -> str {
+    match open(r, e, h, 10, 0, 0) { .Ok(_) => "ok", .Err(f) => fault_code(f) }
+}
+test "only the right customer key reads, writes a part, or passes HEAD" {
+    let r = ring_of(KEYS)
+    let e = begun(r, box(""), customer_head(1), 4).envelope
+    assert read_code(r, e, customer_head(1)) == "ok"
+    assert read_code(r, e, customer_head(2)) == "InvalidRequest" && read_code(r, e, head([])) == "InvalidRequest"
+    assert begin_part(r, e, customer_head(1), 1, seed32(1)) is .Ok(_)
+    assert begin_part(r, e, customer_head(2), 1, seed32(1)) is .Err(_)
+    assert begin_part(r, e, head([]), 1, seed32(1)) is .Err(_)
+    // A key where none belongs.
+    assert read_code(r, [], customer_head(1)) == "InvalidRequest"
+    assert read_code(r, begun(r, box(""), head([(SSE, "AES256")]), 4).envelope, customer_head(1)) == "InvalidRequest"
+    assert begin_part(r, [], customer_head(1), 1, seed32(1)) is .Err(_)
+    // Reads don't choose an encryption.
+    assert read_code(r, [], head([(SSE, "aws:kms")])) == "InvalidArgument"
+    // The envelope doesn't hold the key.
+    let k: [u8; 32] = [1; 32]
+    for i in 0..e.len() - 31 { assert e[i..i + 32] != k }
+}
+
+test "answers name the encryption, and only a server key allows the plain MD5 as ETag" {
+    let r = ring_of(KEYS)
+    let a = begun(r, box(""), head([(SSE, "AES256")]), 4).envelope
+    let b = begun(r, box(""), head([(SSE, "aws:kms"), (KEY_ID, "payroll")]), 4).envelope
+    let c = begun(r, box(""), customer_head(1), 4).envelope
+    assert headers([]).is_empty() && headers(a) == [(SSE, "AES256")]
+    assert headers(b) == [(SSE, "aws:kms"), (KEY_ID, "payroll")]
+    assert headers(c) == [(CUSTOMER_ALGORITHM, "AES256"), (CUSTOMER_MD5, one_of(customer_head(1), CUSTOMER_MD5))]
+    assert plain_etag([]) && plain_etag(a) && !plain_etag(b) && !plain_etag(c)
+}
+priv fn one_of(h: base.Head, name: str) -> str { h.header(name) ?? "" }
+
+// ---- Key files
+
+test "a new version takes over only once it isn't marked next, and old objects stay readable" {
+    let one = "s0-keys 1\n${new_line("s0", 1, seed32(1))}\n"
+    let two = "$one${new_line("s0", 2, seed32(2))}"
+    let old = begun(ring_of(one), box(""), head([(SSE, "AES256")]), 4).envelope
+    let mid = begun(ring_of("$two next"), box(""), head([(SSE, "AES256")]), 4).envelope
+    let new = begun(ring_of(two), box(""), head([(SSE, "AES256")]), 4).envelope
+    // Halfway through a rollout, every machine reads what any other writes.
+    assert read_code(ring_of(one), mid, head([])) == "ok" && read_code(ring_of("$two next"), new, head([])) == "ok"
+    assert read_code(ring_of(two), old, head([])) == "ok"
+    assert read_code(ring_of(one), new, head([])) == "ServiceUnavailable"
+    // The same name and version with another key.
+    assert read_code(ring_of("s0-keys 1\n${new_line("s0", 1, seed32(9))}"), old, head([])) == "ServiceUnavailable"
+    let p = ring_of(two).prints()
+    assert p.len() == 2 && p[0].print != p[1].print && p[0].print == ring_of(one).prints()[0].print
+}
+
+priv fn load_code(text: str, v: Option<Vault>) -> str needs { base.Outbound } {
+    try { let r = load(text, v)?; "${r.keys.len()} keys" } catch { BadKeys { line, .. } => "line $line", base.Unreachable { .. } => "unreachable" }
+}
+test "bad key files are refused with the line, and random text never traps" {
+    let k = std.enc.base64_str(seed32(1), .Standard)
+    let zero: [u8; 32] = [0; 32]
+    provide { fake.Outbound.Down } {
+        for x in [("", "line 1"), ("s0 1 raw $k", "line 1"), ("s0-keys 2", "line 1"), ("# hi\n\ns0-keys 1\r\ns0 1 raw $k\r\n", "1 keys"), ("s0-keys 1\n\ns0 1 raw AAAA", "line 3"),
+            ("s0-keys 1\ns0 1 raw $k\ns0 1 raw $k", "line 3"), ("s0-keys 1\ns0 0 raw $k", "line 2"), ("s0-keys 1\ns0 1 raw $k next", "line 2"), ("s0-keys 1\ns0 1 file $k", "line 2"),
+            ("s0-keys 1\ns(0 1 raw $k", "line 2"), ("s0-keys 1\ns0 4294967296 raw $k", "line 2"), ("s0-keys 1\ns0 1 raw ${std.enc.base64_str(zero, .Standard)}", "line 2"),
+            ("s0-keys 1\ns0 1 vault k vault:v1:abc", "line 2")] { assert load_code(x.0, .None) == x.1 }
+        assert load_code("s0-keys 1\ns0 1 vault k vault:v1:abc", .Some(Vault { url: "https://vault", token: "t" })) == "unreachable"
+    }
+    verify.property(seed: 35, trials: 400) { mut t =>
+        let words = ["s0-keys", "1", "2", "s0", "raw", "vault", "vault:v1:x", "next", "\n", "\n", "#", "é", "", "99999999999999999999", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="]
+        let text = if t.bool() { "s0-keys 1\n" } else { "" }
+        for _ in 0..t.uint_span(0, 25) { text.push(words[t.pick(words.len())]); text.push(" ") }
+        // Whatever loads has a usable version of every key.
+        let ls = try { lines(text)? } catch { BadKeys { .. } => return true }
+        let ok = true
+        for l in ls { if l.version == 0 { ok = false } }
+        ok
+    }
+}
+
+/// Answers as Vault's transit engine does, for one wrapped key.
+priv layer Fake.Vault: base.Outbound {
+    fn call(c: base.HttpCall) -> base.HttpReply {
+        let ask = std.text.from_utf8_lossy(c.body)
+        if c.head.header("x-vault-token") != .Some("t") { return base.HttpReply { status: 403, headers: [], body: std.bytes.of_str("{\"errors\":[\"permission denied\"]}") } }
+        if c.url == "https://vault/v1/transit/decrypt/sealed" { return base.HttpReply { status: 503, headers: [], body: [] } }
+        if c.url != "https://vault/v1/transit/decrypt/k" || c.head.method != "POST" || ask != "{\"ciphertext\":\"vault:v1:abc\"}" { return base.HttpReply { status: 400, headers: [], body: [] } }
+        base.HttpReply { status: 200, headers: [], body: std.bytes.of_str("{\"request_id\":\"1\",\"data\":{\"plaintext\":\"${std.enc.base64_str(seed32(8), .Standard)}\"}}") }
+    }
+}
+test "Vault unwraps keys at load, all or none" {
+    let v = Vault { url: "https://vault", token: "t" }
+    let line = "s0 1 vault k vault:v1:abc"
+    provide { Fake.Vault } {
+        assert load_code("s0-keys 1\n$line", .Some(v.clone())) == "1 keys"
+        let r = load("s0-keys 1\n$line", .Some(v.clone()))?
+        assert r.prints() == ring_of("s0-keys 1\n${new_line("s0", 1, seed32(8))}").prints()
+        assert load_code("s0-keys 1\n$line\npay 1 vault k vault:v1:other", .Some(v.clone())) == "line 3"
+        assert load_code("s0-keys 1\npay 1 vault sealed vault:v1:abc", .Some(v.clone())) == "unreachable"
+        assert load_code("s0-keys 1\n$line", .Some(Vault { url: "https://vault", token: "wrong" })) == "line 2"
+    }
+}
+
+// ---- Documents
+
+test "a sealed document opens only in its place, and one stored before stays readable" {
+    let r = ring_of(KEYS)
+    let secret = b"{\"secret\":\"wJalrXUtnFEMI\"}"
+    let d = seal_doc(r, "key", "AKIA1", secret, seed32(1))
+    assert open_doc(r, "key", "AKIA1", d) == .Ok(secret.to_vec())
+    assert open_doc(r, "key", "AKIA2", d) == .Err(.Damaged) && open_doc(r, "session", "AKIA1", d) == .Err(.Damaged)
+    assert open_doc(r, "key", "AKIA1", secret) == .Ok(secret.to_vec())
+    assert seal_doc(Ring.none(), "key", "AKIA1", secret, seed32(1)) == secret.to_vec()
+    assert open_doc(Ring.none(), "key", "AKIA1", d) is .Err(_)
+    for i in 3..d.len() {
+        let bad = d.clone()
+        bad[i] = bad[i] ^ 1
+        assert open_doc(r, "key", "AKIA1", bad) is .Err(_)
+        assert open_doc(r, "key", "AKIA1", d[0..i]) is .Err(_)
+    }
+}

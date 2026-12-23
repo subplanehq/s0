@@ -1,0 +1,135 @@
+/// Envelopes, and the keys they lead to. Stored, so the layout only changes with a new version number.
+///
+/// Object: "s0E", version, kind, name length, name, key version (4), customer key's MD5 (16), salt (16),
+/// check (32), wrapped data key (48), CRC32 (4). Part: "s0P", version, number (4), salt (16), CRC32 (4).
+/// Numbers are little-endian.
+namespace crypt
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Plain
+    /// `AES256`: s0's own key.
+    Server
+    /// `aws:kms`: a key of the ring that the client chose by name.
+    Named
+    /// The client sends the key with every request, and s0 forgets it.
+    Customer
+}
+
+/// How a new object is to be encrypted, with the key that wraps its data key.
+priv struct Want { kind: Kind, name: str, version: u32, md5: [u8; 16], secret: [u8; 32] }
+
+priv struct Envelope { kind: Kind, name: str, version: u32, md5: [u8; 16], salt: [u8; 16], check: Vec<u8>, sealed: Vec<u8>, signed: Vec<u8> }
+
+const FORMAT: u8 = 1
+const NAME_MAX: u64 = 128
+/// Bytes of an envelope besides the name.
+const FIXED: u64 = 3 + 1 + 1 + 1 + 4 + 16 + 16 + 32 + 48 + 4
+const PART_LEN: u64 = 3 + 1 + 4 + 16 + 4
+
+priv fn aes(key: [u8; 32]) -> std.crypto.AesGcmKey {
+    try { std.crypto.AesGcmKey.new(key)? } catch { _ => { assert false; std.crypto.AesGcmKey.new(key) ?? aes(key) } }
+}
+priv fn first16(b: [u8]) -> [u8; 16] requires b.len() >= 16 {
+    let r: [u8; 16] = [0; 16]
+    for i in 0..16 { r[i] = b[i] }
+    r
+}
+priv fn first32(b: [u8]) -> [u8; 32] requires b.len() >= 32 {
+    let r: [u8; 32] = [0; 32]
+    for i in 0..32 { r[i] = b[i] }
+    r
+}
+priv fn put_u32(mut v: Vec<u8>, n: u32) { for i in 0..4 { v.push((n.to_u64() >> (8 * i) & 255).to_u8()) } }
+priv fn get_u32(b: [u8], at: u64) -> u32 requires at + 4 <= b.len() {
+    let n: u64 = 0
+    for i in 0..4 { n = n | b[at + i].to_u64() << (8 * i) }
+    n.to_u32()
+}
+
+/// HKDF-SHA256. `len` is a small constant, so it can't fail.
+priv fn derive(salt: [u8], secret: [u8], info: [u8], len: u64) -> Vec<u8> requires len <= 64 ensures { r => r.len() == len } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, secret)
+    try { std.crypto.hkdf_sha256_expand(prk, info, len)? } catch { _ => [] }
+}
+priv fn body_key(data_key: [u8; 32]) -> [u8; 32] { first32(derive([], data_key, b"s0 body v1", 32)) }
+priv fn part_key(data_key: [u8; 32], number: u32, salt: [u8; 16]) -> [u8; 32] {
+    let info: Vec<u8> = b"s0 part v1".to_vec()
+    put_u32(mut info, number)
+    first32(derive(salt, data_key, info, 32))
+}
+
+/// The key that seals the data key, and 32 bytes that show whether the right secret was used. AES-GCM
+/// alone doesn't: someone who picks both keys can make bytes that open under either.
+priv fn wrapping(secret: [u8; 32], salt: [u8; 16]) -> ([u8; 32], Vec<u8>) {
+    let both = derive(salt, secret, b"s0 wrap v1", 64)
+    (first32(both), both.slice(32, 64))
+}
+
+/// Makes a data key from `seed` and wraps it. Everything in front of the wrapped key is authenticated.
+priv fn wrap(w: Want, seed: [u8]) -> (Vec<u8>, [u8; 32]) requires seed.len() >= 32 && w.name.len() <= NAME_MAX {
+    let fresh = derive([], seed, b"s0 object v1", 48)
+    let data_key = first32(fresh)
+    let salt = first16(fresh[32..])
+    let e: Vec<u8> = b"s0E".to_vec()
+    e.push(FORMAT)
+    e.push(match w.kind { .Plain => 0, .Server => 1, .Named => 2, .Customer => 3 })
+    e.push(w.name.len().to_u8())
+    e.push_str(w.name)
+    put_u32(mut e, w.version)
+    e.push_bytes(w.md5)
+    e.push_bytes(salt)
+    let (key, check) = wrapping(w.secret, salt)
+    e.push_bytes(check)
+    // The key is used once, because the salt is new. So the nonce can be fixed.
+    let sealed: [u8; 48] = [0; 48]
+    try { aes(key).seal_into([0; 12], e, data_key, mut sealed)? } catch { _ => assert false }
+    e.push_bytes(sealed)
+    let crc = coding.crc32(0, e)
+    put_u32(mut e, crc)
+    (e, data_key)
+}
+
+/// Bytes that aren't an envelope are damage. An empty one means "not encrypted".
+priv fn read(b: [u8]) -> Envelope fails { base.Fault } {
+    let e = Envelope { kind: .Plain, name: "", version: 0, md5: [0; 16], salt: [0; 16], check: [], sealed: [], signed: [] }
+    if b.len() == 0 { return e }
+    if b.len() < FIXED || b[0..3] != b"s0E" || b[3] != FORMAT { fail .Damaged }
+    let n = b[5].to_u64()
+    if n > NAME_MAX || b.len() != FIXED + n || coding.crc32(0, b[0..b.len() - 4]) != get_u32(b, b.len() - 4) { fail .Damaged }
+    e.kind = match b[4] { 1 => Kind.Server, 2 => Kind.Named, 3 => Kind.Customer, _ => fail .Damaged }
+    e.name = try { std.text.from_utf8_slice(b[6..6 + n])? } catch { std.Malformed { .. } => fail .Damaged }
+    let at = 6 + n
+    e.version = get_u32(b, at)
+    e.md5 = first16(b[at + 4..])
+    e.salt = first16(b[at + 20..])
+    e.check = b[at + 36..at + 68].to_vec()
+    e.signed = b[0..at + 68].to_vec()
+    e.sealed = b[at + 68..at + 116].to_vec()
+    e
+}
+
+/// `None` if the secret isn't the one that sealed the envelope.
+priv fn unwrap(e: Envelope, secret: [u8; 32]) -> Option<[u8; 32]> fails { base.Fault } {
+    let (key, check) = wrapping(secret, e.salt)
+    if !std.crypto.ct_eq(check, e.check) { return .None }
+    let out = std.bytes.Bytes.new()
+    let zero: [u8; 12] = [0; 12]
+    try { aes(key).open(zero, e.signed, e.sealed, mut out)? } catch { _ => fail .Damaged }
+    if out.len() != 32 { fail .Damaged }
+    .Some(first32(out.view_of()))
+}
+
+priv fn part_envelope(number: u32, salt: [u8; 16]) -> Vec<u8> ensures { r => r.len() == PART_LEN } {
+    let e: Vec<u8> = b"s0P".to_vec()
+    e.push(FORMAT)
+    put_u32(mut e, number)
+    e.push_bytes(salt)
+    let crc = coding.crc32(0, e)
+    put_u32(mut e, crc)
+    e
+}
+priv fn read_part(b: [u8]) -> (u32, [u8; 16]) fails { base.Fault } {
+    if b.len() != PART_LEN || b[0..3] != b"s0P" || b[3] != FORMAT || coding.crc32(0, b[0..PART_LEN - 4]) != get_u32(b, PART_LEN - 4) { fail .Damaged }
+    (get_u32(b, 4), first16(b[8..]))
+}

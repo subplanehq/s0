@@ -105,6 +105,43 @@ test "one changed bit anywhere in the handshake stops it" {
     verify.property(seed: 11, trials: 400) { mut t => !survives(t.pick(4), t.pick(400), 1 << t.pick(8).to_u32().to_u8()) }
 }
 
+test "builds without a protocol version in common part with a reason, on both sides" {
+    let p = pair_of(.Read, .Member, me_of(1, ""), me_of(2, ""))
+    p.a.tx.clear()
+    push_message(mut p.a.tx, base.encode(Hello { min: 7, max: 9, class: .Read, mode: .Member, eph: seed_of(9).to_vec() }))
+    let there = try { p.cross()?; "" } catch { Bad { why } => why }
+    assert there.contains("no protocol version in common")
+    p.a.rx.push_bytes(p.b.tx)
+    let here = try { p.a.feed(p.am, mut p.ah)?; "" } catch { Bad { why } => why }
+    assert here.contains("no protocol version in common")
+}
+
+test "knowing a machine's public key, or having recorded it, isn't being it" {
+    let thief = me_of(1, "")
+    thief.seed = seed_of(66)
+    let p = pair_of(.Read, .Member, thief, me_of(2, ""))
+    p.cross()?
+    p.a.welcome(p.am, mut p.ah)
+    assert (try p.cross()).is_err() && !proved_by(p.bh, p.am)
+    // The other way round: a listener with a stolen key.
+    let q = pair_of(.Read, .Member, me_of(2, ""), thief)
+    assert (try q.cross()).is_err()
+    // All that machine 1 said to one listener, said again to another. Only its fresh key differs.
+    let r = pair_of(.Read, .Member, me_of(1, ""), me_of(2, ""))
+    let said = r.a.tx.view_of().to_vec()
+    r.cross()?
+    r.a.welcome(r.am, mut r.ah)
+    said.push_bytes(r.a.tx)
+    let other = Link.listen(seed_of(103))
+    other.rx.push_bytes(said)
+    let heard: Vec<Heard> = []
+    other.feed(r.bm, mut heard)?
+    assert (try other.feed(r.bm, mut heard)).is_err() && heard.is_empty()
+    // The same bytes convince the listener they were meant for.
+    r.cross()?
+    assert proved_by(r.bh, r.am)
+}
+
 test "random bytes never trap a link, whatever state it is in" {
     verify.property(seed: 12, trials: 400) { mut t =>
         let p = try { if t.bool() { ready_pair()? } else { pair_of(.Read, .Member, me_of(1, ""), me_of(2, "")) } } catch { Bad { .. } => return false }
@@ -221,6 +258,8 @@ test "a long mail can't grow past the limit" {
     p.a.post(base.encode(mail(2, 200_000)))
     let r = try { while p.cross()? {} }
     assert r.is_err() && ids(p.bh) == [1]
+    // It stops at the limit, not at the end of the mail.
+    assert p.b.whole.len() <= p.b.mail_max + PIECE
 }
 
 test "addresses" {

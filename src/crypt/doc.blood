@@ -1,0 +1,46 @@
+/// Documents that hold secrets, such as the secret keys of users. Signature V4 needs those keys as they
+/// are, so they can't be stored as hashes.
+///
+/// "s0S", version, length of the envelope (2), envelope of kind `Server`, sealed bytes.
+namespace crypt
+
+priv fn place(space: str, name: str) -> Vec<u8> {
+    let a: Vec<u8> = std.bytes.of_str(space)
+    a.push(0)
+    a.push_str(name)
+    a
+}
+
+/// What to store instead of `plain`, bound to its space and name. Without a server key it stays as it is.
+/// `seed` is 32 fresh random bytes.
+pub fn seal_doc(ring: Ring, space: str, name: str, plain: [u8], seed: [u8]) -> Vec<u8> requires seed.len() >= 32 {
+    let .Some(k) = current_key(ring, SERVER_KEY) else { return plain.to_vec() }
+    let (envelope, data_key) = wrap(Want { kind: .Server, name: SERVER_KEY, version: k.version, md5: [0; 16], secret: k.secret }, seed)
+    let out: Vec<u8> = b"s0S".to_vec()
+    out.push(FORMAT)
+    out.push((envelope.len() & 255).to_u8())
+    out.push((envelope.len() >> 8).to_u8())
+    out.push_bytes(envelope)
+    let at = out.len()
+    let end = at + plain.len() + TAG
+    out.resize_u8(end, 0)
+    try { aes(body_key(data_key)).seal_into(nonce(0, true), place(space, name), plain, mut out.slice_mut(at, end))? } catch { _ => assert false }
+    out
+}
+
+/// The document as it was given to `seal_doc`. One that was stored as it is comes back unchanged.
+pub fn open_doc(ring: Ring, space: str, name: str, stored: [u8]) -> Result<Vec<u8>, base.Fault> {
+    try opened_doc(ring, space, name, stored)
+}
+priv fn opened_doc(ring: Ring, space: str, name: str, stored: [u8]) -> Vec<u8> fails { base.Fault } {
+    if stored.len() < 3 || stored[0..3] != b"s0S" { return stored.to_vec() }
+    if stored.len() < 6 || stored[3] != FORMAT { fail .Damaged }
+    let at = 6 + stored[4].to_u64() + (stored[5].to_u64() << 8)
+    if at > stored.len() { fail .Damaged }
+    let e = read(stored[6..at])?
+    if !(e.kind is .Server) { fail .Damaged }
+    let data_key = unwrap(e, server_secret(ring, e)?)? ?? (fail wrong_key(e))
+    let out = std.bytes.Bytes.new()
+    try { aes(body_key(data_key)).open(nonce(0, true), place(space, name), stored[at..], mut out)? } catch { _ => fail .Damaged }
+    std.bytes.Bytes.into_vec(move out)
+}
