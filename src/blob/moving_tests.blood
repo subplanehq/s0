@@ -1,0 +1,117 @@
+/// The rule for a group map that changes while a blob is written, as a small model searched to the end.
+///
+/// Three copies, of which two must be safe before `Stored`, because one machine may be lost. Shards 0, 1
+/// and 2 live on machines 0, 1 and 2. Then machine 0 dies or is drained, and version 2 of the map puts
+/// shard 0 on machine 3. Repair stops writes under version 1, lists what the machines hold, copies, and
+/// calls the group settled. This extends `docs/research/models/placement_change_tests.blood` with a
+/// confirmation before all shards are there, which is what `write.blood` does.
+namespace blob
+
+@derive(Copy, Eq, Show)
+priv enum Rule {
+    /// As built.
+    Built
+    /// Keeps confirmations from before the change.
+    KeepsOld
+    /// Forgets shards that it gave up.
+    HandsNothing
+}
+
+@derive(Copy)
+priv struct Writer { rule: Rule }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Scene {
+    map: u8 = 1
+    dead: bool = false
+    /// Bit `n`: machine `n` holds its shard, synced.
+    has: u8 = 0
+    /// Bit `n`: machine `n` refuses version 1.
+    sealed: u8 = 0
+    ver: u8 = 1
+    /// Bit `i`: shard `i` is confirmed, or given up.
+    synced: u8 = 0
+    lost: u8 = 0
+    told: bool = false
+    /// The writer knew of the change when it confirmed the blob. A machine that it had lost by then doesn't
+    /// use up the promise.
+    after: bool = false
+    /// The writer has finished, and these shards are still to be rebuilt for it.
+    over: bool = false
+    owed: u8 = 0
+    scanned: bool = false
+    listed: bool = false
+    settled: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { Put { i: u8 }, GiveUp { i: u8 }, Learn, Tell, Finish, Rebuild { i: u8 }, Die, Drain, Seal { n: u8 }, Scan, Copy, Settle }
+
+priv fn on(set: u8, n: u8) -> bool { (set >> n) & 1 == 1 }
+priv fn count(set: u8) -> u8 { let c: u8 = 0; for n in 0u8..4u8 { if on(set, n) { c += 1 } }; c }
+priv fn home(i: u8, ver: u8) -> u8 { if i == 0 && ver == 2 { 3 } else { i } }
+
+impl verify.Model<Scene, Move> for Writer {
+    fn init(m: Writer, mut out: Vec<Scene>) { let _ = m.rule; out.push(Scene {}) }
+    fn actions(m: Writer, s: Scene, mut out: Vec<Move>) {
+        let _ = (m.rule, s.map)
+        for i in 0u8..3u8 { out.push(.Put { i }); out.push(.GiveUp { i }); out.push(.Rebuild { i }) }
+        for n in 0u8..4u8 { out.push(.Seal { n }) }
+        for x in [Move.Learn, Move.Tell, Move.Finish, Move.Die, Move.Drain, Move.Scan, Move.Copy, Move.Settle] { out.push(x) }
+    }
+    fn step(m: Writer, s: Scene, a: Move) -> Option<Scene> {
+        match a {
+            .Put { i } => {
+                let n = home(i, s.ver)
+                if s.over || on(s.synced | s.lost, i) || (n == 0 && s.dead) || (on(s.sealed, n) && s.ver == 1) { return .None }
+                .Some(Scene { has: s.has | (1 << n), synced: s.synced | (1 << i), ..s })
+            }
+            .GiveUp { i } => {
+                if s.over || on(s.synced | s.lost, i) || (!s.told && s.lost != 0) { return .None }
+                .Some(Scene { lost: s.lost | (1 << i), ..s })
+            }
+            // After `Stored`, a refusal under the old version means giving the shard up.
+            .Learn => {
+                if s.map != 2 || s.ver == 2 || s.told { return .None }
+                .Some(Scene { ver: 2, synced: if m.rule is .KeepsOld { s.synced } else { 0 }, ..s })
+            }
+            .Tell => if s.told || count(s.synced) < 2 { .None } else { .Some(Scene { told: true, after: s.ver == 2, ..s }) },
+            .Finish => {
+                if !s.told || s.over || (s.synced | s.lost) != 7 { return .None }
+                .Some(Scene { over: true, owed: if m.rule is .HandsNothing { 0 } else { s.lost }, ..s })
+            }
+            .Rebuild { i } => {
+                if !on(s.owed, i) || count(s.has) == 0 { return .None }
+                let n = home(i, s.map)
+                if n == 0 && s.dead { return .None }
+                .Some(Scene { owed: s.owed & ~(1 << i), has: s.has | (1 << n), ..s })
+            }
+            .Die => if s.map != 1 { .None } else { .Some(Scene { map: 2, dead: true, has: s.has & 14, ..s }) },
+            .Drain => if s.map != 1 { .None } else { .Some(Scene { map: 2, ..s }) },
+            .Seal { n } => if s.map != 2 || on(s.sealed, n) || (n == 0 && s.dead) { .None } else { .Some(Scene { sealed: s.sealed | (1 << n), ..s }) },
+            .Scan => {
+                if s.scanned || s.sealed != if s.dead { 14 } else { 15 } { return .None }
+                .Some(Scene { scanned: true, listed: s.has != 0, ..s })
+            }
+            .Copy => if !s.listed || on(s.has, 3) || s.has == 0 { .None } else { .Some(Scene { has: s.has | 8, ..s }) },
+            // The old machine may forget its shard now.
+            .Settle => if !s.scanned || s.settled || (s.listed && !on(s.has, 3)) { .None } else { .Some(Scene { settled: true, has: s.has & 14, ..s }) },
+        }
+    }
+    fn check(m: Writer, s: Scene, mut broken: Vec<verify.FailureId>) {
+        let _ = m.rule
+        // One loss after the confirmation leaves a copy; without one, there are two.
+        if s.told && count(s.has) < if s.dead && !s.after { 1 } else { 2 } { broken.push(verify.FailureId.invariant("promise", verify.FailureKind.Custom("too_few_copies"))) }
+        // Once everyone is done, no shard is missing without anybody knowing.
+        let whole: u8 = if s.map == 1 { 7 } else { 14 }
+        if s.over && s.owed == 0 && (s.map == 1 || s.settled) && (s.has & whole) != whole { broken.push(verify.FailureId.invariant("whole", verify.FailureKind.Custom("silently_short"))) }
+    }
+}
+
+priv fn verdict(rule: Rule) -> verify.Proof<Move> { verify.spec<Writer, Scene, Move>(Writer { rule }).try_explore(.{ name: std.text.show(rule) }).verdict }
+
+test "a writer that meets a newer map keeps the promise, and no shard is forgotten" { verdict(.Built).assert_proved() }
+test "the model notices old confirmations and shards that nobody was told of" {
+    verify.breaks("old confirmations", verdict(.KeepsOld), .{}).assert_caught()
+    verify.breaks("nothing handed over", verdict(.HandsNothing), .{ op: .Some("whole") }).assert_caught()
+}
