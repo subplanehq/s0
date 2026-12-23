@@ -80,7 +80,7 @@ static void start(Conn *c) {
   fcntl(fd, F_SETFL, O_NONBLOCK); c->fd = fd; c->st = IDLE; struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLET, {.ptr = c}}; epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e); }
 static void next_obj(Conn *c) {
   c->t = c->slow ? slow_t[rnd() % nslow_t] : fast_t[rnd() % nfast_t]; c->total = T[c->t].len; c->sent = 0;
-  c->keep = keep_every && (++seq % keep_every == 0);
+  static long kc; c->keep = keep_every && (++kc % keep_every == 0);
   c->abort_at = c->slow && abort_pct && (long)(rnd() % 100) < abort_pct ? (long)(rnd() % c->total) : -1;
   snprintf(c->name, sizeof c->name, "o%ld_%d", __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED), (int)(c - C));
   c->hn = snprintf(c->head, sizeof c->head, "PUT /%s HTTP/1.1\r\nHost: s0\r\nContent-Length: %ld\r\n%s\r\n", c->name, c->total, c->keep ? "x-keep: 1\r\n" : "");
@@ -120,7 +120,8 @@ int main(int ac, char **av) {
   slow_t = calloc(64, sizeof(int)); fast_t = calloc(64, sizeof(int));
   if (!strcmp(mode, "bench")) { keep_every = getenv("KEEP") ? atoi(getenv("KEEP")) : 0; nfast = atoi(av[4]); long obj = atol(av[5]) * MB; dur = atof(av[6]); for (int i = 0; i < 4; i++) fast_t[nfast_t++] = add_tmpl(obj - i * 4097); }
   else if (!strcmp(mode, "soak")) { nslow = atoi(av[4]); nfast = atoi(av[5]); dur = atof(av[6]); keep_every = atoi(av[7]); abort_pct = ac > 8 ? atoi(av[8]) : 5;
-    for (int i = 0; i < 16; i++) slow_t[nslow_t++] = add_tmpl((16 + 3 * i) * MB + i * 1237);
+    long smin = getenv("SLOW_MIB_MIN") ? atol(getenv("SLOW_MIB_MIN")) : 16, sstep = getenv("SLOW_MIB_STEP") ? atol(getenv("SLOW_MIB_STEP")) : 3;
+    for (int i = 0; i < 16; i++) slow_t[nslow_t++] = add_tmpl((smin + sstep * i) * MB + i * 1237);
     fast_t[nfast_t++] = add_tmpl(5368709120L); fast_t[nfast_t++] = add_tmpl(512 * MB + 1); fast_t[nfast_t++] = add_tmpl(1024 * MB - 3); }
   else if (!strcmp(mode, "one")) { nfast = 1; dur = 1e9; keep_every = atoi(av[5]); fast_t[nfast_t++] = add_tmpl(atol(av[4])); }
   double td = now(); digest_all(); fprintf(stderr, "digests for %d templates in %.1f s\n", nt, now() - td);
