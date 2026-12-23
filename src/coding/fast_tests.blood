@@ -1,0 +1,358 @@
+/// The fast code against the stand-in's, on random input. Each comparison also runs once with a
+/// planted mistake, which it must catch.
+namespace coding
+
+/// Bytes from a seed, so that a failing case prints as two numbers and not as its data.
+@overflow(wrap) priv fn noise(seed: u64, n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    let s: u64 = seed * 0x9e3779b97f4a7c15 + 88172645463325252
+    for _ in 0..n {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        v.push((s >> 24 & 255).to_u8())
+    }
+    v
+}
+
+/// Length and FNV-1a of some bytes: short to print, and computed by nothing under test.
+@derive(Copy, Eq, Show) priv struct Seen { len: u64, hash: u64 }
+priv fn seen(v: [u8]) -> Seen { Seen { len: v.len(), hash: std.hash.fnv1a(v) } }
+
+@derive(Copy, Show) priv struct Coded { c84: bool, size: u64, seed: u64 }
+
+priv fn code_of(x: Coded) -> base.Code { if x.c84 { .C84 } else { .C44 } }
+
+/// Shard sizes that matter: below one SIMD step, odd ones, and whole 4 KiB blocks.
+priv fn draw_size(mut t: std.Tape) -> u64 {
+    match t.pick(4) {
+        0 => t.uint_span(0, 200),
+        1 => t.uint_span(1, 3000),
+        2 => 4096 * t.uint_span(1, 3),
+        _ => 4096 * t.uint_span(1, 2) + t.uint_span(1, 127),
+    }
+}
+
+priv fn draw_coded(mut t: std.Tape) -> Coded {
+    let c84 = t.bool()
+    let size = draw_size(mut t)
+    Coded { c84, size, seed: t.uint_span(0, 1000000) }
+}
+
+priv fn parity_seen(x: Coded, mistake: bool) -> Seen {
+    let code = code_of(x)
+    let data = noise(x.seed, code.data() * x.size)
+    // Planted: the last data shard is left out of the parity.
+    if mistake { for i in (code.data() - 1) * x.size..data.len() { data[i] = 0 } }
+    seen(parity(code, data, x.size))
+}
+
+priv fn slow_parity_seen(x: Coded) -> Seen {
+    let code = code_of(x)
+    seen(slow_parity(code, noise(x.seed, code.data() * x.size), x.size))
+}
+
+priv fn parity_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Coded, Seen>(.{ name: "parity", seed: 11, trials: 120 },
+        { mut t => draw_coded(mut t) }, { x => parity_seen(x, mistake) }, { x => slow_parity_seen(x) })
+}
+
+test "parity agrees with the stand-in, and the test notices a shard left out" {
+    parity_agrees(false).assert_ok()
+    verify.breaks("last data shard left out", parity_agrees(true), .{}).assert_caught()
+}
+
+/// Which shards to rebuild from, and which one to make.
+@derive(Show) priv struct Lost { c84: bool, size: u64, seed: u64, have: Vec<u8>, want: u8 }
+
+priv fn draw_lost(mut t: std.Tape) -> Lost {
+    let x = draw_coded(mut t)
+    let code = code_of(x)
+    let left: Vec<u8> = []
+    for i in 0..code.total() { left.push(i.to_u8()) }
+    let have: Vec<u8> = []
+    while have.len() < code.data() { have.push(left.swap_remove(t.pick(left.len())) ?? 0) }
+    Lost { c84: x.c84, size: x.size, seed: x.seed, have, want: t.pick(code.total()).to_u8() }
+}
+
+priv fn shards_of(x: Lost) -> (base.Code, Vec<(u8, Vec<u8>)>) {
+    let code: base.Code = if x.c84 { .C84 } else { .C44 }
+    let data = noise(x.seed, code.data() * x.size)
+    let all = data.clone()
+    all.append_copy(slow_parity(code, data, x.size))
+    let have: Vec<(u8, Vec<u8>)> = []
+    for s in x.have { have.push((s, all.slice(s.to_u64() * x.size, (s.to_u64() + 1) * x.size))) }
+    (code, have)
+}
+
+priv fn rebuild_seen(x: Lost, mistake: bool) -> Seen {
+    let (code, have) = shards_of(x)
+    // Planted: two shards swap numbers, as if the caller mixed up their order.
+    if mistake && have[0].1 != have[1].1 {
+        let a = have[0].0
+        have[0].0 = have[1].0
+        have[1].0 = a
+    }
+    seen(rebuild(code, have, x.want) ?? [])
+}
+
+priv fn slow_rebuild_seen(x: Lost) -> Seen {
+    let (code, have) = shards_of(x)
+    seen(slow_rebuild(code, have, x.want) ?? [])
+}
+
+priv fn rebuild_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Lost, Seen>(.{ name: "rebuild", seed: 12, trials: 120 },
+        { mut t => draw_lost(mut t) }, { x => rebuild_seen(x, mistake) }, { x => slow_rebuild_seen(x) })
+}
+
+test "rebuild agrees with the stand-in from any shards, and the test notices swapped shards" {
+    rebuild_agrees(false).assert_ok()
+    verify.breaks("two shards swapped", rebuild_agrees(true), .{}).assert_caught()
+}
+
+test "rebuild passes over repeated, unknown and odd-sized shards, and never traps" {
+    verify.property(seed: 13, trials: 150) { mut t =>
+        let x = draw_lost(mut t)
+        let (code, good) = shards_of(x)
+        let truth = slow_rebuild(code, good, x.want) ?? []
+        // Mix in junk: copies of shards already there, numbers the code lacks, wrong sizes.
+        let have: Vec<(u8, Vec<u8>)> = []
+        for g in good {
+            if t.pick(3) == 0 { have.push((g.0, noise(t.uint_span(0, 9), x.size))) }
+            if t.pick(4) == 0 { have.push((t.uint_span(code.total(), 255).to_u8(), g.1.clone())) }
+            if t.pick(4) == 0 && x.size > 0 { have.push((t.pick(code.total()).to_u8(), noise(1, x.size - 1))) }
+            have.push(g.clone())
+        }
+        // The junk copy of a shard comes first and wins, so only compare when there is none.
+        let dup = false
+        for i in 0..have.len() {
+            for j in 0..i { if have[i].0 == have[j].0 && have[i].1 != have[j].1 && have[i].1.len() == have[j].1.len() { dup = true } }
+        }
+        // The first shard sets the size, so an odd-sized first shard leaves too few.
+        let r: Option<Vec<u8>> = try { Option.Some(rebuild(code, have, x.want)?) } catch { TooFew { .. } => .None }
+        match r {
+            .Some(got) => dup || x.want_in(have) || got == truth,
+            .None => true,
+        }
+    }
+}
+
+priv fn Lost.want_in(x: Lost, have: [(u8, Vec<u8>)]) -> bool {
+    for h in have { if h.0 == x.want { return true } }
+    false
+}
+
+test "rebuild refuses too few shards" {
+    let x = Lost { c84: true, size: 100, seed: 1, have: [0, 1, 2, 3, 4, 5, 6, 7], want: 9 }
+    let (code, have) = shards_of(x)
+    let _ = have.pop()?
+    let r = try { rebuild(code, have, 9)?.len() } catch { TooFew { have, need } => have * 1000 + need }
+    assert r == 7008
+    // Eight shards, but two are the same one.
+    have.push(have[0].clone())
+    let r2 = try { rebuild(code, have, 9)?.len() } catch { TooFew { have, need } => have * 1000 + need }
+    assert r2 == 7008
+}
+
+// ---- split ----
+
+priv fn slow_split(b: base.BlobRef, data: [u8]) -> Vec<Vec<u8>> {
+    let k = b.code.data()
+    let size = shard_size(b)
+    let shards: Vec<Vec<u8>> = []
+    for _ in 0..k { shards.push(Vec.with_capacity<u8>(size)) }
+    let off: u64 = 0
+    while off < b.len {
+        let (s, _at, run) = locate(b, off)
+        shards[s.to_u64()].push_bytes(data[off..off + run])
+        off += run
+    }
+    let flat = Vec.with_capacity<u8>(k * size)
+    for i in 0..k {
+        while shards[i].len() < size { shards[i].push(0) }
+        flat.append_copy(shards[i])
+    }
+    let p = slow_parity(b.code, flat, size)
+    for i in 0..4 { shards.push(p.slice(i * size, (i + 1) * size)) }
+    shards
+}
+
+test "split agrees with the stand-in, for equal shards and for stripes" {
+    verify.property(seed: 14, trials: 40) { mut t =>
+        let code: base.Code = if t.bool() { .C44 } else { .C84 }
+        let unit: u32 = if t.pick(4) == 0 { 4096 } else { 0 }
+        let len = t.uint_span(1, 70000)
+        let b = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code, unit, len }
+        let d = noise(t.uint_span(0, 99), len)
+        split(b, d) == slow_split(b, d)
+    }
+}
+
+// ---- checksums ----
+
+@derive(Copy, Show) priv struct Cut { len: u64, at: u64, seed: u64 }
+
+priv fn draw_cut(mut t: std.Tape) -> Cut {
+    let len = match t.pick(3) { 0 => t.uint_span(0, 300), 1 => t.uint_span(0, 5000), _ => t.uint_span(60000, 70000) }
+    Cut { len, at: t.uint_span(0, len), seed: t.uint_span(0, 1000000) }
+}
+
+priv fn crc64_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Cut, u64>(.{ name: "crc64nvme", seed: 15, trials: 200 },
+        { mut t => draw_cut(mut t) },
+        { x =>
+            let d = noise(x.seed, x.len)
+            // Planted: the fold drops one byte when input is long enough for the fast path.
+            let end = if mistake && x.len >= 129 { x.len - 1 } else { x.len }
+            crc64nvme(crc64nvme(0, d[0..x.at]), d[x.at..end])
+        },
+        { x => slow_crc64nvme(0, noise(x.seed, x.len)) })
+}
+
+test "CRC64NVME agrees with the stand-in, in one go and in two pieces, and the test notices a lost byte" {
+    crc64_agrees(false).assert_ok()
+    verify.breaks("one byte dropped", crc64_agrees(true), .{}).assert_caught()
+}
+
+test "published check values" {
+    let d = b"123456789"
+    assert crc32(0, d) == 0xcbf43926
+    assert crc32c(0, d) == 0xe3069283
+    assert crc64nvme(0, d) == 0xae8b14860a799888
+    assert crc64nvme(0, []) == 0
+}
+
+priv fn join_agrees(poly: u64, mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Cut, u64>(.{ name: "crc_join", seed: 16 + poly % 7, trials: 150 },
+        { mut t => draw_cut(mut t) },
+        { x =>
+            let d = noise(x.seed, x.len)
+            let a = d[0..x.at]
+            let b = d[x.at..x.len]
+            // Planted: the length of the wrong half.
+            let n = if mistake { a.len() } else { b.len() }
+            if poly == CRC32 { crc_join(poly, crc32(0, a).to_u64(), crc32(0, b).to_u64(), n) }
+            else if poly == CRC32C { crc_join(poly, crc32c(0, a).to_u64(), crc32c(0, b).to_u64(), n) }
+            else { crc_join(poly, crc64nvme(0, a), crc64nvme(0, b), n) }
+        },
+        { x =>
+            let d = noise(x.seed, x.len)
+            if poly == CRC32 { crc32(0, d).to_u64() } else if poly == CRC32C { crc32c(0, d).to_u64() } else { slow_crc64nvme(0, d) }
+        })
+}
+
+test "joined CRCs equal the CRC of the whole, for all three, and the test notices a wrong length" {
+    for poly in [CRC32, CRC32C, CRC64NVME] {
+        join_agrees(poly, false).assert_ok()
+        verify.breaks("wrong length", join_agrees(poly, true), .{}).assert_caught()
+    }
+}
+
+test "block sums join into the CRC of the whole blob" {
+    verify.property(seed: 17, trials: 60) { mut t =>
+        let block: u64 = if t.bool() { 4096 } else { 16384 }
+        let len = t.uint_span(0, 100000)
+        let d = noise(t.uint_span(0, 99), len)
+        let sums = block_sums(d, block)
+        let shift = crc_shift(CRC32, block)
+        let all: u64 = 0
+        for i in 0..sums.len() {
+            let n = if (i + 1) * block <= len { block } else { len - i * block }
+            all = if n == block { crc_join_by(CRC32, shift, all, sums[i].to_u64()) } else { crc_join(CRC32, all, sums[i].to_u64(), n) }
+        }
+        all == crc32(0, d).to_u64()
+    }
+}
+
+// ---- MD5 ----
+
+priv fn md5_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Cut, Seen>(.{ name: "md5", seed: 18, trials: 150 },
+        { mut t => draw_cut(mut t) },
+        { x =>
+            let d = noise(x.seed, x.len)
+            let h = Md5.new()
+            h.update(d[0..x.at])
+            // Planted: a piece is fed twice.
+            if mistake && x.at > 0 { h.update(d[0..1]) }
+            h.update(d[x.at..x.len])
+            seen(h.finish())
+        },
+        { x => seen(slow_md5(noise(x.seed, x.len))) })
+}
+
+test "streaming MD5 agrees with the stand-in, and the test notices a doubled byte" {
+    md5_agrees(false).assert_ok()
+    verify.breaks("doubled byte", md5_agrees(true), .{}).assert_caught()
+}
+
+test "published MD5 values" {
+    let h = Md5.new()
+    assert h.finish() == std.crypto.md5([])
+    let a = Md5.new()
+    a.update(b"The quick brown fox jumps over the lazy dog")
+    let want: [u8; 16] = [0x9e, 0x10, 0x7d, 0x9d, 0x37, 0x2b, 0xb6, 0x82, 0x6b, 0xd8, 0x1d, 0x35, 0x42, 0xa4, 0x19, 0xd6]
+    assert a.finish() == want
+}
+
+/// Several streams fed in random turns, in pieces of random size.
+@derive(Copy, Show) priv struct Turns { n: u64, seed: u64, big: bool }
+
+priv fn many_seen(x: Turns, mistake: bool) -> Seen {
+    let total: u64 = if x.big { 90000 } else { 3000 }
+    let streams: Vec<Vec<u8>> = []
+    for l in 0..x.n { streams.push(noise(x.seed + l, total / (l + 1) + l)) }
+    let h = Md5Many.new(x.n)
+    let at: Vec<u64> = []
+    for _ in 0..x.n { at.push(0) }
+    let r = noise(x.seed ^ 77, 4096)
+    let step: u64 = 0
+    let left = true
+    while left {
+        left = false
+        for l in 0..x.n {
+            let piece = r[(step * 7 + l) % 4096].to_u64() * (if x.big { 40 } else { 3 }) + 1
+            let end = std.num.min(at[l] + piece, streams[l].len())
+            if at[l] < end {
+                h.update(l, streams[l][at[l]..end])
+                at[l] = end
+            }
+            if at[l] < streams[l].len() { left = true }
+        }
+        step += 1
+    }
+    let out = h.finish()
+    let all: Vec<u8> = []
+    for l in 0..out.len() {
+        // Planted: the last stream's digest is that of the first.
+        let i = if mistake && l == out.len() - 1 { 0 } else { l }
+        all.push_bytes(out[i])
+    }
+    seen(all)
+}
+
+priv fn slow_many_seen(x: Turns) -> Seen {
+    let total: u64 = if x.big { 90000 } else { 3000 }
+    let all: Vec<u8> = []
+    for l in 0..x.n { all.push_bytes(slow_md5(noise(x.seed + l, total / (l + 1) + l))) }
+    seen(all)
+}
+
+priv fn many_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Turns, Seen>(.{ name: "md5many", seed: 19, trials: 40 },
+        { mut t => Turns { n: t.uint_span(2, 12), seed: t.uint_span(0, 100000), big: t.pick(3) == 0 } },
+        { x => many_seen(x, mistake) }, { x => slow_many_seen(x) })
+}
+
+test "MD5 of several streams agrees with each alone, and the test notices a swapped digest" {
+    many_agrees(false).assert_ok()
+    verify.breaks("swapped digest", many_agrees(true), .{}).assert_caught()
+}
+
+test "one stream, and no streams" {
+    let h = Md5Many.new(1)
+    h.update(0, b"abc")
+    assert h.finish()[0] == std.crypto.md5(b"abc")
+    assert Md5Many.new(0).finish().len() == 0
+}

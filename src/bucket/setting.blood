@@ -1,0 +1,429 @@
+/// Bucket settings: which there are, what they may say, and how they are read back.
+/// Everything but the policy is stored in the fixed form of `Node.write`, so that every reader sees the
+/// document that was checked. Elements s0 doesn't know are refused, never ignored.
+namespace bucket
+
+/// The query that names a setting, and the name it is stored under.
+const SETTINGS: [(str, str); 13] = [("versioning", "versioning"), ("lifecycle", "lifecycle"), ("cors", "cors"), ("policy", "policy"),
+    ("policyStatus", "policy-status"), ("tagging", "tagging"), ("notification", "notification"), ("replication", "replication"),
+    ("encryption", "encryption"), ("object-lock", "object-lock"), ("publicAccessBlock", "public-access"), ("ownershipControls", "ownership"), ("quota", "quota")]
+
+/// `None` if the query names no setting, or more than one.
+pub fn setting_of(r: base.S3Req) -> Option<str> {
+    let out: Option<str> = .None
+    for a in r.args {
+        for s in SETTINGS {
+            if s.0 != a.0 { continue }
+            if out.is_some() { return .None }
+            out = .Some(s.1.clone())
+        }
+    }
+    out
+}
+
+priv fn get_setting(r: base.S3Req, b: base.Bucket) -> base.Step {
+    let .Some(name) = setting_of(r) else { return refuse(r, base.s3("NotImplemented")) }
+    let doc = setting(b, name)
+    let x = base.Xml.new()
+    match name {
+        "policy" => {
+            let .Some(d) = doc else { return refuse(r, base.s3("NoSuchBucketPolicy")) }
+            return base.reply(200, [("content-type", "application/json")], d)
+        }
+        "policy-status" => {
+            x.open("PolicyStatus $XMLNS")
+            x.leaf("IsPublic", if setting(b, "policy") is .Some(p) && public(p) { "true" } else { "false" })
+            x.close("PolicyStatus")
+        }
+        "versioning" => {
+            x.open("VersioningConfiguration $XMLNS")
+            match b.versioning { .Never => {}, .On => x.leaf("Status", "Enabled"), .Suspended => x.leaf("Status", "Suspended") }
+            x.close("VersioningConfiguration")
+        }
+        "object-lock" if b.locks && doc.is_none() => {
+            x.open("ObjectLockConfiguration $XMLNS")
+            x.leaf("ObjectLockEnabled", "Enabled")
+            x.close("ObjectLockConfiguration")
+        }
+        "notification" if doc.is_none() => {
+            x.open("NotificationConfiguration $XMLNS")
+            x.close("NotificationConfiguration")
+        }
+        "ownership" => {
+            x.open("OwnershipControls $XMLNS")
+            x.open("Rule")
+            x.leaf("ObjectOwnership", "BucketOwnerEnforced")
+            x.close("Rule")
+            x.close("OwnershipControls")
+        }
+        _ => {
+            if doc is .Some(d) { return base.reply(200, [("content-type", "application/xml")], d) }
+            return refuse(r, base.s3(match name {
+                "lifecycle" => "NoSuchLifecycleConfiguration",
+                "cors" => "NoSuchCORSConfiguration",
+                "tagging" => "NoSuchTagSet",
+                "replication" => "ReplicationConfigurationNotFoundError",
+                "encryption" => "ServerSideEncryptionConfigurationNotFoundError",
+                "object-lock" => "ObjectLockConfigurationNotFoundError",
+                "public-access" => "NoSuchPublicAccessBlockConfiguration",
+                _ => "NotImplemented",
+            }))
+        }
+    }
+    xml_reply(move x)
+}
+
+priv fn put_setting(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
+    let .Some(name) = setting_of(r) else { return refuse(r, base.s3("NotImplemented")) }
+    if seen.is_empty() { return find(r) }
+    if failed(r, seen) is .Some(s) { return s }
+    let done = base.reply(if name == "policy" || name == "tagging" { 204 } else { 200 }, [], [])
+    if seen.len() > 1 { return done }
+    let .Bucket { bucket: b } = seen[0] else { return refuse(r, base.s3("InternalError")) }
+    match check(name, body, b, r.token) {
+        .Err(f) => refuse(r, f),
+        .Ok(doc) => {
+            // There is one kind of ownership, so nothing needs storing.
+            if name == "ownership" { return done }
+            commit(.SetBucket { name: r.bucket.clone(), setting: name, doc: doc.clone() })
+        }
+    }
+}
+
+priv fn malformed(why: str) -> base.Fault { fault("MalformedXML", why) }
+priv fn invalid(why: str) -> base.Fault { fault("InvalidArgument", why) }
+
+/// The document to store, or why it is refused.
+pub fn check(name: str, body: [u8], b: base.Bucket, token: str) -> Result<Vec<u8>, base.Fault> {
+    if name == "policy" {
+        if policy_fault(body, b.name) is .Some(f) { return .Err(f) }
+        if public(body) && stored(b, "public-access") is .Some(n) && n.get_text("BlockPublicPolicy") == .Some("true") { return .Err(base.s3("AccessDenied")) }
+        return .Ok(body.to_vec())
+    }
+    let n = try { read(body)? } catch { std.Malformed { .. } => return .Err(base.s3("MalformedXML")) }
+    let f: Option<base.Fault> = match name {
+        "versioning" => versioning(mut n),
+        "tagging" => match tags(n, 50) { .Ok(_) => .None, .Err(e) => .Some(e) },
+        "cors" => cors_rules(n),
+        "lifecycle" => lifecycle(mut n, token),
+        "encryption" => encryption(n),
+        "object-lock" => object_lock(n, b),
+        "public-access" => public_access(mut n),
+        "notification" => notification(mut n, token),
+        "replication" => replication(mut n, b, token),
+        "ownership" => ownership(n),
+        _ => .Some(base.s3("NotImplemented")),
+    }
+    if f is .Some(e) { return .Err(e) }
+    // An empty notification document removes the setting.
+    if name == "notification" && n.kids.is_empty() { return .Ok([]) }
+    .Ok(n.write())
+}
+
+priv fn versioning(mut n: Node) -> Option<base.Fault> {
+    if n.name != "VersioningConfiguration" || !n.shaped(["Status", "MfaDelete"], []) { return .Some(malformed("Unknown element")) }
+    if n.get_text("MfaDelete") is .Some(m) && m != "Disabled" { return .Some(fault("NotImplemented", "MFA delete is not supported")) }
+    let .Some(s) = n.get_text("Status") else { return .Some(fault("IllegalVersioningConfigurationException", "Status is missing")) }
+    if s != "Enabled" && s != "Suspended" { return .Some(malformed("Status is Enabled or Suspended")) }
+    // The leader looks for these words, so nothing else may stay in the document.
+    n.kids = [leaf("Status", s)]
+    .None
+}
+
+/// Tags of a bucket or an object: at most `max`, with different keys.
+pub fn tags(n: Node, max: u64) -> Result<Vec<(str, str)>, base.Fault> {
+    if n.name != "Tagging" || !n.shaped(["TagSet"], []) { return .Err(malformed("Tagging holds one TagSet")) }
+    let .Some(set) = n.kid("TagSet") else { return .Err(malformed("TagSet is missing")) }
+    if !set.shaped([], ["Tag"]) { return .Err(malformed("TagSet holds only tags")) }
+    let out: Vec<(str, str)> = []
+    for t in set.kids {
+        if !t.shaped(["Key", "Value"], []) { return .Err(malformed("A tag is a Key and a Value")) }
+        let .Some(k) = t.get_text("Key") else { return .Err(malformed("Key is missing")) }
+        let .Some(v) = t.get_text("Value") else { return .Err(malformed("Value is missing")) }
+        out.push((k, v))
+    }
+    if tags_fault(out, max) is .Some(f) { return .Err(f) }
+    .Ok(out)
+}
+
+/// Lengths count characters, as in S3.
+pub fn tags_fault(all: Vec<(str, str)>, max: u64) -> Option<base.Fault> {
+    if all.len() > max { return .Some(fault("BadRequest", "There can be at most $max tags")) }
+    for i in 0..all.len() {
+        let (k, v) = all[i].clone()
+        if k.is_empty() || letters(k) > 128 { return .Some(fault("InvalidTag", "A tag key has 1 to 128 characters")) }
+        if letters(v) > 256 { return .Some(fault("InvalidTag", "A tag value has at most 256 characters")) }
+        if k.starts_with("aws:") { return .Some(fault("InvalidTag", "Tag keys can't start with aws:")) }
+        for j in 0..i { if all[j].0 == k { return .Some(fault("InvalidTag", "Two tags have the same key")) } }
+    }
+    .None
+}
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+priv fn stars(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '*' { n += 1 } }
+    n
+}
+
+priv fn cors_rules(n: Node) -> Option<base.Fault> {
+    if n.name != "CORSConfiguration" || !n.shaped([], ["CORSRule"]) || n.kids.is_empty() || n.kids.len() > 100 { return .Some(malformed("1 to 100 CORS rules")) }
+    for r in n.kids {
+        if !r.shaped(["ID", "MaxAgeSeconds"], ["AllowedMethod", "AllowedOrigin", "AllowedHeader", "ExposeHeader"]) { return .Some(malformed("Unknown element in a CORS rule")) }
+        if !r.has("AllowedMethod") || !r.has("AllowedOrigin") { return .Some(malformed("A CORS rule needs a method and an origin")) }
+        if r.get_text("ID") is .Some(id) && id.len() > 255 { return .Some(invalid("The ID is too long")) }
+        if r.get_text("MaxAgeSeconds") is .Some(m) && (std.num.parse_u64(m) ?? 0xffffffff) > 0x7fffffff { return .Some(malformed("MaxAgeSeconds is a number")) }
+        for k in r.kids {
+            for i in 0..k.text.len() { if k.text.byte(i) < 32 { return .Some(malformed("Control character in a CORS rule")) } }
+            if k.name == "AllowedMethod" && !one_of(["GET", "PUT", "POST", "DELETE", "HEAD"], k.text) { return .Some(fault("InvalidRequest", "Unsupported method in a CORS rule")) }
+            if (k.name == "AllowedOrigin" || k.name == "AllowedHeader") && stars(k.text) > 1 { return .Some(fault("InvalidRequest", "At most one * in an origin or header")) }
+        }
+    }
+    .None
+}
+
+/// Rules without an ID get one, as in S3.
+priv fn number(mut n: Node, tag: str, token: str) -> Option<base.Fault> {
+    let ids: Vec<str> = []
+    for i in 0..n.kids.len() {
+        if n.kids[i].get_text(tag) is .Some(id) && !id.is_empty() {
+            if id.len() > 255 { return .Some(invalid("The ID is longer than 255")) }
+            if ids.contains(id) { return .Some(invalid("Two rules have the same ID")) }
+            ids.push(id)
+        } else {
+            let id = "$token-$i"
+            let all: Vec<Node> = [leaf(tag, id)]
+            for k in n.kids[i].kids { if k.name != tag { all.push(k.clone()) } }
+            n.kids[i].kids = move all
+            ids.push(id)
+        }
+    }
+    .None
+}
+
+priv fn whole(t: Option<str>) -> u64 { std.num.parse_u64(t ?? "") ?? 0 }
+
+/// Checks a `Filter` of a lifecycle or replication rule. `sizes` allows the object size limits.
+priv fn filter(f: Node, sizes: bool) -> Option<base.Fault> {
+    let inner = f.clone()
+    if f.kid("And") is .Some(a) {
+        if f.kids.len() != 1 { return .Some(malformed("And stands alone in a Filter")) }
+        inner = a
+        if !inner.shaped(["Prefix", "ObjectSizeGreaterThan", "ObjectSizeLessThan"], ["Tag"]) { return .Some(malformed("Unknown element in And")) }
+    } else if f.kids.len() > 1 || !f.shaped(["Prefix", "Tag", "ObjectSizeGreaterThan", "ObjectSizeLessThan"], []) { return .Some(malformed("A Filter holds one condition, or And")) }
+    let found: Vec<(str, str)> = []
+    for k in inner.kids {
+        if k.name == "Tag" {
+            if !k.shaped(["Key", "Value"], []) || !k.has("Key") { return .Some(malformed("A tag is a Key and a Value")) }
+            found.push((k.get_text("Key") ?? "", k.get_text("Value") ?? ""))
+        }
+        if k.name.starts_with("ObjectSize") && (!sizes || (std.num.parse_u64(k.text) ?? std.u64.MAX) == std.u64.MAX) { return .Some(malformed("Object sizes are numbers")) }
+        if k.name == "Prefix" && k.text.len() > 1024 { return .Some(fault("InvalidRequest", "The prefix is too long")) }
+    }
+    tags_fault(found, 10)
+}
+
+priv fn lifecycle(mut n: Node, token: str) -> Option<base.Fault> {
+    if n.name != "LifecycleConfiguration" || !n.shaped([], ["Rule"]) || n.kids.is_empty() || n.kids.len() > 1000 { return .Some(malformed("1 to 1000 rules")) }
+    for r in n.kids {
+        let known = ["ID", "Status", "Prefix", "Filter", "Expiration", "NoncurrentVersionExpiration", "AbortIncompleteMultipartUpload"]
+        if !r.shaped(known, ["Transition", "NoncurrentVersionTransition"]) { return .Some(malformed("Unknown element in a rule")) }
+        let s = r.get_text("Status") ?? ""
+        if s != "Enabled" && s != "Disabled" { return .Some(malformed("Status is Enabled or Disabled")) }
+        if r.has("Prefix") && r.has("Filter") { return .Some(malformed("Prefix or Filter, not both")) }
+        if r.kid("Filter") is .Some(f) && filter(f, true) is .Some(e) { return .Some(e) }
+        if r.has("Transition") || r.has("NoncurrentVersionTransition") { return .Some(fault("InvalidStorageClass", "There is one storage class, so nothing can move to another")) }
+        let acts: u64 = 0
+        if r.kid("Expiration") is .Some(e) {
+            acts += 1
+            if e.kids.len() != 1 || !e.shaped(["Days", "Date", "ExpiredObjectDeleteMarker"], []) { return .Some(malformed("Expiration holds Days, Date or ExpiredObjectDeleteMarker")) }
+            if e.has("Days") && days_bad(e.get_text("Days")) { return .Some(invalid("Days must be a positive number")) }
+            if e.get_text("Date") is .Some(d) {
+                let .Some(ms) = parse_time(d) else { return .Some(malformed("Date is not an ISO 8601 date")) }
+                if ms % 86_400_000 != 0 { return .Some(invalid("Date must be midnight UTC")) }
+            }
+            if e.get_text("ExpiredObjectDeleteMarker") is .Some(v) && v != "true" && v != "false" { return .Some(malformed("true or false")) }
+        }
+        if r.kid("NoncurrentVersionExpiration") is .Some(e) {
+            acts += 1
+            if !e.shaped(["NoncurrentDays", "NewerNoncurrentVersions"], []) || !e.has("NoncurrentDays") { return .Some(malformed("NoncurrentDays is missing")) }
+            if days_bad(e.get_text("NoncurrentDays")) { return .Some(invalid("NoncurrentDays must be a positive number")) }
+            if e.get_text("NewerNoncurrentVersions") is .Some(v) {
+                let keep = whole(.Some(v))
+                if keep == 0 || keep > 100 { return .Some(invalid("NewerNoncurrentVersions is 1 to 100")) }
+            }
+        }
+        if r.kid("AbortIncompleteMultipartUpload") is .Some(e) {
+            acts += 1
+            if !e.shaped(["DaysAfterInitiation"], []) || days_bad(e.get_text("DaysAfterInitiation")) { return .Some(invalid("DaysAfterInitiation must be a positive number")) }
+        }
+        if acts == 0 { return .Some(fault("InvalidRequest", "A rule needs at least one action")) }
+    }
+    number(mut n, "ID", token)
+}
+priv fn days_bad(t: Option<str>) -> bool { whole(t) == 0 || whole(t) > 0x7fffffff }
+
+priv fn encryption(n: Node) -> Option<base.Fault> {
+    if n.name != "ServerSideEncryptionConfiguration" || !n.shaped(["Rule"], []) { return .Some(malformed("There is exactly one rule")) }
+    let .Some(r) = n.kid("Rule") else { return .Some(malformed("Rule is missing")) }
+    if !r.shaped(["ApplyServerSideEncryptionByDefault", "BucketKeyEnabled", "BlockedEncryptionTypes"], []) || r.kids.is_empty() { return .Some(malformed("Unknown element in the rule")) }
+    if r.kid("ApplyServerSideEncryptionByDefault") is .Some(d) {
+        if !d.shaped(["SSEAlgorithm", "KMSMasterKeyID"], []) { return .Some(malformed("Unknown element in the default")) }
+        let a = d.get_text("SSEAlgorithm") ?? ""
+        if a != "AES256" && a != "aws:kms" { return .Some(malformed("SSEAlgorithm is AES256 or aws:kms")) }
+        if a == "AES256" && d.has("KMSMasterKeyID") { return .Some(invalid("A key ID needs aws:kms")) }
+    }
+    if r.get_text("BucketKeyEnabled") is .Some(v) && v != "true" && v != "false" { return .Some(malformed("BucketKeyEnabled is true or false")) }
+    if r.kid("BlockedEncryptionTypes") is .Some(t) {
+        if !t.shaped([], ["EncryptionType"]) || t.kids.is_empty() { return .Some(malformed("BlockedEncryptionTypes lists types")) }
+        for k in t.kids { if k.text != "SSE-C" && (k.text != "NONE" || t.kids.len() > 1) { return .Some(malformed("EncryptionType is NONE or SSE-C")) } }
+    }
+    .None
+}
+
+priv fn object_lock(n: Node, b: base.Bucket) -> Option<base.Fault> {
+    if n.name != "ObjectLockConfiguration" || !n.shaped(["ObjectLockEnabled", "Rule"], []) { return .Some(malformed("Unknown element")) }
+    if n.get_text("ObjectLockEnabled") != .Some("Enabled") { return .Some(malformed("ObjectLockEnabled is Enabled")) }
+    if n.kid("Rule") is .Some(r) {
+        let .Some(d) = r.kid("DefaultRetention") else { return .Some(malformed("DefaultRetention is missing")) }
+        if !r.shaped(["DefaultRetention"], []) || !d.shaped(["Mode", "Days", "Years"], []) { return .Some(malformed("Unknown element")) }
+        if mode_of(d.get_text("Mode") ?? "").is_none() { return .Some(malformed("Mode is GOVERNANCE or COMPLIANCE")) }
+        if d.has("Days") == d.has("Years") { return .Some(malformed("Days or Years, and not both")) }
+        let n = whole(if d.has("Days") { d.get_text("Days") } else { d.get_text("Years") })
+        if n == 0 || n > (if d.has("Days") { 36500 } else { 100 }) { return .Some(fault("InvalidRetentionPeriod", "The period is 1 day to 100 years")) }
+    }
+    if !(b.versioning is .On) { return .Some(fault("InvalidBucketState", "Versioning must be enabled first")) }
+    .None
+}
+pub fn mode_of(s: str) -> Option<base.LockMode> {
+    match s { "GOVERNANCE" => .Some(.Governance), "COMPLIANCE" => .Some(.Compliance), _ => .None }
+}
+
+/// The lock a new object gets from the bucket's default. Years are calendar years.
+/// A rule that can't be read locks for as long as it can: too long is repairable, too short isn't.
+pub fn default_lock(b: base.Bucket, wall: u64) -> base.Lock {
+    if !b.locks || setting(b, "object-lock").is_none() { return base.NO_LOCK }
+    let day: u64 = 86_400_000
+    let .Some(n) = stored(b, "object-lock") else { return base.Lock { mode: .Governance, until_ms: wall + 36500 * day, hold: false } }
+    let .Some(r) = n.kid("Rule") else { return base.NO_LOCK }
+    let d = r.kid("DefaultRetention") ?? leaf("", "")
+    let mode = mode_of(d.get_text("Mode") ?? "") ?? .Governance
+    if d.has("Days") { return base.Lock { mode, until_ms: wall + whole(d.get_text("Days")) * day, hold: false } }
+    let today = std.time.civil_from_days((wall / day).to_i64())
+    let then = std.time.days_from_civil(std.time.add_months(today, (whole(d.get_text("Years")) * 12).to_i64()))
+    base.Lock { mode, until_ms: then.to_u64() * day + wall % day, hold: false }
+}
+
+priv fn public_access(mut n: Node) -> Option<base.Fault> {
+    let names = ["BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"]
+    if n.name != "PublicAccessBlockConfiguration" || !n.shaped(names, []) { return .Some(malformed("Unknown element")) }
+    let all: Vec<Node> = []
+    for k in names {
+        let v = lower(n.get_text(k) ?? "false")
+        if v != "true" && v != "false" { return .Some(malformed("$k is true or false")) }
+        all.push(leaf(k, v))
+    }
+    n.kids = move all
+    .None
+}
+
+priv fn notification(mut n: Node, token: str) -> Option<base.Fault> {
+    if n.name != "NotificationConfiguration" || !n.shaped([], ["TopicConfiguration", "QueueConfiguration", "CloudFunctionConfiguration"]) || n.kids.len() > 100 { return .Some(malformed("Unknown element")) }
+    for c in n.kids {
+        let target = match c.name { "TopicConfiguration" => "Topic", "QueueConfiguration" => "Queue", _ => "CloudFunction" }
+        if !c.shaped(["Id", "Filter", target.clone()], ["Event"]) || !c.has("Event") { return .Some(malformed("Unknown or missing element")) }
+        if (c.get_text(target) ?? "").is_empty() { return .Some(invalid("The target is missing")) }
+        for e in c.all("Event") { if !e.text.starts_with("s3:") { return .Some(invalid("Unknown event ${e.text}")) } }
+        let .Some(f) = c.kid("Filter") else { continue }
+        let .Some(k) = f.kid("S3Key") else { return .Some(malformed("A Filter holds S3Key")) }
+        if !f.shaped(["S3Key"], []) || !k.shaped([], ["FilterRule"]) { return .Some(malformed("S3Key holds filter rules")) }
+        let used: Vec<str> = []
+        for r in k.kids {
+            let name = lower(r.get_text("Name") ?? "")
+            if !r.shaped(["Name", "Value"], []) || (name != "prefix" && name != "suffix") || used.contains(name) { return .Some(invalid("One prefix and one suffix at most")) }
+            used.push(name)
+        }
+    }
+    number(mut n, "Id", token)
+}
+
+priv fn replication(mut n: Node, b: base.Bucket, token: str) -> Option<base.Fault> {
+    if n.name != "ReplicationConfiguration" || !n.shaped(["Role"], ["Rule"]) || !n.has("Rule") || n.kids.len() > 1000 { return .Some(malformed("Replication needs rules")) }
+    if !(b.versioning is .On) { return .Some(fault("InvalidRequest", "Versioning must be enabled first")) }
+    let head: Vec<Node> = n.all("Role")
+    let rules = Node { name: "", text: "", kids: n.all("Rule") }
+    for r in rules.kids {
+        if !r.shaped(["ID", "Priority", "Status", "Prefix", "Filter", "Destination", "DeleteMarkerReplication", "DeleteReplication", "ExistingObjectReplication", "SourceSelectionCriteria"], []) { return .Some(malformed("Unknown element in a rule")) }
+        let s = r.get_text("Status") ?? ""
+        if s != "Enabled" && s != "Disabled" { return .Some(malformed("Status is Enabled or Disabled")) }
+        if r.get_text("Priority") is .Some(p) && (std.num.parse_u64(p) ?? 0xffffffff) > 0x7fffffff { return .Some(malformed("Priority is a number")) }
+        if r.has("Prefix") && r.has("Filter") { return .Some(malformed("Prefix or Filter, not both")) }
+        if r.kid("Filter") is .Some(f) && filter(f, false) is .Some(e) { return .Some(e) }
+        let .Some(d) = r.kid("Destination") else { return .Some(malformed("Destination is missing")) }
+        if (d.get_text("Bucket") ?? "").is_empty() { return .Some(malformed("The destination bucket is missing")) }
+    }
+    if number(mut rules, "ID", token) is .Some(f) { return .Some(f) }
+    n.kids = move head
+    n.kids.append_move(move rules.kids)
+    .None
+}
+
+priv fn ownership(n: Node) -> Option<base.Fault> {
+    let .Some(r) = n.kid("Rule") else { return .Some(malformed("Rule is missing")) }
+    if n.name != "OwnershipControls" || !n.shaped(["Rule"], []) || !r.shaped(["ObjectOwnership"], []) { return .Some(malformed("Unknown element")) }
+    if r.get_text("ObjectOwnership") != .Some("BucketOwnerEnforced") { return .Some(fault("AccessControlListNotSupported", "This server has no access lists, so buckets own their objects")) }
+    .None
+}
+
+/// Until `auth.check_policy` and `auth.is_public` are there: a JSON object, and public if in doubt.
+priv fn policy_fault(doc: [u8], bucket: str) -> Option<base.Fault> {
+    let _ = bucket
+    let text = std.text.from_utf8_slice(doc) ?? ""
+    if doc.len() > 20480 || !text.trim().starts_with("{") || !text.contains("Statement") { return .Some(base.s3("MalformedPolicy")) }
+    try { let _v = std.json.Value.parse(text)?; .None } catch { std.json.Bad { .. } => .Some(base.s3("MalformedPolicy")) }
+}
+priv fn public(doc: [u8]) -> bool { std.text.from_utf8_lossy(doc).contains("\"*\"") }
+
+// ---- Cross-origin requests
+
+/// The answer headers for a page from `origin`, or `None` if no rule allows it.
+/// `ask` holds the names in `Access-Control-Request-Headers`; it is empty for a normal request.
+pub fn cors(b: base.Bucket, origin: str, method: str, ask: Vec<str>) -> Option<Vec<(str, str)>> {
+    let n = stored(b, "cors") ?? leaf("", "")
+    for r in n.kids {
+        let any = false
+        let ok = false
+        for o in r.all("AllowedOrigin") { if like(o.text, origin) { ok = true; any = any || o.text == "*" } }
+        if !ok || !r.kids.contains(leaf("AllowedMethod", method)) { continue }
+        for h in ask {
+            let there = false
+            for a in r.all("AllowedHeader") { if like(lower(a.text), lower(h)) { there = true } }
+            if !there { ok = false }
+        }
+        if !ok { continue }
+        let out: Vec<(str, str)> = [("access-control-allow-origin", if any { "*" } else { origin.clone() })]
+        if !any { out.push(("access-control-allow-credentials", "true")) }
+        out.push(("access-control-allow-methods", list(r, "AllowedMethod")))
+        if !ask.is_empty() { out.push(("access-control-allow-headers", lower(std.text.join(ask, ", ")))) }
+        if r.has("ExposeHeader") { out.push(("access-control-expose-headers", list(r, "ExposeHeader"))) }
+        if r.get_text("MaxAgeSeconds") is .Some(m) { out.push(("access-control-max-age", m)) }
+        out.push(("vary", "Origin, Access-Control-Request-Headers, Access-Control-Request-Method"))
+        return .Some(out)
+    }
+    .None
+}
+priv fn list(r: Node, name: str) -> str {
+    let out: Vec<str> = []
+    for k in r.all(name) { out.push(k.text.clone()) }
+    std.text.join(out, ", ")
+}
+/// Matches a pattern with at most one `*`.
+priv fn like(pattern: str, s: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() != 2 { return pattern == s }
+    s.len() >= parts[0].len() + parts[1].len() && s.starts_with(parts[0]) && s.ends_with(parts[1])
+}

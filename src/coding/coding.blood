@@ -1,32 +1,23 @@
-/// Erasure codes, checksums and blob geometry. Pure.
+/// Erasure codes, checksums and blob geometry. Pure: nothing here needs a service.
 ///
-/// STAND-IN: correct but slow. The `coding` part replaces the insides and keeps the names and results.
+/// The code is fixed for ever, because it is on every disk: GF(2^8) with polynomial 0x11d, and
+/// parity shard `p` is the sum of `data[d] / ((8 + p) ^ d)`, a Cauchy code. 4+4 is 8+4 with data
+/// shards 4 to 7 empty. The stand-in this replaced is kept in `oracle_tests.blood`, and the tests
+/// compare the two on random input.
 namespace coding
 
+/// Fewer usable shards than the code needs. Shards count only once each, and only if they have the
+/// size of the first.
+@derive(Copy)
 pub struct TooFew { pub have: u64, pub need: u64 }
 
-@overflow(wrap) priv fn gmul(a: u64, b: u64) -> u64 {
-    let r: u64 = 0
-    let x = a
-    let y = b
-    while y > 0 {
-        if (y & 1) == 1 { r = r ^ x }
-        x = x << 1
-        if (x & 256) != 0 { x = x ^ 285 }
-        y = y >> 1
-    }
-    r
+/// The factor of data shard `d` in parity shard `p`: `1 / ((8 + p) ^ d)`.
+pub fn coefficient(p: u64, d: u64) -> u64
+    requires p < 4 && d < 8
+    ensures { r => r > 0 && r < 256 }
+{
+    gf_inv((8 + p) ^ d)
 }
-
-priv fn ginv(a: u64) -> u64 {
-    let r: u64 = 1
-    for _ in 0..254 { r = gmul(r, a) }
-    r
-}
-
-/// Fixed for ever: GF(2^8) with polynomial 0x11d. Parity shard `p` is the sum of `data[d] / ((8 + p) ^ d)`.
-/// 4+4 is 8+4 with data shards 4 to 7 empty.
-pub fn coefficient(p: u64, d: u64) -> u64 { ginv((8 + p) ^ d) }
 
 /// The parity shards, back to back. `data` holds the data shards back to back, `size` bytes each.
 /// With copies there is no parity, and the answer is empty.
@@ -34,70 +25,39 @@ pub fn parity(code: base.Code, data: [u8], size: u64) -> Vec<u8>
     requires data.len() == code.data() * size
     ensures { r => r.len() == (code.total() - code.data()) * size || code.data() == 1 }
 {
-    let k = code.data()
     if code is .Copies { .. } { return [] }
-    let out = Vec.with_capacity<u8>(4 * size)
-    for p in 0..4 {
-        let c: Vec<u64> = []
-        for d in 0..k { c.push(coefficient(p, d)) }
-        for i in 0..size {
-            let x: u64 = 0
-            for d in 0..k { x = x ^ gmul(c[d], data[d * size + i].to_u64()) }
-            out.push(x.to_u8())
-        }
-    }
+    let out = Vec.zeroed_u8(4 * size)
+    encode4(code.data(), data, mut out, size)
     out
 }
 
 /// Shard `want`, from any `code.data()` others of equal size. `have` pairs shard number and bytes.
-pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> fails { TooFew } {
+/// Shards that repeat, that don't exist in this code, or whose size differs from the first are
+/// passed over.
+pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> fails { TooFew }
+    requires want.to_u64() < code.total()
+{
     let k = code.data()
     if have.len() < k { fail TooFew { have: have.len(), need: k } }
     if code is .Copies { .. } { return have[0].1.clone() }
     for h in have { if h.0 == want { return h.1.clone() } }
-    // Solve for the data shards: rows of the code matrix, inverted by elimination.
-    let a: Vec<Vec<u64>> = []
-    for r in 0..k {
-        let row: Vec<u64> = []
-        let s = have[r].0.to_u64()
-        for d in 0..k { row.push(if s < k { if s == d { 1 } else { 0 } } else { coefficient(s - k, d) }) }
-        for d in 0..k { row.push(if d == r { 1 } else { 0 }) }
-        a.push(move row)
-    }
-    for c in 0..k {
-        let p = c
-        while a[p][c] == 0 { p += 1 }
-        if p != c {
-            let t = a[p].clone()
-            a[p] = a[c].clone()
-            a[c] = move t
-        }
-        let inv = ginv(a[c][c])
-        for j in 0..2 * k { a[c][j] = gmul(a[c][j], inv) }
-        for r in 0..k {
-            let f = a[r][c]
-            if r == c || f == 0 { continue }
-            for j in 0..2 * k { a[r][j] = a[r][j] ^ gmul(f, a[c][j]) }
-        }
-    }
-    // The wanted shard as a sum of the shards at hand.
-    let w = want.to_u64()
-    let mix: Vec<u64> = []
-    for r in 0..k {
-        let x: u64 = 0
-        for d in 0..k {
-            let c: u64 = if w < k { if w == d { 1 } else { 0 } } else { coefficient(w - k, d) }
-            x = x ^ gmul(c, a[d][k + r])
-        }
-        mix.push(x)
-    }
     let size = have[0].1.len()
-    let out = Vec.with_capacity<u8>(size)
-    for i in 0..size {
-        let x: u64 = 0
-        for r in 0..k { x = x ^ gmul(mix[r], have[r].1[i].to_u64()) }
-        out.push(x.to_u8())
+    let sel: Vec<u64> = []
+    let rows: Vec<u64> = []
+    let seen: [bool; 12] = [false; 12]
+    for i in 0..have.len() {
+        if sel.len() == k { break }
+        let s = have[i].0.to_u64()
+        if s >= code.total() || seen[s] || have[i].1.len() != size { continue }
+        seen[s] = true
+        sel.push(i)
+        rows.push(s)
     }
+    if sel.len() < k { fail TooFew { have: sel.len(), need: k } }
+    let mix = solve(k, rows, want.to_u64())
+    if mix.is_empty() { fail TooFew { have: 0, need: k } }
+    let out = Vec.zeroed_u8(size)
+    mix_into(mix, have, sel, mut out, size)
     out
 }
 
@@ -140,63 +100,75 @@ pub fn split(b: base.BlobRef, data: [u8]) -> Vec<Vec<u8>>
     ensures { r => r.len() == b.code.total() }
 {
     let k = b.code.data()
-    let size = shard_size(b)
     let shards: Vec<Vec<u8>> = []
     if b.code is .Copies { n } {
         for _ in 0..n { shards.push(data.to_vec()) }
         return shards
     }
-    for _ in 0..k { shards.push(Vec.with_capacity<u8>(size)) }
+    let size = shard_size(b)
+    // The data shards back to back, zero padded, then the parity from them in one pass.
+    let flat = Vec.zeroed_u8(k * size)
     let off: u64 = 0
     while off < b.len {
-        let (s, _at, run) = locate(b, off)
-        shards[s.to_u64()].push_bytes(data[off..off + run])
+        let (s, at, run) = locate(b, off)
+        let to = s.to_u64() * size + at
+        flat.copy_from_slice(to, data, off, run)
         off += run
     }
-    let flat = Vec.with_capacity<u8>(k * size)
-    for i in 0..k {
-        while shards[i].len() < size { shards[i].push(0) }
-        flat.append_copy(shards[i])
-    }
     let p = parity(b.code, flat, size)
+    for i in 0..k { shards.push(flat.slice(i * size, (i + 1) * size)) }
     for i in 0..4 { shards.push(p.slice(i * size, (i + 1) * size)) }
     shards
 }
 
 // ---- checksums ----
 
-/// CRC32 as in zlib and S3. `so_far` is the CRC of what came before, or 0.
+/// CRC32 as in zlib and S3. `so_far` is the CRC of what came before, or 0. Blood's std runs it with
+/// `pclmulqdq`.
 pub fn crc32(so_far: u32, data: [u8]) -> u32 { std.hash.crc32_from(so_far, data) }
 pub fn crc32c(so_far: u32, data: [u8]) -> u32 { std.hash.crc32c_from(so_far, data) }
 
-@overflow(wrap) pub fn crc64nvme(so_far: u64, data: [u8]) -> u64 {
-    let c = ~so_far
-    for x in data {
-        c = c ^ x.to_u64()
-        for _ in 0..8 { c = if (c & 1) == 1 { (c >> 1) ^ 0x9a6c9329ac4bc9b5 } else { c >> 1 } }
-    }
-    ~c
-}
+/// CRC-64/NVME, as S3's `x-amz-checksum-crc64nvme`.
+pub fn crc64nvme(so_far: u64, data: [u8]) -> u64 { ~crc64_raw(~so_far, data) }
 
 /// The CRC of A followed by B, from the CRC of each and the length of B. `poly` is the reflected one:
 /// `CRC32`, `CRC32C` or `CRC64NVME`, which also says the width.
-pub fn crc_join(poly: u64, a: u64, b: u64, b_len: u64) -> u64 {
-    // Multiply `a` by x^(8 * b_len): square and multiply, on reflected polynomials.
+pub fn crc_join(poly: u64, a: u64, b: u64, b_len: u64) -> u64
+    requires poly == CRC32 || poly == CRC32C || poly == CRC64NVME
+{
+    crc_join_by(poly, crc_shift(poly, b_len), a, b)
+}
+
+/// x^(8 * len) mod the polynomial, for joining many CRCs of pieces of the same length with
+/// `crc_join_by`, at one multiply each.
+pub fn crc_shift(poly: u64, len: u64) -> u64
+    requires poly == CRC32 || poly == CRC32C || poly == CRC64NVME
+{
     let top: u64 = if poly == CRC64NVME { 1 << 63 } else { 1 << 31 }
     let power: u64 = top >> 8
     let sum = top
-    let n = b_len
+    let n = len
     while n > 0 {
         if (n & 1) == 1 { sum = pmul(poly, top, sum, power) }
         power = pmul(poly, top, power, power)
         n = n >> 1
     }
-    pmul(poly, top, sum, a) ^ b
+    sum
 }
+
+/// `crc_join(poly, a, b, len)`, with `shift = crc_shift(poly, len)`.
+pub fn crc_join_by(poly: u64, shift: u64, a: u64, b: u64) -> u64
+    requires poly == CRC32 || poly == CRC32C || poly == CRC64NVME
+{
+    let top: u64 = if poly == CRC64NVME { 1 << 63 } else { 1 << 31 }
+    pmul(poly, top, shift, a) ^ b
+}
+
 pub const CRC32: u64 = 0xedb88320
 pub const CRC32C: u64 = 0x82f63b78
 pub const CRC64NVME: u64 = 0x9a6c9329ac4bc9b5
 
+/// Product of two polynomials modulo `poly`, all reflected, with `top` the bit of x^0.
 priv fn pmul(poly: u64, top: u64, a: u64, b: u64) -> u64 {
     let r: u64 = 0
     let x = b
@@ -212,8 +184,9 @@ priv fn pmul(poly: u64, top: u64, a: u64, b: u64) -> u64 {
 /// CRC32 of each `block` bytes. The last block may be short.
 pub fn block_sums(data: [u8], block: u64) -> Vec<u32>
     requires block > 0
+    ensures { r => r.len() == (data.len() + block - 1) / block }
 {
-    let out: Vec<u32> = []
+    let out = Vec.with_capacity<u32>((data.len() + block - 1) / block)
     let at: u64 = 0
     while at < data.len() {
         let end = if at + block < data.len() { at + block } else { data.len() }
@@ -222,9 +195,3 @@ pub fn block_sums(data: [u8], block: u64) -> Vec<u32>
     }
     out
 }
-
-/// MD5 over a stream. The `coding` part adds a version that hashes several streams at once.
-pub struct Md5 { rest: Vec<u8> }
-pub fn Md5.new() -> Md5 { Md5 { rest: [] } }
-pub fn Md5.update(mut h: Md5, data: [u8]) { h.rest.push_bytes(data) }
-pub fn Md5.finish(move h: Md5) -> [u8; 16] { std.crypto.md5(h.rest) }

@@ -1,0 +1,74 @@
+/// CRC-64/NVME by carry-less folding.
+///
+/// Blood's `clmul` gives only the low 64 bits of a product, so each 64x64 product takes three 32-bit
+/// ones (Karatsuba). That is why it runs at about a quarter of C (spike 2). The constants are
+/// x^(8n) mod P for the folding distances, in reflected form, the same as ISA-L's.
+namespace coding
+
+priv const CRC64_T: [u64; 256] = crc64_table()
+
+@overflow(wrap) priv fn crc64_table() -> [u64; 256] {
+    let t: [u64; 256] = [0; 256]
+    for n in 0..256 {
+        let c: u64 = n
+        for _ in 0..8 { c = if (c & 1) != 0 { (c >> 1) ^ CRC64NVME } else { c >> 1 } }
+        t[n] = c
+    }
+    t
+}
+
+@derive(Copy) priv struct W2 { lo: u64, hi: u64 }
+
+/// 64x64 -> 127-bit carry-less product from three 32x32 ones.
+@inline(always) @overflow(wrap) priv fn wide(a: u64, b: u64) -> W2 {
+    let m: u64 = 0xffffffff
+    let p0 = (a & m).clmul(b & m)
+    let p1 = (a >> 32).clmul(b >> 32)
+    let pm = ((a ^ (a >> 32)) & m).clmul((b ^ (b >> 32)) & m) ^ p0 ^ p1
+    W2 { lo: p0 ^ (pm << 32), hi: p1 ^ (pm >> 32) }
+}
+
+@inline(always) @overflow(wrap) priv fn fold(x: W2, klo: u64, khi: u64) -> W2 {
+    let a = wide(x.lo, klo)
+    let b = wide(x.hi, khi)
+    W2 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+@inline(always) priv fn ld(d: [u8], i: u64) -> W2 { W2 { lo: std.bytes.load_u64_le(d, i), hi: std.bytes.load_u64_le(d, i + 8) } }
+@inline(always) priv fn x2(a: W2, b: W2) -> W2 { W2 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi } }
+
+@inline(always) @overflow(wrap) priv fn crc64_word(c: u64, w: u64) -> u64 {
+    let x = c ^ w
+    for _ in 0..8 { x = CRC64_T[x & 255] ^ (x >> 8) }
+    x
+}
+
+/// Four 16-byte lanes folded 64 bytes at a time, then one table pass for the last bytes.
+/// Takes and gives the state before the final inversion.
+@overflow(wrap) priv fn crc64_raw(start: u64, d: [u8]) -> u64 {
+    let c = start
+    let n = d.len()
+    let i: u64 = 0
+    if n >= 128 {
+        let a = ld(d, 0)
+        a.lo = a.lo ^ c
+        let b = ld(d, 16)
+        let e = ld(d, 32)
+        let f = ld(d, 48)
+        i = 64
+        while n - i >= 64 {
+            a = x2(fold(a, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i))
+            b = x2(fold(b, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 16))
+            e = x2(fold(e, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 32))
+            f = x2(fold(f, 0x0c32cdb31e18a84a, 0x62242240ace5045a), ld(d, i + 48))
+            i += 64
+        }
+        b = x2(fold(a, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), b)
+        e = x2(fold(b, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), e)
+        f = x2(fold(e, 0xeadc41fd2ba3d420, 0x21e9761e252621ac), f)
+        c = crc64_word(crc64_word(0, f.lo), f.hi)
+    }
+    while i + 8 <= n { c = crc64_word(c, std.bytes.load_u64_le(d, i)); i += 8 }
+    while i < n { c = CRC64_T[(c ^ d[i].to_u64()) & 255] ^ (c >> 8); i += 1 }
+    c
+}
