@@ -1,0 +1,536 @@
+/// Everything that changes a disk.
+///
+/// Order for one group of requests: data of large shards, sync, records in the log, sync, then the view
+/// and the answers. After a failed write or sync nothing is written again until a restart, because
+/// a second sync can falsely succeed.
+namespace disk
+
+@derive(Copy, Eq, Show)
+pub enum SegState {
+    Free
+    Open
+    /// Has its list, or gets none any more.
+    Full
+    /// Can't be read. Never used again.
+    Bad
+}
+@derive(Copy)
+pub struct Seg {
+    pub no: u64
+    pub state: SegState
+    /// Units of records that count.
+    pub live: u64
+    /// Units taken by all records and the gaps between them, once the segment is full.
+    pub all: u64
+    /// Freed copies listed here that may still be needed.
+    pub dead: u64
+}
+
+/// New records go to stream 0, moved ones to stream 1. Mixing them makes cleaning dearer (spike 5).
+pub struct Stream {
+    pub seg: Option<u32>
+    /// Units used, `buf` included.
+    pub fill: u64
+    /// Records not written yet. They end at `fill`.
+    pub buf: std.bytes.Bytes
+    pub entries: Vec<Entry>
+    pub batch: u32
+}
+pub fn Stream.new() -> Stream { Stream { seg: .None, fill: 0, buf: std.bytes.Bytes.new(), entries: [], batch: 0 } }
+
+/// A shard that arrives in pieces.
+pub struct Coming {
+    pub id: base.BlobId
+    pub shard: u8
+    pub size: u64
+    pub got: u64
+    /// First block and number of blocks in `large`. If there is none, everything is in `tail`.
+    pub ext: Option<(u64, u64)>
+    /// Bytes not written yet.
+    pub tail: std.bytes.Bytes
+    pub sums: Vec<u32>
+}
+
+pub struct Writer {
+    pub site: Site
+    pub cfg: Config
+    pub sup: Super
+    pub segs: Vec<Seg>
+    pub free: Vec<u32>
+    pub streams: Vec<Stream>
+    pub next_no: u64
+    pub order: u64
+    pub space: Space
+    pub coming: Vec<Coming>
+    pub victim: Option<Victim>
+    pub broken: Option<str>
+    /// Units in the log that count.
+    pub live: u64
+    pub counts: Counts
+}
+
+/// Bytes written, by cause.
+@derive(Copy, Show)
+pub struct Counts { pub shards: u64 = 0, pub moved: u64 = 0, pub lists: u64 = 0, pub syncs: u64 = 0, pub cleaned: u64 = 0 }
+
+/// There is no free segment. Checked before anything is written.
+@derive(Copy)
+pub struct NoRoom {}
+
+priv fn blocks(len: u64) -> u64 { up(len, base.BLOCK) / base.BLOCK }
+/// Bytes in use.
+pub fn Writer.used(w: Writer) -> u64 { w.live * UNIT + w.space.used() * base.BLOCK }
+
+// ---- the log ----
+
+priv fn sync_log(mut w: Writer, log: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(log, .Ordered)?
+    w.counts.syncs += 1
+    for i in 0..2 { w.streams[i].batch += 1 }
+}
+
+/// Writes what the stream holds back. A block with synced records is never written again.
+priv fn flush(mut w: Writer, s: u64, log: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(g) = w.streams[s].seg else { return }
+    let n = w.streams[s].buf.len()
+    if n == 0 { return }
+    let at = g.to_u64() * w.site.segment + w.streams[s].fill * UNIT - n
+    let whole = up(n, base.BLOCK)
+    w.streams[s].buf.resize(whole, 0)
+    w.streams[s].fill += (whole - n) / UNIT
+    put_at(log, at, w.streams[s].buf.view_of())?
+    if s == 0 { w.counts.shards += whole } else { w.counts.moved += whole }
+    w.streams[s].buf.clear()
+}
+
+/// Ends the stream's segment with a list of its records.
+priv fn seal(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(g) = w.streams[s].seg else { return }
+    flush(mut w, s, log)?
+    // A start trusts the list, so it must not land before the records.
+    sync_log(mut w, log)?
+    let i = g.to_u64()
+    let list = put_list(w.streams[s].entries, w.segs[i].no, w.site.key)
+    put_at(log, (i + 1) * w.site.segment - list.len(), list)?
+    w.counts.lists += list.len()
+    w.segs[i].state = .Full
+    w.segs[i].all = w.streams[s].fill - base.BLOCK / UNIT
+    w.streams[s] = Stream.new()
+    let no = w.segs[i].no
+    Shared.with_mutex(v) { mut x =>
+        x.segs[i].open = false
+        x.fresh.retain { f => f.0 != no }
+    }
+}
+
+priv fn begin(mut w: Writer, s: u64, v: Shared<Mutex<View>>) fails { NoRoom } {
+    let .Some(g) = (try w.free.pop()).ok() else { fail NoRoom {} }
+    let i = g.to_u64()
+    let no = w.next_no
+    w.next_no += 1
+    w.segs[i] = Seg { no, state: .Open, live: 0, all: 0, dead: 0 }
+    let t = Stream.new()
+    t.seg = .Some(g)
+    t.buf.push_bytes(put_seg(SegHead { no, free: false, moved: s == 1 }, w.site.key))
+    t.fill = base.BLOCK / UNIT
+    w.streams[s] = move t
+    Shared.with_mutex(v) { mut x => x.segs[i] = SegNote { no, open: true } }
+}
+
+/// Whether a record of `units` that adds `n` entries still fits before the list.
+priv fn fits(w: Writer, s: u64, units: u64, n: u64) -> bool {
+    if w.streams[s].seg.is_none() { return false }
+    (up(w.streams[s].fill + units, base.BLOCK / UNIT)) * UNIT + list_bytes(w.streams[s].entries.len() + n) <= w.site.segment
+}
+
+/// Puts one record into the stream. It counts only after `flush` and `sync_log`.
+priv fn append(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd, id: base.BlobId, what: Rec, head: [u8], data: [u8]) -> Spot needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    let units = rec_units(what)
+    let dead: Vec<Dead> = if what.kind is .Freed { get_dead(head) } else { [] }
+    let n = if what.kind is .Freed { dead.len() } else { 1 }
+    if !fits(w, s, units, n) { seal(mut w, s, v, log)?; begin(mut w, s, v)? }
+    let g = (w.streams[s].seg ?? 0).to_u64()
+    let at = w.streams[s].fill.to_u32()
+    let no = w.segs[g].no
+    let key = w.site.key
+    let r = Rec { batch: w.streams[s].batch, ..what }
+    put_rec(mut w.streams[s].buf, r, no, at, key, head, data)
+    w.streams[s].fill += units
+    for d in dead { w.streams[s].entries.push(Entry { id: d.id, order: d.no, ext: d.place, at, units: units.to_u32(), len: 0, kind: .Freed, shard: 0 }) }
+    w.segs[g].dead += dead.len()
+    if !(what.kind is .Freed) { w.streams[s].entries.push(Entry { id, order: r.order, ext: r.ext, at, units: units.to_u32(), len: r.len, kind: r.kind, shard: r.shard }) }
+    if w.streams[s].buf.len() >= 1048576 { flush(mut w, s, log)? }
+    Spot { place: g * w.site.units() + at.to_u64(), units: units.to_u32(), large: r.kind is .Large }
+}
+
+/// Tells the readers about a record that is synced now. `from` is where it was before.
+priv fn show(mut w: Writer, mut x: View, id: base.BlobId, s: Spot, from: Option<u64>) {
+    let h = hash_of(id)
+    let g = s.place / w.site.units()
+    if from is .Some(old) { let _ = x.index.moved(h, old, s) } else { x.index.add(h, s) }
+    w.segs[g].live += s.units.to_u64()
+    w.live += s.units.to_u64()
+    if x.segs[g].open { x.fresh.push((x.segs[g].no, id)) }
+    note(mut x, id)
+}
+priv const WATCH_MAX: u64 = 1048576
+priv fn note(mut x: View, id: base.BlobId) {
+    if x.watch is .Some(l) {
+        // Too much happened. The listing starts over.
+        if l.len() >= WATCH_MAX { x.watch = .None; return }
+    } else { return }
+    let l = std.mem.replace(mut x.watch, .None) ?? []
+    l.push(id)
+    x.watch = .Some(move l)
+}
+
+// ---- requests ----
+
+/// A copy of a shard on this disk.
+@derive(Copy)
+priv struct Copy1 { spot: Spot, no: u64, ext: Option<(u64, u64)> }
+
+/// One record to write, and what follows from it.
+priv struct Todo {
+    id: base.BlobId
+    rec: Rec
+    head: Vec<u8>
+    /// The data is in this request, or here.
+    from: Option<u64>
+    data: Vec<u8>
+}
+
+priv fn is_read(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
+priv fn ids_of(r: base.DiskReq) -> Vec<base.BlobId> {
+    match r {
+        .Put { head, .. } => [head.blob.id],
+        .Seal { head } => [head.blob.id],
+        .Open { id, .. } => [id],
+        .Append { id, .. } => [id],
+        .Drop { id, .. } => [id],
+        .Free { ids } => ids.clone(),
+        _ => [],
+    }
+}
+priv fn size_of(r: base.DiskReq) -> u64 {
+    match r {
+        .Put { data, .. } => data.len() + 4096,
+        .Free { ids } => ids.len() * (DEAD + ENTRY),
+        .Seal { .. } => 65536,
+        _ => 0,
+    }
+}
+
+/// Requests go in groups that share the syncs. A group ends before a request about a blob that is already
+/// in it, before a read, and before it could fill a segment.
+priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
+    let out: Vec<base.DiskRsp> = []
+    let i: u64 = 0
+    while i < reqs.len() {
+        if is_read(reqs[i]) { out.push(read(c, reqs[i])); i += 1; continue }
+        let seen: Set<base.BlobId> = Set.new()
+        let size: u64 = 0
+        let j = i
+        while j < reqs.len() && !is_read(reqs[j]) {
+            let ids = ids_of(reqs[j])
+            size += size_of(reqs[j])
+            if j > i && (size > w.site.segment / 4 || ids.any({ x => seen.contains(x) })) { break }
+            for x in ids { let _ = seen.insert(x) }
+            j += 1
+        }
+        if w.broken.is_none() {
+            let done = try { group(mut w, c, reqs, i, j, mut out)?; true } catch {
+                std.sys.IoError { path, .. } => { w.broken = .Some("can't write $path"); false }
+                NoRoom {} => { w.broken = .Some("ran out of segments"); false }
+            }
+            if !done { let why = w.broken.clone(); Shared.with_mutex(c.v) { mut x => x.broken = why.clone() } }
+        }
+        if w.broken is .Some(why) {
+            out.truncate(i)
+            while out.len() < j { out.push(.Broken { why: why.clone() }) }
+        }
+        i = j
+    }
+    out
+}
+
+/// Whether a new shard of `len` bytes would leave the disk no more than 80% full. Cleaning gets dear above that.
+priv fn has_space(w: Writer, len: u64) -> bool { (w.used() + len) / 4 <= w.cfg.capacity / 5 }
+
+/// The index has 8 bits for the size of a record. No real shard comes near that.
+priv fn fits_index(w: Writer, head: u64, len: u64) -> bool { HEAD + head + (if len < w.cfg.large { len } else { 0 }) <= 255 * UNIT }
+
+priv fn old_map(w: Writer, ver: u64) -> bool { ver < w.sup.map_ver }
+
+/// Every copy of a blob on this disk, any shard. Reads the log only where the index isn't enough.
+priv fn copies(w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, id: base.BlobId) -> Vec<(Copy1, u8)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let spots = Shared.with_mutex(v) { mut x => spots_of(x, id) }
+    let out: Vec<(Copy1, u8)> = []
+    for s in spots {
+        let g = s.place / w.site.units()
+        let at = s.place % w.site.units()
+        let no = w.segs[g].no
+        // One small record: this hash is as good as the ID.
+        if spots.len() == 1 && !s.large { out.push((Copy1 { spot: s, no, ext: .None }, 255)); continue }
+        let e = entry_at(w.site, log, g, no, at)?
+        if e is .Some(e) {
+            if e.id != id { continue }
+            out.push((Copy1 { spot: s, no, ext: extent(e) }, e.shard))
+        }
+    }
+    out
+}
+/// The blocks in `large` that belong to a record. Block 0 is never given out, so 0 means "none".
+priv fn extent(e: Entry) -> Option<(u64, u64)> { if e.kind is .Freed || e.ext == 0 { .None } else { .Some((e.ext, blocks(e.len.to_u64()))) } }
+
+priv fn spots_of(x: View, id: base.BlobId) -> Vec<Spot> {
+    let h = hash_of(id)
+    let out: Vec<Spot> = []
+    let k: u64 = 0
+    while x.index.nth(h, k) is .Some(s) { out.push(s); k += 1 }
+    out
+}
+
+/// What the record at a place says, or the segment's list if the record is damaged.
+priv fn entry_at(site: Site, log: std.os.Fd, g: u64, no: u64, at: u64) -> Option<Entry> needs { std.sys.Fs } {
+    let b = try { get_at(log, g * site.segment + at * UNIT, base.BLOCK)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.zeroed(base.BLOCK) }
+    // The head may be longer than a block. Then its checksum needs all of it.
+    let want = HEAD + std.bytes.load_u32_le(b.view_of(), 36).to_u64()
+    if want > base.BLOCK && want <= 131072 { b = try { get_at(log, g * site.segment + at * UNIT, want)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.zeroed(base.BLOCK) } }
+    if get_rec(b.view_of(), no, at.to_u32(), site.key) is .Some(r) {
+        if !(r.kind is .Lost) && unpack_head(rec_head(b.view_of(), r)) is .Some(h) {
+            return .Some(Entry { id: h.blob.id, order: r.order, ext: r.ext, at: at.to_u32(), units: rec_units(r).to_u32(), len: r.len, kind: r.kind, shard: r.shard })
+        }
+    }
+    for e in load(site, log, g).entries { if e.at.to_u64() == at && !(e.kind is .Freed) { return .Some(e) } }
+    .None
+}
+
+/// Requests `i..j`. Each gets one answer in `out`.
+priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, mut out: Vec<base.DiskRsp>) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    let log = std.sys.Fs.open(w.site.log, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move log)
+    let big = std.sys.Fs.open(w.site.big, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move big)
+    let adds = false
+    let writes = false
+    for k in i..j {
+        if reqs[k] is .Put { .. } | .Seal { .. } { adds = true; writes = true }
+        if reqs[k] is .Free { .. } { writes = true }
+    }
+    // Frees may use the last segment but one, because they are what makes room. The last one is for cleaning.
+    let size: u64 = 0
+    for k in i..j { size += size_of(reqs[k]) }
+    let free = if adds || writes && !fits(w, 0, size / UNIT + 1, size / (DEAD + ENTRY)) { make_room(mut w, c.v, log, if adds { 3 } else { 2 })? } else { 2 }
+    let todo: Vec<Todo> = []
+    let kill: Vec<(base.BlobId, Copy1)> = []
+    let dirty = false
+    for k in i..j {
+        match reqs[k] {
+            .Put { head, data } => {
+                if old_map(w, head.map_ver) { out.push(.OldMap { ver: w.sup.map_ver }); continue }
+                if !sums_match(head.own, 0, data) || head.own.len() != blocks(data.len()) { out.push(.Damaged); continue }
+                if already(mut w, c, log, head.blob.id, head.shard, mut kill)? { out.push(.Stored); continue }
+                if free < 3 || !has_space(w, data.len()) { out.push(.Full); continue }
+                w.order += 1
+                let packed = base.encode(head)
+                if !fits_index(w, packed.len(), data.len()) { out.push(.Damaged); continue }
+                let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: data.len().to_u32(), ext: 0, batch: 0 }
+                if data.len() >= w.cfg.large {
+                    let .Some(at) = w.space.find(blocks(data.len()), big_limit(w)) else { out.push(.Full); continue }
+                    put_big(big, at * base.BLOCK, data)?
+                    w.counts.shards += data.len()
+                    dirty = true
+                    r.kind = .Large
+                    r.ext = at
+                    todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: [] })
+                } else { todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .Some(k), data: [] }) }
+                out.push(.Stored)
+            }
+            .Open { id, shard, size, map_ver } => {
+                if old_map(w, map_ver) { out.push(.OldMap { ver: w.sup.map_ver }); continue }
+                if coming_at(w, id, shard) is .Some(n) { out.push(.Got { upto: w.coming[n].got }); continue }
+                if !has_space(w, size) { out.push(.Full); continue }
+                let ext: Option<(u64, u64)> = .None
+                if size >= w.cfg.large {
+                    let .Some(at) = w.space.find(blocks(size), big_limit(w)) else { out.push(.Full); continue }
+                    ext = .Some((at, blocks(size)))
+                }
+                w.coming.push(Coming { id, shard, size, got: 0, ext, tail: std.bytes.Bytes.new(), sums: [] })
+                out.push(.Got { upto: 0 })
+            }
+            .Append { id, shard, off, data } => {
+                let .Some(n) = coming_at(w, id, shard) else { out.push(.Missing); continue }
+                if off == w.coming[n].got && data.len() <= w.coming[n].size - off { more(mut w, n, big, data)? }
+                out.push(.Got { upto: w.coming[n].got })
+            }
+            .Seal { head } => {
+                let n = coming_at(w, head.blob.id, head.shard)
+                if old_map(w, head.map_ver) {
+                    if n is .Some(n) { give_up(mut w, n) }
+                    out.push(.OldMap { ver: w.sup.map_ver })
+                    continue
+                }
+                if already(mut w, c, log, head.blob.id, head.shard, mut kill)? {
+                    if n is .Some(n) { give_up(mut w, n) }
+                    out.push(.Stored)
+                    continue
+                }
+                let .Some(n) = n else { out.push(.Missing); continue }
+                if free < 3 { out.push(.Full); continue }
+                last_piece(mut w, n, big)?
+                if w.coming[n].sums != head.own { give_up(mut w, n); out.push(.Damaged); continue }
+                w.order += 1
+                let packed = base.encode(head)
+                let got = w.coming[n].got
+                if !fits_index(w, packed.len(), if w.coming[n].ext.is_some() { w.cfg.large } else { got }) { give_up(mut w, n); out.push(.Damaged); continue }
+                let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: got.to_u32(), ext: 0, batch: 0 }
+                let data: Vec<u8> = []
+                if w.coming[n].ext is .Some((at, size)) {
+                    // Less came than was announced.
+                    if blocks(got) < size { w.space.give(at + blocks(got), size - blocks(got)) }
+                    r.kind = .Large
+                    r.ext = at
+                    dirty = true
+                } else { data = w.coming[n].tail.view_of().to_vec() }
+                let _ = try w.coming.swap_remove(n)
+                todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: move data })
+                out.push(.Stored)
+            }
+            .Drop { id, shard } => {
+                if coming_at(w, id, shard) is .Some(n) { give_up(mut w, n) }
+                out.push(.Ok)
+            }
+            .Free { ids } => {
+                if free < 2 { out.push(.Full); continue }
+                for id in ids { for (x, _) in copies(w, c.v, log, id)? { kill.push((id, x)) } }
+                out.push(.Ok)
+            }
+            .SetMap { ver } => {
+                if ver > w.sup.map_ver { w.sup.map_ver = ver; save_super(mut w)? }
+                out.push(.Ok)
+            }
+            _ => out.push(.Missing),
+        }
+    }
+    if todo.is_empty() && kill.is_empty() { return }
+    if dirty { std.sys.Fs.sync(big, .Ordered)?; w.counts.syncs += 1 }
+    let spots: Vec<Spot> = []
+    for t in todo {
+        if t.from is .Some(k) && reqs[k] is .Put { data, .. } { spots.push(append(mut w, 0, c.v, log, t.id, t.rec, t.head, data)?) }
+        else { spots.push(append(mut w, 0, c.v, log, t.id, t.rec, t.head, t.data)?) }
+    }
+    write_dead(mut w, 0, c.v, log, kill)?
+    flush(mut w, 0, log)?
+    sync_log(mut w, log)?
+    let units = w.site.units()
+    Shared.with_mutex(c.v) { mut x =>
+        for (id, k) in kill {
+            if !x.index.drop(hash_of(id), k.spot.place) { continue }
+            w.segs[k.spot.place / units].live -= k.spot.units.to_u64()
+            w.live -= k.spot.units.to_u64()
+            let _ = x.bad.remove(id)
+            // Only now may others write there.
+            if k.ext is .Some((at, n)) && w.space.all(at, n) { w.space.give(at, n) }
+        }
+        for n in 0..todo.len() { show(mut w, mut x, todo[n].id, spots[n], .None) }
+        x.used = w.used()
+    }
+}
+
+priv const DEAD_MAX: u64 = 512
+priv fn write_dead(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd, kill: Vec<(base.BlobId, Copy1)>) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    let list: Vec<Dead> = []
+    for (id, k) in kill { list.push(Dead { id, place: k.spot.place, no: k.no }) }
+    append_dead(mut w, s, v, log, list)?
+}
+priv fn append_dead(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd, list: Vec<Dead>) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    let at: u64 = 0
+    while at < list.len() {
+        let to = std.num.min(at + DEAD_MAX, list.len())
+        let head = put_dead(list.view_of()[at..to])
+        let r = Rec { kind: .Freed, shard: 0, order: 0, head: head.len().to_u32(), len: 0, ext: 0, batch: 0 }
+        let _ = append(mut w, s, v, log, NO_BLOB, r, head, [])?
+        at = to
+    }
+}
+
+/// Whether this very shard is here and whole. A damaged copy is put on `kill`, so that a repair can write it again.
+priv fn already(mut w: Writer, c: Cell, log: std.os.Fd, id: base.BlobId, shard: u8, mut kill: Vec<(base.BlobId, Copy1)>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let had = Shared.with_mutex(c.v) { mut x => x.index.nth(hash_of(id), 0).is_some() }
+    if !had { return false }
+    match check(c, id, shard) {
+        .Ok => true,
+        .Damaged => {
+            for (x, s) in copies(w, c.v, log, id)? { if s == shard || s == 255 { kill.push((id, x)) } }
+            false
+        }
+        _ => false,
+    }
+}
+
+// ---- shards in pieces ----
+
+/// Blocks that `large` may grow to.
+priv fn big_limit(w: Writer) -> u64 {
+    let log = std.num.max(w.segs.len(), LOG_MIN) * w.site.segment
+    if log >= w.cfg.capacity { 0 } else { (w.cfg.capacity - log) / base.BLOCK }
+}
+
+priv fn put_big(big: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let whole = data.len() / base.BLOCK * base.BLOCK
+    put_at(big, at, data[0..whole])?
+    if whole < data.len() {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(data[whole..])
+        b.resize(base.BLOCK, 0)
+        put_at(big, at + whole, b.view_of())?
+    }
+}
+
+priv fn coming_at(w: Writer, id: base.BlobId, shard: u8) -> Option<u64> {
+    for i in 0..w.coming.len() { if w.coming[i].id == id && w.coming[i].shard == shard { return .Some(i) } }
+    .None
+}
+
+/// Takes the next bytes. Whole blocks of a large shard are written at once.
+priv fn more(mut w: Writer, n: u64, big: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = w.coming[n].got - w.coming[n].tail.len()
+    w.coming[n].got += data.len()
+    let .Some((at, _)) = w.coming[n].ext else { w.coming[n].tail.push_bytes(data); return }
+    if w.coming[n].tail.is_empty() && data.len() % base.BLOCK == 0 {
+        for s in coding.block_sums(data, base.BLOCK) { w.coming[n].sums.push(s) }
+        put_at(big, at * base.BLOCK + from, data)?
+    } else {
+        w.coming[n].tail.push_bytes(data)
+        let whole = w.coming[n].tail.len() / base.BLOCK * base.BLOCK
+        let b = w.coming[n].tail.view_of()[0..whole].to_vec()
+        for s in coding.block_sums(b, base.BLOCK) { w.coming[n].sums.push(s) }
+        put_at(big, at * base.BLOCK + from, b)?
+        let rest = w.coming[n].tail.view_of()[whole..].to_vec()
+        w.coming[n].tail = std.bytes.Bytes.from_vec(move rest)
+    }
+    w.counts.shards += data.len()
+}
+
+priv fn last_piece(mut w: Writer, n: u64, big: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = w.coming[n].tail.view_of().to_vec()
+    // A second `Seal` after "full" must not count the tail twice.
+    if w.coming[n].sums.len() == blocks(w.coming[n].got) { return }
+    for s in coding.block_sums(b, base.BLOCK) { w.coming[n].sums.push(s) }
+    if w.coming[n].ext is .Some((at, _)) { put_big(big, at * base.BLOCK + w.coming[n].got - b.len(), b)? }
+}
+
+priv fn give_up(mut w: Writer, n: u64) {
+    if w.coming[n].ext is .Some((at, size)) { w.space.give(at, size) }
+    let _ = try w.coming.swap_remove(n)
+}
+
+/// Writes the slot that is older.
+priv fn save_super(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.sup.seq += 1
+    let fd = std.sys.Fs.open(w.site.sup, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    put_at(fd, (w.sup.seq % 2) * base.BLOCK, put_super(w.sup))?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
