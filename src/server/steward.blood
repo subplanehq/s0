@@ -1,0 +1,85 @@
+/// Runs a cluster of one machine: creates it, and tells everyone its state.
+///
+/// STAND-IN for `Control`, which also joins machines and moves data.
+namespace server
+
+pub struct Steward {
+    me: base.Addr
+    lanes: u32
+    disks: Vec<u32>
+    /// What makes this machine a cluster. Proposed once, if the log holds no cluster yet.
+    plan: Vec<base.ClusterOp>
+    pub now: Saved
+    /// `now` changed since it was last taken with `take_saved`.
+    fresh: bool
+    told: bool
+}
+
+/// `plan` is empty for a cluster that already exists.
+pub fn Steward.new(node: u32, lanes: u32, disks: Vec<u32>, move plan: Vec<base.ClusterOp>, move saved: Saved) -> Steward {
+    Steward { me: base.at(node, .Control), lanes, disks: disks.clone(), plan: move plan, now: move saved, fresh: false, told: false }
+}
+
+/// The state to write to every disk, if there is a new one.
+pub fn Steward.take_saved(mut a: Steward) -> Option<Saved> {
+    if !a.fresh { return .None }
+    a.fresh = false
+    .Some(a.now.clone())
+}
+
+priv fn tell_all(mut a: Steward, mut out: base.Out) {
+    a.told = true
+    let to: Vec<base.Addr> = [base.at(a.me.node, .Meta)]
+    for i in 0..a.lanes.to_u64() { to.push(base.at_lane(a.me.node, .Blob, i.to_u32())); to.push(base.at_lane(a.me.node, .S3, i.to_u32())) }
+    for t in to { out.send(t, 0, .Read, .State { s: a.now.state.clone() }) }
+    for d in a.disks { out.send(base.at_lane(a.me.node, .Disk, d), 0, .Read, .DiskReq { r: .SetMap { ver: a.now.state.map_ver } }) }
+}
+
+impl base.Actor for Steward {
+    fn on_mail(mut a: Steward, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        let _ = now.mono
+        match m.msg {
+            .LogEv { e: .Committed { entries } } => {
+                let news = false
+                for e in entries {
+                    // The log is replayed after a start, and the saved state already has a part of it.
+                    if e.pos.index <= a.now.at { continue }
+                    a.now.at = e.pos.index
+                    match e.op {
+                        .Cluster { op } => { place.apply(mut a.now.state, op); news = true }
+                        .Voters { voters } => { a.now.state.voters = voters.clone(); a.now.state.ver += 1; news = true }
+                        _ => {}
+                    }
+                }
+                if news { a.fresh = true; tell_all(mut a, mut out) }
+            }
+            .LogEv { e: .Led { term } } => {
+                if a.now.state.id.is_empty() && !a.plan.is_empty() {
+                    let ops: Vec<base.Op> = []
+                    for p in a.plan { ops.push(.Cluster { op: p.clone() }) }
+                    out.send(base.at(a.me.node, .Log), term, .Read, .LogReq { r: .Propose { ops } })
+                }
+            }
+            .AdminReq { .. } => out.reply(m.from, m.id, .AdminRsp { r: base.AdminRsp { status: 501, json: "{\"error\":\"This server can't do that yet.\"}" } }),
+            _ => {}
+        }
+    }
+    fn on_time(mut a: Steward, now: base.Now, mut out: base.Out) {
+        let _ = now.mono
+        if !a.told { tell_all(mut a, mut out) }
+    }
+}
+
+/// A cluster of one machine with these folders. Disk numbers start at 1, like voters.
+pub fn found_cluster(id: [u8], node: u32, paths: Vec<str>) -> (Vec<base.ClusterOp>, base.Voter) {
+    let c = base.Cluster.empty()
+    let ops: Vec<base.ClusterOp> = [.Create { id: id.to_vec() }, .SetNode { node: base.Node { id: node, name: "s0-$node", addr: "", key: [], zone: "", release: RELEASE, state: .Up } }]
+    for i in 0..paths.len() {
+        ops.push(.SetDisk { disk: base.Disk { id: (i + 1).to_u32(), node, path: paths[i].clone(), serial: "", size: 0, ssd: true, state: .Up } })
+    }
+    for op in ops { place.apply(mut c, op) }
+    let p = place.plan(c)
+    ops.push(.SetPromise { m: p.promise })
+    ops.push(.SetGroups { groups: p.groups.clone() })
+    (move ops, base.Voter { id: 1, node, log_disk: 1, note_disk: if paths.len() > 1 { 2 } else { 1 } })
+}

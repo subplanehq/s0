@@ -1,0 +1,153 @@
+/// The data folders of one machine: `s0 server --data /mnt/disk1 --data /mnt/disk2`.
+///
+/// Each holds:
+///     s0.lock     held while a server uses the folder
+///     s0.label    which cluster, machine and disk this is
+///     s0.state    the newest cluster state, a copy on every disk
+///     log/, note/ the Raft log on the first folder, the voter's note on the second if there is one
+///     shards/     what the disk part keeps
+///
+/// A wrong folder must never pass as an empty one, because an empty one starts a new cluster:
+/// - Either every folder is blank, or every folder has a label of the same machine.
+/// - A folder with other files in it is refused.
+/// - A label says `ready` before the first client is let in. From then on the log has to be there.
+namespace server
+
+priv const MAGIC: [u8] = b"s0fl"
+priv const VERSION: u8 = 1
+priv const KIND_LABEL: u8 = 1
+priv const KIND_STATE: u8 = 2
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Label { pub cluster: Vec<u8>, pub node: u32, pub disk: u32, pub ready: bool }
+
+/// `at` is the last log entry that `state` contains.
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Saved { pub at: u64, pub state: base.Cluster }
+
+/// Magic, version, kind, content, CRC32C of all that.
+priv fn seal<T: bind.Pack>(kind: u8, x: T) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAGIC)
+    out.push_byte(VERSION)
+    out.push_byte(kind)
+    out.push_bytes(base.encode(x))
+    let sum = std.hash.crc32c(out.view_of())
+    out.push_u32_le(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn unseal<T: bind.Pack>(kind: u8, d: [u8]) -> T fails { std.Malformed } {
+    if d.len() < 10 { fail std.Malformed { at: 0 } }
+    let end = d.len() - 4
+    if !std.bytes.starts_with(d, MAGIC) || d[4] != VERSION || d[5] != kind || std.hash.crc32c(d[..end]) != std.bytes.load_u32_le(d, end) { fail std.Malformed { at: 0 } }
+    base.decode<T>(d[6..end])?
+}
+pub fn Label.encode(x: Label) -> Vec<u8> { seal(KIND_LABEL, x) }
+pub fn Label.decode(d: [u8]) -> Label fails { std.Malformed } { unseal<Label>(KIND_LABEL, d)? }
+pub fn Saved.encode(x: Saved) -> Vec<u8> { seal(KIND_STATE, x) }
+pub fn Saved.decode(d: [u8]) -> Saved fails { std.Malformed } { unseal<Saved>(KIND_STATE, d)? }
+
+/// What one folder looked like at the start.
+pub struct Look { pub path: str, pub label: Option<Label>, pub state: Option<Saved>, pub bad: bool, pub strangers: bool, pub log: bool, pub note: bool }
+
+/// What to do with the folders.
+@derive(Eq)
+pub enum Start {
+    /// All blank, or a first start that never got through. Nothing was ever confirmed here.
+    Fresh
+    /// `disks[i]` is the number of folder `i`. `log` and `note` are places in the list.
+    Again { node: u32, disks: Vec<u32>, log: u64, note: u64, saved: Saved }
+}
+
+/// The decision, without I/O.
+pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
+    if looks.is_empty() { fail BadSetting { why: "--data needs at least one folder" } }
+    let ready = false
+    for l in looks {
+        if l.bad { fail BadSetting { why: "${l.path} has an s0 label or state file that is damaged or from a newer version" } }
+        if l.label is .Some(x) && x.ready { ready = true }
+        if l.label.is_none() && l.strangers { fail BadSetting { why: "${l.path} has other files in it. s0 needs an empty folder of its own" } }
+    }
+    if !ready { return .Fresh }
+    let first: Option<Label> = .None
+    let disks: Vec<u32> = []
+    let best: Option<Saved> = .None
+    for l in looks {
+        let .Some(x) = l.label else { fail BadSetting { why: "${l.path} is empty, but other folders belong to a cluster. Adding or replacing a disk doesn't work yet" } }
+        if first is .Some(f) && (f.cluster != x.cluster || f.node != x.node) { fail BadSetting { why: "${l.path} belongs to another machine or cluster than the other folders" } }
+        if disks.contains(x.disk) { fail BadSetting { why: "${l.path} holds the same disk as another folder" } }
+        disks.push(x.disk)
+        first = .Some(x.clone())
+        if l.state is .Some(s) && (if best is .Some(b) { s.at > b.at } else { true }) { best = .Some(s.clone()) }
+    }
+    let .Some(me) = first else { fail BadSetting { why: "no folder has a label" } }
+    let .Some(saved) = best else { fail BadSetting { why: "no folder holds the cluster state" } }
+    for v in saved.state.voters {
+        if v.node != me.node { continue }
+        let log = place_of(looks, disks, v.log_disk, "Raft log")?
+        let note = place_of(looks, disks, v.note_disk, "voter's note")?
+        if !looks[log].log || !looks[note].note { fail BadSetting { why: "the Raft log or the voter's note is missing from its folder" } }
+        return .Again { node: me.node, disks, log, note, saved }
+    }
+    fail BadSetting { why: "this machine isn't a voter, and that doesn't work yet" }
+}
+
+priv fn place_of(looks: Vec<Look>, disks: Vec<u32>, disk: u32, what: str) -> u64 fails { BadSetting } {
+    for i in 0..disks.len() { if disks[i] == disk && i < looks.len() { return i } }
+    fail BadSetting { why: "the folder with the $what (disk $disk) isn't among the --data folders" }
+}
+
+pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l = Look { path: path.clone(), label: .None, state: .None, bad: false, strangers: false, log: false, note: false }
+    for e in std.sys.Fs.list(path)? {
+        match e.name {
+            "s0.label" => { l.label = try { .Some(Label.decode(std.sys.Fs.read(std.path.join(path, "s0.label"))?)?) } catch { std.Malformed { .. } => { l.bad = true; .None }, _ => ? } }
+            "s0.state" => { l.state = try { .Some(Saved.decode(std.sys.Fs.read(std.path.join(path, "s0.state"))?)?) } catch { std.Malformed { .. } => { l.bad = true; .None }, _ => ? } }
+            "log" => { l.log = true; l.strangers = true }
+            "note" => { l.note = true; l.strangers = true }
+            // A new file system has the last one. The others are left by a write that a crash cut short.
+            "s0.lock" | "s0.label.new" | "s0.state.new" | "lost+found" => {}
+            _ => { l.strangers = true }
+        }
+    }
+    l
+}
+
+/// Replaces `name` in one step: after a crash it is the old file or the new one.
+priv fn replace(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let temp = "$path.new"
+    let fd = std.sys.Fs.open(temp, .Truncate)?
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(temp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+pub fn put_label(dir: str, x: Label) needs { std.sys.Fs } fails { std.sys.IoError } { replace(dir, "s0.label", x.encode())? }
+pub fn put_state(dir: str, x: Saved) needs { std.sys.Fs } fails { std.sys.IoError } { replace(dir, "s0.state", x.encode())? }
+
+/// Gives blank folders their labels, or cleans up after a first start that never got `ready`. `cluster` is 16 random bytes.
+/// Ends with an open log and `ready` labels. Folder `i` is disk `i + 1`.
+pub fn settle_in(looks: Vec<Look>, cluster: [u8], node: u32, voter: base.Voter) -> Saved needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = cluster.to_vec()
+    for l in looks { if l.label is .Some(x) { id = x.cluster.clone() } }
+    for i in 0..looks.len() {
+        let l = looks[i]
+        // `judge` made sure that these are leftovers of ours: there is a label, and it was never ready.
+        if l.label.is_some() { for d in ["log", "note", "shards"] {
+            let path = std.path.join(l.path, d)
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+        } }
+        put_label(l.path, Label { cluster: id.clone(), node, disk: (i + 1).to_u32(), ready: false })?
+    }
+    let state = base.Cluster.empty()
+    state.voters = [voter]
+    let first = Saved { at: 0, state: move state }
+    for l in looks { put_state(l.path, first)? }
+    let _ = wal.open(std.path.join(looks[voter.log_disk.to_u64() - 1].path, "log"), std.path.join(looks[voter.note_disk.to_u64() - 1].path, "note"))?
+    for i in 0..looks.len() { put_label(looks[i].path, Label { cluster: id.clone(), node, disk: (i + 1).to_u32(), ready: true })? }
+    first
+}

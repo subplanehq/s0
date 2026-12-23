@@ -14,6 +14,8 @@ pub trait Crew {
     fn hand(mut c: Self, now: base.Now, move m: base.Mail, mut out: base.Out);
     /// Tells every actor the time, and adds what they send to `todo`.
     fn tick(mut c: Self, now: base.Now, mut todo: Vec<base.Mail>);
+    /// Cluster state that the thread should now write to every data folder.
+    fn news(mut c: Self) -> Option<Saved>;
 }
 
 /// Delivers `todo` and all that follows from it, in order, until the crew has nothing left to say.
@@ -66,24 +68,41 @@ pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
 }
 
 /// The S3 actor of one gateway core. Its sockets belong to the thread, because they do I/O.
-pub struct Gateway { pub s3: s3.S3 }
+/// With data disks it also runs its own `Blob` actor.
+pub struct Gateway {
+    pub s3: s3.S3
+    /// None or one.
+    blobs: Vec<blob.Blob>
+}
 
 /// `random` is 32 fresh bytes from the system. Upload IDs and encryption keys come from it.
-pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8]) -> Gateway {
+/// `state` is the cluster state for the `Blob` actor, or `None` if the store has the blobs.
+pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], state: Option<base.Cluster>) -> Gateway {
     let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), crypt.Ring.none(), 0)
     a.mix(random)
     a.domain = domain.clone()
-    Gateway { s3: move a }
+    let blobs: Vec<blob.Blob> = []
+    if state is .Some(s) { blobs.push(blob.Blob.new(base.at_lane(node, .Blob, lane), s.clone(), std.bytes.load_u64_le(random, 0))) }
+    Gateway { s3: move a, blobs: move blobs }
 }
 
 impl Crew for Gateway {
-    fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me }
-    fn hand(mut c: Gateway, now: base.Now, move m: base.Mail, mut out: base.Out) { base.Actor.on_mail(mut c.s3, now, move m, mut out) }
-    fn tick(mut c: Gateway, now: base.Now, mut todo: Vec<base.Mail>) {
-        let out = base.Out.new(c.s3.me)
-        base.Actor.on_time(mut c.s3, now, mut out)
-        todo.append_move(move out.mail)
+    fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me || (!c.blobs.is_empty() && to == base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane)) }
+    fn hand(mut c: Gateway, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        if m.to.role is .S3 { base.Actor.on_mail(mut c.s3, now, move m, mut out) }
+        else { base.Actor.on_mail(mut c.blobs[0], now, move m, mut out) }
     }
+    fn tick(mut c: Gateway, now: base.Now, mut todo: Vec<base.Mail>) {
+        tick_one(mut c.s3, base.at_lane(c.s3.me.node, .S3, c.s3.me.lane), now, mut todo)
+        if !c.blobs.is_empty() { tick_one(mut c.blobs[0], base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane), now, mut todo) }
+    }
+    fn news(mut c: Gateway) -> Option<Saved> { let _ = c.s3.me; .None }
+}
+
+priv fn tick_one<A: base.Actor>(mut a: A, me: base.Addr, now: base.Now, mut todo: Vec<base.Mail>) {
+    let out = base.Out.new(me)
+    base.Actor.on_time(mut a, now, mut out)
+    todo.append_move(move out.mail)
 }
 
 /// `s0 server --memory`: metadata and blobs in memory, gone when the process ends.
@@ -110,13 +129,36 @@ impl Crew for MemoryStore {
         }
     }
     fn tick(mut c: MemoryStore, now: base.Now, mut todo: Vec<base.Mail>) {
-        let out = base.Out.new(base.at(c.node, .Meta))
-        base.Actor.on_time(mut c.meta, now, mut out)
-        todo.append_move(move out.mail)
-        let out = base.Out.new(base.at(c.node, .Blob))
-        base.Actor.on_time(mut c.blob, now, mut out)
-        todo.append_move(move out.mail)
+        tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
+        tick_one(mut c.blob, base.at(c.node, .Blob), now, mut todo)
     }
+    fn news(mut c: MemoryStore) -> Option<Saved> { let _ = c.node; .None }
+}
+
+/// The store of a machine with data disks. `M` is the `Meta` actor.
+pub struct DiskStore<M> { node: u32, meta: M, raft: raft.Raft, steward: Steward }
+
+pub fn DiskStore.new<M>(move meta: M, move r: raft.Raft, move steward: Steward) -> DiskStore<M> {
+    let node = r.me.node
+    DiskStore { node, meta: move meta, raft: move r, steward: move steward }
+}
+
+impl<M: base.Actor> Crew for DiskStore<M> {
+    fn plays(c: DiskStore<M>, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Blob | .Wal | .Disk | .Client) }
+    fn hand(mut c: DiskStore<M>, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        match m.to.role {
+            .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
+            .Log => base.Actor.on_mail(mut c.raft, now, move m, mut out),
+            .Control => base.Actor.on_mail(mut c.steward, now, move m, mut out),
+            _ => refuse(move m, mut out),
+        }
+    }
+    fn tick(mut c: DiskStore<M>, now: base.Now, mut todo: Vec<base.Mail>) {
+        tick_one(mut c.raft, base.at(c.node, .Log), now, mut todo)
+        tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
+        tick_one(mut c.steward, base.at(c.node, .Control), now, mut todo)
+    }
+    fn news(mut c: DiskStore<M>) -> Option<Saved> { c.steward.take_saved() }
 }
 
 /// For roles whose part isn't in this server. Whoever waits for an answer gets one.
