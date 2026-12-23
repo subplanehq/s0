@@ -15,7 +15,8 @@ $G layout apply --version 2 >/dev/null 2>&1; say "layout applied $(el $A)s"
 wait_ok 60 stable 4; say "old blocks on n4: $(have 4)/$(wc -l <log/garage-preload.txt), stable by $(el $A)s (includes 5s check)"; $G layout history 2>/dev/null | sed -n 2,5p; B=$(now); rep add $A $B n4
 echo "### REPLACE DISK (n2 data)"; before=$(have 2); A=$(now); killdisk garage2/data; sleep 12
 say "status 12s after disk death:"; $G status 2>/dev/null | grep -E 'NODES|n2'; docker logs --since 15s garage2 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -iE 'error|warn' | cut -c30-230 | sort | uniq -c | head -3
-S=$(now); docker stop -t 5 garage2 >/dev/null; rmdisk garage2/data; mkdisk garage2/data; touch $W/m/garage2/data/garage-marker; docker start garage2 >/dev/null; wait_ok 20 docker exec garage2 /garage status; say "node back $(el $S)s after swap start"
+S=$(now); docker stop -t 5 garage2 >/dev/null; rmdisk garage2/data; mkdisk garage2/data; rm -f $W/m/garage2/meta/data_layout; # done by hand in the recorded run
+ docker start garage2 >/dev/null; wait_ok 20 docker exec garage2 /garage status; say "node back $(el $S)s after swap start"
 sleep 10; say "old blocks back on n2 with no repair command: $(have 2)/$before"
 $G repair -a --yes blocks 2>&1 | grep -v INFO | tail -1; R=$(now)
 back(){ [ $(have 2) -ge $before ]; }
