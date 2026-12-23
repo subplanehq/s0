@@ -1,0 +1,180 @@
+/// Pure rules of the layout: which checksum covers which bytes, and how a stretch of a body becomes
+/// shards. The `repair` part uses `check_rebuilt` too.
+namespace blob
+
+/// Data that can't be checked against its shard's own checksums, because it was rebuilt, is checked
+/// in blocks of this size against `ShardHead.all`.
+pub const WIDE: u64 = 16384
+
+/// Where bytes `off` and on of data shard `shard` are checked: the entry of `ShardHead.all`, and how many
+/// real bytes it covers. Zeros that only pad the shard aren't covered.
+///
+/// `all` goes through the blob in order, shard part by shard part, in blocks of 16 KiB. In a blob with
+/// equal shards (`unit` 0) each shard starts a new block.
+@derive(Copy, Eq, Show)
+pub struct Covered { pub entry: u64, pub real: u64 }
+
+pub fn covered(b: base.BlobRef, shard: u8, off: u64) -> Covered
+    requires shard.to_u64() < b.code.data() && off % WIDE == 0
+    ensures { r => r.real <= WIDE }
+{
+    let k = b.code.data()
+    let s = shard.to_u64()
+    if k == 1 { return Covered { entry: off / WIDE, real: some_of(b.len, off, WIDE) } }
+    if b.unit == 0 {
+        let size = coding.shard_size(b)
+        let run = some_of(size, off, WIDE)
+        return Covered { entry: s * ((size + WIDE - 1) / WIDE) + off / WIDE, real: some_of(b.len, s * size + off, run) }
+    }
+    let unit = b.unit.to_u64()
+    let at = off / unit * unit * k + s * unit + off % unit
+    Covered { entry: at / WIDE, real: some_of(b.len, at, WIDE) }
+}
+
+/// How many bytes there are from `off` on, up to `most`.
+priv fn some_of(end: u64, off: u64, most: u64) -> u64 { if off >= end { 0 } else { std.num.min(end - off, most) } }
+
+/// Whether `data`, bytes `off` and on of data shard `shard`, is what the blob was stored with. `off` is a
+/// multiple of 16 KiB, and `data` ends at one too or at the end of the shard.
+pub fn check_rebuilt(b: base.BlobRef, shard: u8, off: u64, data: [u8], all: [u32]) -> bool
+    requires shard.to_u64() < b.code.data() && off % WIDE == 0
+{
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + WIDE, data.len())
+        let c = covered(b, shard, off + at)
+        if c.real > end - at { return false }
+        if c.real > 0 && (c.entry >= all.len() || all[c.entry] != coding.crc32(0, data[at..at + c.real])) { return false }
+        for i in at + c.real..end { if data[i] != 0 { return false } }
+        at = end
+    }
+    true
+}
+
+/// A stretch of a body in shards of `size` bytes each: the data shards back to back and zero padded, and
+/// the parity shards the same way.
+pub struct Stripe {
+    /// Where it starts in every shard.
+    pub off: u64
+    pub size: u64
+    /// Bytes of the body in it.
+    pub real: u64
+    flat: Vec<u8>
+    parity: Vec<u8>
+}
+
+/// Checksums collected while a blob is written.
+pub struct Sums { pub own: Vec<Vec<u32>>, pub all: Vec<u32>, pub crc: u32 }
+pub fn Sums.new(shards: u64) -> Sums {
+    let own: Vec<Vec<u32>> = []
+    for _ in 0..shards { own.push([]) }
+    Sums { own: move own, all: [], crc: 0 }
+}
+
+/// Largest part of a shard that is sent at once.
+pub const PIECE: u64 = 262144
+
+/// Bytes of a body in a full stripe.
+pub fn stripe_len(code: base.Code) -> u64 { if code.data() == 1 { PIECE } else { code.data() * 131072 } }
+
+/// Bytes of every shard in a stripe of `len` body bytes. `equal` is the layout with `unit` 0.
+priv fn part_size(code: base.Code, equal: bool, len: u64) -> u64 {
+    let k = code.data()
+    if k == 1 { return len }
+    let b = base.BlobRef { id: base.BlobId { session: 0, seq: 0 }, group: 0, code, unit: if equal { 0 } else { 131072 }, len }
+    coding.shard_size(b)
+}
+
+/// Codes the next stretch of a body and adds its checksums. Bytes go through the checksum once: the
+/// larger blocks and the CRC of the blob are joined from the 4 KiB ones.
+///
+/// `None` if the parity doesn't give the data back. Then this machine's memory or processor can't be
+/// trusted, and nothing may be confirmed.
+pub fn Stripe.make(code: base.Code, equal: bool, off: u64, body: [u8], mut sums: Sums) -> Option<Stripe>
+    requires body.len() > 0 && sums.own.len() == code.total()
+{
+    let k = code.data()
+    let size = part_size(code, equal, body.len())
+    let flat = Vec.zeroed_u8(k * size)
+    flat.copy_from_slice(0, body, 0, body.len())
+    let shift4 = coding.crc_shift(coding.CRC32, base.BLOCK)
+    let shift16 = coding.crc_shift(coding.CRC32, WIDE)
+    for s in 0..k {
+        let own = coding.block_sums(flat.view_of()[s * size..(s + 1) * size], base.BLOCK)
+        // Joined over whole blocks. Where the body ends, the rest is computed directly.
+        let at: u64 = 0
+        while at < size {
+            let real = some_of(body.len(), s * size + at, std.num.min(WIDE, size - at))
+            if real == 0 { break }
+            let sum: u32 = 0
+            let done: u64 = 0
+            while done + base.BLOCK <= real {
+                sum = coding.crc_join_by(coding.CRC32, shift4, sum.to_u64(), own[(at + done) / base.BLOCK].to_u64()).to_u32()
+                done += base.BLOCK
+            }
+            if done < real { sum = coding.crc32(sum, flat.view_of()[s * size + at + done..s * size + at + real]) }
+            sums.all.push(sum)
+            sums.crc = if real == WIDE { coding.crc_join_by(coding.CRC32, shift16, sums.crc.to_u64(), sum.to_u64()).to_u32() }
+                else { coding.crc_join(coding.CRC32, sums.crc.to_u64(), sum.to_u64(), real).to_u32() }
+            at += WIDE
+        }
+        sums.own[s].append_copy(own)
+    }
+    if code is .Copies { .. } {
+        let own = sums.own[0].clone()
+        for i in 1..code.total() { sums.own[i] = own.clone() }
+        return .Some(Stripe { off, size, real: body.len(), flat: move flat, parity: [] })
+    }
+    let parity = coding.parity(code, flat, size)
+    if !parity_right(code, flat, parity, size, sums.own[0]) { return .None }
+    for p in 0..4 { sums.own[k + p].append_copy(coding.block_sums(parity.view_of()[p * size..(p + 1) * size], base.BLOCK)) }
+    .Some(Stripe { off, size, real: body.len(), flat: move flat, parity: move parity })
+}
+
+/// Rebuilds the first data shard from all four parity shards and compares it with the checksums of what
+/// was coded. Every parity shard has a factor other than 0 in it, so one that is wrong always shows.
+pub fn parity_right(code: base.Code, flat: Vec<u8>, parity: Vec<u8>, size: u64, first: [u32]) -> bool
+    requires code.data() >= 4 && flat.len() == code.data() * size && parity.len() == 4 * size && first.len() >= size / base.BLOCK
+{
+    let k = code.data()
+    let have: Vec<(u8, Vec<u8>)> = []
+    for p in 0..4 { have.push(((k + p).to_u8(), parity.slice(p * size, (p + 1) * size))) }
+    for d in 4..k { have.push((d.to_u8(), flat.slice(d * size, (d + 1) * size))) }
+    let got = coding.rebuild(code, have, 0) ?? []
+    // `first` may hold earlier stripes as well.
+    let sums = coding.block_sums(got, base.BLOCK)
+    got.len() == size && first[first.len() - sums.len()..] == sums.view_of()
+}
+
+/// The bytes of shard `i`.
+pub fn Stripe.shard(s: Stripe, code: base.Code, i: u64) -> Vec<u8>
+    requires i < code.total()
+{
+    let k = code.data()
+    if k == 1 { return s.flat.clone() }
+    if i < k { s.flat.slice(i * s.size, (i + 1) * s.size) } else { s.parity.slice((i - k) * s.size, (i - k + 1) * s.size) }
+}
+
+/// Do the synced shards survive the loss of any `m` machines? `nodes[i]` is the machine of shard `i`.
+/// The same answer as `place.safe`, without searching the whole cluster for each confirmation.
+pub fn enough(code: base.Code, nodes: [u32], synced: [bool], m: u32) -> bool
+    requires nodes.len() == code.total() && synced.len() == nodes.len()
+{
+    let count: [u64; 64] = [0; 64]
+    let have: u64 = 0
+    for i in 0..nodes.len() {
+        if !synced[i] { continue }
+        have += 1
+        for j in 0..std.num.min(nodes.len(), 64) { if nodes[j] == nodes[i] { count[j] += 1; break } }
+    }
+    let need = code.data()
+    if m == 0 { return have >= if code.total() > need { need + 1 } else { need } }
+    let lost: u64 = 0
+    for _ in 0..m {
+        let top: u64 = 0
+        for j in 0..64 { if count[j] > count[top] { top = j } }
+        lost += count[top]
+        count[top] = 0
+    }
+    have >= lost + need
+}
