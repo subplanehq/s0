@@ -1,5 +1,197 @@
 /// The Raft log on its own disk, and the voter's note on a second one. Answers `WalReq`.
+///
+/// Only this file does I/O. What to write is decided in `log.blood`, the bytes are in `format.blood`.
+///
+/// Order of a batch: log, sync, note, sync, answer. If entries that the note claims are thrown away, the
+/// note is lowered before that. After a failed write or sync the disk isn't used again until a restart,
+/// because a second sync can falsely succeed. A restart writes everything again that wasn't confirmed.
 namespace wal
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// A new segment begins from this size on.
+pub const SEGMENT: u64 = 67108864
+
+pub struct Wal {
+    log_dir: str
+    note_dir: str
+    segment: u64
+    log: Log
+    broken: Option<str>
+}
+
+priv fn seg_path(dir: str, no: u64) -> str { std.path.join(dir, "log-$no") }
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// `dir` exists afterwards, and so does its name after a power cut.
+priv fn make_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    std.sys.Fs.make_dir_all(dir)?
+    sync_dir(std.path.parent(dir) ?? "/")?
+}
+
+/// Writes and syncs. A new file's name is synced too.
+priv fn put(dir: str, path: str, fresh: bool, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, if fresh { .ReadWriteCreateTrunc } else { .ReadWrite })?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+    std.sys.Fs.sync(fd, if fresh { .Stable } else { .Ordered })?
+    if fresh { sync_dir(dir)? }
+}
+
+/// What can be read, up to the first bad sector.
+priv fn read_some(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    while out.len() < size {
+        let n = try { std.sys.Fs.read_at(fd, out.len(), std.num.min(size - out.len(), 65536), mut out)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    out
+}
+
+priv fn newer(path: str) -> std.sys.IoError { std.sys.io(.Invalid, "$path: written by a newer version of s0") }
+
+/// The segment numbers in `dir`, lowest first.
+priv fn list(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u64> = []
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.starts_with("log-") { continue }
+        if (try std.num.parse_u64(e.name[4..])).ok() is .Some(n) { out.push(n) }
+    }
+    out.sort()
+    out
+}
+
+priv struct Part { head: Head, body: u64, mark: u32, bytes: std.bytes.Bytes }
+
+priv fn read_part(dir: str, no: u64) -> Option<Part> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = seg_path(dir, no)
+    let bytes = read_some(path)?
+    let h = try { get_head(bytes)? } catch { Newer {} => fail newer(path) }
+    let .Some((head, body, mark)) = h else { return .None }
+    if head.no != no { return .None }
+    .Some(Part { head, body, mark, bytes: move bytes })
+}
+
+/// Reads both disks and makes them agree. Everything in `Found` is synced on both when this returns.
+/// `log_dir` and `note_dir` belong on different disks: on one disk, a lie can't be noticed.
+pub fn open(log_dir: str, note_dir: str) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_sized(log_dir, note_dir, SEGMENT)?
+}
+
+/// `open` with another segment size.
+pub fn open_sized(log_dir: str, note_dir: str, segment: u64) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_dir(log_dir)?
+    make_dir(note_dir)?
+    let note_path = std.path.join(note_dir, "note")
+    let had_note = std.sys.Fs.exists(note_path)?
+    let slip: Option<Slip> = .None
+    if had_note {
+        let bytes = read_some(note_path)?
+        slip = try { get_slip(bytes)? } catch { Newer {} => fail newer(note_path) }
+    }
+
+    let nos = list(log_dir)?
+    let r = Replay.new(if slip is .Some(s) { s.synced } else { Place { seg: 0, bytes: 0, mark: 0 } })
+    // Numbers have no gaps. A last segment without a whole head was being made when the power went.
+    let i: u64 = 0
+    let part: Option<Part> = .None
+    while i < nos.len() && part.is_none() {
+        part = read_part(log_dir, nos[i])?
+        i += 1
+        // An unreadable segment with others after it was synced once.
+        if part.is_none() && i < nos.len() { r.damaged = true }
+    }
+    while part is .Some(p) {
+        let after: Option<Part> = .None
+        if i < nos.len() {
+            after = if nos[i] == p.head.no + 1 { read_part(log_dir, nos[i])? } else { .None }
+            if after.is_none() && (i + 1 < nos.len() || nos[i] != p.head.no + 1) { r.damaged = true }
+            i += 1
+        }
+        let next: Option<Head> = if after is .Some(a) { .Some(a.head) } else { .None }
+        if !r.segment(p.bytes, p.head, p.body, p.mark, next) { break }
+        part = move after
+    }
+    let at = r.at
+    let segs = r.segs.clone()
+    let o = r.judge(slip)
+    let f = move o.found
+
+    let start = Start { at: f.start, checkpoint: f.checkpoint }
+    let end = if f.entries.is_empty() { f.start } else { f.entries[f.entries.len() - 1].pos }
+    let terms: Vec<base.LogPos> = []
+    let last: u64 = 0
+    for e in f.entries {
+        if terms.is_empty() || e.pos.term != last { terms.push(e.pos) }
+        last = e.pos.term
+    }
+    let old = slip ?? Slip { seq: 0, note: base.Note { hard: f.hard, last: f.noted, doubt: false }, synced: at, start }
+    if o.rewrite {
+        let from = o.from
+        let whole = from == f.start.index
+        let tail: Vec<base.Entry> = []
+        for e in f.entries { if e.pos.index > from { tail.push(e.clone()) } }
+        let out: buf<u8> = std.buf.new<u8>()
+        let no = at.seg + 1
+        let mark = put_head(mut out, Head { before: at, no, hard: f.hard, start, prev: end })
+        mark = put_rec(mut out, mark, f.hard, if whole { .None } else { .Some(from) }, .Some(start), whole, tail)
+        put(log_dir, seg_path(log_dir, no), true, 0, out.view_of())?
+        segs.push(Seg { no, prev: end.index })
+        at = Place { seg: no, bytes: out.len(), mark }
+        old = Slip { seq: old.seq + 1, note: base.Note { hard: f.hard, last: f.noted, doubt: f.doubt }, synced: at, start }
+        if !had_note {
+            // Both slots exist from now on, so that later writes don't change the file's size.
+            let blank = Vec.zeroed_u8(SLOT * 2)
+            put(note_dir, note_path, true, 0, blank)?
+        }
+        put_note(note_dir, old)?
+    }
+    let keep: Vec<u64> = []
+    for s in segs { keep.push(s.no) }
+    for no in nos { if !keep.contains(no) { std.sys.Fs.remove(seg_path(log_dir, no))? } }
+    (Wal { log_dir: log_dir.clone(), note_dir: note_dir.clone(), segment, broken: .None, log: Log { hard: f.hard, start, end, terms: move terms, at, segs: move segs, slip: old } }, move f)
+}
+
+priv fn put_note(dir: str, s: Slip) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(dir, std.path.join(dir, "note"), false, (s.seq % 2) * SLOT, put_slip(s))?
+}
+
+/// One answer for each request, in order. After the first `Broken`, everything is.
+pub fn Wal.save(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs { std.sys.Fs } {
+    if w.broken.is_none() {
+        let done = try { w.write(reqs)? } catch {
+            std.sys.IoError { path, .. } => { w.broken = .Some("can't write $path"); Vec<base.WalRsp>.new() }
+            Misuse { why } => { w.broken = .Some(why); Vec<base.WalRsp>.new() }
+        }
+        if w.broken.is_none() { return move done }
+    }
+    let why = w.broken.clone() ?? ""
+    let out: Vec<base.WalRsp> = []
+    for _ in reqs { out.push(.Broken { why: why.clone() }) }
+    out
+}
+
+priv fn Wal.write(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs { std.sys.Fs } fails { std.sys.IoError, Misuse } {
+    let p = w.log.plan(reqs, w.segment)?
+    if p.lower is .Some(s) { put_note(w.note_dir, s)? }
+    if p.bytes.len() > 0 { put(w.log_dir, seg_path(w.log_dir, p.file), p.fresh, p.from, p.bytes.view_of())? }
+    if p.slip is .Some(s) { put_note(w.note_dir, s)? }
+    for no in p.drop { std.sys.Fs.remove(seg_path(w.log_dir, no))? }
+    p.answers.clone()
+}
+
+priv fn shared(move w: Wal) -> Shared<Mutex<Wal>> { Shared.new_mutex<Wal>(move w) }
+priv fn save_shared(s: Shared<Mutex<Wal>>, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs { std.sys.Fs } {
+    Shared.with_mutex(s) { mut w => w.save(reqs) }
+}
+
+/// The real log. `w` comes from `open`.
+pub layer LogStore.Live(move w: Wal): base.LogStore needs { std.sys.Fs } {
+    let s: Shared<Mutex<Wal>> = shared(move w)
+    fn save(reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> { save_shared(s, reqs) }
+}
