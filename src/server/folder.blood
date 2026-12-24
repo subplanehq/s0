@@ -78,8 +78,8 @@ pub enum Start {
     /// `joining` if it had begun to join a cluster.
     Fresh { joining: bool }
     /// `disks[i]` is the number of the disk in `dirs[i]`. The folders in `blank` wait for a number.
-    /// Those in `aside` hold disks that the cluster has replaced, and stay unused.
-    Again { node: u32, seed: Vec<u8>, dirs: Vec<str>, disks: Vec<u32>, blank: Vec<str>, aside: Vec<str>, saved: Saved, vote: Option<Vote> }
+    /// Folders that are in neither hold disks that the cluster has replaced, and stay unused.
+    Again { node: u32, seed: Vec<u8>, dirs: Vec<str>, disks: Vec<u32>, blank: Vec<str>, saved: Saved, vote: Option<Vote> }
 }
 /// This machine votes. `log` and `note` are places in `Start.Again.dirs`. A `blank` voter has no log yet, and what is
 /// left there belongs to an earlier voter. A `lost` one had a log and it is gone, so this machine must not vote.
@@ -155,14 +155,12 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
         for d in saved.state.disks { if d.node == me.node && d.path == l.path && d.serial == x.serial && !(d.state is .Out) { id = d.id } }
         if id == 0 { blank.push(l.path.clone()) } else { disks.push(id); dirs.push(l.path.clone()); used.push(l.clone()) }
     }
-    let aside: Vec<str> = []
     if !saved.state.id.is_empty() {
         let keep: Vec<u64> = []
         for i in 0..disks.len() {
             if saved.state.disks.any({ d => d.id == disks[i] }) { keep.push(i); continue }
             if !saved.state.nodes.any({ n => n.id == me.node }) { fail BadSetting { why: "this machine has been removed from the cluster. Empty its data folders to let it join again" } }
             if disks.len() == 1 || expects(saved.state, me.node, dirs[i]) { fail BadSetting { why: "${dirs[i]} holds a disk that this cluster has replaced. Empty the folder to use it as a new disk" } }
-            aside.push(dirs[i].clone())
         }
         if keep.is_empty() { fail BadSetting { why: "${dirs[0]} holds a disk that this cluster has replaced, and so do the others. Empty the folders to use them as new disks" } }
         if keep.len() < disks.len() {
@@ -180,7 +178,7 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
             for d in saved.state.disks { if !disks.contains(d.id) { missing.push(d.id) } }
             let .Some(w) = restore.seat(saved.state, me.node, v.id, missing) else { fail BadSetting { why: "no disk of this machine works" } }
             vote = .Some(Vote { voter: w, log: place_of(used, disks, w.log_disk, "Raft log")?, note: place_of(used, disks, w.note_disk, "voter's note")?, blank: false, lost: true })
-            return .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, aside, saved, vote }
+            return .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, saved, vote }
         }
         let log = place_of(used, disks, v.log_disk, "Raft log")?
         let note = place_of(used, disks, v.note_disk, "voter's note")?
@@ -194,7 +192,7 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
         if !empty && !lost && !used[note].note { fail BadSetting { why: "the voter's note is missing from its folder" } }
         vote = .Some(Vote { voter: v, log, note, blank: empty, lost })
     }
-    .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, aside, saved, vote }
+    .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, saved, vote }
 }
 
 priv fn place_of(looks: Vec<Look>, disks: Vec<u32>, disk: u32, what: str) -> u64 fails { BadSetting } {
