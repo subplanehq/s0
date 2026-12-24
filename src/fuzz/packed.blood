@@ -1,0 +1,90 @@
+/// Everything that is stored or sent in Blood's packed form.
+namespace fuzz
+
+/// There is one way to write a value, so what can be read must be written the same again.
+priv fn canonical<T: bind.Pack>(d: [u8]) {
+    let x: T = base.decode<T>(d) catch { std.Malformed { .. } => return }
+    assert base.encode(x) == base.copy_of(d)
+}
+
+/// A value drawn from the first half of `d`, spoiled by the second.
+priv fn spoiled<T: bind.Pack + std.Draw>(d: [u8]) -> Vec<u8> {
+    let half = d.len() / 2
+    let draws: Vec<u64> = []
+    for i in 0..half / 2 { draws.push(d[2 * i].to_u64() | d[2 * i + 1].to_u64() << 8) }
+    let t = std.Tape.replaying(draws)
+    t.set_draw_limit(2000)
+    let x: T = std.Draw.draw(mut t)
+    let out = base.encode(x)
+    let at = half
+    while at + 3 <= d.len() && !out.is_empty() {
+        let i = (d[at].to_u64() | d[at + 1].to_u64() << 8) % out.len()
+        out[i] = out[i] ^ d[at + 2]
+        at += 3
+    }
+    out
+}
+
+priv fn try_one<T: bind.Pack + std.Draw>(drawn: bool, d: [u8]) {
+    if drawn { canonical<T>(spoiled<T>(d)) } else { canonical<T>(d) }
+}
+
+pub fn packed(d: [u8]) {
+    if d.len() < 2 { return }
+    let drawn = d[0] & 128 != 0
+    let rest = d[1..]
+    match d[0] & 15 {
+        0 | 1 => try_one<base.Mail>(drawn, rest),
+        2 => { try_one<base.Checkpoint>(drawn, rest); checkpoint(rest) }
+        3 => try_one<meta.Rest>(drawn, rest),
+        4 => try_one<base.Entry>(drawn, rest),
+        5 => try_one<base.Piece>(drawn, rest),
+        6 => try_one<base.ShardHead>(drawn, rest),
+        7 => try_one<Vec<meta.Effect>>(drawn, rest),
+        8 => try_one<base.MetaRsp>(drawn, rest),
+        9 => try_one<base.Cluster>(drawn, rest),
+        10 => try_one<Vec<base.Extent>>(drawn, rest),
+        11 => canonical<raft.Span>(rest),
+        12 => try_one<base.Part>(drawn, rest),
+        13 => try_one<base.Event>(drawn, rest),
+        14 => rows(rest),
+        _ => object(if drawn { spoiled<base.Object>(rest) } else { base.copy_of(rest) }),
+    }
+}
+
+/// The two halves are drawn apart, because one holds the other as bytes.
+priv fn checkpoint(d: [u8]) {
+    let half = d.len() / 2
+    let c: base.Checkpoint = base.decode<base.Checkpoint>(spoiled<base.Checkpoint>(d[..half])) catch { std.Malformed { .. } => return }
+    c.rest = spoiled<meta.Rest>(d[half..])
+    let s = meta.State.load(c, base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 1, code: .C44, unit: 0, len: 1 }) catch { std.Malformed { .. } => return }
+    let _ = s.at
+}
+
+/// `meta` reads objects in place in four ways. What the full reader takes, all must take and agree on.
+priv fn object(d: [u8]) {
+    canonical<base.Object>(d)
+    let whole = meta.object(d)
+    let bare = (try meta.bare_object(d)).ok()
+    let head = (try meta.head(d)).ok()
+    let pieces = (try meta.pieces(meta.CURRENT, d)).ok()
+    let .Some(o) = whole else { return }
+    let .Some(b) = bare else { assert false; return }
+    assert b == base.Object { body: [], ..o.clone() }
+    assert head is .Some(h) && h.size == o.size && h.deleted == o.deleted
+    let .Some(ps) = pieces else { assert false; return }
+    assert ps.len() == o.body.len()
+    let none: Vec<Option<base.Extent>> = []
+    let same: Vec<Option<base.Extent>> = []
+    for e in o.body { none.push(.None); same.push(.Some(e.clone())) }
+    assert meta.with_body(d, ps, none) == base.copy_of(d)
+    assert meta.with_body(d, ps, same) == base.copy_of(d)
+    assert meta.without_body(meta.CURRENT, d) == base.encode(b)
+}
+
+/// Row keys, and values that aren't objects.
+priv fn rows(d: [u8]) {
+    let n = meta.name(d) catch { std.Malformed { .. } => return }
+    let _ = n.pos()
+    for kind in 0..8u8 { let _ = try meta.pieces(kind, d); let _ = meta.without_body(kind, d); let _ = meta.lost(kind, d, .Dies) }
+}

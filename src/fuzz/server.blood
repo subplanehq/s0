@@ -1,0 +1,200 @@
+/// Raw bytes from a client, through the real HTTP reader and the real S3 actor. Metadata and blobs are fakes.
+namespace fuzz
+
+const S3: base.Addr = base.Addr { node: 0, role: base.Role.S3, lane: 0 }
+const HTTP: base.Addr = base.Addr { node: 0, role: base.Role.Http, lane: 0 }
+const WALL: u64 = 1_798_000_000_000
+
+const ANN: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:*\",\"Resource\":\"arn:aws:s3:::box/ann/*\"}]}"
+const OPEN: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::open/pub/*\"}]}"
+/// In the contents, the metadata and the key of everything that only root may read.
+const SECRET: str = "Zq9secretZq9"
+
+@derive(Copy, Eq, Show)
+pub enum As { Nobody, Ann, Root }
+
+pub struct Server { b: fake.Bench, a: s3.S3, dir: auth.Directory, flow: web.Flow, said: Vec<u8>, orders: u64 }
+
+pub fn directory() -> auth.Directory {
+    let docs: Vec<base.Doc> = []
+    for c in auth.first_docs("ROOTKEY", "rootsecret", Vec.filled(32, 7u8)).ok() ?? [] { if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) } }
+    let ann = auth.User.new("ann", "U1", 0)
+    ann.inline.push(("own", std.bytes.of_str(ANN)))
+    docs.push(base.Doc { space: "user", name: "ann", ver: 1, body: ann.encode() })
+    docs.push(base.Doc { space: "key", name: "ANNKEY", ver: 1, body: auth.Key { access: "ANNKEY", secret: "annsecret", user: "ann", user_id: "U1", active: true, created_ms: 0 }.encode() })
+    auth.Directory.load(move docs, 1)
+}
+
+fn stored(b: fake.Bench, text: str) -> base.Object {
+    let _ = b.now
+    let o = base.Object.new(text.len(), "0123456789abcdef0123456789abcdef", [base.Extent.Inline { data: std.bytes.of_str(text) }])
+    o.headers.push(("x-amz-meta-note", text.clone()))
+    o.owner = "root"
+    o
+}
+
+pub fn Server.new(versions: bool) -> Server {
+    let b = fake.Bench.new()
+    for c in auth.first_docs("ROOTKEY", "rootsecret", Vec.filled(32, 7u8)).ok() ?? [] { assert b.change(c.clone()) is .Done { .. } }
+    let ann = auth.User.new("ann", "U1", 0)
+    ann.inline.push(("own", std.bytes.of_str(ANN)))
+    let key = auth.Key { access: "ANNKEY", secret: "annsecret", user: "ann", user_id: "U1", active: true, created_ms: 0 }
+    assert b.change(.PutDoc { space: "user", name: "ann", body: ann.encode(), if_ver: .None }) is .Done { .. }
+    assert b.change(.PutDoc { space: "key", name: "ANNKEY", body: key.encode(), if_ver: .None }) is .Done { .. }
+    for name0 in ["box", "open"] {
+        let name = name0.clone()
+        assert b.change(.CreateBucket { name: name.clone(), owner: "root", locks: false }) is .Done { .. }
+        if versions { assert b.change(.SetBucket { name: name.clone(), setting: "versioning", doc: std.bytes.of_str("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>") }) is .Done { .. } }
+        for k in ["k", "ann/k", "pub/k", SECRET] {
+            let shown = (name == "box" && k == "ann/k") || (name == "open" && k == "pub/k")
+            assert b.change(.Put { bucket: name.clone(), key: std.bytes.of_str(k), obj: stored(b, if shown { "plain" } else { SECRET }), cond: base.Cond.none(), import: false }) is .Done { .. }
+        }
+    }
+    assert b.change(.SetBucket { name: "open", setting: "policy", doc: std.bytes.of_str(OPEN) }) is .Done { .. }
+    let origin = web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false }
+    let s = Server { b: move b, a: s3.S3.new(S3, auth.Directory.empty(), crypt.Ring.none(), 7), dir: directory(), flow: web.Flow.new(65536, move origin), said: [], orders: 0 }
+    s.b.wait(mut s.a, S3, 10)
+    s
+}
+
+/// Everything a client can change, without the keys that begin with `skip`.
+pub fn Server.state(mut s: Server, skip: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for name0 in ["box", "open"] {
+        let name = name0.clone()
+        out.push_bytes(base.encode(s.b.ask(.GetBucket { name: name.clone() })))
+        for kind in [base.ListKind.Versions, base.ListKind.Uploads] {
+            let q = base.ListReq { kind, bucket: name.clone(), prefix: [], delimiter: [], after: [], after_id: "", max: 1000 }
+            if s.b.ask(.List { q: move q, docs: 0 }) is .Page { page } {
+                for r in page.rows { if !(name == "box" && !skip.is_empty() && std.bytes.starts_with(r.key, skip)) { out.push_bytes(base.encode(r)) } }
+            }
+        }
+    }
+    out.push_bytes(base.encode(s.b.ask(.ListBuckets { after: "", max: 1000 })))
+    for space in ["user", "key", "group", "policy", "setting"] { if s.b.ask(.ListDocs { space: space.clone() }) is .Docs { docs, .. } { for d in docs { out.push_bytes(base.encode(d)) } } }
+    out
+}
+
+priv fn Server.settle(mut s: Server) {
+    for _ in 0..10_000 {
+        let news = std.mem.take(mut s.flow.news)
+        let idle = news.is_empty()
+        for n in move news { s.b.send(mut s.a, S3, HTTP, n.0, .HttpEv { e: n.1.clone() }) }
+        for m in move std.mem.take(mut s.b.out) {
+            match m.to.role {
+                .Http => { if m.msg is .HttpAct { a: act } { idle = false; s.flow.act(m.id, act.clone(), b"Date: Thu, 24 Dec 2026 00:00:00 GMT\r\n") } }
+                .Control | .Migrate | .Notify => { if m.msg is .AdminReq { .. } | .Fetch { .. } { s.orders += 1 } }
+                _ => {}
+            }
+        }
+        while s.flow.tx.front() is .Some(seg) {
+            idle = false
+            let n = seg.data.len() - seg.at
+            s.said.push_bytes(seg.data.view_of()[seg.at..])
+            s.flow.wrote(n)
+        }
+        if idle { return }
+    }
+    assert false
+}
+
+/// Feeds `d` in pieces of at most `step` bytes, as the socket would.
+pub fn Server.hear(mut s: Server, d: [u8], step: u64) {
+    let at: u64 = 0
+    s.settle()
+    while at < d.len() {
+        let n = std.num.min(std.num.min(s.flow.wants(), step), d.len() - at)
+        if n == 0 { break }
+        s.flow.feed(base.copy_of(d[at..at + n]))
+        at += n
+        s.settle()
+    }
+    s.flow.ended()
+    s.settle()
+}
+
+/// Signs the first request in `d`. What isn't a request stays as it is.
+pub fn signed(d: [u8], who: As) -> Vec<u8> {
+    if who == As.Nobody { return base.copy_of(d) }
+    let scan = web.Scan {}
+    let got = try {
+        let end = web.head_end(d, mut scan)? ?? (fail web.Refusal.Malformed)
+        (web.read_head(d[..end], web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false })?, end)
+    } catch { _ => return base.copy_of(d) }
+    let h = got.0.head.clone()
+    let hash = h.header("x-amz-content-sha256") ?? "UNSIGNED-PAYLOAD"
+    if h.path == "/" && h.method == "POST" { hash = std.enc.hex_str(std.crypto.sha256(d[got.1..])) }
+    let k = if who == As.Ann { auth.Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" } } else { auth.Keys { access: "ROOTKEY", secret: "rootsecret", token: "", aws_region: "r" } }
+    auth.sign(mut h, k, hash, base.Now { mono: 0, wall: WALL })
+    let out = std.bytes.Bytes.new()
+    out.push_str("${h.method} ${h.path}${if h.query.is_empty() { "" } else { "?" }}${h.query} HTTP/1.1\r\n")
+    for x in h.headers { out.push_str("${x.0}: ${x.1}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(d[got.1..])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn holds(d: [u8], what: str) -> bool { std.bytes.find(d, 0, d.len(), what) < d.len() }
+
+/// Every answer but the last must be whole, and no header may hold a line break of its own.
+priv fn sound(d: [u8]) -> bool {
+    if d.len() == 0 { return true }
+    if !std.bytes.starts_with(d, "HTTP/1.1 ") { return false }
+    let end = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+    if end == d.len() { return false }
+    let text = std.text.from_utf8_lossy(d[..end])
+    let first = true
+    for line in text.split("\r\n") {
+        if line.contains("\r") || line.contains("\n") || (!first && !line.contains(": ")) { return false }
+        first = false
+    }
+    true
+}
+
+/// Two bytes choose who signs and how the bytes are cut. The rest is what the client sends.
+pub fn client(d: [u8]) {
+    if d.len() < 3 || holds(d, SECRET[..8]) { return }
+    let who = match d[0] % 3 { 0 => As.Nobody, 1 => As.Ann, _ => As.Root }
+    let bytes = signed(d[2..], who)
+    let s = Server.new(d[0] & 8 != 0)
+    let own = if who == As.Ann { "ann/" } else { "" }
+    let before = if who == As.Root { [] } else { s.state(own) }
+    s.hear(bytes, 1 << 20)
+    assert sound(s.said)
+    if who != As.Root {
+        assert s.state(own) == before
+        assert !holds(s.said, SECRET)
+        assert s.orders == 0
+    }
+    let again = Server.new(d[0] & 8 != 0)
+    again.hear(bytes, d[1].to_u64() + 1)
+    // Two things can be wrong with a broken request, and the cut decides which is seen first.
+    if refused(s.said) || refused(again.said) { assert refused(s.said) && refused(again.said) } else { assert final(again.said) == final(s.said) }
+    assert again.state("") == s.state("")
+}
+/// A 100 is left out if the client has already sent more, so it depends on the cut too.
+priv fn final(d: [u8]) -> str { std.text.from_utf8_lossy(d).replace("HTTP/1.1 100 Continue\r\n\r\n", "") }
+priv fn refused(d: [u8]) -> bool { holds(d, "HTTP/1.1 4") || holds(d, "HTTP/1.1 5") }
+
+/// A head that we take means the same to another parser that takes it, or a proxy in front could see other requests than
+/// we do.
+pub fn heads(d: [u8]) {
+    let scan = web.Scan {}
+    let end: u64 = 0
+    let q = try {
+        end = web.head_end(d, mut scan)? ?? (fail web.Refusal.Malformed)
+        web.read_head(d[..end], web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false })?
+    } catch { _ => return }
+    if q.old && q.head.header("host").is_none() || !(q.head.method is "GET" | "HEAD" | "PUT" | "POST" | "DELETE" | "OPTIONS") { return }
+    // We take more signs in a target than the other does, so it gets a plain one.
+    let line = std.bytes.find(d, 0, d.len(), "\r\n")
+    let plain = std.bytes.of_str("${q.head.method} / HTTP/1.${if q.old { "0" } else { "1" }}")
+    end = end - line + plain.len()
+    plain.push_bytes(d[line..])
+    let at: u64 = 0
+    match http.next_head(plain, mut at) {
+        .Whole { head, end: theirs } => { assert theirs == end && head.chunked == q.chunked && head.keep_alive == q.keep && head.content_length == (if q.chunked { 0 } else { q.head.length ?? 0 }) }
+        .More => assert false,
+        .Refused { .. } => {}
+    }
+}
