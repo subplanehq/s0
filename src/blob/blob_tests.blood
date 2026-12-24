@@ -459,6 +459,30 @@ test "machines that are all marked down are used again once they answer, or they
     }
 }
 
+test "a machine wrongly marked down counts again while another is gone and not marked yet" {
+    for machines in 3u32..7u32 { for per in 1u32..4u32 { for dead in 0..machines { for marked in 0..machines {
+        if dead == marked { continue }
+        let c = place.example(machines, per)
+        place.set_voters(mut c, place.choose_voters(c, [], place.voters_of(c.promise)))
+        place.apply(mut c, .SetGroups { groups: place.plan(c).groups })
+        for n in mut c.nodes { if n.id == marked { n.state = .Down } }
+        let b = fake.Bench.new()
+        let me = base.at(if dead == 0 { 1 } else { 0 }, .Blob)
+        let a = Blob.new(me, c.clone(), 3)
+        for d in c.disks { if d.node == dead || d.node == marked { b.disks.hung.push(d.id) } }
+        b.wait(mut a, me, 1500)
+        // The marked one is back, the other isn't.
+        b.disks.hung = []
+        for d in c.disks { if d.node == dead { b.disks.hung.push(d.id) } }
+        b.wait(mut a, me, 1500)
+        for id in 1u64..4u64 {
+            b.send(mut a, me, ASKER, id, .BlobReq { r: .Put { session: 7, kind: .Piece, owner: [], data: noise(3000, id) } })
+            b.wait(mut a, me, 1500)
+            if !(last_of(mut b) is .Stored { .. }) { std.test.assert_eq("$machines machines, $per disks, $dead gone, $marked marked, write $id", "", "stuck") }
+        }
+    } } } }
+}
+
 test "a machine marked down counts again if the only disk without a log is there" {
     let c = place.example(4, 1)
     place.set_voters(mut c, place.choose_voters(c, [], 3))
