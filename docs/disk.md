@@ -31,7 +31,7 @@ Each record, list and segment head carries a checksum and a mark made from the d
 - A disk refuses new shards above 80% full. Frees always work: the last free segments are kept for them and for the cleaner.
 - Small shards replaced at random on a 75% full disk cost 2.4 to 2.9 bytes written for each new one, all included.
 - When a disk is nearly full, free space in the middle of `log` or `large` goes back to the file system (`fallocate`, Linux only), so the other file can grow. The files keep their length, so ask `disk.taken_by` what they take.
-- `large` is written with direct I/O, in pieces of up to 256 KiB. The log goes through the page cache and is synced at once.
+- Long shards come in pieces of 128 to 256 KiB, and those are written to `large` with direct I/O. Shards that come whole, and the log, go through the page cache and are synced at once.
 
 ## An SSD in front of a hard disk
 

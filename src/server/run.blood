@@ -21,25 +21,40 @@ priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, next:
 
 /// Bytes of uploads that a gateway works on before it looks at its sockets again. Checksums and coding of more than
 /// this would keep small reads waiting.
-priv const TURN: u64 = 1048576
+priv const TURN: u64 = 262144
+/// What a disk's answer to an upload counts as: it lets the next stripe be coded and copied.
+priv const ANSWER: u64 = 65536
 
-/// Pieces of uploads that wait until everything short is done. What follows a piece on its connection waits too.
+/// Work for uploads that waits until everything short is done: pieces of bodies, and what disks answer about them.
+/// What follows a piece on its connection waits too.
 pub struct Late { queue: std.VecDeque<base.Mail>, held: Map<u64, u64> }
 pub fn Late.new() -> Late { Late { queue: std.VecDeque.new(), held: Map.new() } }
 pub fn Late.is_empty(l: Late) -> bool { l.queue.is_empty() }
-pub fn Late.wants(l: Late, m: base.Mail) -> bool { (m.msg is .HttpEv { e }) && ((e is .Body { .. }) || l.held.contains(m.id)) }
+pub fn Late.wants(l: Late, m: base.Mail) -> bool {
+    match m.msg {
+        .HttpEv { e } => (e is .Body { .. }) || l.held.contains(m.id),
+        .DiskRsp { .. } => m.class is .Upload,
+        _ => false,
+    }
+}
 pub fn Late.push(mut l: Late, move m: base.Mail) {
-    l.held.insert(m.id, (l.held.lookup(m.id) ?? 0) + 1)
+    if m.msg is .HttpEv { .. } { l.held.insert(m.id, (l.held.lookup(m.id) ?? 0) + 1) }
     l.queue.push_back(move m)
 }
-/// Moves pieces of up to `room` bytes to `todo`, the oldest first, and says how much room is left. The last may be larger.
+/// Moves work for up to `room` bytes to `todo`, the oldest first, and says how much room is left. The last may be larger.
 pub fn Late.take(mut l: Late, room: u64, mut todo: Vec<base.Mail>) -> u64 {
     let left = room
     while left > 0 {
         let .Some(m) = l.queue.pop_front() else { break }
-        let n = l.held.lookup(m.id) ?? 1
-        if n > 1 { l.held.insert(m.id, n - 1) } else { let _ = l.held.remove(m.id) }
-        if (m.msg is .HttpEv { e }) && (e is .Body { data }) { left -= std.num.min(left, data.len()) }
+        let n: u64 = match m.msg {
+            .HttpEv { e } => {
+                let held = l.held.lookup(m.id) ?? 1
+                if held > 1 { l.held.insert(m.id, held - 1) } else { let _ = l.held.remove(m.id) }
+                if e is .Body { data } { data.len() } else { 0 }
+            }
+            _ => ANSWER,
+        }
+        left -= std.num.min(left, n)
         todo.push(move m)
     }
     left
@@ -66,7 +81,9 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
         }
         let sockets = base.Out.new(http)
         for e in events { if web.Web.owns(w, e.token) { web.Web.ready(mut w, mut poll, e, t, mut sockets) } }
-        p.collect(seat, mut todo)
+        let came: Vec<base.Mail> = []
+        p.collect(seat, mut came)
+        sort_in(c, move came, mut todo, mut late)
         if t.mono >= next {
             next = t.mono + TICK
             web.Web.on_time(mut w, mut poll, t, mut sockets)
@@ -159,6 +176,8 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
             if m.to.node == p.seats.node { if m.msg is .State { s } { w.set_state(mut poll, s) } }
             else { w.send(mut poll, m) }
         }
+        for x in p.found_names() { w.found(x.0, x.1) }
+        p.ask_names(w.wanted())
         if t.mono >= next {
             next = t.mono + TICK
             w.on_time(mut poll, t, mut came)
@@ -169,18 +188,23 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
     w.stop(mut poll)
 }
 
-/// Counters, health and the audit log. On a thread of its own, because a slow disk under the log may not hold up anything.
+/// What waits for the disk under the audit log at most, in bytes.
+priv const UNWRITTEN: u64 = 1048576
+
+/// Counters, health, the audit log, and looking up host names. On a thread of its own, because a slow disk or name server may not hold up anything else.
 /// `trail` is empty for `--memory`. It ends after the store.
-pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.Observe, move trail: Vec<observe.Trail>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.Observe, move trail: Vec<observe.Trail>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
     let next: u64 = 0
     let write_at: u64 = 0
     let lines = ""
     let failing = false
+    let dropped = false
     while p.is_store_open() {
         wait(mut poll, mut events, next)?
         let t = read_clock()
+        for h in p.take_names() { p.name_found(h, wire.look_up(h)) }
         p.collect(seat, mut todo)
         let out = base.Out.new(base.at(p.seats.node, .Observe))
         let all = std.mem.take(mut todo)
@@ -189,12 +213,16 @@ pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.O
         p.deliver(mut out.mail)
         if t.mono < write_at && !p.stopping() { continue }
         write_at = t.mono + 1_000_000
-        lines = "$lines${o.take_lines()}"
+        let more = o.take_lines()
+        if lines.len() + more.len() <= UNWRITTEN { lines = "$lines$more" } else if !more.is_empty() && !dropped {
+            dropped = true
+            std.sys.Stdio.eprintln("s0: the audit log can't be written for so long that new lines are dropped")
+        }
         if trail.is_empty() { lines = ""; continue }
         if lines.is_empty() { continue }
         // The server goes on without its audit log, and the lines wait. The operator hears of it once.
         let done: Result<(), std.sys.IoError> = try { trail[0].write(lines)? }
-        if done is .Err(e) { if !failing { std.sys.Stdio.eprintln("s0: can't write the audit log: ${e.kind} ${e.path}") }; failing = true } else { lines = ""; failing = false }
+        if done is .Err(e) { if !failing { std.sys.Stdio.eprintln("s0: can't write the audit log: ${e.kind} ${e.path}") }; failing = true } else { lines = ""; failing = false; dropped = false }
     }
 }
 
