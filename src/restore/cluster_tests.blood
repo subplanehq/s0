@@ -42,8 +42,8 @@ priv struct Machine {
 }
 
 @derive(Copy)
-priv struct Plan { flaw: Flaw, steps: u64, moves: bool, two: bool, again: bool, wipe: bool, rounds: u64, early: bool, dead: u64, forgets: bool, calm: bool }
-priv const PLAN: Plan = Plan { flaw: Flaw.None, steps: 900, moves: true, two: true, again: true, wipe: false, rounds: 1, early: false, dead: 0, forgets: false, calm: false }
+priv struct Plan { flaw: Flaw, steps: u64, moves: bool, two: bool, again: bool, wipe: bool, rounds: u64, early: bool, dead: u64, forgets: bool, calm: bool, late: bool }
+priv const PLAN: Plan = Plan { flaw: Flaw.None, steps: 900, moves: true, two: true, again: true, wipe: false, rounds: 1, early: false, dead: 0, forgets: false, calm: false, late: false }
 
 priv struct World {
     plan: Plan
@@ -57,6 +57,9 @@ priv struct World {
     kept: Vec<(base.LogPos, base.BlobRef)>
     making: Option<(u32, base.LogPos, u64, u64)>
     stamp: u64
+    /// The old leader's machine, while its writes to disks are held back and no restore reaches it.
+    slow: Option<u32>
+    held: Vec<base.Mail>
     /// Machines that never come back.
     dead: Vec<u32>
     /// A restore sent something that a dry run may not.
@@ -105,7 +108,7 @@ priv fn world(plan: Plan) -> World {
         machines.push(Machine { node: n.id, on: true, voter: v, rafts: [raft.Raft.new(v, found(wal), c, n.id.to_u64() + 1)], restores: [], rescues: [], blob: blob.Blob.new(base.at(n.id, .Blob), c.clone(), n.id.to_u64() + 5),
             wal: move wal, seal: Seal.new(), state: c.clone(), told: 0, led: 0 })
     }
-    World { plan, net: proof.Chaos.new(20, 20), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, disks: fake.Disks.new(), truth: [], kept: [], making: .None, stamp: 0, dead: [], wrote: false, answers: [], bad: "", last: "",
+    World { plan, net: proof.Chaos.new(20, 20), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, disks: fake.Disks.new(), truth: [], kept: [], making: .None, stamp: 0, slow: .None, held: [], dead: [], wrote: false, answers: [], bad: "", last: "",
         done: 0, gave_up: 0, adopted: 0, after_seal: 0 }
 }
 
@@ -239,6 +242,10 @@ priv fn deliver(mut w: World, move m: base.Mail) {
     let i = m.to.node.to_u64()
     if m.msg is .AdminRsp { r } { w.answers.push((m.id, r.clone())) }
     if i >= w.machines.len() || !w.machines[i].on { return }
+    if w.slow is .Some(x) {
+        if m.from.node == x && m.from.role == .Blob && (m.msg is .DiskReq { r } && (r is .Put { .. } | .Open { .. } | .Append { .. } | .Seal { .. })) { w.held.push(move m); return }
+        if m.to.node == x && (m.msg is .Control { m: c } && (c is .Seal { .. })) { return }
+    }
     if m.from.role == .Restore && !(m.msg is .Stats { .. } | .AdminRsp { .. }) && !(m.msg is .DiskReq { r } && (r is .Holds { .. } | .Head { .. } | .Read { .. })) { w.wrote = true }
     let o = base.Out.new(m.to)
     let now = w.now
@@ -401,6 +408,30 @@ priv fn play(plan: Plan, mut t: std.Tape) -> World {
     w
 }
 
+/// The case that the fence is for. The followers have an entry, and its piece is still on the way to the disks.
+/// A restore begins, and the piece lands once the disks have said what they hold. Returns where the restore runs.
+priv fn late_piece(mut w: World, mut t: std.Tape) -> Option<u64> {
+    for i in 0..4u64 { if !w.machines[i].on { start(mut w, i) } }
+    w.net.cut = []
+    // All catch up first, so that only the last entry is open.
+    for _ in 0..60 { busy_net(mut w, mut t); tick(mut w, 10) }
+    let .Some(old) = leading(w) else { return .None }
+    w.slow = .Some(w.machines[old].node)
+    write(mut w, old, 1)
+    for _ in 0..5 { busy_net(mut w, mut t); tick(mut w, 10) }
+    let at = (old + 1 + t.pick(3)) % 4
+    restore_on(mut w, at)
+    for _ in 0..200 {
+        if w.machines[at].restores.is_empty() || !(w.machines[at].restores[0].phase is .Seal | .Scan) { break }
+        busy_net(mut w, mut t)
+        tick(mut w, 10)
+    }
+    w.slow = .None
+    w.net.add(std.mem.take(mut w.held))
+    .Some(at)
+}
+priv fn busy_net(mut w: World, mut t: std.Tape) { for _ in 0..60 { if w.net.next(mut t) is .Some(m) { deliver(mut w, move m) } } }
+
 /// Two or three of the logs go, and the operator restores until some cluster goes on.
 priv fn disaster(mut w: World, mut t: std.Tape) {
     let plan = w.plan
@@ -411,7 +442,7 @@ priv fn disaster(mut w: World, mut t: std.Tape) {
         // One voter alone, after a restore: only its own loss is a disaster.
         if i == spared && (w.machines[i].state.voters.len() > 1 || w.machines[i].led == 0) { continue }
         // Too early: some voters are still fine, and the old cluster is at work.
-        if plan.early && t.pick(3) != 0 { continue }
+        if plan.late || (plan.early && t.pick(3) != 0) { continue }
         lose_log(mut w, i)
         if plan.wipe && i < 3 { w.disks.wipe(w.machines[i].voter.log_disk) }
     }
@@ -421,7 +452,7 @@ priv fn disaster(mut w: World, mut t: std.Tape) {
         if !w.dead.contains(i.to_u32()) { stop(mut w, i); w.dead.push(i.to_u32()) }
     }
     let first = t.pick(4)
-    restore_on(mut w, first)
+    if plan.late { if late_piece(mut w, mut t) is .Some(i) { first = i } else { restore_on(mut w, first) } } else { restore_on(mut w, first) }
     let second = (first + 1 + t.pick(3)) % 4
     let when = t.pick(120)
     let crash = t.pick(300)
@@ -510,6 +541,10 @@ test "promises that news doesn't raise" {
     let c = holds("forgets", Plan { forgets: true, ..PLAN }, 9, 150)
     often(c.adopted > 50, shown(c))
 }
+test "a piece of the old cluster lands after the disks have said what they hold" {
+    let c = holds("late", Plan { late: true, two: false, ..PLAN }, 10, 150)
+    often(c.done >= 150, shown(c))
+}
 test "one machine is gone for good, with all its disks" {
     let c = holds("dead", Plan { dead: 1, ..PLAN }, 449, 150)
     often(c.done >= 150, shown(c))
@@ -522,7 +557,7 @@ test "two of four machines are gone: it says so, or loses nothing" {
 priv fn caught(name: str, plan: Plan) needs { std.test.Asserts } { let c = none(); verify.breaks(name, runs(name, plan, 5, 3000, mut c), .{}).assert_caught() }
 
 test "mistake: nobody is sealed" { caught("NoSeal", Plan { flaw: .NoSeal, ..PLAN }) }
-test "mistake: the disks still take old writes" { caught("NoFence", Plan { flaw: .NoFence, early: true, ..PLAN }) }
+test "mistake: the disks still take old writes" { caught("NoFence", Plan { flaw: .NoFence, late: true, two: false, ..PLAN }) }
 test "mistake: the old voters aren't asked again" { caught("NoCheck", Plan { flaw: .NoCheck, forgets: true, ..PLAN }) }
 test "mistake: the oldest checkpoint" { caught("OldCheckpoint", Plan { flaw: .OldCheckpoint, two: false, ..PLAN }) }
 test "mistake: the log after the checkpoint is forgotten" { caught("NoPieces", Plan { flaw: .NoPieces, ..PLAN }) }

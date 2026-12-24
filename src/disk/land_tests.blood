@@ -1,0 +1,112 @@
+/// A hard disk with an SSD in front, step by step. The random power cuts are in `crash_tests.blood`.
+namespace disk
+
+priv const BACK: Config = Config { capacity: 4194304, segment: 32768, large: 8192 }
+
+/// A pair whose SSD is as full as it gets, with what is in it.
+priv fn full_front(p: Place, len: u64) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    while p.write([put(n + 1, len)])[0] is .Stored && n < 1000 {
+        n += 1
+        if Shared.with_mutex(p.main.v, { mut x => x.index.len() }) > 0 { break }
+    }
+    n
+}
+priv fn count(c: Cell) -> u64 { Shared.with_mutex(c.v) { mut x => x.index.len() } }
+
+test "shards land on the SSD, move on in time, and are found on both sides" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
+        for i in 1u64..60 { assert p.write([put(i, 1000 + i * 40)])[0] is .Stored }
+        assert count(p.fast[0]) == 59 && count(p.main) == 0
+        // Above the limit it goes straight to the hard disk.
+        assert p.write([put(60, 40000)])[0] is .Stored && count(p.main) == 1
+        for i in 61u64..200 { assert p.write([put(i, 4000)])[0] is .Stored }
+        while p.idle() {}
+        let (here, there) = (count(p.fast[0]), count(p.main))
+        assert here > 0 && there > 1 && here + there == 199
+        // The oldest are gone from the SSD.
+        assert !has(p.fast[0], bid(1)) && has(p.main, bid(1))
+        for i in 1u64..200 { assert p.whole(i, if i < 60 { 1000 + i * 40 } else if i == 60 { 40000 } else { 4000 }) }
+        assert p.listed(7).len() == 199 && p.listed(1000).len() == 199
+        assert p.look(.Stat) is .Stat { s } && s.shards == 199 && s.damaged == 0
+        // Once more is fine, wherever it is now, and one free takes it away everywhere.
+        assert p.write([put(1, 1040), put(199, 4000)]).all({ r => r is .Stored })
+        assert !has(p.fast[0], bid(1))
+        let ids: Vec<base.BlobId> = []
+        for i in 1u64..200 { ids.push(bid(i)) }
+        assert p.write([.Free { ids }])[0] is .Ok && p.listed(7).is_empty()
+        Place.done(move p)
+        p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
+        assert p.listed(7).is_empty()
+        Place.done(move p)
+    }
+}
+
+test "a full SSD sends shards on to the hard disk, whole and in pieces" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
+        let n = full_front(p, 9000)
+        assert n > 20 && count(p.main) == 1
+        let data = bytes_of(500, 9000)
+        let id = bid(500)
+        let a = p.write([.Open { id, shard: 0, size: 9000, map_ver: 0 }, .Append { id, shard: 0, off: 0, data: data.slice(0, 5000) }])
+        assert a[0] is .Got { upto: 0 } && a[1] is .Got { upto: 5000 }
+        let b = p.write([.Open { id, shard: 0, size: 9000, map_ver: 0 }, .Append { id, shard: 0, off: 5000, data: data.slice(5000, 9000) }, .Seal { head: head_of(500, 0, data) }])
+        assert b[0] is .Got { upto: 5000 } && b[1] is .Got { upto: 9000 } && b[2] is .Stored
+        // Said again after it is done.
+        assert p.write([.Seal { head: head_of(500, 0, data) }])[0] is .Stored
+        assert p.whole(500, 9000) && has(p.main, id)
+        // Stored and freed in one go: it must not come in behind the free.
+        let c = p.write([put(501, 9000), .Free { ids: [bid(501)] }])
+        assert c[1] is .Ok && !p.whole(501, 9000)
+        Place.done(move p)
+    }
+}
+
+test "a newer map doesn't keep older shards from moving on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
+        for i in 1u64..150 { assert p.write([put(i, 4000)])[0] is .Stored }
+        assert p.write([.SetMap { ver: 9 }])[0] is .Ok
+        while p.idle() {}
+        assert count(p.main) > 20
+        assert p.write([put(900, 4000)])[0] is .OldMap { ver: 9 } && p.write([put(901, 40000)])[0] is .OldMap { ver: 9 }
+        for i in 1u64..150 { assert p.whole(i, 4000) }
+        Place.done(move p)
+    }
+}
+
+test "a shard that is damaged on the SSD is read from the hard disk if it is there" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
+        assert p.write([put(1, 9000)])[0] is .Stored && p.main.write([put(1, 9000)])[0] is .Stored
+        assert zeros("/f/large", base.BLOCK, 12288)
+        assert p.fast[0].look(.Check { id: bid(1), shard: 0 }) is .Damaged
+        assert p.look(.Check { id: bid(1), shard: 0 }) is .Ok && p.whole(1, 9000) && p.listed(5).len() == 1
+        Place.done(move p)
+    }
+}
+
+priv fn why_not(dir: str, fast: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let d: Option<Disk> = if fast == "" { try open_with(dir, 1, BACK) } else { try pair_up(dir, fast, 1, BACK, SMALL) }
+    if move d is .Some(_) { false } else { true }
+}
+test "a hard disk and its SSD open only together" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
+        // The SSD comes later, in front of a disk with data.
+        let c = Cell.of(open_with("/d", 1, BACK)?)
+        assert one(c, put(1, 4000)) is .Stored
+        Cell.done(move c)
+        let p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
+        let ok = p.whole(1, 4000) && p.write([put(2, 4000)])[0] is .Stored
+        Place.done(move p)
+        assert ok
+        assert why_not("/d", "") && why_not("/f", "") && why_not("/d", "/new") && why_not("/new2", "/f") && !why_not("/d", "/f")
+        // An SSD part that is a disk of its own.
+        let e = Cell.of(open_with("/e", 1, BACK)?)
+        let stored = one(e, put(1, 4000)) is .Stored
+        Cell.done(move e)
+        assert stored && why_not("/x", "/e")
+    }
+}

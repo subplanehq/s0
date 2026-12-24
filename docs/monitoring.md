@@ -1,7 +1,7 @@
 # Watching s0: health, metrics and the audit log
 
 **Date:** 2026-12-24
-**Status:** built in `src/observe` and tested there. The server doesn't serve these addresses until its part joins them in.
+**Status:** works in `s0 server`. Tried on one machine and on four processes of one machine, not on a real network.
 
 ## Health
 
@@ -12,11 +12,13 @@ No key is needed. The answer is `yes` or `no`, and nothing more.
 | `/s0/health/live` | the process answers | no answer |
 | `/s0/health/ready` | this machine can serve clients: its gateway reports, its log is sound, and it is a member | 503 |
 | `/s0/health/cluster` | a majority of the voters is up | 503 |
-| `/s0/health/cluster?maintenance=true` | one more machine may stop: all are up, and no data is moving | 412 |
+| `/s0/health/cluster?maintenance=true` | one more machine may stop: all are up, none was told to stop, and no data is moving | 412 |
 
 `/minio/health/live`, `/ready` and `/cluster` answer the same.
 
 **"Ready" ignores other machines on purpose.** `operations.md` says that a machine is ready only when the next one may stop. If `ready` meant that, one dead machine would make a load balancer or Kubernetes take all the others out of service too. For upgrades, ask `cluster?maintenance=true`, or use `s0 machine stop`, which refuses when it isn't safe.
+
+**A machine that dies counts as up for 10 more seconds.** Scripts that stop machines without `s0 machine stop` have to wait at least that long before they ask about the next one.
 
 `s0 health [live|ready|cluster]` asks from a container that has no `curl`.
 

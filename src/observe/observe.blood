@@ -149,6 +149,8 @@ pub fn Observe.spare(a: Observe, now: base.Now) -> bool {
     let .Some(c) = a.state else { return false }
     if c.promise == 0 || c.voters.len() < 3 { return false }
     for n in c.nodes { if n.state is .Down | .Leaving { return false } }
+    // Who was just told to stop still counts as up.
+    if c.jobs.any({ j => j.kind == "stop" }) { return false }
     !c.groups.any({ g => g.disks != g.from })
 }
 
@@ -186,7 +188,13 @@ priv struct Line { at: str, who: str, action: str, resource: str, status: u32, p
 @derive(std.Json)
 priv struct Gap { at: str, action: str, count: u64 }
 
-priv fn iso(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ms, 9_000_000_000_000).to_i64() * 1_000_000 }) }
+/// Always with three digits for the milliseconds, so that lines sort by their text.
+priv fn iso(ms: u64) -> str {
+    let t = std.num.min(ms, 9_000_000_000_000)
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (t / 1000).to_i64() * 1_000_000_000 })
+    let rest = "${t % 1000 + 1000}"
+    "${whole[..whole.len() - 1]}.${rest[1..]}Z"
+}
 
 /// Cuts a path before a signature that a broken client has put into it, and shortens long ones.
 priv fn harmless(s: str) -> str {
