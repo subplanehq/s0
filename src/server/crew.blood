@@ -137,6 +137,7 @@ impl Crew for Gateway {
     fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me || (!c.keeper.is_empty() && (to.role is .Meta)) || (!c.blobs.is_empty() && to == base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane)) }
     fn hand(mut c: Gateway, now: base.Now, move m: base.Mail, mut out: base.Out) {
         if !c.keeper.is_empty() && ((m.to.role is .Meta) || ((m.to.role is .Blob) && (m.from.role is .S3))) { c.keeper[0].answer(m, mut out); return }
+        if !c.keeper.is_empty() && (m.to.role is .S3) && (m.msg is .HttpEv { e }) && (e is .Head { head }) && !for_operator(head.path) { out.reply(m.from, m.id, turn_away(head)); return }
         if m.to.role is .S3 { base.Actor.on_mail(mut c.s3, now, move m, mut out) }
         else { base.Actor.on_mail(mut c.blobs[0], now, move m, mut out) }
     }
@@ -199,6 +200,11 @@ impl Crew for MemoryStore {
     fn over(c: MemoryStore) -> Option<End> { let _ = c.node; .None }
 }
 
+/// A young cluster gets votes until this many machines have one.
+priv const VOTERS: u64 = 3
+/// How long a machine waits for a vote in a young cluster before it opens its port without one, in microseconds.
+priv const SOON: u64 = 3_000_000
+
 /// The store of a machine with data disks. `M` is the `Meta` actor.
 /// `random` is fresh from the system, and `ring` has the server's encryption keys.
 /// A machine that doesn't vote has no Raft log. `voter` is its number as a voter, or 0.
@@ -208,7 +214,7 @@ impl Crew for MemoryStore {
 /// - Once `control` is sealed, nothing of the old cluster goes on: Raft falls silent at once, before the promise leaves.
 ///   The server then starts again, and serves only the operator until it hears of the new cluster.
 /// - The end of a restore, here or elsewhere, starts everything again as part of the new cluster.
-pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, disks: Vec<u32>, pub offered: Vec<base.Disk>, pub gone: Vec<u32>, opened: bool, promised: bool, wrong: bool }
+pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, disks: Vec<u32>, pub offered: Vec<base.Disk>, pub gone: Vec<u32>, opened: bool, promised: bool, wrong: bool, began: u64, time: u64 }
 
 pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32], saved: Saved, lost: Option<base.Voter>, disks: Vec<u32>) -> DiskStore<M> {
     let node = c.me.node
@@ -221,7 +227,7 @@ pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control
     let rescue = restore.Rescue.new(base.at(node, .Restore), saved.state, lost.is_some(), seed ^ 1)
     let quiet = lost.is_some() || saved.sealed()
     let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), seed)
-    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), disks: disks.clone(), offered: [], gone: [], opened: false, promised: false, wrong: false }
+    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), disks: disks.clone(), offered: [], gone: [], opened: false, promised: false, wrong: false, began: 0, time: 0 }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
@@ -252,6 +258,8 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         }
     }
     fn tick(mut c: DiskStore<M>, now: base.Now, mut todo: Vec<base.Mail>) {
+        if c.began == 0 { c.began = now.mono }
+        c.time = now.mono
         if !c.raft.is_empty() && !c.control.sealed() {
             tick_one(mut c.raft[0], base.at(c.node, .Log), now, mut todo)
             c.rescue.confirmed(base.LogPos { term: c.raft[0].hard.term, index: c.raft[0].commit })
@@ -312,7 +320,11 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         std.text.join(lines, "\n")
     }
     /// A cluster that existed before this start has had its root user since its first one.
-    fn ready(c: DiskStore<M>) -> bool { c.old || c.root.done }
+    /// The first machines of a cluster soon get a vote and then start again, so they don't take connections just before that.
+    fn ready(c: DiskStore<M>) -> bool {
+        if c.voter == 0 && c.control.state.voters.len() < VOTERS && c.time - c.began < SOON { return false }
+        c.old || c.root.done
+    }
     fn over(c: DiskStore<M>) -> Option<End> {
         if c.control.should_stop() || c.wrong { return .Some(.Stop) }
         if c.opened || c.control.restored() { return .Some(.Again) }

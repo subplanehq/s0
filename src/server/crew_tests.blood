@@ -141,3 +141,25 @@ test "with disks, no seat is shared by a disk and anything else" {
     assert s.of(letter(base.at_lane(0, .Blob, 2), read)).is_none()
     assert s.of(letter(base.at(0, .Wal), read)) == .Some(s.log())
 }
+
+priv fn stranger(path: str, method: str) -> base.Mail {
+    let head = base.Head { method: method.clone(), path: path.clone(), query: "", headers: [("host", "x"), ("authorization", "AWS4-HMAC-SHA256 Credential=SOMEBODY/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00")], length: .Some(0), peer: "", tls: false }
+    base.Mail { from: base.at_lane(0, .Http, 0), to: base.at_lane(0, .S3, 0), id: 9, class: .Read, msg: .HttpEv { e: .Head { head } } }
+}
+
+test "a machine that can't reach the metadata calls nobody's key wrong, and lets the operator in" {
+    let seed: [u8; 32] = [7; 32]
+    let docs = auth.first_docs("root", "rootpassword123", seed)?
+    let g = Gateway.new(0, 0, "", seed, crypt.Ring.none(), .None, .Some(docs))
+    let now = base.Now { mono: 1, wall: 1 }
+    for method in ["GET", "HEAD", "PUT"] {
+        let out = base.Out.new(g.s3.me)
+        Crew.hand(mut g, now, stranger("/box/key", method), mut out)
+        assert out.mail.len() == 1
+        let .HttpAct { a: .Answer { status, body, last, .. } } = out.mail[0].msg else { assert false; return }
+        assert status == 503 && last && body.is_empty() == (method == "HEAD")
+    }
+    let out = base.Out.new(g.s3.me)
+    Crew.hand(mut g, now, stranger("/s0/admin/v1/status", "POST"), mut out)
+    assert !out.mail.any({ m => (m.msg is .HttpAct { a }) && (a is .Answer { status, .. }) && status == 503 })
+}
