@@ -50,12 +50,23 @@ def path(a, ox, oy):
             else: x += 1
     return d
 
+def hatch(a, ox, oy):
+    """Diagonal lines across the cells of `a`. No SVG pattern: the console refuses files with url()."""
+    d = ''
+    for c in range(3 - (ox + oy) % 4, H + W, 4):
+        x = max(0, c - H + 1)
+        while x < W and x <= c:
+            e = x
+            while e < W and e <= c and a[c - e, e]: e += 1
+            if e > x: d += f'M{x+ox} {c-x+1+oy}l{e-x} {x-e}'
+            x = max(e, x + 1)
+    return d
+
 def svg(name, w, h, ox, oy, bg):
     tile = f'<rect width="{w}" height="{h}" rx="{round(w*.16)}" fill="{BG}"/>' if bg else ''
     grey = '#5a5a5a' if bg else '#8a8a8a'
     (root / name).write_text(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w*2}" height="{h*2}" role="img" aria-label="s0">
-<defs><pattern id="h" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M-1 5L5 -1M-1 1L1 -1M3 5L5 3" stroke="{grey}" stroke-width=".7"/></pattern></defs>
-{tile}<path fill="url(#h)" d="{path(hole, ox, oy)}"/>
+{tile}<path stroke="{grey}" stroke-width=".7" d="{hatch(hole, ox, oy)}"/>
 <path fill="{RED}" shape-rendering="crispEdges" d="{path(red, ox, oy)}"/>
 </svg>
 ''')
