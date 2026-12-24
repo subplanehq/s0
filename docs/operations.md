@@ -1,7 +1,7 @@
 # Running s0: install, grow, repair, upgrade, move in
 
 **Date:** 2026-12-23
-**Status:** design proposal, waiting for the owner. s0 has no server, so nothing here was measured on s0. No command below exists yet.
+**Status:** design proposal, waiting for the owner. Nothing here was measured on s0. The commands exist, and `s0 help` shows them as they are. `migrate` and `target` wait for the server to include those parts.
 
 Labels: **measured**, **modelled** (a TLA+ model within small bounds), **derived** (arithmetic in [growth.py](operations/growth.py)), **proposed** (judgment). Steps and commands are proposed unless marked otherwise.
 
@@ -37,7 +37,8 @@ First start creates the cluster, makes a random admin key and prints it once. It
 
 ```sh
 # machine 1                                    # machines 2 and 3
-s0 server --data /mnt/disk1 ...                s0 server --data /mnt/disk1 ... --join <token>
+s0 server --data /mnt/disk1 ... \              s0 server --data /mnt/disk1 ... \
+  --internal <its address>:9001                  --internal <its address>:9001 --join <token>
 s0 token create --count 2
 ```
 
@@ -70,7 +71,7 @@ The proxy means "one binary" is not quite true until the audit. The image hides 
 ## Grow
 
 ```sh
-s0 token create        # then start the new machine with --join
+s0 token create        # then start the new machine with --internal and --join
 s0 rebalance pause | resume | --limit 30%
 ```
 
