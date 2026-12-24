@@ -1,6 +1,6 @@
 namespace console
 
-priv fn text(path: str) -> str { std.text.from_utf8_lossy((file(path) ?? ("", [])).1) }
+priv fn text(path: str) -> str { if file(path) is .Some(i) { FILES[i].2.clone() } else { "" } }
 priv fn header(a: base.Answer, name: str) -> str {
     for h in a.headers { if h.0 == name { return h.1.clone() } }
     ""
@@ -48,18 +48,32 @@ test "the check for flaws catches planted ones" {
 
 test "answers carry the protection" {
     for path in ["/", "/main.js", "", "/nothing"] {
-        let a = answer(path)
+        let a = answer(path, "")
         assert header(a, "content-security-policy").contains("default-src 'none'")
         assert header(a, "content-security-policy").contains("frame-ancestors 'none'")
         assert !header(a, "content-security-policy").contains("unsafe")
         assert header(a, "cross-origin-opener-policy") == "same-origin"
         assert header(a, "x-content-type-options") == "nosniff"
     }
-    assert answer("/").status == 200
-    assert answer("/nothing").status == 404
-    let a = answer("")
+    assert answer("/", "").status == 200
+    assert answer("/nothing", "").status == 404
+    let a = answer("", "")
     assert a.status == 308
     assert header(a, "location") == "/s0/console/"
+}
+
+test "a browser that has the present files gets them only once" {
+    for f in FILES {
+        let first = answer(f.0, "")
+        let tag = header(first, "etag")
+        for had in [tag.clone(), "W/$tag", "\"$VERSION-gzip\"", "\"other\", $tag"] {
+            let again = answer(f.0, had)
+            assert again.status == 304 && again.body.is_empty() && header(again, "etag") == tag
+            assert header(again, "content-security-policy") == header(first, "content-security-policy")
+        }
+        assert answer(f.0, "\"other\"").body == first.body
+    }
+    assert answer("/nothing", "\"$VERSION\"").status == 404
 }
 
 test "only listed paths give a file" {
@@ -69,18 +83,23 @@ test "only listed paths give a file" {
         for _ in 0..t.pick(5) { path.push(bits[t.pick(bits.len())]) }
         let known = false
         for f in FILES { if f.0 == path { known = true } }
-        file(path).is_some() == known && answer(path).status == (if path.is_empty() { 308 } else if known { 200 } else { 404 })
+        file(path).is_some() == known && answer(path, "").status == (if path.is_empty() { 308 } else if known { 200 } else { 404 })
     }
 }
 
 test "the binary holds the files of the folder" {
     provide { std.sys.Host } {
         let old: Vec<str> = []
+        let all: Vec<(str, str)> = []
         for f in FILES {
             let name = if f.0 == "/" { "index.html" } else { f.0[1..].clone() }
-            if (std.sys.Fs.read_text("src/console/site/$name") ?? "") != f.2 { old.push(move name) }
+            if (std.sys.Fs.read_text("src/console/site/$name") ?? "") != f.2 { old.push(name.clone()) }
+            all.push((move name, f.2.clone()))
         }
         std.test.assert_eq("run src/console/embed.sh, it hasn't embedded", std.text.join(old, " "), "")
+        all.sort_by({ a, b => a.0.cmp(b.0) })
+        let joined = std.text.join(all.map({ x => x.1.clone() }), "")
+        assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(joined))).starts_with(VERSION)
         assert (std.sys.Fs.list("src/console/site") ?? []).len() == FILES.len()
     }
 }
