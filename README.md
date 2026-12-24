@@ -35,30 +35,30 @@ MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data /tmp/s0
 
 ## Benchmarks
 
-![s0 against RustFS on small objects: 5.5 times the 4 KB writes and 8.8 times the 4 KB reads per second, with 3.8 to 16 times lower p99 latency](bench/chart.svg)
+![s0 against RustFS on small objects: 7.4 times the 4 KB writes and 12 times the 4 KB reads per second, with 4.6 to 14 times lower p99 latency](bench/chart.svg)
 
 Measured on 2026-12-24 on one shared cloud machine: 2 cores for the server, one virtual disk, one copy of the data, no TLS. **Only gaps of 2 times or more count.** Every system synced each write before confirming it.
 
-Large transfers are about level with RustFS, which restarts faster after a crash and uses less memory.
+RustFS was 13 to 47% faster on large transfers. It also restarts faster after a crash and uses less memory under 4 KB requests.
 
 <details>
 <summary>All 13 results, with SeaweedFS</summary>
 
 | | s0 | RustFS 1.1.0 | SeaweedFS 4.59 |
 |---|---|---|---|
-| 4 KB PUT/s, 64 connections | **17,645** | 3,206 | 2,675 |
-| 4 KB PUT p99 | **8.7 ms** | 32.8 ms | 47.6 ms |
-| 4 KB GET/s, 64 connections | **72,970** | 8,300 | 7,639 |
-| 4 KB GET p99 | **1.9 ms** | 15.3 ms | 19.4 ms |
-| Random ranges of 6 to 49 KB, per second | **20,518** | 3,055 | 4,445 |
-| List 20,000 keys | **0.16 s** | 1.26 s | 0.37 s |
-| Read whole 128 MiB objects | 1,398 MB/s | 2,048 MB/s | 1,366 MB/s |
-| Save a checkpoint, 8 writers | 720 MB/s | 632 MB/s | 274 MB/s |
-| Load a 2 GiB model | 1,548 MB/s | 1,368 MB/s | 1,109 MB/s |
-| Small read p99 during a checkpoint | **18 ms** | 281 ms | 5,979 ms |
-| Small read p99 with 2,000 slow uploads open | **1.8 ms** | 3,414 ms | 7,260 ms |
-| First read after a crash | 1.6 s | **0.2 s** | 14.7 s |
-| Peak memory, 4 KB load | 1,238 MB | **439 MB** | 682 MB |
+| 4 KB PUT/s, 64 connections | **13,797** | 1,865 | 1,383 |
+| 4 KB PUT p99 | **13.7 ms** | 63.7 ms | 84.0 ms |
+| 4 KB GET/s, 64 connections | **57,680** | 4,629 | 4,916 |
+| 4 KB GET p99 | **2.8 ms** | 28.2 ms | 30.4 ms |
+| Random ranges of 6 to 49 KB, per second | **16,556** | 2,093 | 3,332 |
+| List 20,000 keys | **0.20 s** | 2.08 s | 0.56 s |
+| Read whole 128 MiB objects | 1,050 MB/s | 1,541 MB/s | 1,116 MB/s |
+| Save a checkpoint, 8 writers | 442 MB/s | 501 MB/s | 217 MB/s |
+| Load a 2 GiB model | 967 MB/s | 1,096 MB/s | 745 MB/s |
+| Small read p99 during a checkpoint | **25 ms** | 352 ms | 5,398 ms |
+| Small read p99 with 2,000 slow uploads open | **9.8 ms** | 4,965 ms | 11,061 ms |
+| First read after a crash | 0.72 s | **0.34 s** | 14.9 s |
+| Peak memory, 4 KB load | 609 MB | 393 MB | 622 MB |
 
 Bold marks a lead of 2 times or more over both others, or over s0. Not measured: several machines, TLS, encryption, real drives, long runs.
 
