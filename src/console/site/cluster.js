@@ -48,7 +48,7 @@ async function job(title, command, args, yes, done, kind = "main") {
   const facts = plan.move_bytes === undefined ? null : h("dl", null, h("dt", null, "Data to move"), h("dd", null, size(plan.move_bytes)), h("dt", null, "Takes about"), h("dd", null, span(plan.seconds)),
     h("dt", null, "Lost machines that cost nothing"), h("dd", null, `${plan.promise_before} now, ${plan.promise_during} during the job, ${plan.promise_after} after it`))
   const ok = await confirm(title, [h("p", null, plan.note), facts, plan.promise_during < plan.promise_before && h("p.wrong", null, "Protection is lower until the job ends.")], yes, () => api.admin(command, args), kind)
-  if (ok) { note("Started"); done?.() }
+  if (ok) { note(command === "config.set" ? "Saved" : "Started"); done?.() }
 }
 
 const HEALTH = { ok: ["Healthy", "good"], working: ["Working", "busy"], trouble: ["Needs you", "bad"] }
@@ -61,8 +61,8 @@ export function overviewPage(c) {
     return [h(`section.card.state.${kind}`, null, h("div.row", null, tag(label, kind), h("strong", null, s.line)), s.todo.length > 0 && h("ul", null, s.todo.map((t) => h("li", null, t)))),
       h("div.facts", null,
         fact("Machines", `${s.up} of ${s.machines} up`, s.machines > 1 && `${s.leader} leads`),
-        fact("Protection", s.promise === 0 ? "No lost machine" : `${count(s.promise, "lost machine")}`, s.promise === 0 ? "Losing a machine can cost objects" : "can't cost a confirmed object"),
-        fact("How data is kept", s.code, s.can_heal ? "Can make up for a lost machine by itself" : "A lost machine must be replaced"),
+        fact("Protection", s.promise === 0 ? "No lost machine" : `${count(s.promise, "lost machine")}`, s.promise === 0 ? "Losing a machine can cost objects" : s.up < s.machines ? "can't cost a confirmed object, counting any that is down now" : "can't cost a confirmed object"),
+        fact("How data is kept", s.code, s.machines === 1 ? "On this machine only" : s.can_heal ? "Can make up for a lost machine by itself" : "A lost machine must be replaced"),
         fact("Data on the move", s.groups_moving === 0 ? "None" : `${s.groups_moving} of ${count(s.groups, "group")}`)),
       h("section.card", null, h("h2", null, "Space"), meter(s.used_bytes, s.size_bytes, "Space used"), h("p", null, `${size(s.used_bytes)} of ${size(s.size_bytes)} on disks used`), h("p.hint", null, `Room for ${size(s.usable_bytes)} of objects in all. Protection takes the rest. New data is refused at 80%.`))]
   })]
@@ -93,7 +93,7 @@ async function addMachine() {
   const n = h("input", { type: "number", min: "1", max: "1000", value: "1", required: true })
   let made
   await dialog("Add machines", field("How many", n, "One token can let in several machines."), { yes: "Create token", act: async () => { made = await api.admin("token.create", { count: n.value }) } })
-  if (made) await dialog("Start the new machine with this token", [h("p", null, h("strong", null, "Copy it now."), " It is never shown again, and whoever has it can join."), secret("Token", made.token), h("pre", null, "s0 server --data /mnt/disk1 --join TOKEN")], { yes: "", no: "I have copied it" })
+  if (made) await dialog("Start the new machine with this token", [h("p", null, h("strong", null, "Copy it now."), " It is never shown again, and whoever has it can join."), secret("Token", made.token), h("pre", null, "s0 server --data /mnt/disk1 --internal ITS-PRIVATE-ADDRESS:9001 --join TOKEN")], { yes: "", no: "I have copied it" })
 }
 
 async function replace(m, machines, done) {
