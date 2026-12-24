@@ -27,6 +27,7 @@ Needs Linux and Blood 0.0.19.
 
 ```sh
 blood pkg fetch && blood build server.main -o s0
+mkdir -p /tmp/s0
 MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data /tmp/s0 --listen 127.0.0.1:9000
 ```
 
