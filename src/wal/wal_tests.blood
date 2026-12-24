@@ -13,6 +13,7 @@ priv fn Truth.apply(mut t: Truth, r: base.WalReq) {
             for e in entries { t.entries.push(e.clone()) }
         }
         .Trim { at, checkpoint } => {
+            if at == t.start.at && at.index > 0 { t.start = Start { at, checkpoint: .Some(checkpoint) } }
             if at.index <= t.start.at.index { return }
             let has = t.entries.any({ e => e.pos == at })
             t.entries = if has { t.entries.filter { e => e.pos.index > at.index } } else { [] }
@@ -66,13 +67,13 @@ priv fn Voter.request(mut v: Voter, now: Truth) -> base.WalReq {
             .Save { hard: base.Hard { term, vote: base.NO_NODE }, cut: .Some(c), entries: v.entries(base.LogPos { term, index: c }, term, n), doubt: false }
         }
         4 | 5 => {
-            if now.entries.is_empty() { return .Trim { at: now.start.at, checkpoint: some_blob(0) } }
+            if now.entries.is_empty() { return .Trim { at: now.start.at, checkpoint: some_blob(v.pick(3)) } }
             let i = v.pick(now.entries.len())
             .Trim { at: now.entries[i].pos, checkpoint: some_blob(v.pick(1000)) }
         }
         // Too far behind: begin again from a checkpoint.
         6 => {
-            if v.pick(3) != 0 { return .Trim { at: now.start.at, checkpoint: some_blob(0) } }
+            if v.pick(3) != 0 { return .Trim { at: now.start.at, checkpoint: some_blob(v.pick(3)) } }
             .Trim { at: base.LogPos { term: std.num.max(hard.term, 1), index: end.index + v.pick(4) + 1 }, checkpoint: some_blob(v.pick(1000)) }
         }
         _ => { let n = 1 + v.pick(3); .Save { hard, cut: .None, entries: v.entries(end, hard.term, n), doubt: false } }
@@ -240,7 +241,10 @@ priv fn all_lies(from: u64, to: u64) -> (u64, u64, u64) needs { std.sim.Disk, st
             let (l, count, late) = plans[p]
             for nth in 1..=count {
                 let m: (u64, u64, u64, u64) = (0, 0, 0, 0)
-                let r = try { lie(seed, l, nth, late, mut m)? } catch { std.sys.IoError { path, .. } => .Some("can't start: $path") }
+                let r = try { lie(seed, l, nth, late, mut m)? } catch {
+                    // Damage to just the version byte. Refusing to start is safe, and a person hears of it.
+                    std.sys.IoError { path, .. } => if (l is .Misplaced { .. }) && path.contains("newer version") { .None } else { .Some("can't start: $path") }
+                }
                 if r is .Some(w) { bad += 1; if bad < 8 { let _ = dbg("seed $seed plan $p at $nth of $count: $w") } }
                 runs += 1
                 if m.3 >= 1000 { doubts += 1 }
@@ -484,5 +488,23 @@ test "no bytes trap the readers, and a frame packs like its struct" {
         // Past the frame, and in the version, a change may go unseen or be refused.
         let after = try { get_slip(all)? } catch { Newer {} => .None }
         good && (after.is_none() || after == .Some(s))
+    }
+}
+
+priv fn saved_at(n: u64) -> base.WalReq { .Trim { at: at(1, 2), checkpoint: some_blob(n) } }
+
+test "a newer checkpoint at the same place replaces the older one, also if the log disk loses it" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (w, _) = open("/log", "/note")?
+        assert saved(w.save([save(.None, [at(1, 1), at(1, 2), at(1, 3)], false, 1), saved_at(39)]))
+        let old = std.sys.Fs.read("/log/log-1")?
+        assert saved(w.save([saved_at(43)]))
+        let (_, f) = open("/log", "/note")?
+        assert f.checkpoint == .Some(some_blob(43)) && f.start == at(1, 2) && f.entries.len() == 1 && !f.doubt
+        std.sys.Fs.write("/log/log-1", old)?
+        let (_, g) = open("/log", "/note")?
+        assert g.checkpoint == .Some(some_blob(43)) && g.doubt
+        let (_, h) = open("/log", "/note")?
+        assert h.checkpoint == .Some(some_blob(43)) && h.doubt
     }
 }

@@ -216,7 +216,7 @@ priv fn on_disk(mut a: Repair, id: u64, disk: u32, move r: base.DiskRsp, now: ba
 /// Gives a job an answer, or the news that none will come.
 priv fn tell(mut a: Repair, id: u64, move k: Ask, r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
     let t = k.job
-    if r is .None { a.suspect.insert(k.disk, now.mono + 30_000_000) } else { let _ = a.suspect.remove(k.disk) }
+    if r is .None { a.suspect.insert(k.disk, now.mono + SUSPECT) } else { let _ = a.suspect.remove(k.disk) }
     if t == 0 { lead_heard(mut a, k, r, now, mut out); return }
     let .Some(j) = a.jobs.remove(t) else { return }
     let why = heard(mut j, id, k, r)
@@ -234,7 +234,9 @@ priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
                     let blocks = (j.size + base.BLOCK - 1) / base.BLOCK
                     let fits = head.blob == j.blob && head.shard == j.srcs[src].shard && head.own.len() == blocks
                     j.srcs[src].head = .Some(head.clone())
-                    if fits { .Good } else { .Wrong }
+                    // One that comes late must fit what the others agreed on.
+                    let agreed = if j.truth is .Some(t) { t.kind == head.kind && t.owner == head.owner && t.all == head.all } else { true }
+                    if fits && agreed { .Good } else { .Wrong }
                 }
                 .Some(.Missing) => .Missing,
                 .Some(.Damaged) => .Wrong,
@@ -332,6 +334,8 @@ priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out
         if j.here is .Unknown { return "" }
         // A disk that says nothing holds up a scrub, but a build only for a moment.
         if open > 0 && (j.shard == SCRUB || good < j.blob.code.data() || now.mono - j.since < LATE) { return "" }
+        // The next builds don't wait for it again. Its first answer clears it.
+        for s in j.srcs { if (s.health is .New) && !suspected(a, s.disk, now) { a.suspect.insert(s.disk, now.mono + SUSPECT) } }
         let why = agree(mut j)
         if why != "" { return why }
         j.phase = .Read

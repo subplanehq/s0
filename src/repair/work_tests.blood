@@ -170,3 +170,25 @@ test "unhurried work keeps to its limit, and urgent work doesn't wait" {
         slow > 30_000_000 && slow < 50_000_000 && read_in(mut t, .Upload) == 100 * 1048576
     }
 }
+
+/// Ticks until machine 0 has rebuilt one shard of each of 160 blobs, while another disk says nothing.
+priv fn ticks_beside_silence(mut t: std.Tape) -> u64 {
+    let w = net_of(place.example(3, 4), 0, 0)
+    let g = w.c.groups[0].clone()
+    let at: u64 = 0
+    for i in 0..g.disks.len() { if w.c.node_of(g.disks[i]) == 0 { at = i } }
+    for i in 0u64..160u64 { let _ = store(mut w, i + 1, 0, 1000) }
+    w.disks.wipe(g.disks[at])
+    w.disks.hung.push(g.disks[(at + 1) % g.disks.len()])
+    let all = w.want.clone()
+    for i in 0..all.len() { build(mut w, i + 1, all[i].0, at.to_u8(), .None) }
+    for n in 0u64..1000u64 {
+        if w.nodes[0].count.built == 160 { return n }
+        tick(mut w, mut t, 2000)
+    }
+    1000
+}
+test "a silent disk holds up the first builds, not every one" {
+    // Waiting half a second for each 16 of them would take 500 ticks.
+    verify.property(.{ name: "silence", trials: 1 }) { mut t => ticks_beside_silence(mut t) < 120 }
+}
