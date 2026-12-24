@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -348,6 +349,25 @@ func (c *Cluster) join(m *Machine, members []*Machine) bool {
 	return true
 }
 
+// renew gives a machine another token. A token lasts an hour, so it is over at once when the leader's clock jumps.
+func (c *Cluster) renew(m *Machine, members []*Machine) {
+	b, _ := os.ReadFile(filepath.Join(m.dir, "log"))
+	said := string(b[max(bytes.LastIndex(b, []byte("--- start")), 0):])
+	if !strings.Contains(said, "the join token is unknown") {
+		return
+	}
+	v, err := c.Admin(some(members, 1)[0], 5*time.Second, "token.create", nil)
+	if err != nil {
+		return
+	}
+	m.Kill()
+	m.token, _ = v["token"].(string)
+	c.report("move: %s gets another token", m.name())
+	if err := c.Start(m); err != nil {
+		c.fail("start of %s: %v", m.Name, err)
+	}
+}
+
 // swap takes all disks from a machine. It first starts with its old command, as a service would, and must serve nobody
 // then. After that it joins as a new one and takes the place of the old one.
 func (c *Cluster) swap(ctx context.Context) {
@@ -395,6 +415,7 @@ func (c *Cluster) swap(ctx context.Context) {
 		if tidy.IsZero() && ctx.Err() != nil {
 			tidy = time.Now()
 		}
+		c.renew(m, others)
 		time.Sleep(time.Second)
 	}
 }
@@ -418,12 +439,12 @@ func (c *Cluster) move(ctx context.Context) {
 			return
 		}
 		m.setMember(true)
-		for ctx.Err() == nil {
-			if r := c.rows(ctx)[m.name()]; r != nil && r["state"] == "up" {
+		for start := time.Now(); ctx.Err() == nil || time.Since(start) < 2*time.Minute; time.Sleep(time.Second) {
+			if r := c.rows(context.Background())[m.name()]; r != nil && r["state"] == "up" {
 				c.report("move: %s is in", m.name())
 				return
 			}
-			nap(ctx, 500*time.Millisecond)
+			c.renew(m, members)
 		}
 		return
 	}
