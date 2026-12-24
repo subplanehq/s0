@@ -2,13 +2,13 @@
 
 s0 copies the changes of a bucket to a bucket of another cluster, one way. The code is in `src/replicate`.
 
-**State on 2026-12-24:** the part is built and tested, but the server doesn't start it yet (see [For the server](#for-the-server)).
+**State on 2026-12-24:** it runs in the server, but not with `--memory`.
 
 ## Set it up
 
 1. **At the destination,** make the bucket, with versioning on. If the source has object lock, the destination needs it too.
 2. **At the source,** name the destination. Only operators may, so a bucket's owner can't send data to an address of their choice:
-   `S0_TARGET_ACCESS_KEY=.. S0_TARGET_SECRET_KEY=.. s0 target set far --kind s3 --url https://far.example.com --yes`. Add `--inside` for private addresses or plain HTTP.
+   `S0_TARGET_ACCESS_KEY=.. S0_TARGET_SECRET_KEY=.. s0 target set far --kind s3 --url https://far.example.com`. Add `--inside` for private addresses or plain HTTP.
 3. **On the source bucket,** put a normal S3 replication configuration, with `arn:s0:replication::far:BUCKET` as the destination's bucket. `Role` may be empty.
 
 The key at the destination needs these permissions:
@@ -89,4 +89,6 @@ On 2026-12-24:
 - **Two clusters in one process** (`replicate_tests.blood`): the real actor and the real S3 front ends, with stand-ins for metadata and blobs. This includes 60 random runs with lost, late and unanswered requests and new leaders. Four planted mistakes are caught. These runs are samples, not proofs.
 - **A real s0 server** over HTTP on the same machine, by hand: 400 changes to 23 keys, with objects of up to 20 MB, locks, tags and deletes. Once undisturbed, and twice with the server killed (`kill -9`) four times. Data, ETags, types, locks and the number of tags were the same afterwards. The source's metadata and blobs were stand-ins.
 
-**Not tested:** a source with several machines, the real metadata store at the source, a slow network, TLS between two clusters, and destinations other than s0. Speed wasn't measured.
+- **A real source of three `s0` processes** on one machine, by the server's authors: 120 changes, with a process killed in between. All 40 keys were identical at the destination after about 90 seconds.
+
+**Not tested:** real networks between machines or clusters, destinations over HTTPS, and destinations other than s0. Speed wasn't measured.
