@@ -45,13 +45,15 @@ priv enum Mistake {
     AsksKeys
     /// Blobs are freed as soon as they are dead, though a kept checkpoint names them.
     FreesEarly
+    /// A body that was copied out of a pack isn't counted out of it.
+    ForgetsCopies
     /// The next leader counts again what the last one found while flushing.
     CountsTwice
 }
 
 priv fn node(i: u64) -> base.Addr { base.at(i.to_u32(), .Meta) }
 /// So small that a few requests cause a flush.
-priv fn tiny() -> Tune { Tune { flush_bytes: 1500, flush_after: 50_000, keep_ms: 300, table_bytes: 1500, pack_bytes: 1500, fresh_runs: 2, level_bytes: 4000, rows: 7, bytes: 600, steps: 2 } }
+priv fn tiny() -> Tune { Tune { flush_bytes: 1500, flush_after: 50_000, keep_ms: 300, table_bytes: 1500, pack_bytes: 4000, fresh_runs: 2, level_bytes: 4000, rows: 7, bytes: 600, steps: 2 } }
 
 priv fn group(voters: u64, tune: Tune, limit: u64, planted: Mistake) -> Group {
     let g = Group {
@@ -100,7 +102,7 @@ priv fn pump(mut g: Group, move queue: std.VecDeque<base.Mail>) {
             .Blob => g.blob.on_mail(g.now, m.clone(), mut out),
             .Log => if m.msg is .LogReq { r } { match r {
                 .Propose { ops } => {
-                    if from == g.lead && m.id == g.term { for x in ops { g.open.push((m.id, x.clone())) } }
+                    if from == g.lead && m.id == g.term { for x in ops { g.open.push((m.id, if g.planted is .ForgetsCopies { without_copies(x) } else { x.clone() })) } }
                     if !g.slow { for x in take_open(mut g, std.u64.MAX) { queue.push_back(x.clone()) } }
                 }
                 .Confirm => { if g.slow { g.confirms.push(m.id) } else { out.reply(m.from, m.id, .LogEv { e: .ReadOk { clock: g.now.wall } }) } }
@@ -114,6 +116,15 @@ priv fn pump(mut g: Group, move queue: std.VecDeque<base.Mail>) {
         }
         for x in out.mail { queue.push_back(x.clone()) }
     }
+}
+priv fn without_copies(op: base.Op) -> base.Op {
+    let .Apply { req, pos, at_ms, answer, effects } = op else { return op.clone() }
+    if effects.is_empty() { return op.clone() }
+    let all = base.decode<Vec<Effect>>(effects) catch { std.Malformed { .. } => return op.clone() }
+    for i in 0..all.len() {
+        if all[i].clone() is .Row { key, val, dead, born, old: .Lives { .. } } { all[i] = .Row { key, val, dead, born, old: .Lives { copied: [] } } }
+    }
+    .Apply { req, pos, at_ms, answer: answer.clone(), effects: base.encode(all) }
 }
 /// Confirms the first `n` proposals: mail for every voter.
 priv fn take_open(mut g: Group, n: u64) -> Vec<base.Mail> {
@@ -381,11 +392,17 @@ priv fn print_of(s: State) -> Vec<u8> {
     out
 }
 
+/// Whether there is a pack that should be emptied.
+priv fn thin(a: Meta) -> bool {
+    for p in a.s.packs.values_view() { if p.live * 2 < p.total && !a.left.contains(p.blob.id) { return true } }
+    false
+}
+
 /// Lets the background work finish.
 priv fn quiet(mut g: Group) -> bool {
     for _ in 0..3000 {
         let a = g.lead
-        if g.v[a].dirty.is_none() && g.v[a].job.is_none() && g.v[a].own == 0 && g.v[a].s.frozen.is_none() && choose(g.v[a].s.tables, g.tune).is_none() { return true }
+        if g.v[a].dirty.is_none() && g.v[a].job.is_none() && g.v[a].own == 0 && g.v[a].s.frozen.is_none() && choose(g.v[a].s.tables, g.tune).is_none() && !thin(g.v[a]) { return true }
         tick(mut g)
     }
     dbg("never quiet")
@@ -400,7 +417,37 @@ priv fn plain_change(mut t: std.Tape) -> base.Change {
     .Put { bucket: "x", key: move key, obj: some_object(mut t), cond: base.Cond.none(), import: false }
 }
 
-priv fn long_session(mut t: std.Tape, steps: u64, planted: Mistake) -> bool {
+/// What sessions got to. A session in which nothing happens proves nothing.
+@derive(Show)
+priv struct Reached { flushes: u64 = 0, merges: u64 = 0, deep: u64 = 0, packs: u64 = 0, dead: u64 = 0, expired: u64 = 0, freed: u64 = 0, moved: u64 = 0, leaders: u64 = 0 }
+
+priv fn count(g: Group, mut c: Reached) {
+    c.freed += g.freed.len()
+    c.leaders += g.term
+    for e in g.log {
+        match e.op {
+            .Edit { e: x } => {
+                if x.drop.is_empty() { c.flushes += 1 } else { c.merges += 1 }
+                c.packs += x.packs.len()
+                for a in x.add { if a.level > 1 { c.deep += 1 } }
+            }
+            .Apply { req, effects, .. } => {
+                if req != OWN || effects.is_empty() { continue }
+                for x in base.decode<Vec<Effect>>(effects) catch { std.Malformed { .. } => [] } {
+                    match x {
+                        .Dead { .. } => { c.dead += 1 }
+                        .Expire { .. } => { c.expired += 1 }
+                        .Row { old: .Lives { .. }, .. } => { c.moved += 1 }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn long_session(mut t: std.Tape, steps: u64, planted: Mistake, mut reached: Reached) -> bool {
     let g = group(1 + t.pick(3), tiny(), 60000 + t.pick(2) * 200000, planted)
     let _ = agree(mut g, .Commit { req: base.ReqId { session: 1, seq: 1, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "x", owner: "o0", locks: t.pick(3) == 0 } })
     let last: Option<base.MetaReq> = .None
@@ -432,6 +479,7 @@ priv fn long_session(mut t: std.Tape, steps: u64, planted: Mistake) -> bool {
     if !quiet(mut g) { return false }
     for b in ["x", "y"] { if !agree(mut g, .Usage { bucket: b.clone() }) { return false } }
     if !balanced(g) { return false }
+    count(g, mut reached)
     let want = print_of(g.v[g.lead].s)
     for i in 0..g.v.len() {
         if print_of(g.v[i].s) != want { dbg("voter $i differs"); return false }
@@ -441,21 +489,30 @@ priv fn long_session(mut t: std.Tape, steps: u64, planted: Mistake) -> bool {
     true
 }
 
-priv fn sessions(seed: u64, planted: Mistake) -> verify.Proof<()> {
-    verify.check(.{ seed: seed, trials: if planted is .None { 60 } else { 20 }, name: "sessions" }) { mut t => long_session(mut t, 250, planted) }
+priv fn sessions(seed: u64, planted: Mistake) -> (verify.Proof<()>, Reached) {
+    let c = Reached {}
+    let p = verify.check(.{ seed: seed, trials: if planted is .None { 60 } else { 20 }, name: "sessions" }) { mut t => long_session(mut t, 250, planted, mut c) }
+    (p, c)
+}
+priv fn sound(seed: u64) needs { std.test.Asserts } {
+    let (p, c) = sessions(seed, .None)
+    p.assert_ok()
+    dbg("$c")
+    assert c.flushes > 100 && c.merges > 100 && c.deep > 10 && c.packs > 100 && c.dead > 50 && c.expired > 50 && c.freed > 100 && c.moved > 10 && c.leaders > 100
 }
 
-test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 1" { sessions(1, .None).assert_ok() }
-test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 2" { sessions(2, .None).assert_ok() }
-test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 3" { sessions(3, .None).assert_ok() }
-test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 4" { sessions(4, .None).assert_ok() }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 1" { sound(1) }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 2" { sound(2) }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 3" { sound(3) }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 4" { sound(4) }
 
-test "rule 1: a flush that drops newer writes is noticed" { verify.breaks("drops newer writes", sessions(5, .DropsNewer), .{}).assert_caught() }
-test "rule 2: retry records that are newer than the tables are noticed" { verify.breaks("newer records", sessions(5, .NewerRecords), .{}).assert_caught() }
-test "rule 3: a log that is cut too far is noticed" { verify.breaks("cuts too far", sessions(5, .CutsLog), .{}).assert_caught() }
-test "rule 6: cleanup that asks keys about tables is noticed" { verify.breaks("asks keys", sessions(5, .AsksKeys), .{}).assert_caught() }
-test "blobs that are freed too early are noticed" { verify.breaks("frees early", sessions(5, .FreesEarly), .{}).assert_caught() }
-test "bodies that are counted out twice are noticed" { verify.breaks("counts twice", sessions(5, .CountsTwice), .{}).assert_caught() }
+test "bodies that were copied out of a pack and still count there are noticed" { verify.breaks("forgets copies", sessions(5, .ForgetsCopies).0, .{}).assert_caught() }
+test "rule 1: a flush that drops newer writes is noticed" { verify.breaks("drops newer writes", sessions(5, .DropsNewer).0, .{}).assert_caught() }
+test "rule 2: retry records that are newer than the tables are noticed" { verify.breaks("newer records", sessions(5, .NewerRecords).0, .{}).assert_caught() }
+test "rule 3: a log that is cut too far is noticed" { verify.breaks("cuts too far", sessions(5, .CutsLog).0, .{}).assert_caught() }
+test "rule 6: cleanup that asks keys about tables is noticed" { verify.breaks("asks keys", sessions(5, .AsksKeys).0, .{}).assert_caught() }
+test "blobs that are freed too early are noticed" { verify.breaks("frees early", sessions(5, .FreesEarly).0, .{}).assert_caught() }
+test "bodies that are counted out twice are noticed" { verify.breaks("counts twice", sessions(5, .CountsTwice).0, .{}).assert_caught() }
 
 // ---- Histories
 
