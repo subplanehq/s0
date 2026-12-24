@@ -68,6 +68,6 @@ The flaws that were published for RustFS, SeaweedFS and MinIO are in the [flaw c
 ## Known weak points
 
 - **Blood's cryptography and TLS are unaudited,** and signatures and encryption depend on them.
-- **Access keys are stored readable** in the metadata, because checking a signature needs the secret. Encrypting them is not connected yet.
+- **Access keys are stored readable** in the metadata unless the server has a [key file](encryption.md#turning-it-on) from its first start. Checking a signature needs the secret, so it can't be stored as a hash.
 - **All users share one account.** Any user whose policy allows `s3:*` on `*` can read every bucket. Write policies by bucket, or with the condition `s0:BucketOwner`.
 - **s0 has no limit on requests per user.** One user with a valid key can slow down others.
