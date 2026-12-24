@@ -10,15 +10,15 @@ priv fn used(path: str, disk: u32) -> Look {
     state.voters = [VOTER]
     Look { label: .Some(Label { cluster: ID.to_vec(), node: 0, disk, ready: true, voter: 1, lost: 0, serial: "s", seed: SEED.to_vec() }), state: .Some(Saved { at: base.LogPos { term: 1, index: disk.to_u64() }, ..Saved.of(state) }), strangers: true, log: disk == 1, note: disk == 2, shards: true, ..blank(path) }
 }
-priv fn refusal(looks: Vec<Look>) -> str { try { let _ = judge(looks)?; "" } catch { BadSetting { why } => why } }
+priv fn refusal(looks: Vec<Look>) -> str { try { let _ = judge(looks, [])?; "" } catch { BadSetting { why } => why } }
 
 test "folders: a fresh start, and the same folders in any order" {
-    assert judge([blank("/a"), blank("/b")])? is .Fresh { joining: false }
+    assert judge([blank("/a"), blank("/b")], [])? is .Fresh { joining: false }
     // The first start broke off before anything was confirmed.
     let half = used("/a", 1)
     half.label = .Some(Label { cluster: ID.to_vec(), node: 0, disk: 1, ready: false, voter: 1, lost: 0, serial: "s", seed: SEED.to_vec() })
-    assert judge([half, blank("/b")])? is .Fresh { joining: false }
-    let .Again { disks, saved, vote, .. } = judge([used("/b", 2), used("/a", 1)])? else { assert false; return }
+    assert judge([half, blank("/b")], [])? is .Fresh { joining: false }
+    let .Again { disks, saved, vote, .. } = judge([used("/b", 2), used("/a", 1)], [])? else { assert false; return }
     assert disks == [2, 1] && vote == .Some(Vote { voter: VOTER, log: 1, note: 0, blank: false, lost: false })
     // The newest copy of the state wins.
     assert saved.at.index == 2
@@ -41,7 +41,7 @@ test "folders: nothing wrong passes as empty" {
     assert refusal([used("/a", 1), other]).contains("another machine")
     let gone = used("/a", 1)
     gone.log = false
-    let .Again { vote: .Some(v), .. } = judge([gone, used("/b", 2)])? else { assert false; return }
+    let .Again { vote: .Some(v), .. } = judge([gone, used("/b", 2)], [])? else { assert false; return }
     assert v.lost && !v.blank
     let forgot = used("/b", 2)
     forgot.note = false
@@ -79,13 +79,13 @@ priv fn fill() needs { std.sys.Fs } fails { std.sys.IoError } { for d in ["/a", 
 test "folders: joining, and a voter with a new number" {
     let half = used("/a", 1)
     half.label = .Some(Label { cluster: ID.to_vec(), node: base.NO_NODE, disk: 1, ready: false, voter: 0, lost: 0, serial: "s", seed: SEED.to_vec() })
-    assert judge([half, blank("/b")])? is .Fresh { joining: true }
+    assert judge([half, blank("/b")], [])? is .Fresh { joining: true }
     // One label already names the voter, the other one doesn't: the crash came before the log was in use.
     let a = used("/a", 1)
     let b = used("/b", 2)
     a.log = false
     if b.label is .Some(x) { b.label = .Some(Label { voter: 0, ..x.clone() }) }
-    let .Again { vote: .Some(v), .. } = judge([a, b])? else { assert false; return }
+    let .Again { vote: .Some(v), .. } = judge([a, b], [])? else { assert false; return }
     assert v.blank
     // The state is older than the log.
     let c = used("/a", 1)
@@ -104,23 +104,23 @@ test "a crash at any point of the first start leaves folders that start" {
         for d in dirs { std.sys.Fs.make_dir_all(d)? }
         let first = settle_in([look("/a")?, look("/b")?], ID.to_vec(), SEED.to_vec(), 0, ID)?
         assert first.len() == 2 && first[0].serial != first[1].serial
-        assert judge([look("/a")?, look("/b")?])? is .Fresh { joining: false }
+        assert judge([look("/a")?, look("/b")?], [])? is .Fresh { joining: false }
         for d in dirs { put_state(d, Saved.of(state))? }
         become_voter(dirs, vote)?
         fill()?
-        assert judge([look("/a")?, look("/b")?])? is .Fresh { joining: false }
+        assert judge([look("/a")?, look("/b")?], [])? is .Fresh { joining: false }
         make_ready(dirs)?
-        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert v == Vote { blank: false, ..vote }
         // As if only one label had become ready.
         let .Some(l) = look("/b")?.label else { assert false; return }
         put_label("/b", Label { ready: false, ..l.clone() })?
-        assert judge([look("/a")?, look("/b")?])? is .Again { .. }
+        assert judge([look("/a")?, look("/b")?], [])? is .Again { .. }
         // As if none had. The machine keeps its key, and the disks their serials.
         let .Some(l) = look("/a")?.label else { assert false; return }
         put_label("/a", Label { ready: false, ..l.clone() })?
         let looks: Vec<Look> = [look("/a")?, look("/b")?]
-        assert judge(looks)? is .Fresh { joining: false }
+        assert judge(looks, [])? is .Fresh { joining: false }
         let noise: Vec<u8> = Vec.filled(48, 9u8)
         let (id, seed) = identity(looks, noise)
         assert id == ID.to_vec() && seed == SEED.to_vec()
@@ -140,17 +140,17 @@ test "a machine that joined finds its disks under their new numbers" {
         belong(dirs, 3, Saved.of(state))?
         fill()?
         make_ready(dirs)?
-        let .Again { node, disks: ids, vote, .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { node, disks: ids, vote, .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert node == 3 && ids == [8, 7] && vote.is_none()
         // Later it becomes a voter, and later again another one. Each begins with an empty log.
         for n in [4u32, 9] {
             state.ver += 1
             state.voters = [base.Voter { id: n, node: 3, log_disk: 7, note_disk: 8 }]
             for d in dirs { put_state(d, Saved.of(state))? }
-            let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+            let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
             assert v.blank && v.log == 1 && v.note == 0
             become_voter(dirs, v)?
-            let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+            let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
             assert !v.blank
         }
     }
@@ -168,13 +168,13 @@ test "a voter that lost its log never votes again, also when files are back in i
         fill()?
         make_ready(dirs)?
         std.sys.Fs.remove_tree("/a/log")?
-        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert v.lost && !v.blank
         lose_log(dirs, v)?
         // What a restore that was cut off leaves behind.
         std.sys.Fs.write("/a/log/log-1", [1])?
         std.sys.Fs.write("/b/note/note", [1])?
-        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert v.lost
         // The restore is through. Its state may have reached one folder only, and the labels are still the old ones.
         let new = base.Cluster.empty()
@@ -183,12 +183,12 @@ test "a voter that lost its log never votes again, also when files are back in i
         let promise = restore.Seal.new()
         promise.learn(1)
         put_state("/b", Saved { log: 1 << 20 | 1, seal: promise.clone(), ..Saved.of(new) })?
-        let .Again { vote: .Some(v), saved, .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { vote: .Some(v), saved, .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert !v.lost && !v.blank && v.voter.id == 1 << 20 | 1 && !saved.sealed()
         own_log(dirs, v)?
         put_state("/a", Saved { seal: promise.clone(), ..Saved.of(new) })?
         put_state("/b", Saved { seal: promise.clone(), ..Saved.of(new) })?
-        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert !v.lost && !v.blank
     }
 }
@@ -199,7 +199,7 @@ test "a promise in one folder counts for the machine" {
     let _ = promise.ask(0, base.at(1, .Restore), 256, 0)
     if a.state is .Some(s) { a.state = .Some(Saved { seal: promise.clone(), ..s.clone() }) }
     // The other folder has a newer state.
-    let .Again { saved, .. } = judge([a, used("/b", 2)])? else { assert false; return }
+    let .Again { saved, .. } = judge([a, used("/b", 2)], [])? else { assert false; return }
     assert saved.at.index == 2 && saved.sealed()
 }
 
@@ -221,7 +221,7 @@ test "a swapped disk becomes a new one, and takes the vote with it if it held th
         std.sys.Fs.remove_tree("/b")?
         std.sys.Fs.make_dir_all("/b")?
         for again in 0..2 {
-            let .Again { dirs: used, disks, blank, vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+            let .Again { dirs: used, disks, blank, vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
             assert used == ["/a"] && disks == [1] && blank == ["/b"] && v.lost && v.log == 0 && v.note == 0 && v.voter.id == 1
             lose_log(used, v)?
             assert !std.sys.Fs.list("/a/log.lost")?.is_empty() && std.sys.Fs.list("/a/log")?.is_empty()
@@ -234,7 +234,7 @@ test "a swapped disk becomes a new one, and takes the vote with it if it held th
         // The cluster took it, and still names the old voter.
         state.ver = 2
         put_state("/a", Saved.of(state))?
-        let .Again { dirs: used, disks, blank, vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { dirs: used, disks, blank, vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert used == ["/a", "/b"] && disks == [1, 9] && blank.is_empty() && v.lost
         let .Some(like) = look("/a")?.label else { assert false; return }
         number_disks(used, disks, like)?
@@ -243,7 +243,7 @@ test "a swapped disk becomes a new one, and takes the vote with it if it held th
         state.ver = 3
         state.voters = [base.Voter { id: 2, node: 0, log_disk: 1, note_disk: 9 }]
         put_state("/a", Saved.of(state))?
-        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert v.blank && !v.lost && v.voter.id == 2 && v.note == 1
         // The old disk comes back in place of the new one.
         put_label("/b", Label { disk: 2, ..like.clone() })?
@@ -262,4 +262,18 @@ test "a swapped disk becomes a new one, and takes the vote with it if it held th
         wipe("/b")?
         assert look("/b")?.label.is_none() && !look("/b")?.strangers
     }
+}
+
+test "a machine starts without a dead disk only if the operator says that it is gone" {
+    let a = used("/a", 1)
+    if a.state is .Some(s) {
+        let c = s.state.clone()
+        c.id = ID.to_vec()
+        c.disks = [base.Disk { id: 1, node: 0, path: "/a", serial: "s", size: 0, ssd: true, state: .Up }, base.Disk { id: 2, node: 0, path: "/b", serial: "t", size: 0, ssd: true, state: .Up }]
+        a.state = .Some(Saved.of(c))
+    }
+    assert refusal([a.clone()]).contains("--lost-disk")
+    let .Again { dirs, vote: .Some(v), .. } = judge([a.clone()], ["/b"])? else { assert false; return }
+    assert dirs == ["/a"] && v.lost && v.log == 0
+    assert (try judge([a], ["/c"])).is_err()
 }

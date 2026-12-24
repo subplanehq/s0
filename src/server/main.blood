@@ -24,10 +24,10 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
             check_port(s.listen)?
             let ring = open_keys(s)?
             if s.memory {
-                let c = fresh_memory()?
+                let c = fresh_memory(ring)?
                 c.life.day_ms = s.day_ms
                 std.sys.Stdio.eprintln("s0 $RELEASE: everything is in memory and is lost when the server stops")
-                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { node: 0, gates: s.gates, blobs_at_gates: false, disks: [], linked: false }, .Memory { c: move c }, .None, ring)? ?? 0 }
+                provide { fake.Drives.Memory, LogStore.None } { run_all(s, "", Seats { node: 0, gates: s.gates, blobs_at_gates: false, disks: [], linked: false }, .Memory { c: move c }, .None, ring)? ?? 0 }
             } else {
                 let locks = lock_all(s.data)?
                 defer unlock_all(move locks)
@@ -53,17 +53,30 @@ priv fn check_port(a: std.sys.SocketAddr) needs { std.sys.Net } fails { BadSetti
     std.sys.Net.close_quiet(move probe)
 }
 
+/// Calls to an address that the operator gave at the start, so it may be a private one.
+priv layer ByOperator: base.Outbound needs { base.Outbound } {
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
+        let c = c.clone()
+        c.head.peer = notify.INSIDE
+        base.Outbound.call(c)?
+    }
+}
+
 /// The server's encryption keys. All of them load, or s0 doesn't start.
-priv fn open_keys(s: Settings) -> crypt.Ring needs { std.sys.Host } fails { BadSetting, std.sys.IoError } {
+priv fn open_keys(s: Settings) -> crypt.Ring needs { std.sys.Host, base.Outbound } fails { BadSetting, std.sys.IoError } {
     let ring = crypt.Ring.none()
     if !s.keys.is_empty() {
         if std.sys.Fs.stat(s.keys)?.mode & 0o077 != 0 { fail BadSetting { why: "others can read ${s.keys}. Run: chmod 600 ${s.keys}" } }
         let text = try { std.text.from_utf8(std.sys.Fs.read(s.keys)?)? } catch { std.Malformed { .. } => fail BadSetting { why: "${s.keys} isn't a text file" }, _ => ? }
         let vault: Option<crypt.Vault> = .None
-        if std.sys.Env.var("VAULT_ADDR") is .Some(url) { vault = .Some(crypt.Vault { url: url.clone(), token: std.sys.Env.var("VAULT_TOKEN") ?? "" }) }
-        ring = try { provide { fake.Outbound.Down } { crypt.load(text, vault)? } } catch {
+        if std.sys.Env.var("VAULT_ADDR") is .Some(url) {
+            // The token and the keys themselves come this way.
+            if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") { fail BadSetting { why: "VAULT_ADDR must begin with https://, unless Vault runs on this machine" } }
+            vault = .Some(crypt.Vault { url: url.clone(), token: std.sys.Env.var("VAULT_TOKEN") ?? "" })
+        }
+        ring = try { provide { ByOperator } { crypt.load(text, vault)? } } catch {
             crypt.BadKeys { line, why } => fail BadSetting { why: "${s.keys}, line $line: $why" }
-            base.Unreachable { .. } => fail BadSetting { why: "keys from Vault don't work yet, because s0 can't call other servers yet" }
+            base.Unreachable { why } => fail BadSetting { why: "the keys can't be loaded, because Vault gave no answer: $why" }
         }
         for p in ring.prints() { std.sys.Stdio.eprintln("s0: encryption key ${p.name}, version ${p.version}${if p.next { ", not used yet" } else { "" }}, print ${p.print}") }
         std.sys.Stdio.eprintln("s0: the cryptography that s0 uses is unaudited. Don't rely on it for real secrets")
@@ -74,17 +87,28 @@ priv fn open_keys(s: Settings) -> crypt.Ring needs { std.sys.Host } fails { BadS
     ring
 }
 
+/// `d` with its secrets sealed, as `S3` does with those that come later. Without a key it stays as it is.
+priv fn sealed_doc(ring: crypt.Ring, d: base.Change) -> base.Change needs { std.sys.Random } fails { std.os.Errno } {
+    let .PutDoc { space, name, body, if_ver } = d else { return d.clone() }
+    if !(space is "key" | "setting") { return d.clone() }
+    .PutDoc { space: space.clone(), name: name.clone(), body: crypt.seal_doc(ring, space, name, body, std.sys.Random.bytes(32)?), if_ver }
+}
+
 /// The changes that make the root user, and the lines that tell the operator a key that was made up here.
-priv fn root_docs() -> Root needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
+priv fn root_docs(ring: crypt.Ring) -> Root needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
     let key = root_key(std.sys.Env.var("MINIO_ROOT_USER"), std.sys.Env.var("MINIO_ROOT_PASSWORD"), std.sys.Random.bytes(32)?)?
     match auth.first_docs(key.access, key.secret, std.sys.Random.bytes(32)?) {
-        .Ok(docs) => Root { docs, given: !key.made, notice: if key.made { "s0: root access key ${key.access}\ns0: root secret key ${key.secret}\ns0: these are shown only this once" } else { "" } },
+        .Ok(plain) => {
+            let docs: Vec<base.Change> = []
+            for d in plain { docs.push(sealed_doc(ring, d)?) }
+            Root { docs: move docs, given: !key.made, notice: if key.made { "s0: root access key ${key.access}\ns0: root secret key ${key.secret}\ns0: these are shown only this once" } else { "" } }
+        }
         .Err(f) => fail BadSetting { why: if f is .S3 { detail, .. } { detail.clone() } else { f.code() } },
     }
 }
 
-priv fn fresh_memory() -> MemoryStore needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
-    let root = root_docs()?
+priv fn fresh_memory(ring: crypt.Ring) -> MemoryStore needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
+    let root = root_docs(ring)?
     if !root.notice.is_empty() { std.sys.Stdio.eprintln(root.notice) }
     let made: Result<MemoryStore, base.Fault> = try MemoryStore.new(0, root.docs, read_clock())
     match move made { .Ok(c) => c, .Err(f) => fail BadSetting { why: "the root key was refused: ${f.code()}" } }
@@ -116,13 +140,15 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.s
     }
     // From here on only the folders that are in use count.
     let s = Settings { data: dirs.clone(), ..s.clone() }
+    let gone: Vec<u32> = []
+    for d in saved.state.disks { if d.node == node && s.lost.contains(d.path) && !(d.state is .Out) { gone.push(d.id) } }
     let lost: Option<base.Voter> = .None
     if vote is .Some(v) {
         if v.blank { become_voter(s.data, v)? } else if v.lost { lose_log(s.data, v)?; lost = .Some(v.voter) } else { own_log(s.data, v)? }
     }
     // Without its log, and after the end of its cluster, this machine lets only the operator in.
     let shut = lost.is_some() || saved.sealed()
-    let root = root_docs()?
+    let root = root_docs(ring)?
     if shut {
         std.sys.Stdio.eprintln(if lost.is_some() { LOST } else { "s0: a restore has ended the cluster that this machine knows. It waits for the restored one" })
         if !root.given { std.sys.Stdio.eprintln("s0: until then this key is for commands only:\n${root.notice}") }
@@ -146,6 +172,7 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.s
     } else { c.here(describe(s, seed)) }
     // If the others still are a majority, they give this machine a new vote.
     if lost is .Some(v) { c.log_lost(v) }
+    let own = own_address(s.internal)?
     let seats = Seats { node, gates: s.gates, blobs_at_gates: true, disks: disks.clone(), linked: !s.internal.is_empty() }
     let m = meta.Meta.new(base.at(node, .Meta), seed_of_life()?)
     let cluster: Option<(base.Cluster, Links)> = .Some((saved.state.clone(), Links { seed: seed.clone(), secret: if s.bootstrap.is_empty() { [] } else { list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? }, root: if shut { .Some(root.docs.clone()) } else { .None } }))
@@ -156,12 +183,14 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.s
             let store = DiskStore.new(move m, move r, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, lost, disks)
             store.life.day_ms = s.day_ms
             store.offered = offers.clone()
-            provide { wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
+            store.gone = gone.clone()
+            provide { wal.LogStore.Live(move w) } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
         } else {
             let store = DiskStore.new(move m, .None, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, .None, disks)
             store.life.day_ms = s.day_ms
             store.offered = offers.clone()
-            provide { LogStore.None } { run_all(s, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
+            store.gone = gone.clone()
+            provide { LogStore.None } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
         }
     }
 }
@@ -190,7 +219,7 @@ priv fn begin(s: Settings) -> Start needs { std.sys.Host, disk.Volume } fails { 
     for l in looks { if (l.label is .Some(x)) && to_wipe(looks, x.disk) { wiping.push(l.path.clone()) } }
     for d in wiping { std.sys.Stdio.eprintln("s0: erasing $d, as `s0 disk wipe` said"); wipe(d)? }
     if !wiping.is_empty() { looks = []; for d in s.data { looks.push(look(d)?) } }
-    let start = judge(looks)?
+    let start = judge(looks, s.lost)?
     if start is .Again { dirs, disks, .. } { if look(dirs[0])?.label is .Some(like) { number_disks(dirs, disks, like)? } }
     let .Fresh { joining } = start else { return start }
     let (id, seed) = identity(looks, std.sys.Random.bytes(48)?)
@@ -275,8 +304,8 @@ priv enum Seat {
 }
 priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
-/// Runs until the operator stops the server. Answers the exit status, or `None` if everything should start again.
-fn run_all(s: Settings, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
+/// Runs until the operator stops the server. `own` is the address for the links. Answers the exit status, or `None` if everything should start again.
+fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
     // Before the threads, so that they inherit the blocked signals. The store's poller watches for them.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -306,7 +335,7 @@ fn run_all(s: Settings, seats: Seats, move store: Store, cluster: Option<(base.C
         }
         if cluster is .Some(x) && seats.links() is .Some(seat) {
             let poll = open_poll(mut wakers)?
-            let w = wire.Wire.new(wire.Config { listen: s.internal.clone(), trusted: false, seed: fixed(x.1.seed), release: RELEASE, level: control.LEVEL, door: wire.Door { hosts: [], keys: [], secret: x.1.secret.clone() } }, x.0)
+            let w = wire.Wire.new(wire.Config { listen: own.clone(), trusted: false, seed: fixed(x.1.seed), release: RELEASE, level: control.LEVEL, door: wire.Door { hosts: [], keys: [], secret: x.1.secret.clone() } }, x.0)
             w.start(mut poll)?
             let _ = jobs.try_send(.Links { seat, poll: move poll, w: move w })
         }
@@ -332,7 +361,7 @@ priv fn open_poll(mut wakers: Vec<std.sys.Waker>) -> std.sys.Poller needs { std.
 }
 
 /// Runs one thread. If its loop breaks, the whole server stops: half a server would only look alive.
-priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound } {
+priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound } {
     let .Ok(s) = jobs.try_recv() else { return }
     match move s {
         .Gate { seat, poll, w, c } => {
