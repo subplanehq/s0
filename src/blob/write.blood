@@ -222,17 +222,18 @@ priv fn move_on(mut a: Blob, mut w: Write, now: base.Now, mut out: base.Out) -> 
 /// Whether the shards keep the promise: those that are synced, or all that aren't lost.
 priv fn protected(a: Blob, w: Write, synced: bool) -> bool {
     let nodes: Vec<u32> = []
+    let disks: Vec<u32> = []
     let there: Vec<bool> = []
-    let apart: u64 = 0
-    let could: u64 = 0
     for l in w.lanes {
-        let ok = usable(a.homes, l.disk) && if synced { l.step is .Synced } else { !(l.step is .Lost) }
         nodes.push(l.node)
-        there.push(ok)
-        if !a.voter_disks.contains(l.disk) { could += 1; if ok { apart += 1 } }
+        disks.push(l.disk)
+        there.push(usable(a.homes, l.disk) && if synced { l.step is .Synced } else { !(l.step is .Lost) })
     }
-    // A log piece must also outlive every voter's disks, if its group can do that.
-    if (w.kind is .Piece) && could >= w.code.data() && apart < w.code.data() { return false }
+    if w.kind is .Piece {
+        // By the group and not by our lanes, which may still name a disk that the group has left: `restore` goes by the group.
+        let .Some(i) = a.state.group_at(w.group) else { return false }
+        if !outlives(place.avoids(a.state.voters, a.state.groups[i]), disks, there, w.code.data()) { return false }
+    }
     enough(w.code, nodes, there, a.state.promise)
 }
 
@@ -351,12 +352,17 @@ priv fn on_answer(mut a: Blob, mut w: Write, id: u64, shard: u8, what: What, r: 
 priv fn on_late(mut a: Blob, mut w: Write, id: u64, shard: u8, given_up: bool, now: base.Now, mut out: base.Out) {
     let i = shard.to_u64()
     if i >= w.lanes.len() || w.lanes[i].ask != id { return }
-    let step = w.lanes[i].step
     let drop = given_up
     if !drop && !w.told {
+        // Without all that doesn't answer: a silent machine may hold several shards, and each alone could be spared.
+        let steps: Vec<Step> = []
+        for l in mut w.lanes {
+            steps.push(l.step)
+            if !(l.step is .Synced) && suspected(a, l.disk, now) { l.step = .Lost }
+        }
         w.lanes[i].step = .Lost
         let others = protected(a, w, false)
-        w.lanes[i].step = step
+        for j in 0..steps.len() { w.lanes[j].step = steps[j] }
         if others { drop = w.stream && w.stripes.len() >= 4 }
         else if w.tries < 3 && all_here(w) && now.mono - w.looked > LATE {
             w.looked = now.mono
