@@ -1,5 +1,168 @@
-/// The operator's commands. Talks to `/s0/admin/v1/` of a running server.
+/// The operator's commands. Each is one signed `POST /s0/admin/v1/NAME` to a running server.
+///
+/// `run_command` needs only `base.Outbound`, so tests play the server.
+///
+/// Rules kept here:
+/// - A command is sent once. If no answer comes it may still have happened, and the operator is told so.
+/// - What can't be undone is only tried out until `--yes` is there.
+/// - Keys come from the environment, never from arguments, and are never printed.
 namespace cli
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// The exit status of the process.
+pub const DONE: u8 = 0
+pub const FAILED: u8 = 1
+pub const MISUSED: u8 = 2
+pub const TROUBLE: u8 = 3
+
+/// Commands go where the operator says, also to private addresses. The real layers, for `main`:
+///
+///     provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
+pub const DIRECT: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Failed, and why.
+priv struct Trouble { why: str }
+
+/// Runs one command and gives the exit status. `args` come after the program's name.
+pub fn run_command(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if args.is_empty() || args[0] is "help" || args.contains("--help") || args.contains("-h") { return if say(manual()) && !args.is_empty() { DONE } else { MISUSED } }
+    try {
+        if args[0] == "health" { return health(args)? }
+        let o = read_order(args)?
+        let v = send(o)?
+        if o.json { return if say("${v.encode()}\n") { exit_of(o, v) } else { FAILED } }
+        let out = show(o.name, v, wall())
+        if o.held { out.push("\nNothing has changed yet. To do it, run the same command with --yes.\n") }
+        else if o.dry { out.push("\nNothing has changed, because of --dry-run.\n") }
+        if say(out) { exit_of(o, v) } else { FAILED }
+    } catch {
+        Misuse { why } => { std.sys.Stdio.eprintln("s0: $why"); MISUSED }
+        Trouble { why } => { std.sys.Stdio.eprintln("s0: $why"); FAILED }
+    }
+}
+
+priv fn exit_of(o: Order, v: std.json.Value) -> u8 { if o.name == "status" && text(v, "health") == "trouble" { TROUBLE } else { DONE } }
+
+/// `false` if nobody took it.
+priv fn say(s: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out(s)).is_ok() }
+priv fn wall() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+// ---- where to and who
+
+priv struct Place { scheme: str, host: str }
+
+/// `http://10.0.0.1:9000` in parts. The port stays in `host`, as the `Host` header has it.
+priv fn read_url(url: str) -> Place fails { Misuse } {
+    let bad = Misuse { why: "the server has to look like http://127.0.0.1:9000 or https://s0.example.com" }
+    let scheme = if url.starts_with("http://") { "http" } else if url.starts_with("https://") { "https" } else { fail bad.clone() }
+    let host = url[scheme.len() + 3..].clone()
+    if host.ends_with("/") { host = host[..host.len() - 1].clone() }
+    if host.is_empty() || (try http.parse_url("$scheme://$host/")).is_err() { fail bad.clone() }
+    for i in 0..host.len() { if host.byte(i) is '/' | '?' | '#' | '@' | ' ' { fail bad.clone() } }
+    // Clients leave out the usual port, and the signature covers what they send.
+    let usual = if scheme == "http" { ":80" } else { ":443" }
+    if host.ends_with(usual) { host = host[..host.len() - usual.len()].clone() }
+    Place { scheme: scheme.clone(), host: std.text.ascii_lower_str(host).clone() }
+}
+priv fn is_here(host: str) -> bool {
+    let end = if host.starts_with("[") { (host.find("]") ?? 0) + 1 } else { host.find(":") ?? host.len() }
+    let name = host[..end].clone()
+    if name == "localhost" || name == "[::1]" { return true }
+    let parts = name.split(".")
+    parts.len() == 4 && parts[0] == "127" && parts.all({ p => (std.num.parse_u64(p) ?? 256) <= 255 })
+}
+
+/// `None` if it is empty too.
+priv fn setting(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var_non_empty(name) }
+/// A pair from one source only, so that half of one key never meets half of another.
+priv fn keys() -> auth.Keys needs { std.sys.Env } fails { Misuse } {
+    for (a, s) in [("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
+        let access = setting(a)
+        let secret = setting(s)
+        if access.is_none() && secret.is_none() { continue }
+        if access is .Some(x) && secret is .Some(y) { return auth.Keys { access: x.clone(), secret: y.clone(), token: if a == "S0_ACCESS_KEY" { setting("S0_SESSION_TOKEN") ?? "" } else { "" }, aws_region: "us-east-1" } }
+        fail Misuse { why: "set both $a and $s" }
+    }
+    fail Misuse { why: "no key. Set S0_ACCESS_KEY and S0_SECRET_KEY, for example to the root key that the server showed at its first start" }
+}
+
+// ---- asking
+
+priv fn send(o: Order) -> std.json.Value needs { base.Outbound, std.sys.Env, std.sys.Clock } fails { Misuse, Trouble } {
+    let p = read_url(o.server ?? setting("S0_SERVER") ?? "http://127.0.0.1:9000")?
+    let k = keys()?
+    if p.scheme == "http" && !o.plain && !is_here(p.host) { fail Misuse { why: "${p.host} is another machine, and without TLS others could read the answers, tokens too. Use https, or add --plain-http on a private network" } }
+    let args = o.args.clone()
+    if o.name is "migrate.check" | "migrate.start" {
+        let access = setting("S0_FROM_ACCESS_KEY")
+        let secret = setting("S0_FROM_SECRET_KEY")
+        if access is .Some(x) && secret is .Some(y) { args.push(("access-key", x.clone())); args.push(("secret-key", y.clone())) }
+        else { fail Misuse { why: "set S0_FROM_ACCESS_KEY and S0_FROM_SECRET_KEY to a key of the old server" } }
+    }
+    let body = object(args)
+    let head = base.Head { method: "POST", path: "/s0/admin/v1/${o.name}", query: "", headers: [("host", p.host.clone()), ("content-type", "application/json")], length: .Some(body.len()), peer: "", tls: p.scheme == "https" }
+    auth.sign(mut head, k, std.enc.hex_str(std.crypto.sha256(body)), base.Now { mono: 0, wall: wall() })
+    let url = "${p.scheme}://${p.host}"
+    let r = try { base.Outbound.call(base.HttpCall { url: "$url${head.path}", head, body, timeout_ms: 60_000 })? } catch {
+        base.Unreachable { why } => fail Trouble { why: if o.changes && !o.dry { "no answer from $url: ${clean(why)}. The command may still have been carried out. Look at `s0 status` and `s0 job list` before you repeat it" } else { "no answer from $url: ${clean(why)}" } }
+    }
+    let said = std.text.from_utf8_lossy(r.body)
+    if r.status == 200 { return std.json.decode_value_bytes(r.body, 16) ?? (fail Trouble { why: "$url gave an answer that isn't JSON. Is it s0?" }) }
+    fail Trouble { why: refusal(o, r.status, said) }
+}
+
+priv fn object(args: Vec<(str, str)>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    for i in 0..args.len() {
+        if i > 0 { b.push_str(",") }
+        std.json.push_str(mut b, args[i].0)
+        b.push_str(":")
+        std.json.push_str(mut b, args[i].1)
+    }
+    b.push_str("}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Why the server said no: `{"error": ".."}` from the cluster, or the XML of S3 from the gateway.
+priv fn refusal(o: Order, status: u32, said: str) -> str {
+    let why = text(std.json.Value.parse(said) ?? std.json.Value.Null, "error")
+    if !why.is_empty() { return why }
+    let code = between(said, "<Code>", "</Code>")
+    match code {
+        "AccessDenied" => "this key may not do that. Its user needs a policy that allows the action s0:${o.name}",
+        "SignatureDoesNotMatch" | "InvalidAccessKeyId" => "the server doesn't know this key, or the secret is wrong",
+        "RequestTimeTooSkewed" => "the clocks of this machine and the server are more than 15 minutes apart",
+        "ServiceUnavailable" | "SlowDown" => if o.changes && !o.dry { "the cluster has no leader now, or didn't answer in time. The command may still have been carried out. Look at `s0 status` before you repeat it" } else { "the cluster has no leader now, or didn't answer in time. Try again" },
+        "" => "the server answered with status $status. Is it s0?",
+        _ => "${clean(code)}: ${clean(between(said, "<Message>", "</Message>"))}",
+    }
+}
+priv fn between(s: str, from: str, to: str) -> str {
+    let a = s.find(from) ?? { return "" }
+    let rest = s[a + from.len()..].clone()
+    let b = rest.find(to) ?? { return "" }
+    rest[..b].clone()
+}
+
+/// `s0 health`, for container health checks. It needs no key.
+priv fn health(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, std.sys.Env } fails { Misuse, Trouble } {
+    let what = "ready"
+    let url = setting("S0_SERVER") ?? "http://127.0.0.1:9000"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] is "live" | "ready" | "cluster" { what = args[i].clone() }
+        else if args[i] == "--server" && i + 1 < args.len() { url = args[i + 1].clone(); i += 1 }
+        else if args[i].starts_with("--server=") { url = args[i]["--server=".len()..].clone() }
+        else { fail Misuse { why: "usage: s0 health [live|ready|cluster] [--server URL]" } }
+        i += 1
+    }
+    let p = read_url(url)?
+    let head = base.Head { method: "GET", path: "/s0/health/$what", query: "", headers: [("host", p.host.clone())], length: .Some(0), peer: "", tls: p.scheme == "https" }
+    let r = try { base.Outbound.call(base.HttpCall { url: "${p.scheme}://${p.host}${head.path}", head, body: [], timeout_ms: 5_000 })? } catch {
+        base.Unreachable { why } => fail Trouble { why: "no answer from ${p.host}: ${clean(why)}" }
+    }
+    if r.status != 200 && r.status != 503 { fail Trouble { why: "${p.host} answered with status ${r.status}. Is it s0?" } }
+    let good = r.status == 200
+    let _ = say(if good { "yes\n" } else { "no\n" })
+    if good { DONE } else { FAILED }
+}

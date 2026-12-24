@@ -1,0 +1,176 @@
+/// What the disks hold: first a list, then the newest checkpoint, then the log after it.
+namespace restore
+
+/// Shards asked for at a time, and pieces of the log read at a time.
+priv const PAGE: u32 = 4096
+priv const AT_ONCE: u64 = 8
+/// All that the leader writes for itself comes after this. Uploads come before.
+priv const FROM: base.BlobId = base.BlobId { session: base.LEADER_SESSION, seq: 0 }
+
+priv struct Scan { id: u32, node: u32, fenced: bool, after: base.BlobId, done: bool, lost: bool, ask: u64, first: u64, sent: u64 }
+
+priv struct Seen { blob: base.BlobRef, kind: base.BlobKind, owner: Vec<u8>, at: Vec<Place> }
+
+/// Whether enough different shards of it were found.
+priv fn Seen.enough(s: Seen) -> bool {
+    let n: Set<u8> = Set.new()
+    for p in s.at { let _ = n.insert(p.shard) }
+    n.len() >= s.blob.code.data()
+}
+priv fn there(blobs: Map<base.BlobId, Seen>, id: base.BlobId) -> bool { if blobs.get_view(id) is .Some(s) { s.enough() } else { false } }
+
+/// A disk that may hold something. One that is out can often still be read.
+priv fn worth(r: Restore, d: base.Disk) -> bool { !(d.state is .Empty) && !r.gone.contains(d.node) }
+
+priv fn start_scan(mut r: Restore, mut out: base.Out) {
+    r.scans = []
+    r.blobs = Map.new()
+    r.fetches = []
+    r.todo = []
+    r.damaged = 0
+    r.checkpoint = .None
+    r.at = NIL
+    r.was = base.Cluster.empty()
+    r.passed = .None
+    r.pieces = []
+    r.desk.nodes = Map.new()
+    for c in [r.state.clone(), r.known.clone()] {
+        for d in c.disks {
+            if !worth(r, d) || r.desk.nodes.contains(d.id) { continue }
+            r.desk.nodes.insert(d.id, d.node)
+            r.scans.push(Scan { id: d.id, node: d.node, fenced: r.dry || r.flaw == .NoFence, after: FROM, done: false, lost: false, ask: 0, first: 0, sent: 0 })
+        }
+    }
+    for i in 0..r.scans.len() { ask_disk(mut r, i, true, mut out) }
+    if r.scans.is_empty() { give_up(mut r, "no disks to read") }
+}
+
+priv fn ask_disk(mut r: Restore, i: u64, fresh: bool, mut out: base.Out) {
+    let now = r.now.mono
+    if fresh { r.desk.last += 1; r.scans[i].ask = r.desk.last; r.scans[i].first = now }
+    r.scans[i].sent = now
+    let s = r.scans[i].clone()
+    // Before a disk says what it holds, it must refuse what an old leader still sends. Otherwise a piece could
+    // land just after, and that leader confirm a change with copies that the voters had promised earlier.
+    let q: base.DiskReq = if s.fenced { .Holds { after: s.after, max: PAGE } } else { .SetMap { ver: first_map(r.generation) } }
+    out.send(base.at_lane(s.node, .Disk, s.id), s.ask, .Read, .DiskReq { r: move q })
+}
+
+priv fn on_disk(mut r: Restore, id: u64, disk: u32, m: base.DiskRsp, mut out: base.Out) {
+    if r.phase is .Checkpoint | .Pieces {
+        for f in mut r.fetches { if hear(mut f, id, disk, m, mut r.desk, mut out) { break } }
+        settle(mut r, mut out)
+        return
+    }
+    if !(r.phase is .Scan) { return }
+    let .Some(i) = r.scans.find_index({ s => s.id == disk && s.ask == id && !s.done && !s.lost }) else { return }
+    if !r.scans[i].fenced {
+        // A disk that can't be written any more needs no fence, and may still be read.
+        if m is .Ok | .Broken { .. } { r.scans[i].fenced = true; ask_disk(mut r, i, true, mut out) }
+        return
+    }
+    match m {
+        .Holds { shards, more } => {
+            for h in shards {
+                if h.blob.id <= FROM || !repair.sane(h.blob) { continue }
+                let at = Place { disk, shard: h.shard }
+                if r.blobs.contains(h.blob.id) {
+                    let _ = r.blobs.modify(h.blob.id) { s => if s.blob == h.blob && !s.at.contains(at) { s.at.push(at) } }
+                } else { r.blobs.insert(h.blob.id, Seen { blob: h.blob, kind: h.kind, owner: h.owner.clone(), at: [at] }) }
+            }
+            if more && !shards.is_empty() && shards[shards.len() - 1].blob.id > r.scans[i].after {
+                r.scans[i].after = shards[shards.len() - 1].blob.id
+                ask_disk(mut r, i, true, mut out)
+            } else { r.scans[i].done = true }
+        }
+        _ => { r.scans[i].lost = true }
+    }
+    scanned(mut r, mut out)
+}
+
+priv fn scan_time(mut r: Restore, mut out: base.Out) {
+    for i in 0..r.scans.len() {
+        let s = r.scans[i].clone()
+        if s.done || s.lost { continue }
+        if r.now.mono - s.first > GIVE_UP { r.scans[i].lost = true } else if r.now.mono - s.sent > AGAIN { ask_disk(mut r, i, false, mut out) }
+    }
+    scanned(mut r, mut out)
+}
+
+priv fn scanned(mut r: Restore, mut out: base.Out) {
+    if r.scans.any({ s => !s.done && !s.lost }) { return }
+    enter(mut r, .Checkpoint)
+    for s in r.blobs.values_view() { if (s.kind is .Checkpoint) && s.enough() { r.todo.push(s.blob.id) } }
+    // Numbers rise with the term, and within it. The newest one is read first, so it is last in the list.
+    r.todo.sort()
+    if r.flaw == .OldCheckpoint { r.todo.reverse() }
+    settle(mut r, mut out)
+}
+
+/// Takes what was read, and starts reading the next.
+priv fn settle(mut r: Restore, mut out: base.Out) {
+    loop {
+        if !(r.phase is .Checkpoint | .Pieces) { return }
+        let ready = std.mem.take(mut r.fetches)
+        let news = false
+        for f in move ready {
+            match f.how {
+                .Busy => r.fetches.push(move f),
+                .Broken => { news = true; r.damaged += 1 }
+                .Done => { news = true; if r.phase is .Checkpoint { take_checkpoint(mut r, f.blob, f.result) } else { take_piece(mut r, f.result) } }
+            }
+        }
+        if r.phase is .Checkpoint && r.checkpoint.is_some() {
+            enter(mut r, .Pieces)
+            list_pieces(mut r)
+            continue
+        }
+        let most: u64 = if r.phase is .Checkpoint { 1 } else { AT_ONCE }
+        while r.fetches.len() < most && !r.todo.is_empty() {
+            let id = r.todo[r.todo.len() - 1]
+            r.todo.truncate(r.todo.len() - 1)
+            let .Some(s) = r.blobs.get_view(id) else { continue }
+            let f = fetch(s.blob, s.at)
+            go(mut f, mut r.desk, mut out)
+            r.fetches.push(move f)
+            news = true
+        }
+        if !news && r.fetches.is_empty() {
+            if r.phase is .Pieces { conclude(mut r, mut out); return }
+            // Nothing was flushed yet, so the log begins at its beginning.
+            enter(mut r, .Pieces)
+            list_pieces(mut r)
+            continue
+        }
+        if !news { return }
+        if !r.fetches.is_empty() && r.fetches.find_index({ f => f.how != .Busy }).is_none() { return }
+    }
+}
+
+priv fn take_checkpoint(mut r: Restore, blob: base.BlobRef, data: Vec<u8>) {
+    let .Ok(c) = try base.decode<base.Checkpoint>(data) else { r.damaged += 1; return }
+    if !whole(c, { id => there(r.blobs, id) }) {
+        if r.passed is .Some(p) && p.index >= c.at.index { return }
+        r.passed = .Some(c.at)
+        return
+    }
+    r.checkpoint = .Some(blob)
+    r.at = c.at
+    r.was = c.cluster.clone()
+}
+
+priv fn list_pieces(mut r: Restore) {
+    r.todo = []
+    for s in r.blobs.values_view() {
+        if !(s.kind is .Piece) || !s.enough() { continue }
+        // The owner says what a piece holds. If that can't be read, the piece may still be good.
+        let need = try { let p = base.decode<raft.Span>(s.owner)?; p.last.index > r.at.index && p.term >= r.at.term } catch { std.Malformed { .. } => true }
+        if need { r.todo.push(s.blob.id) }
+    }
+    r.todo.sort()
+}
+
+priv fn take_piece(mut r: Restore, data: Vec<u8>) {
+    let .Ok(p) = try base.decode<base.Piece>(data) else { r.damaged += 1; return }
+    r.pieces.push(move p)
+}
