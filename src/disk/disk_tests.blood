@@ -218,3 +218,31 @@ test "a disk finds out how big it is, and opens again" {
         }
     }
 }
+
+test "a large shard read in pieces, after a free and after damage" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let c = Cell.of(open_with("/d", 1, SMALL)?)
+        assert one(c, put(1, 50000)) is .Stored
+        let data = bytes_of(1, 50000)
+        for (off, len) in [(0u64, 4096u64), (4096, 8192), (5000, 1), (49999, 1), (0, 50000), (50000, 0)] {
+            assert read(c, .Read { id: bid(1), shard: 0, off, len }) is .Data { off: from, data: got } && got == data.slice(from, from + got.len()) && from <= off && from + got.len() >= off + len
+        }
+        assert read(c, .Read { id: bid(1), shard: 0, off: 49999, len: 2 }) is .Damaged
+        // Another shard of the blob, and the blob after it was freed.
+        assert read(c, .Read { id: bid(1), shard: 1, off: 0, len: 10 }) is .Missing
+        assert one(c, .Free { ids: [bid(1)] }) is .Ok
+        assert read(c, .Read { id: bid(1), shard: 0, off: 0, len: 10 }) is .Missing
+        // The blocks go to someone else, then the shard comes back in other ones.
+        assert one(c, put(2, 50000)) is .Stored
+        assert one(c, put(1, 50000)) is .Stored
+        assert whole(c, 1, 50000) && whole(c, 2, 50000) && whole(c, 1, 50000)
+        // One bad block, which other pieces don't notice.
+        let ext = (Shared.with_mutex(c.h) { mut h => if h.slots[slot_of(bid(1), 0)] is .Some(k) { k.ext } else { 0 } })
+        let big: Option<std.os.Fd> = try std.sys.Fs.open("/d/large", .ReadWrite)
+        let ok = if move big is .Some(fd) { let r = (try std.sys.Fs.write_at(fd, ext * base.BLOCK + 9000, [1, 2, 3])).ok().is_some(); std.sys.Fs.close_quiet(move fd); r } else { false }
+        assert ok && ext > 0
+        assert read(c, .Read { id: bid(1), shard: 0, off: 0, len: 8192 }) is .Data { .. }
+        assert read(c, .Read { id: bid(1), shard: 0, off: 8192, len: 10 }) is .Damaged
+        Cell.done(move c)
+    }
+}
