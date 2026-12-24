@@ -4,11 +4,11 @@
 
 ## Answer
 
-- **Small objects: s0 is far ahead.** About 5.5 times RustFS on synced 4 KB PUTs and 8 times on GETs, best setting of each.
+- **Small objects: s0 is far ahead.** About 5.8 times RustFS on synced 4 KB PUTs and 8 times on GETs, best setting of each.
 - **Large objects: s0 is ahead on many requests at once, and behind on some reads.** It saves a checkpoint 14% faster than RustFS and loads a model 13% faster, both close to the noise of this machine. RustFS reads whole 128 MiB objects 46% faster.
 - **Slow clients:** with 2,000 slow uploads open, small reads keep a p99 of 2 ms. RustFS takes 3.4 s and SeaweedFS 7.3 s.
 - **8 of the 13 targets pass.** The misses are PUT p99 at 64 and 256 connections, CPU per byte for large reads and for large uploads, and reads during a checkpoint.
-- **After a crash s0 is slower to start than RustFS:** 1.6 s against 0.2 s, after about 400,000 small writes.
+- **After a crash s0 is slower to start than RustFS:** 1.6 s against 0.2 s, after about 300,000 small writes.
 
 "s0 before" is the first full run on the same day (commit `237044b`). "s0" is commit `ca10123`, after the fixes that this run led to: MD5 of several uploads at once, fewer copies, four readers for each disk, small requests before uploads, metadata in tables, and direct writes.
 
@@ -107,7 +107,7 @@
 | Large reads, 1.1 GB per CPU-second | Copies and the double check of block sums, from a profile of the earlier version |
 | Large uploads, 0.47 GB per CPU-second | It was 0.50 one version earlier, so it sits at the mark. MD5 was 38% of the CPU before it was shared between uploads |
 | PUT p99, 64 connections | 7.8 ms one version earlier, 8.7 now. Within the noise of the mark |
-| PUT p99, 256 connections | 256 waiting requests at 18,600/s take 14 ms on average, so 8 ms needs more PUT/s first. The p99 rose from 23 to 39 ms when metadata went to tables. A table flush is the likely cause (a guess) |
+| PUT p99, 256 connections | 256 waiting requests at 18,600/s take 14 ms on average, so 8 ms needs more PUT/s first. The p99 rose from 23 ms to between 35 and 39 when metadata went to tables. A table flush is the likely cause (a guess) |
 
 **One change cost something.** Direct writes of large shards (PR 113) cut reads during a checkpoint from about 100 to 18 ms, but images of 115 KB are written 27% slower than just before it (4,480 to 3,252 per second), and large reads and writes lost about a tenth.
 
