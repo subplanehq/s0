@@ -109,6 +109,7 @@ pub struct Replicate {
     pub grace: u64
     ring: crypt.Ring
     cluster: Vec<u8>
+    generation: u64
     now: base.Now
     lanes: Vec<Lane>
     chains: Map<u64, Chain>
@@ -134,7 +135,7 @@ pub struct Replicate {
 
 /// `state` names the source in every copy, so it has to be the real one.
 pub fn Replicate.new(me: base.Addr, ring: crypt.Ring, state: base.Cluster) -> Replicate {
-    Replicate { me, feed: notify.Feed.new(me, .Replicate), flaw: .None, grace: SETTLE, ring: ring.clone(), cluster: state.id.clone(), now: base.Now { mono: 0, wall: 0 }, lanes: [], chains: Map.new(), names: Map.new(),
+    Replicate { me, feed: notify.Feed.new(me, .Replicate), flaw: .None, grace: SETTLE, ring: ring.clone(), cluster: state.id.clone(), generation: state.generation, now: base.Now { mono: 0, wall: 0 }, lanes: [], chains: Map.new(), names: Map.new(),
         events: Map.new(), tasks: Map.new(), asks: Map.new(), calls: Map.new(), ready: [], loaded: 0, told: 0, copied: 0, copied_bytes: 0, deleted: 0, failed: 0, skipped: 0, dropped: 0, trouble: "" }
 }
 
@@ -428,7 +429,7 @@ priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, d: notify.Done, mut out:
             let s = try { seen(k, r)? } catch { std.Malformed { .. } => return odd }
             if k.stage == .Head { return with_copy(mut a, n, mut k, .Some(s), mut out) }
             if k.stage == .Version { return if is_it(k, s) { change_copy(mut a, n, mut k, s, mut out) } else { next_row(mut a, n, mut k, mut out) } }
-            if s.mark is .Some(m) && m.pos == k.obj.pos && weaker(s.lock, k.obj.lock) { return fix_lock(mut a, n, mut k, s) }
+            if s.mark is .Some(m) && m.vid == k.obj.vid && weaker(s.lock, k.obj.lock) { return fix_lock(mut a, n, mut k, s) }
             .Done
         }
         .List => {
@@ -491,13 +492,13 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
         return list_copies(mut a, n, mut k, "", "")
     }
     let there: There = match s { .None => There.Absent, .Some(x) => match x.mark { .Some(m) => There.Ours { pos: m.pos }, .None => There.Foreign } }
-    let act = if a.flaw == .Blind { if k.obj.deleted { Act.Delete } else { Act.Replace } } else { decide(there, k.obj.pos, k.obj.deleted) }
+    let act = if a.flaw == .Blind { if k.obj.deleted { Act.Delete } else { Act.Replace } } else { decide(there, rank(a.generation, k.obj.pos), k.obj.deleted) }
     let etag = match s { .Some(x) => x.etag.clone(), .None => "" }
     k.cond = if a.flaw == .Blind { [] } else if act == .Create { [("if-none-match", "*")] } else { [("if-match", "\"$etag\"")] }
     match act {
         .Nothing => {
             // The data arrived earlier. Its lock may have been refused, or changed since.
-            if s is .Some(x) && there == (There.Ours { pos: k.obj.pos }) && !k.obj.deleted && weaker(x.lock, k.obj.lock) && a.flaw != .NoLock { return fix_lock(mut a, n, mut k, x) }
+            if s is .Some(x) && there == (There.Ours { pos: rank(a.generation, k.obj.pos) }) && !k.obj.deleted && weaker(x.lock, k.obj.lock) && a.flaw != .NoLock { return fix_lock(mut a, n, mut k, x) }
             .Done
         }
         .Delete => {
@@ -521,7 +522,7 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
 priv fn object_headers(a: Replicate, k: Task) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = []
     for x in k.obj.headers { if x.0 != MARK { h.push(x.clone()) } }
-    h.push((MARK, Mark { origin: k.origin.clone(), pos: k.obj.pos, place: place(k.to, k.e.key), vid: k.obj.vid.clone() }.text()))
+    h.push((MARK, Mark { origin: k.origin.clone(), pos: rank(a.generation, k.obj.pos), place: place(k.to, k.e.key), vid: k.obj.vid.clone() }.text()))
     if !k.obj.tags.is_empty() {
         let t = ""
         for x in k.obj.tags {
@@ -678,12 +679,15 @@ priv fn fix_lock(mut a: Replicate, n: u64, mut k: Task, s: Seen) -> End {
     if !shorter(s.lock, k.obj.lock) { return set_hold(mut a, n, mut k) }
     let x = base.Xml.new()
     x.open("Retention ${bucket.XMLNS}")
-    x.leaf("Mode", mode_name(k.obj.lock.mode))
-    // Never earlier than what the copy has: a stronger mode mustn't shorten it.
+    // Never less than what the copy has: a longer date mustn't weaken the mode, and a stronger mode mustn't shorten it.
+    let strict = (s.lock.mode is .Compliance) && s.lock.until_ms > a.now.wall
+    x.leaf("Mode", mode_name(if strict { .Compliance } else { k.obj.lock.mode }))
     let t = std.num.max(until(k.obj.lock), if s.lock.mode is .None { 0 } else { s.lock.until_ms })
     x.leaf("RetainUntilDate", bucket.iso(t))
     x.close("Retention")
     let w = want(k, "PUT", [("retention", ""), ("versionId", s.vid.clone())])
+    // Any other mode than governance needs this, also a stronger one.
+    if (s.lock.mode is .Governance) && !(k.obj.lock.mode is .Governance) { w.headers.push(("x-amz-bypass-governance-retention", "true")) }
     document(mut w, x.finish())
     call(mut a, n, mut k, .Retention, move w)
     .Wait
@@ -727,7 +731,7 @@ priv fn stats(mut a: Replicate, mut out: base.Out) {
 impl base.Actor for Replicate {
     fn on_mail(mut a: Replicate, now: base.Now, move m: base.Mail, mut out: base.Out) {
         a.now = now
-        if m.msg is .State { s } { a.cluster = s.id.clone(); return }
+        if m.msg is .State { s } { a.cluster = s.id.clone(); a.generation = s.generation; return }
         if m.msg is .MetaRsp { r } && a.feed.hear(now, m.id, r, mut out) is .Some(n) { news(mut a, n); return }
         let .Some(n) = a.asks.remove(m.id) else { return }
         let .Some(k) = a.tasks.remove(n) else { return }
