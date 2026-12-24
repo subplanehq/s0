@@ -117,7 +117,7 @@ test "every role on this machine has exactly one seat" {
 
 test "with disks, no seat is shared by a disk and anything else" {
     let s = Seats { node: 0, gates: 2, blobs_at_gates: true, disks: [7, 9], linked: false }
-    assert s.count() == s.gates + 3 + 2 * (1 + READERS + LOADERS)
+    assert s.count() == s.gates + 3 + 2 * (1 + s.readers() + s.lanes)
     let id = base.BlobId { session: 1, seq: 1 }
     let read = base.DiskReq.Read { id, shard: 0, off: 0, len: 1 }
     let seen: Vec<u64> = [s.store(), s.log()]
@@ -137,14 +137,26 @@ test "with disks, no seat is shared by a disk and anything else" {
 
 test "every reader's seat leads back to its disk's first reader, and no other seat does" {
     for gates in 1..4 { for disks in 0..4 { for linked in [false, true] {
-        let s = Seats { node: 0, gates, blobs_at_gates: true, disks: Vec.filled(disks, 7), linked }
+        let s = Seats { node: 0, gates, blobs_at_gates: true, disks: Vec.filled(disks, 7), linked, lanes: gates }
         let firsts: Vec<Option<u64>> = Vec.filled(s.count() + 2, .None)
         for i in 0..disks {
-            for j in 0..READERS { firsts[s.reader(i, j)] = .Some(s.reader(i, 0)) }
-            for j in 0..LOADERS { assert s.loader(i, j) < s.watch() && s.loader(i, j) != s.writer(i) && s.links() != .Some(s.loader(i, j)) }
+            for j in 0..s.readers() { firsts[s.reader(i, j)] = .Some(s.reader(i, 0)) }
+            for j in 0..s.lanes { assert s.loader(i, j) < s.watch() && s.loader(i, j) != s.writer(i) && s.links() != .Some(s.loader(i, j)) }
         }
         for seat in 0..firsts.len() { assert s.readers_of(seat) == firsts[seat] }
     } } }
+}
+
+test "every disk has its threads, however many disks there are, or the server says that it can't" {
+    for threads in [0u64, 20, 64, 100, 254, 510] { for disks in 0..130 {
+        let s = Seats { node: 0, gates: 4, blobs_at_gates: true, disks: Vec.filled(disks, 7), linked: true }
+        let fits = s.fit(threads)
+        let all = s.count() + 1 + CALLERS.len() * AT_ONCE + 2
+        assert fits == (all <= threads) && s.lanes >= 1 && s.lanes <= 4
+        if threads >= 254 && disks <= 8 { assert fits && s.lanes == 4 }
+        if threads >= 254 && disks <= 47 { assert fits }
+        if fits && s.lanes < 4 { s.lanes += 1; assert s.count() + 1 + CALLERS.len() * AT_ONCE + 2 > threads }
+    } }
 }
 
 priv fn stranger(path: str, method: str) -> base.Mail {
