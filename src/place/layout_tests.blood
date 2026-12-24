@@ -346,6 +346,57 @@ test "the log outlives all its disks on machines with different numbers of disks
     }
 }
 
+/// `logs_apart`, by trying every set.
+priv fn apart_slowly(c: base.Cluster) -> bool {
+    for down in sets(c.nodes.len().to_u32(), c.promise) { if log_without(c, down, c.promise).0 == 0 { return false } }
+    true
+}
+test "logs_apart agrees with trying every set of silent machines" {
+    for n in 3u32..13u32 { for d in 1u32..5u32 {
+        let c = with_voters(Vec.filled(n.to_u64(), d))
+        assert (n, d, logs_apart(c)) == (n, d, d > 1 || (n != 3 && n != 4 && n != 6 && n != 7))
+        // It stays when machines go down.
+        let was = logs_apart(c)
+        for h in 0..c.promise { mark(mut c, h, .Down) }
+        assert logs_apart(c) == was
+    } }
+    verify.property(.{ name: "apart", trials: 120 }) { mut t =>
+        let per: Vec<u32> = []
+        for _ in 0..t.uint_span(3, 9) { per.push(t.uint_span(1, 4).to_u32()) }
+        let c = with_voters(per)
+        // Some groups are missing, so that both answers come up.
+        let keep = t.uint_span(1, 11)
+        let some: Vec<base.Group> = []
+        for g in c.groups { if t.pick(10) < keep { some.push(g.clone()) } }
+        c.groups = move some
+        logs_apart(c) == apart_slowly(c)
+    }
+}
+test "logs_apart on one machine: any one disk may be silent" {
+    for d in 1u32..13u32 {
+        let c = with_voters([d])
+        let all = true
+        for x in c.disks {
+            let ok = false
+            for g in c.groups {
+                let set = avoids(c.voters, g)
+                let there: Vec<bool> = []
+                let off: u64 = 0
+                for y in g.disks { there.push(y != x.id); if y != x.id && !set.contains(y) { off += 1 } }
+                if !set.is_empty() && off >= g.code.data() && safe(c, g.code, g.disks, there, 0) { ok = true }
+            }
+            if !ok { all = false }
+        }
+        assert (d, logs_apart(c)) == (d, all)
+    }
+}
+test "with 5 machines of one disk each, two silent ones leave only disks with a log" {
+    let c = with_voters([1, 1, 1, 1, 1])
+    assert logs_apart(c)
+    for n in 0u32..5u32 { if !c.voters.any({ v => v.node == n }) { mark(mut c, n, .Down) } }
+    // Writes go on today, though this is more than the promise.
+    assert log_outlives(c) == .Some(false)
+}
 test "64 machines with 12 disks each" {
     let c = example(63, 12)
     add(mut c, 63, "", 12, 1 << 40)
