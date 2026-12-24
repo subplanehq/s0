@@ -56,11 +56,22 @@ priv fn implied(h: History, n: u64) -> bool {
     }
     false
 }
-pub fn History.check(h: History, name: str) -> verify.Proof<verify.Call<Done>> { judged(h, name, false) }
-priv fn judged(h: History, name: str, all: bool) -> verify.Proof<verify.Call<Done>> {
+/// A write without an answer, whose value nobody read. It need not have happened, so answers that fit without it are
+/// fine. Every such write doubles the search.
+priv fn unseen(h: History, n: u64) -> bool {
+    let a = h.items[n]
+    let .Put { val, .. } = a.done.what else { return false }
+    a.done.got.is_none() && !h.items.any({ b => b.key == a.key && b.done.got == .Some(Got.Saw { val }) })
+}
+pub fn History.check(h: History, name: str) -> verify.Proof<verify.Call<Done>> {
+    let p = judged(h, name, false, true)
+    if p is .Proved { .. } | .Bounded { .. } { p } else { judged(h, name, false, false) }
+}
+priv fn judged(h: History, name: str, all: bool, few: bool) -> verify.Proof<verify.Call<Done>> {
     let calls: Vec<verify.Call<Done>> = []
     for n in 0..h.items.len() {
         if !all && implied(h, n) { continue }
+        if few && unseen(h, n) { continue }
         let i = h.items[n]
         if i.to is .Some(t) { calls.push(verify.Call.completed(i.client, i.from, t, i.key, i.done)) }
         else { calls.push(verify.Call.indeterminate(i.client, i.from, i.key, i.done)) }
