@@ -2,18 +2,18 @@
 namespace server
 
 /// One box per seat. A sender appends under a short lock and wakes the owner's poller.
-pub linear struct Post { boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, pub seats: Seats }
+pub linear struct Post { boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, pub seats: Seats }
 
 /// `wakers` has one for each seat, in order.
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
     for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
     let gates = seats.gates
-    Post { boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), seats: move seats }
+    Post { boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), seats: move seats }
 }
 
 /// Brings `away` to the other seats, and leaves it empty. One seat's mail to another stays in order.
-/// Mail that no seat of this machine takes is dropped: there are no links to other machines yet.
+/// Mail that no seat takes is dropped.
 pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
     if away.is_empty() { return }
     let sorted: Vec<Vec<base.Mail>> = []
@@ -35,6 +35,13 @@ pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) {
     todo.append_move(move got)
 }
 
+/// Mail for one seat, whatever its address says.
+pub fn Post.put(p: Post, seat: u64, m: base.Mail) {
+    let bag: Vec<base.Mail> = [m.clone()]
+    p.boxes[seat].with { mut b => b.append_move(std.mem.take(mut bag)) }
+    p.wakers[seat].wake()
+}
+
 /// Asks every seat to finish.
 pub fn Post.ask_to_stop(p: Post) {
     p.stop.store(true, .Release)
@@ -53,6 +60,26 @@ pub fn Post.store_closed(p: Post) {
 }
 pub fn Post.is_store_open(p: Post) -> bool { p.store_open.load(.Acquire) }
 
+/// The root user exists, so the gateways may let clients in.
+pub fn Post.open_doors(p: Post) {
+    p.ready.store(true, .Release)
+    for i in 0..p.seats.gates { p.wakers[i].wake() }
+}
+pub fn Post.is_open(p: Post) -> bool { p.ready.load(.Acquire) }
+
+/// The operator's word also ends a restart that has begun.
+pub fn Post.stop_for_good(p: Post) {
+    p.again.store(false, .Release)
+    p.ask_to_stop()
+}
+
+/// Asks every seat to finish, and `main` to start again then.
+pub fn Post.ask_for_restart(p: Post) {
+    p.again.store(true, .Release)
+    p.ask_to_stop()
+}
+pub fn Post.wants_restart(p: Post) -> bool { p.again.load(.Acquire) }
+
 /// A thread broke, so the whole server stops.
 pub fn Post.fail_all(p: Post) {
     p.failed.store(true, .Release)
@@ -61,11 +88,13 @@ pub fn Post.fail_all(p: Post) {
 pub fn Post.has_failed(p: Post) -> bool { p.failed.load(.Acquire) }
 
 pub fn Post.close(move p: Post) {
-    let Post { boxes, wakers, stop, open, store_open, failed, .. } = move p
+    let Post { boxes, wakers, stop, open, store_open, failed, again, ready, .. } = move p
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move open)
     let _ = std.sync.Atomic.into_inner(move store_open)
     let _ = std.sync.Atomic.into_inner(move failed)
+    let _ = std.sync.Atomic.into_inner(move again)
+    let _ = std.sync.Atomic.into_inner(move ready)
     for b in move boxes { let _ = std.sync.Mutex.into_inner(move b) }
     for w in move wakers { std.sys.Waker.release(move w) }
 }

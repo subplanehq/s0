@@ -1,0 +1,40 @@
+namespace server
+
+priv fn event(id: u64, e: base.HttpEv) -> base.Mail { base.Mail { from: base.at(0, .Http), to: base.at(0, .S3), id, class: .Read, msg: .HttpEv { e: e.clone() } } }
+
+test "pieces of uploads wait, take turns by size, and stay in order" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let late = Late.new()
+        let sent: Vec<(u64, u64)> = []
+        let got: Vec<(u64, u64)> = []
+        let todo: Vec<base.Mail> = []
+        let turns: u64 = 0
+        for n in 0..t.pick(60) {
+            let id = t.pick(4)
+            // The size tells which one it is.
+            let m = event(id, if t.pick(4) == 0 { .Sent { bytes: n } } else { .Body { data: Vec.filled(n, 7u8) } })
+            sent.push((id, n))
+            if late.wants(m) { late.push(move m) } else { todo.push(move m) }
+            if t.pick(5) == 0 || n == 59 { let _ = late.take(100, mut todo) }
+            for x in std.mem.take(mut todo) { got.push((x.id, size_of(x))) }
+        }
+        while !late.is_empty() {
+            turns += 1
+            let left = late.take(100, mut todo)
+            let bytes: u64 = 0
+            for x in std.mem.take(mut todo) { if (x.msg is .HttpEv { e }) && (e is .Body { data }) { bytes += data.len() }; got.push((x.id, size_of(x))) }
+            // At most one piece over the limit, and nothing is left behind while there is room.
+            if bytes >= 160 || (left > 0 && !late.is_empty()) { return false }
+        }
+        let fine = got.len() == sent.len() && turns <= 60
+        for id in 0..4 {
+            let a: Vec<u64> = []
+            let b: Vec<u64> = []
+            for x in sent { if x.0 == id { a.push(x.1) } }
+            for x in got { if x.0 == id { b.push(x.1) } }
+            if a != b { fine = false }
+        }
+        fine
+    }
+}
+priv fn size_of(m: base.Mail) -> u64 { if m.msg is .HttpEv { e } { match e { .Body { data } => data.len(), .Sent { bytes } => bytes, _ => 0 } } else { 0 } }
