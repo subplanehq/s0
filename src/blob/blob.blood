@@ -51,13 +51,15 @@ priv struct Rank {
 }
 
 /// A cluster state and what follows from it.
-priv struct Outlook { state: base.Cluster, homes: Map<u32, (u32, bool)>, ranks: Vec<Rank>, apart: Vec<Rank>, voter_disks: Vec<u32> }
+priv struct Outlook { state: base.Cluster, broad: bool, homes: Map<u32, (u32, bool)>, ranks: Vec<Rank>, apart: Vec<Rank>, voter_disks: Vec<u32> }
 
 priv struct Known { own: Vec<u32>, all: Vec<u32> }
 
 pub struct Blob {
     pub me: base.Addr
     state: base.Cluster
+    /// Machines that are marked down count too, each as soon as it answers.
+    broad: bool
     /// By disk: its machine, and whether shards on it count.
     homes: Map<u32, (u32, bool)>
     /// The groups that can be written to, best first. `apart` is for log pieces: first groups that outlive the
@@ -102,7 +104,7 @@ pub struct Blob {
 }
 
 pub fn Blob.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Blob {
-    let a = Blob { me, state: base.Cluster.empty(), homes: Map.new(), ranks: [], apart: [], voter_disks: [], ahead: .None, session: 0, leader: me.node, session_ask: 0,
+    let a = Blob { me, state: base.Cluster.empty(), broad: false, homes: Map.new(), ranks: [], apart: [], voter_disks: [], ahead: .None, session: 0, leader: me.node, session_ask: 0,
         session_sent: 0, seq: 0, dice: seed ^ (me.node.to_u64() << 32) ^ me.lane.to_u64(), last: 0, names: Map.new(), writes: Map.new(), reads: Map.new(), frees: Map.new(),
         asks: Map.new(), suspect: Map.new(), heard: Map.new(), quiet: Set.new(), probed: 0, heads: Map.new(), heads_before: Map.new(), heads_size: 0, stats_at: 0, stored: 0, bytes_in: 0, bytes_out: 0,
         failed: 0, rebuilt: 0, wrong: 0 }
@@ -135,25 +137,25 @@ priv fn next(mut a: Blob) -> u64 { a.last += 1; a.last }
 
 /// Takes over a cluster state and works out which groups can be written to.
 priv fn learn(mut a: Blob, move s: base.Cluster) {
+    let same = (s.generation, s.ver) == (a.state.generation, a.state.ver)
     a.state = move s
     a.voter_disks = []
     for v in a.state.voters { a.voter_disks.push(v.log_disk); a.voter_disks.push(v.note_disk) }
-    find_homes(mut a, false)
-    if !a.apart.is_empty() || a.state.groups.is_empty() { return }
-    // Without the machines that are marked down no log piece can be stored, not even the one that marks them up
-    // again. So they count too, each as soon as it answers.
-    find_homes(mut a, true)
+    find_homes(mut a, same && a.broad)
+    // Those that are marked down get asked whether they are back, see `pick_group`.
     for n in a.state.nodes {
         if !(n.state is .Down) { continue }
         let lately = if a.heard.lookup(n.id) is .Some(t) { t + 2 * AGAIN > a.probed } else { false }
         if !lately { let _ = a.quiet.insert(n.id) }
     }
+    if a.apart.is_empty() && !a.state.groups.is_empty() { find_homes(mut a, true) }
 }
 /// Which machine each disk is in and whether shards on it count, and with that the groups for new blobs.
-priv fn find_homes(mut a: Blob, down_too: bool) {
+priv fn find_homes(mut a: Blob, broad: bool) {
+    a.broad = broad
     a.homes = Map.new()
     let up: Map<u32, bool> = Map.new()
-    for n in a.state.nodes { up.insert(n.id, (n.state is .Up) || (n.state is .Leaving) || (down_too && (n.state is .Down))) }
+    for n in a.state.nodes { up.insert(n.id, (n.state is .Up) || (n.state is .Leaving) || (broad && (n.state is .Down))) }
     for d in a.state.disks {
         let ok = ((d.state is .Up) || (d.state is .Leaving)) && (up.lookup(d.node) ?? false)
         a.homes.insert(d.id, (d.node, ok))
@@ -224,6 +226,7 @@ priv fn node_of(a: Blob, disk: u32) -> u32 {
 priv fn swap_ahead(mut a: Blob) {
     let .Some(x) = std.mem.replace(mut a.ahead, .None) else { return }
     std.mem.swap(mut a.state, mut x.1.state)
+    std.mem.swap(mut a.broad, mut x.1.broad)
     std.mem.swap(mut a.homes, mut x.1.homes)
     std.mem.swap(mut a.ranks, mut x.1.ranks)
     std.mem.swap(mut a.apart, mut x.1.apart)
@@ -236,7 +239,7 @@ priv fn looks_ahead(a: Blob, kind: base.BlobKind, session: u64) -> bool {
 }
 priv fn on_ahead(mut a: Blob, session: u64, s: base.Cluster, now: base.Now, mut out: base.Out) {
     if (s.generation, s.ver) <= (a.state.generation, a.state.ver) { return }
-    a.ahead = .Some((session, Outlook { state: base.Cluster.empty(), homes: Map.new(), ranks: [], apart: [], voter_disks: [] }))
+    a.ahead = .Some((session, Outlook { state: base.Cluster.empty(), broad: false, homes: Map.new(), ranks: [], apart: [], voter_disks: [] }))
     swap_ahead(mut a)
     learn(mut a, s.clone())
     swap_ahead(mut a)
@@ -283,8 +286,23 @@ priv fn without_suspects(a: Blob, g: base.Group, piece: bool, now: base.Now) -> 
 
 /// A group for a new blob, and whether it keeps the promise with only the disks that answer. The cluster
 /// state may not know yet that a machine is gone. To write that down takes a log piece, which must find
-/// a group without that machine, even one of another code.
+/// a group without that machine, even one of another code. The marks may be wrong the other way too: a machine that
+/// is marked down answers again, and only a piece can mark it up. So if a piece finds no group without such machines,
+/// they count as well.
 priv fn pick_group(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(base.Group, bool)> {
+    let x = pick_known(mut a, kind, now)
+    if a.broad || !(kind is .Piece) || !down_answers(a) { return x }
+    if x is .Some(y) && y.1 { return x }
+    find_homes(mut a, true)
+    pick_known(mut a, kind, now)
+}
+/// Whether a machine that is marked down answers.
+priv fn down_answers(a: Blob) -> bool {
+    for n in a.state.nodes { if (n.state is .Down) && !a.quiet.contains(n.id) { return true } }
+    false
+}
+/// The same, with only the machines that count now.
+priv fn pick_known(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(base.Group, bool)> {
     let piece = kind is .Piece
     let good: Option<u64> = .None
     let best: Option<u64> = .None
