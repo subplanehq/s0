@@ -3,6 +3,8 @@
 namespace repair
 
 priv const SCRUB: u8 = 255
+/// Why a build failed for good: what is missing or damaged stays so.
+priv const TOO_FEW: str = "too few good shards"
 /// Orders worked on at once, and bytes of shards in memory for them.
 priv const JOBS: u64 = 16
 priv const MEMORY: u64 = 67108864
@@ -389,7 +391,7 @@ priv fn agree(mut j: Job) -> str {
         for s in mut seen { if same_blob(j.srcs[s.0], j.srcs[i]) { s.1 += 1; new = false } }
         if new { seen.push((i, 1)) }
     }
-    if seen.is_empty() { return if missing > 0 { "the blob is gone" } else { "no shard can be read" } }
+    if seen.is_empty() { return if missing > 0 { too_few(j) } else { "no shard can be read" } }
     seen.sort_by { x, y => y.1.cmp(x.1) }
     let best = seen[0].0
     for i in 0..j.srcs.len() { if (j.srcs[i].health is .Good) && !same_blob(j.srcs[best], j.srcs[i]) { j.srcs[i].health = .Wrong } }
@@ -487,8 +489,13 @@ priv fn read_more(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: bas
         coming.push(s)
         if s == j.shard && !j.srcs[i].mine && j.got.is_empty() { return "" }
     }
-    if j.waits.is_empty() { return if j.shard == SCRUB { "" } else { "too few good shards" } }
+    if j.waits.is_empty() { return if j.shard == SCRUB { "" } else { too_few(j) } }
     ""
+}
+/// `TOO_FEW` only if every disk has answered. Otherwise the rest may still come.
+priv fn too_few(j: Job) -> str {
+    for s in j.srcs { if s.health is .New | .Silent { return "a disk doesn't answer" } }
+    TOO_FEW
 }
 priv fn busy_with(j: Job, src: u64) -> bool {
     for w in j.waits { if w.src == src { return true } }

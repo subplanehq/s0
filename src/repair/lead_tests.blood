@@ -234,3 +234,27 @@ test "a promise may rise only when every shard is there, and every disk has said
         }
     }
 }
+
+/// A disk is to leave, and holds the last shard of a blob, which is damaged. Whether the disk gets free is `free`.
+priv fn lets_go(mut t: std.Tape, named: bool, meta_off: bool, free: bool) -> bool {
+    let w = net_of(place.example(4, 4), 0, 0)
+    fill(mut w, mut t, 8)
+    let b = store(mut w, 99, t.pick(w.c.groups.len()), 1 + t.pick(100000))
+    w.want.truncate(8)
+    if named { w.named.push(b.id) }
+    w.meta_off = meta_off
+    let g = w.c.groups[w.c.group_at(b.group) ?? 0].clone()
+    let i = t.pick(g.disks.len())
+    for j in 0..g.disks.len() { if j != i { let _ = tell_disk(mut w, g.disks[j], .Free { ids: [b.id] }) } }
+    if !w.disks.damage(g.disks[i], b.id, i.to_u8(), 0) { return false }
+    elect(mut w, LEADER, true)
+    set_disk(mut w, g.disks[i], .Leaving)
+    replan(mut w)
+    // Whatever becomes of that blob, the others are whole.
+    heal(mut w, mut t, 3000) == free && whole(mut w)
+}
+test "the damaged rest of a freed blob doesn't keep a disk from leaving, but a named one does" {
+    verify.property(.{ name: "freed", trials: 6, shrink_replays: 0 }) { mut t => lets_go(mut t, false, false, true) }
+    verify.property(.{ name: "named", trials: 4, shrink_replays: 0 }) { mut t => lets_go(mut t, true, false, false) }
+    verify.property(.{ name: "nobody says", trials: 4, shrink_replays: 0 }) { mut t => lets_go(mut t, false, true, false) }
+}

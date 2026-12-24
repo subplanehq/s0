@@ -27,6 +27,8 @@
 - **A job `promise`** (`place.RAISE`) asks whether everything is whole. It comes with a new map version, so the usual sweep follows. If that finds or builds every shard, and no disk is away, `JobAt` says that the job is over, with the map version as `done`.
 - **`Build` and `Scrub`** can be sent by any actor and repeated. The same work isn't done twice at once.
 - **A blob freed while it is repaired** can leave one shard behind. `Gc` finds it like any other blob that nobody names.
+- **Old copies** stay where a group used to be until the next sweep, and a blob that is freed in between leaves them behind, because `Blob` frees only where the map says. If such a rest is damaged, it can't be moved.
+- **`Meta`** on the leader's machine is asked `Named` about blobs of which too few good shards are left, once every disk has answered. What nothing names doesn't hold up its group. What is named does, and so does everything while metadata doesn't answer, a machine is away or a restore runs.
 
 | Setting | Meaning |
 |---|---|

@@ -34,7 +34,7 @@ Progress is kept in the document `setting/gc`. If it is lost, everything is fenc
 1. A shard that lands more than a round after its session was fenced stays until the 30-day look.
 2. The same goes for a blob that a gateway starts with a session that was already fenced.
 3. A failed flush of the present leader stays until the next leader.
-4. If `Repair` is rebuilding a shard while its blob is freed, that shard can come back. It wastes space until the 30-day look.
+4. If `Repair` is rebuilding or moving a shard while its blob is freed, that shard can come back or stay in its old place. It wastes space until the 30-day look.
 5. While a disk is away and not declared out, sessions aren't counted as swept, so each round looks at them again.
 
 ## What was tested

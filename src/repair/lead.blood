@@ -14,6 +14,8 @@ priv const TODO: u64 = 4096
 /// Blobs looked at in one go, so that nothing else waits long.
 priv const GULP: u64 = 5000
 priv const TRIES: u32 = 3
+/// Blobs in one question to metadata.
+priv const DOUBTS: u64 = 500
 priv const REST_MIN: u64 = 10_000_000
 priv const REST_MAX: u64 = 3_600_000_000
 priv const NEVER: u64 = 0xffffffffffffffff
@@ -56,6 +58,10 @@ priv struct Sweep {
     next: Option<u32>
     /// Groups in which something is still not where it belongs.
     left: Set<u32>
+    /// Blobs with a shard that can't be built any more, and the question whether anything still names them.
+    lost: Map<base.BlobId, Lost>
+    asked: u64
+    asked_at: u64
     todo: Vec<Task>
     open: Map<u64, Task>
     load: Map<u32, u64>
@@ -66,8 +72,9 @@ priv struct Sweep {
 /// What one disk holds, page by page.
 priv struct List { disk: u32, after: base.BlobId, page: Vec<base.Held>, at: u64, more: bool, asked: bool }
 
-@derive(Copy)
-priv struct Task { blob: base.BlobRef, shard: u8, disk: u32, node: u32, from: Option<u32>, class: base.Class, tries: u32, sent: u64, not_before: u64 }
+priv struct Task { blob: base.BlobRef, owner: Vec<u8>, shard: u8, disk: u32, node: u32, from: Option<u32>, class: base.Class, tries: u32, sent: u64, not_before: u64 }
+
+priv struct Lost { group: u32, owner: Vec<u8> }
 
 priv fn lead_new(now: base.Now) -> Lead {
     Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, whole: .None, job: 0, checked: 0, at: START, over: false, said_at: 0 }
@@ -175,7 +182,7 @@ priv fn place_in(note: str) -> base.BlobId {
 // ---- a sweep ----
 
 priv fn sweep_new(mut a: Repair, aim: Aim, after: base.BlobId, now: base.Now, mut out: base.Out) -> Sweep {
-    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], walked: false, level: 0, next: .None, left: Set.new(), todo: [], open: Map.new(), load: Map.new(),
+    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], walked: false, level: 0, next: .None, left: Set.new(), lost: Map.new(), asked: 0, asked_at: 0, todo: [], open: Map.new(), load: Map.new(),
         stray: Map.new(), tossing: 0 }
     let disks: Vec<u32> = []
     for d in a.state.disks { if readable(a, d.id) { disks.push(d.id) } }
@@ -230,10 +237,15 @@ priv fn lead_built(mut a: Repair, id: u64, m: base.RepairMsg, now: base.Now) {
         if s.open.remove(id) is .Some(t) {
             s.load.insert(t.node, (s.load.lookup(t.node) ?? 1) - 1)
             match m {
-                .Built { ok, .. } => if !ok {
+                .Built { ok, why, .. } => if !ok {
                     t.tries += 1
                     t.not_before = now.mono + AGAIN
-                    if t.tries < TRIES { s.todo.push(t) } else { s.left.insert(t.blob.group); a.count.failed += 1 }
+                    if t.tries < TRIES { s.todo.push(move t) }
+                    else {
+                        a.count.failed += 1
+                        if why == TOO_FEW && s.lost.len() < DOUBTS { s.lost.insert(t.blob.id, Lost { group: t.blob.group, owner: t.owner.clone() }) }
+                        else { let _ = s.left.insert(t.blob.group) }
+                    }
                 },
                 .Scrubbed { bad, .. } => { l.checked += 1; add_bad(a, mut s, t.blob, bad) }
                 _ => {}
@@ -253,7 +265,7 @@ priv fn add_bad(a: Repair, mut s: Sweep, b: base.BlobRef, bad: Vec<u8>) {
         if x.to_u64() >= n { continue }
         let disk = a.state.groups[i].disks[x.to_u64()]
         if usable(a, disk) {
-            s.todo.push(Task { blob: b, shard: x, disk, node: node_of(a, disk), from: .None, class: if urgent { .Upload } else { .Background }, tries: 0, sent: 0, not_before: 0 })
+            s.todo.push(Task { blob: b, owner: [], shard: x, disk, node: node_of(a, disk), from: .None, class: if urgent { .Upload } else { .Background }, tries: 0, sent: 0, not_before: 0 })
         }
     }
 }
@@ -272,10 +284,12 @@ priv fn lead_on(mut a: Repair, now: base.Now, mut out: base.Out) {
                     s.next = .None
                     s.walked = false
                     s.left = Set.new()
+                    s.lost = Map.new()
                     let known = s.lists.len()
                     for i in 0..known { s.lists[i] = List { disk: s.lists[i].disk, after: START, page: [], at: 0, more: true, asked: false } }
                     l.sweep = .Some(move s)
                 }
+                else if ask_named(mut a, mut s, now, mut out) { l.sweep = .Some(move s) }
                 else { conclude(a, mut l, s, now) }
             }
             else {
@@ -302,6 +316,44 @@ priv fn reached(s: Sweep, old: base.BlobId) -> base.BlobId {
         up = .Some(here)
     }
     if up is .Some(x) && x > old { x } else { old }
+}
+
+/// Whether the sweep has to wait for metadata. A freed blob can leave a shard behind, where its group used to be.
+/// If that one is damaged too, it can't be moved, and would keep its old disk in use for ever.
+/// So metadata says which of the lost blobs anything still names. Only those hold up their groups.
+priv fn ask_named(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out) -> bool {
+    if s.lost.is_empty() { return false }
+    // Metadata isn't complete during a restore, and a disk that is away may have the missing shards.
+    let wait = s.silent.is_empty() && !a.state.jobs.any({ j => j.kind == "restore" }) && !a.state.disks.any({ d => may_return(a, d.id) })
+    if !wait || (s.asked != 0 && now.mono - s.asked_at > GIVE_UP) { hold(mut s, .None); return false }
+    if s.asked != 0 { return true }
+    let blobs: Vec<(base.BlobId, Vec<u8>)> = []
+    s.lost.for_each { id, x => blobs.push((id, x.owner.clone())) }
+    s.asked = next(mut a)
+    s.asked_at = now.mono
+    out.send(base.at(a.me.node, .Meta), s.asked, .Background, .MetaReq { r: .Named { blobs: move blobs } })
+    true
+}
+/// Lost blobs keep the old places of their groups: those in `keep`, or all if nobody could say.
+priv fn hold(mut s: Sweep, keep: Option<Vec<base.BlobId>>) {
+    for id in s.lost.keys() {
+        if keep is .Some(k) && !k.contains(id) { continue }
+        if s.lost.get_view(id) is .Some(x) { let _ = s.left.insert(x.group) }
+    }
+    s.lost = Map.new()
+}
+priv fn on_named(mut a: Repair, id: u64, r: base.MetaRsp, now: base.Now, mut out: base.Out) {
+    let .Some(l) = a.lead.take() else { return }
+    let mine = false
+    if l.sweep.take() is .Some(s) {
+        if s.asked != 0 && s.asked == id {
+            mine = true
+            hold(mut s, if r is .Named { keep } { .Some(keep.clone()) } else { .None })
+        }
+        l.sweep = .Some(move s)
+    }
+    a.lead = .Some(move l)
+    if mine { lead_on(mut a, now, mut out) }
 }
 
 /// The last pass is over: which groups have everything?
@@ -391,7 +443,7 @@ priv fn plan_scrub(a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     for j in 0..n {
         let d = a.state.groups[i].disks[(b.id.seq % n + j) % n]
         if !usable(a, d) { continue }
-        s.todo.push(Task { blob: b, shard: SCRUB, disk: d, node: node_of(a, d), from: .None, class: .Background, tries: 0, sent: 0, not_before: 0 })
+        s.todo.push(Task { blob: b, owner: [], shard: SCRUB, disk: d, node: node_of(a, d), from: .None, class: .Background, tries: 0, sent: 0, not_before: 0 })
         return
     }
 }
@@ -399,9 +451,9 @@ priv fn plan_scrub(a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
 /// Everything that the disks hold of one blob: what is missing, and how bad is it?
 priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     // Whatever most of them say it is.
-    let b = held[0].1.blob
+    let (b, owner) = (held[0].1.blob, held[0].1.owner.clone())
     let votes: u64 = 0
-    for h in held { let same: u64 = 0; for x in held { if x.1.blob == h.1.blob { same += 1 } }; if same > votes { votes = same; b = h.1.blob } }
+    for h in held { let same: u64 = 0; for x in held { if x.1.blob == h.1.blob { same += 1 } }; if same > votes { votes = same; b = h.1.blob; owner = h.1.owner.clone() } }
     let .Some(at) = a.groups.lookup(b.group) else { s.left.insert(b.group); return }
     let g = a.state.groups[at]
     let n = if sane(b) { shards_of(b, g) ?? 0 } else { 0 }
@@ -458,7 +510,7 @@ priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
             s.next = .Some(spare)
             continue
         }
-        s.todo.push(Task { blob: b, shard: i.to_u8(), disk, node: node_of(a, disk), from, class: if spare == 0 && !(idle && full == 0) { .Upload } else { .Background }, tries: 0, sent: 0, not_before: 0 })
+        s.todo.push(Task { blob: b, owner: owner.clone(), shard: i.to_u8(), disk, node: node_of(a, disk), from, class: if spare == 0 && !(idle && full == 0) { .Upload } else { .Background }, tries: 0, sent: 0, not_before: 0 })
     }
 }
 
@@ -468,20 +520,21 @@ priv fn hand_out(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out) 
     let todo = std.mem.take(mut s.todo)
     for t in move todo {
         let busy = s.load.lookup(t.node) ?? 0
-        if t.not_before > now.mono || busy >= if t.shard == SCRUB { SCRUBS } else { LOAD } { wait.push(t); continue }
+        if t.not_before > now.mono || busy >= if t.shard == SCRUB { SCRUBS } else { LOAD } { wait.push(move t); continue }
         s.load.insert(t.node, busy + 1)
         let id = next(mut a)
         send_task(t, id, mut out)
         t.sent = now.mono
-        s.open.insert(id, t)
+        s.open.insert(id, move t)
     }
     s.todo = move wait
     for id in s.open.keys() {
-        let .Some(t) = s.open.lookup(id) else { continue }
-        if now.mono - t.sent < GIVE_UP { continue }
+        let late = if s.open.get_view(id) is .Some(t) { now.mono - t.sent >= GIVE_UP } else { false }
+        if !late { continue }
+        let .Some(t) = s.open.remove(id) else { continue }
         t.sent = now.mono
         send_task(t, id, mut out)
-        s.open.insert(id, t)
+        s.open.insert(id, move t)
     }
 }
 priv fn send_task(t: Task, id: u64, mut out: base.Out) {
