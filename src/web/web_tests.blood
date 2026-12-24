@@ -57,8 +57,8 @@ priv fn spin(mut w: Web, mut y: Toy, mut poll: std.sys.Poller, now: base.Now, ti
     let out = base.Out.new(me)
     let events: Vec<std.sys.PollEvent> = []
     let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
-    for e in events { if w.owns(e.token) { w.ready(mut poll, e, now, mut out) } }
-    if tick { w.on_time(mut poll, now, mut out) }
+    for e in events { if w.owns(e.token) { w.ready(mut poll, e, now, mut out, { _ => true }) } }
+    if tick { w.on_time(mut poll, now, mut out, { _ => true }) }
     while !out.mail.is_empty() {
         let back = base.Out.new(base.at(0, .S3))
         for m in std.mem.take(mut out.mail) { y.on(m, mut back) }
@@ -180,15 +180,15 @@ test "S3 hears when a client is reset, and its slot serves the next one" {
                 let events: Vec<std.sys.PollEvent> = []
                 std.sim.Env.advance_ns(1_000_000)
                 let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
-                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out) }
+                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out, { _ => true }) }
             }
             std.sys.Net.close_quiet(move std.os.from_raw(raw))
             for step in 0..4u64 {
                 let events: Vec<std.sys.PollEvent> = []
                 std.sim.Env.advance_ns(1_000_000)
-                w.on_time(mut poll, base.Now { mono: 0, wall: 0 }, mut out)
+                w.on_time(mut poll, base.Now { mono: 0, wall: 0 }, mut out, { _ => true })
                 let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
-                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out) }
+                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out, { _ => true }) }
                 if step == 1 && ids.len() == round + 1 { w.send(mut poll, base.Mail { from: base.at_lane(0, .S3, 3), to: out.me, id: ids[round], class: .Read, msg: .HttpAct { a: .Take { bytes: 5 } } }) }
                 for m in out.mail {
                     assert m.to == base.at_lane(0, .S3, 3) && m.id >> 56 == 3
@@ -202,6 +202,44 @@ test "S3 hears when a client is reset, and its slot serves the next one" {
         assert ids.len() == 3 && gone == 3
         w.stop(mut poll)
         std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "a connection that one gateway hands over is served by the other, and each counts only its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+        let polls: [std.sys.Poller; 2] = [std.sys.Poll.open()?, std.sys.Poll.open()?]
+        let webs: Vec<Web> = []
+        for lane in [0u32, 1] { webs.push(Web.new(Config { addr: std.sys.SocketAddr.localhost(0), lane })?) }
+        webs[0].start(mut polls[0])?
+        let now = base.Now { mono: 0, wall: 0 }
+        let clients: Vec<i32> = []
+        for _ in 0..5u64 {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(webs[0].port()), .None)?
+            let _ = try std.sys.Net.send(fd, b"GET /k HTTP/1.1\r\nHost: a\r\n\r\n")
+            clients.push(std.os.into_raw(move fd))
+        }
+        let heads: [u64; 2] = [0, 0]
+        let left: [u64; 2] = [0, 0]
+        let turn: u64 = 0
+        let over: Vec<i32> = []
+        for step in 0..40u64 {
+            std.sim.Env.advance_ns(1_000_000)
+            if step == 20 { for fd in clients { std.sys.Net.close_quiet(move std.os.from_raw(fd)) } }
+            for i in 0..2 {
+                let out = base.Out.new(base.at_lane(0, .Http, i.to_u32()))
+                let events: Vec<std.sys.PollEvent> = []
+                let _ = std.sys.Poll.wait(mut polls[i], mut events, .Some(0))?
+                for e in events { webs[i].ready(mut polls[i], e, now, mut out, { fd => turn += 1; if turn % 2 == 0 { over.push(fd) }; turn % 2 == 1 }) }
+                if i == 1 { for fd in std.mem.take(mut over) { webs[1].adopt(mut polls[1], fd, now, mut out) } }
+                for m in out.mail { if m.msg is .HttpEv { e: .Head { .. } } { assert m.id >> 56 == i && m.to.lane == i.to_u32(); heads[i] += 1 } }
+                left[i] += webs[i].left()
+                assert webs[i].busy() + left[i] <= heads[i] + 5
+            }
+            if step == 19 { assert heads == [3u64, 2] && left == [0u64, 0] && webs[0].busy() == 3 && webs[1].busy() == 2 }
+        }
+        assert left == [3u64, 2] && webs[0].busy() == 0 && webs[1].busy() == 0
+        webs[0].stop(mut polls[0])
+        for i in 0..2 { std.sys.Poll.close(mut polls[i])? }
     }
 }
 
