@@ -229,12 +229,15 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
 }
 
 priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut out: base.Out) {
-    if a.term.is_none() { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
+    let .Some(term) = a.term else { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
     if a.open.contains((from, id)) { return }
+    if r is .GetBucket { name, quick } && quick && a.s.buckets.get_cloned(name) is .Some(b) {
+        return out.reply(from, id, .MetaRsp { r: .Bucket { bucket: b.clone(), term } })
+    }
     let t = Task { id: new_id(mut a), who: [(from, id)], q: move r }
     let go = true
     match t.q {
-        .Commit { req, change, .. } => {
+        .Commit { req, change, term: judged, .. } => {
             if a.s.fenced(req.session) || a.fencing.contains(req.session) { return fail_to(from, id, .Fenced, mut out) }
             if req.session != 0 {
                 if a.s.earlier(req) is .Some(x) { return out.reply(from, id, .MetaRsp { r: x.clone() }) }
@@ -243,8 +246,9 @@ priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut
                     let _ = a.tasks.modify(first) { x => x.who.push((from, id)) }
                     return
                 }
-                a.repeats.insert(asked(req), t.id)
             }
+            if judged != 0 && judged != term { return fail_to(from, id, .StaleTerm, mut out) }
+            if req.session != 0 { a.repeats.insert(asked(req), t.id) }
             t.passes = passes(change)
         }
         .OpenSession { node, lane } => {
@@ -311,7 +315,7 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
     let t = move t0
     a.c.wants.clear()
     let pos = a.next_pos
-    if t.q is .Commit { req, docs, change } {
+    if t.q is .Commit { req, docs, change, .. } {
         if a.s.fenced(req.session) || a.fencing.contains(req.session) { return failed(mut a, move t, .Fenced, mut out) }
         if docs != 0 && docs < a.s.docs_ver { let ver = a.s.docs_ver; return failed(mut a, move t, .StaleDocs { ver }, mut out) }
         let who = req
