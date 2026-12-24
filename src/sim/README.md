@@ -46,12 +46,13 @@ If no group could take new blobs without the lost machines, they lose their data
 | Metadata saved twice at one place in the log: the log kept naming the first save, which was freed a day later. Any restart after that couldn't load the metadata | Fixed in `raft` and `wal`, #146 |
 | One machine died while another was paused and marked down. The paused one came back, but the blob store kept waiting for the dead one, so nothing was confirmed any more | Fixed in `blob`, #151 |
 | A machine that was no longer wanted as a voter stopped voting while Raft was just making it one. Nothing could be confirmed again | Fixed in `control` and `raft`, #148 |
-| The promise rose to one lost machine while a blob written before was still short of shards. Losing one machine then lost a confirmed object (seed 952) | Open, reported to `control` |
-| A machine died while its voter was moving to another disk. The change waited for the dead machine, and the operator couldn't remove it either (seed 1180) | Open, reported to `control` |
+| The promise rose to one lost machine while a blob written before was still short of shards. Losing one machine then lost a confirmed object (seed 952) | Fixed in `control` and `repair`, #154 |
+| A machine died while its voter was moving to another disk. The change waited for the dead machine, and the operator couldn't remove it either (seed 1180) | Fixed in `control`, #155 |
+| A machine's log named a metadata save that had been freed. It missed no entries, so nobody sent it a newer save. Once it led, nothing was confirmed any more (seeds 2076 and 2697) | Open, reported to `raft` |
 
 ## Limits
 
 - **Not in it yet:** restore, encryption, uploads in parts and lifecycle rules.
 - **Not `server`'s own threads.** `machine.blood` passes mail between the crews by itself, so mistakes in how threads hand it on don't show here. `wire` isn't in it either: mail arrives whole or not at all.
-- **Last long run:** seeds 1 to 1,500 on 24 December 2026, main at `b9054fe`. 1,498 held. Seed 952 is the open row above. Seed 1428 failed because old metadata was freed after 3 s here, sooner than `control` tries a failed load again; it is 8 s now. After that change, seed 1180 came up among 688 runs with saves. Seeds give other runs after each change, so these numbers hold for that state only.
+- **Last long run:** seeds 1 to 1,500 on main at `b9054fe` and 2,001 to 2,800 at `b450b0f`, on 24 December 2026. 2,296 of 2,300 held. Three of the others are the bugs above. The fourth, 1428, came from a setting of the simulator that is changed now. Seeds give other runs after each change, so these numbers hold for those states only.
 - **Runs are samples, not a proof.** A mistake in the parts that needs a rare order of events can stay unseen. Of the mistakes that can be planted in Raft (`raft.Flaw`), `ForgetVote`, `IgnoreDoubt` and `CountOldTerms` weren't noticed in 400 seeds. The model and the runs in `src/raft` cover those.
