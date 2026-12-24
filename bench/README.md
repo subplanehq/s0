@@ -7,7 +7,7 @@
 - **Small objects: s0 is far ahead.** About 5.8 times RustFS on synced 4 KB PUTs and 8 times on GETs, best setting of each.
 - **Large objects: s0 is ahead on many requests at once, and behind on some reads.** It saves a checkpoint 14% faster than RustFS and loads a model 13% faster, both close to the noise of this machine. RustFS reads whole 128 MiB objects 46% faster.
 - **Slow clients:** with 2,000 slow uploads open, small reads keep a p99 of 2 ms. RustFS takes 3.4 s and SeaweedFS 7.3 s.
-- **8 of the 13 targets pass.** The misses are PUT p99 at 64 and 256 connections, CPU per byte for large reads and for large uploads, and reads during a checkpoint.
+- **9 of the 13 targets pass** after a second pass on the misses, see [below](#the-second-pass-on-the-misses). Still missed are PUT p99 at 64 and 256 connections, CPU per byte for large reads, and reads during a checkpoint.
 - **After a crash s0 is slower to start than RustFS:** 1.6 s against 0.2 s, after about 300,000 small writes.
 
 "s0 before" is the first full run on the same day (commit `237044b`). "s0" is commit `ca10123`, after the fixes that this run led to: MD5 of several uploads at once, fewer copies, four readers for each disk, small requests before uploads, metadata in tables, and direct writes.
@@ -99,17 +99,28 @@
 
 **†** The three rounds differ by more than 20%. **‡** The load tool was near its own limit, so the server may do more. No request failed and no byte was wrong in these runs.
 
-## What still misses, and why
+## The second pass on the misses
 
-| Miss | What we know |
-|---|---|
-| Reads during a checkpoint, 18 ms p99 against 2.4 alone | Not this disk: with `fio`, 128 KiB reads next to 700 MB/s of direct writes have a p99 of 0.8 ms. The wait is likely in s0, where both cores are busy with the upload (a guess) |
-| Large reads, 1.1 GB per CPU-second | Copies and the double check of block sums, from a profile of the earlier version |
-| Large uploads, 0.47 GB per CPU-second | It was 0.50 one version earlier, so it sits at the mark. MD5 was 38% of the CPU before it was shared between uploads |
-| PUT p99, 64 connections | 7.8 ms one version earlier, 8.7 now. Within the noise of the mark |
-| PUT p99, 256 connections | 256 waiting requests at 18,600/s take 14 ms on average, so 8 ms needs more PUT/s first. The p99 rose from 23 ms to between 35 and 39 when metadata went to tables. A table flush is the likely cause (a guess) |
+The tables above are from before this pass. Here both versions of s0 ran in turns between 06:20 and 06:30 UTC, three rounds each, medians. "Before" is commit `b5b2e98` and "after" is `314e81e`, which also holds the work of other parts from those hours.
 
-**One change cost something.** Direct writes of large shards (PR 113) cut reads during a checkpoint from about 100 to 18 ms, but images of 115 KB are written 27% slower than just before it (4,480 to 3,252 per second), and large reads and writes lost about a tenth.
+| Miss | Target | Before | After | |
+|---|---|---|---|---|
+| Large uploads, GB per CPU-second | ≥ 0.5 | 0.47 | 0.52 | pass |
+| Large reads, GB per CPU-second | ≥ 1.5 | 1.15 | 1.38 | **MISS** |
+| Reads during a checkpoint, p99 ms (three rounds) | ≤ 6.2, three times 2.06 | 14.2, 16.9, 21.2 | 9.2, 12.4, 15.3 | **MISS** |
+| The same, p50 ms | – | 4.61 | 2.18 | |
+| PUT p99, 64 connections, ms | ≤ 8 | 9.32 | 8.67 | **MISS** |
+| PUT p99, 256 connections, ms | ≤ 8 | 38.3 | 38.2 | **MISS** |
+
+What changed, and what is known about the rest:
+
+- **Large uploads.** A third of the CPU time was memory copies. While the disk is the slow part, each piece was joined to a buffer and cut out again. Now it waits as it came (PR 141).
+- **Large reads.** The gateway asks a disk for 256 KiB instead of 128, and data that isn't encrypted is copied once less. What is left is the system's own reading and sending, three checksums, and changing between threads. A bare program that only reads the file and sends it got 1.75 GB per CPU-second in a slow hour and 2.2 to 2.7 in a fast one, so there is room above the target. Reading past the page cache would save a copy, but then a model that many clients load comes from the disk each time.
+- **Reads during a checkpoint.** A gateway coded and copied a stripe for every disk answer that had come in, so a small read waited for long turns. Those answers now wait behind short work (PR 134). The kernel's trace shows what is left: a gateway often works for 4 to 5 ms without a pause, and now and then for 45, and the threads that read the disk wait up to 6 ms for a core. Shorter pieces of MD5 and socket work, and lower priority for the gateways, made no clear difference.
+- **PUT p99, 64 connections.** Close to the mark, and the rounds differ by more than the gap. Fewer log pieces at a time gained about 4%, too little to tell from chance, so it stays as it was.
+- **PUT p99, 256 connections.** A PUT costs 85 µs of CPU time, so two cores do at most 23,500 a second, and 256 waiting requests then take 11 ms on average. 8 ms needs a much cheaper PUT or more cores. No thread is busy all the time, so the rest is waiting for each other.
+
+Images of 115 KB are written 23% faster than before (3,553 to 4,385 per second), because short shards go through the page cache again (PR 135). GETs of 4 KB came out 3 to 7% slower. That is within the noise, but it points the same way at each number of connections.
 
 ## What this doesn't show
 
@@ -126,7 +137,7 @@
 - Every system syncs before it confirms: RustFS 1.1.0 in `strict` mode, SeaweedFS 4.59 with `-fsync` on the bucket path. For s0, `strace` showed the syncs of the log and the data for each PUT.
 - SeaweedFS runs with its default volume size. With spike A1's 1 GB volumes it ran out of volumes here and refused writes.
 - "C upload server" is the reference of spike 2. It takes uploads only, without signatures.
-- Raw results: [results/2026-12-24](results/2026-12-24/).
+- Raw results: [results/2026-12-24](results/2026-12-24/), and [the second pass](results/2026-12-24-second/).
 
 ## Run it again
 
