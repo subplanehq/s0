@@ -71,6 +71,7 @@ pub struct Rest {
     /// Events up to here were handled: `Notify`, then `Replicate`.
     pub acked: (u64, u64)
     pub sessions: Vec<Session>
+    pub shut: Vec<u64>
     /// For each session, the highest number that was forgotten.
     pub floors: Vec<(u64, u64)>
     pub seen: Vec<Seen>
@@ -97,7 +98,10 @@ pub struct State {
     pub usage: Map<u64, Usage>
     pub docs: std.BTreeMap<(str, str), base.Doc>
     pub acked: (u64, u64)
+    /// Those that `shut` doesn't cover.
     pub sessions: Map<u64, Session>
+    /// For each restore generation: every session of it up to this one is fenced.
+    pub shut: Vec<u64>
     pub floors: Map<u64, u64>
     pub seen: Map<Asked, Seen>
     /// The same, oldest first.
@@ -127,13 +131,17 @@ pub fn State.new() -> State {
     let zero = base.LogPos { term: 0, index: 0 }
     State {
         at: zero, pos: 0, at_ms: 0, docs_ver: 1, opened: 0, buckets: std.BTreeMap.new(), dropped: [], usage: Map.new(), docs: std.BTreeMap.new(),
-        acked: (0, 0), sessions: Map.new(), floors: Map.new(), seen: Map.new(), order: std.VecDeque.new(),
+        acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), seen: Map.new(), order: std.VecDeque.new(),
         seen_bytes: 0, packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
         ver: 0, flushed: zero, tables: [], spent: std.OrderedMap.new(), kept: [], base: .None,
     }
 }
 
-pub fn State.fenced(s: State, session: u64) -> bool { if s.sessions.get_view(session) is .Some(x) { x.fenced } else { false } }
+const GENERATION: u64 = 1 << 40
+pub fn State.fenced(s: State, session: u64) -> bool {
+    for x in s.shut { if session <= x && session / GENERATION == x / GENERATION { return true } }
+    if s.sessions.get_view(session) is .Some(x) { x.fenced } else { false }
+}
 
 /// The answer an earlier copy of this request got. `Unknown` if it is so old that nobody remembers.
 pub fn State.earlier(s: State, r: base.ReqId) -> Option<base.MetaRsp> {
@@ -159,6 +167,7 @@ pub fn State.apply(mut s: State, e: base.Entry) {
             x.fenced = true
             s.sessions.insert(n, x)
             let _ = s.floors.remove(n)
+            shut(mut s, n / GENERATION)
         }
         .Edit { e: edit } => edit_tables(mut s, edit),
         .Cluster { op } => place.apply(mut s.cluster, op),
@@ -177,6 +186,20 @@ pub fn State.apply(mut s: State, e: base.Entry) {
             if req.session != 0 { remember(mut s, req, at_ms, answer) }
         }
     }
+}
+
+/// Fenced sessions are never opened again. So instead of each one, only where the first unfenced one is has to be kept.
+priv fn shut(mut s: State, generation: u64) {
+    let at: Option<u64> = .None
+    for i in 0..s.shut.len() { if s.shut[i] / GENERATION == generation { at = .Some(i) } }
+    let upto = if at is .Some(i) { s.shut[i] } else { generation * GENERATION }
+    let was = upto
+    while (if s.sessions.get_view(upto + 1) is .Some(x) { x.fenced } else { false }) {
+        upto += 1
+        let _ = s.sessions.remove(upto)
+    }
+    if upto == was { return }
+    if at is .Some(i) { s.shut[i] = upto } else { s.shut.push(upto) }
 }
 
 priv fn remember(mut s: State, r: base.ReqId, at_ms: u64, answer: Vec<u8>) {
@@ -390,7 +413,7 @@ pub fn State.sum(s: State, e: base.Edit, rest: Rest) -> base.Checkpoint {
 pub fn State.rest(s: State) -> Rest {
     let r = Rest {
         format: FORMAT, pos: s.pos, at_ms: s.at_ms, docs_ver: s.docs_ver, opened: s.opened, buckets: [], dropped: s.dropped.clone(), usage: s.usage.values(), docs: [],
-        acked: s.acked, sessions: s.sessions.values(), floors: s.floors.entries(), seen: [], packs: s.packs.values(), cluster: s.cluster.clone(),
+        acked: s.acked, sessions: s.sessions.values(), shut: s.shut.clone(), floors: s.floors.entries(), seen: [], packs: s.packs.values(), cluster: s.cluster.clone(),
         spent: s.spent.values(), kept: s.kept.clone(),
     }
     s.buckets.for_each { _, b => r.buckets.push(b.clone()) }
@@ -416,6 +439,7 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     for d in r.docs { s.docs.insert((d.space.clone(), d.name.clone()), d.clone()) }
     s.acked = r.acked
     for x in r.sessions { s.sessions.insert(x.n, x) }
+    s.shut = r.shut.clone()
     for f in r.floors { s.floors.insert(f.0, f.1) }
     for x in r.seen {
         s.order.push_back(x.who)
