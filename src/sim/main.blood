@@ -1,4 +1,45 @@
-/// Whole clusters in one process, run from a seed, with faults and a checker.
+/// Runs seeds and ends with 1 at the first one that breaks a promise.
+///
+///     sim [first] [count] [1 to tell what happens, only in a build with --dev] [a planted mistake] [only this fault]
+///
+///     blood build src/sim --release -o sim && ./sim 1 1000
+///     blood build src/sim --dev -o sim-dev && ./sim-dev 17 1 1
 namespace sim
 
-pub fn main() -> u8 { 2 }
+/// Clusters of all shapes, by seed.
+pub fn plan_of(seed: u64) -> Plan {
+    let machines: u32 = [3u32, 3, 4, 5, 1][seed % 5]
+    Plan { machines, voters: if machines >= 5 { 5 } else if machines >= 3 { 3 } else { 1 }, disks: if machines == 1 { 8 } else { 6 }, clients: 2 + seed % 4, keys: 1 + seed % 3, big: seed % 7 == 0 }
+}
+
+fn number(a: Vec<str>, i: u64, or: u64) -> u64 { if i < a.len() { std.num.parse_u64(a[i]) ?? or } else { or } }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { many(std.os.args()) }
+}
+
+priv const BUGS: [Bug; 10] = [.Sloppy, .NewIds, .EarlyFree, .OldUsers, .FalseYes, .NoCond, .StaleReads, .OwnClock, .Forged, .OneMore]
+priv const FLAWS: [raft.Flaw; 5] = [.AckEarly, .ForgetVote, .IgnoreDoubt, .CountOldTerms, .CutOnLate]
+
+/// A planted mistake by its name.
+priv fn with_mistake(p: Plan, name: str) -> Plan {
+    for b in BUGS { if "$b".ends_with(".$name") { return Plan { bug: b, ..p } } }
+    for f in FLAWS { if "$f".ends_with(".$name") { return Plan { flaw: f, ..p } } }
+    p
+}
+
+priv fn many(a: Vec<str>) -> u8 needs { std.sys.Stdio, Rack, std.sys.Fs, std.sys.Random } {
+    let first = number(a, 0, 1)
+    let count = number(a, 1, 100)
+    let talk = number(a, 2, 0) > 0
+    let mistake: str = if a.len() > 3 { a[3].clone() } else { "" }
+    let only: Option<u64> = if a.len() > 4 { .Some(number(a, 4, 0)) } else { .None }
+    for seed in first..first + count {
+        let w = run(with_mistake(Plan { talk, only, ..plan_of(seed) }, mistake), seed)
+        if talk || !w.bad.is_empty() { say_out("seed $seed: ${w.bad} ${w.count}") }
+        if !w.bad.is_empty() { return 1 }
+    }
+    say_out("$count seeds from $first: every promise held")
+    0
+}
+priv fn say_out(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }

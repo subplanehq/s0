@@ -1,0 +1,598 @@
+/// A whole cluster in one process. Everything random comes from one tape, so a run can be repeated exactly.
+///
+/// Time is virtual: `run` takes the next event from a queue. Mail between machines takes a while and may be
+/// lost, doubled, late or cut off. Disks take a while too, and power can go off in the middle of a write.
+namespace sim
+
+/// Mistakes planted here, outside the parts. Each has to be noticed.
+@derive(Copy, Eq, Show)
+pub enum Bug {
+    None
+    /// Syncs do nothing.
+    Sloppy
+    /// Changes sent again count as new ones.
+    NewIds
+    /// Deletes a blob that an object still needs.
+    EarlyFree
+    /// The leader isn't told how old a gateway's users are.
+    OldUsers
+    /// The gateway takes an unknown outcome for a success.
+    FalseYes
+    /// `If-None-Match` is ignored.
+    NoCond
+    /// Reads don't ask whether the leader still leads.
+    StaleReads
+    /// The leader believes its own clock about locks.
+    OwnClock
+    /// Disks don't check what they read.
+    Forged
+    /// One machine more than promised is lost.
+    OneMore
+}
+
+@derive(Copy)
+pub struct Plan {
+    pub machines: u32 = 3
+    pub disks: u64 = 3
+    pub voters: u32 = 3
+    pub clients: u64 = 3
+    pub keys: u64 = 2
+    /// How long faults go on, in milliseconds.
+    pub ms: u64 = 12000
+    pub faults: bool = true
+    /// At most so long between two faults, in milliseconds.
+    pub gap: u64 = 1500
+    /// Bodies of 1 MB and more too.
+    pub big: bool = false
+    pub flaw: raft.Flaw = raft.Flaw.None
+    pub bug: Bug = Bug.None
+    pub talk: bool = false
+    /// Only this kind of fault, mostly to the leader. See `fault`.
+    pub only: Option<u64> = .None
+}
+
+priv enum Event {
+    Mail { m: base.Mail }
+    Tick { node: u32, life: u64 }
+    /// Disk 0 is the log, `i + 1` data disk `i`.
+    Disk { node: u32, life: u64, i: u64 }
+    Client { i: u64 }
+    Start { node: u32 }
+    Fault
+    /// Passers-by read every key at one machine.
+    Visit { node: u32 }
+    /// A connection broke.
+    Cutoff { id: u64 }
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Due { at: u64, seq: u64 }
+
+/// How bad the network is.
+priv struct Net { lose: u64, repeat: u64, late: u64, slow: u64, cut: Vec<(u32, u32)> }
+
+/// What happened in a run, to see that the hard cases came up.
+@derive(Copy, Show)
+pub struct Counts {
+    pub leaders: u64 = 0, pub crashes: u64 = 0, pub midway: u64 = 0, pub ok: u64 = 0, pub unknown: u64 = 0, pub reads: u64 = 0, 
+    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0,
+}
+
+pub fn Counts.plus(a: Counts, b: Counts) -> Counts {
+    Counts {
+        leaders: a.leaders + b.leaders, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead,
+    }
+}
+
+pub struct World {
+    pub plan: Plan
+    /// Microseconds.
+    pub now: u64
+    seq: u64
+    queue: std.BinaryHeap<Due>
+    events: Map<u64, Event>
+    pub machines: Vec<Machine>
+    net: Net
+    /// No more faults.
+    pub calm: bool
+    /// Machines whose disks lie or rot. Never more than the promise.
+    ill: Vec<u32>
+    /// The one machine whose clock may be ahead.
+    early: Option<u32>
+    pub promise: u32
+    pub judge: Judge
+    pub desk: Desk
+    first: base.Found
+    ops: Vec<base.ClusterOp>
+    docs: Vec<base.Change>
+    pub count: Counts
+    /// The first thing that was wrong.
+    pub bad: str
+}
+
+/// Wall time at the start.
+const EPOCH: u64 = 1_798_000_000_000
+
+pub fn World.wrong(mut w: World, why: str) { if w.bad.is_empty() { w.bad = "${w.now / 1000} ms: $why" } }
+/// Only a build with `--dev` tells what happens.
+priv fn talk(w: World, what: str) { if w.plan.talk { let _ = dbg("${w.now / 1000} $what") } }
+
+priv fn at(mut w: World, after: u64, move e: Event) {
+    w.seq += 1
+    w.events.insert(w.seq, move e)
+    // The heap gives the largest first.
+    w.queue.push(Due { at: std.u64.MAX - (w.now + after), seq: std.u64.MAX - w.seq })
+}
+
+priv fn clock(w: World, m: Machine) -> base.Now {
+    let wall = (EPOCH + w.now / 1000).to_i64() + m.skew
+    base.Now { mono: w.now + 1_000_000, wall: wall.to_u64() }
+}
+
+/// The disks of voter `i`: the log on the first, the note on the second.
+priv fn voter_of(node: u32, disks: u64) -> base.Voter { base.Voter { id: node + 1, node, log_disk: disk_id(node, 0), note_disk: disk_id(node, if disks > 1 { 1 } else { 0 }) } }
+
+pub fn World.new(plan: Plan, mut t: std.Tape) -> World {
+    let voters: Vec<base.Voter> = []
+    let c = base.Cluster.empty()
+    let ops: Vec<base.ClusterOp> = [.Create { id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] }]
+    for n in 0..plan.machines {
+        if n < plan.voters { voters.push(voter_of(n, plan.disks)) }
+        ops.push(.SetNode { node: base.Node { id: n, name: "m$n", addr: "", key: [], zone: "", release: "sim", state: .Up } })
+        for d in 0..plan.disks { ops.push(.SetDisk { disk: base.Disk { id: disk_id(n, d), node: n, path: "/d$d", serial: "", size: 25165824, ssd: true, state: .Up } }) }
+    }
+    c.voters = voters.clone()
+    for o in ops { place.apply(mut c, o) }
+    let p = place.plan_with(c, place.Options { per_disk: 8, ..place.OPTIONS })
+    ops.push(.SetPromise { m: p.promise })
+    ops.push(.SetGroups { groups: p.groups.clone() })
+    let docs = match auth.first_docs(ROOT.0, ROOT.1, Vec.zeroed_u8(32)) { .Ok(d) => d.clone(), .Err(_) => [] }
+    let machines: Vec<Machine> = []
+    for n in 0..plan.machines {
+        machines.push(Machine { node: n, parts: .None, life: 0, skew: 0 - t.pick(2000).to_i64(), frozen: 0, lost: false, log_mail: [], disk_mail: [[] for _ in 0..plan.disks], busy: [false for _ in 0..plan.disks + 1] })
+    }
+    World {
+        plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, ill: [], early: .None,
+        promise: p.promise, judge: Judge.new(plan.machines.to_u64()), desk: Desk.new(plan), first: raft.first(voters), ops: move ops, docs: move docs, count: Counts {}, bad: "",
+    }
+}
+
+// ---- machines
+
+/// Turns a machine on. It may lose power while it starts.
+priv fn start(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+    let i = n.to_u64()
+    if w.machines[i].parts.is_some() || w.machines[i].lost { return }
+    Rack.turn(i)
+    let b = Boot {
+        node: n, disks: w.plan.disks, voter: voter_of(n, w.plan.disks), first: if n < w.plan.voters { .Some(w.first.clone()) } else { .None },
+        seed: t.pick(1 << 40), plan: w.ops.clone(), docs: w.docs.clone(), flaw: w.plan.flaw,
+    }
+    w.machines[i].life += 1
+    let why: str = ""
+    let got: Option<Parts> = try { .Some(boot(b, mut cells)?) } catch {
+        std.sys.IoError { path, .. } => { why = "can't use $path"; .None }
+        disk.NotOurs { why: w2 } => { why = w2.clone(); .None }
+    }
+    match move got {
+        .Some(p) => {
+            if p.raft.doubt { w.count.doubts += 1 }
+            talk(w, "start $n doubt ${p.raft.doubt} last ${p.raft.log.last()}")
+            w.judge.started(i)
+            w.machines[i].parts = .Some(move p)
+            at(mut w, t.pick(10000), .Tick { node: n, life: w.machines[i].life })
+        }
+        .None => {
+            if !Rack.is_cut() && !w.ill.contains(n) { w.wrong("machine $n can't start: $why") }
+            stop(mut w, n, mut cells, mut t)
+            // An ill machine that can't start stays off.
+            if !w.ill.contains(n) || Rack.is_cut() { at(mut w, 100_000, .Start { node: n }) }
+        }
+    }
+    if Rack.is_cut() { w.count.midway += 1; stop(mut w, n, mut cells, mut t); at(mut w, 200_000, .Start { node: n }) }
+}
+
+/// Power off. What wasn't synced may be gone.
+priv fn stop(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack } {
+    let i = n.to_u64()
+    talk(w, "stop $n")
+    w.machines[i].parts = .None
+    w.machines[i].life += 1
+    w.machines[i].frozen = 0
+    w.machines[i].log_mail = []
+    for d in mut w.machines[i].disk_mail { d.clear() }
+    for d in mut w.machines[i].busy { d = false }
+    let k: u64 = 0
+    while k < cells.len() {
+        if cells[k].site.id / 100 != n { k += 1; continue }
+        if (try cells.swap_remove(k)).ok() is .Some(c) { disk.Cell.done(move c) }
+    }
+    Rack.turn(i)
+    Rack.crash(t.pick(1 << 40))
+    for id in w.desk.lost_gate(n) { at(mut w, 1000 + t.pick(100_000), .Cutoff { id }) }
+}
+
+// ---- mail
+
+/// Hands mail to a machine's own parts, and everything that follows from it, until nothing is left.
+priv fn settle(mut w: World, n: u32, move todo: Vec<base.Mail>, mut t: std.Tape) needs { std.sys.Fs, Rack } {
+    let i = n.to_u64()
+    let now = clock(w, w.machines[i])
+    let list = move todo
+    while !list.is_empty() {
+        let batch = std.mem.take(mut list)
+        for m in move batch {
+            w.count.mails += 1
+            if w.plan.talk { let what = kind(m.msg); if !what.is_empty() { talk(w, "${m.from.node}/${m.from.role} to ${m.to.node}/${m.to.role} ${m.id}: $what") } }
+            if m.to.node != n { send(mut w, move m, mut t); continue }
+            match m.to.role {
+                .Http => { if m.msg is .HttpAct { a } { if w.plan.talk { talk(w, told(m.id, a)) }; for x in w.desk.on_act(n, m.id, a, w.now, mut t) { list.push(x.clone()) } }; continue }
+                .Wal => { w.machines[i].log_mail.push(move m); wake_disk(mut w, i, 0, mut t); continue }
+                .Disk => { let d = (m.to.lane % 100).to_u64(); w.machines[i].disk_mail[d].push(move m); wake_disk(mut w, i, d + 1, mut t); continue }
+                // It says yes for the log, without asking anyone.
+                .Log if w.plan.bug == .StaleReads && m.msg is .LogReq { r: .Confirm } => {
+                    list.push(base.Mail { from: m.to, to: m.from, id: m.id, class: m.class, msg: .LogEv { e: .ReadOk { clock: 0 } } })
+                    continue
+                }
+                _ => {}
+            }
+            let o = base.Out.new(m.to)
+            if w.plan.bug == .EarlyFree && m.msg is .MetaReq { r: .Commit { change: .Put { obj, .. }, .. } } {
+                for e in obj.body { if e is .Whole { blob } { list.push(base.Mail { from: base.at(n, .Gc), to: base.at(n, .Blob), id: 1, class: .Background, msg: .BlobReq { r: .Free { blobs: [blob] } } }) } }
+            }
+            let mm = twist(w, now, move m)
+            if mm.to.role == base.Role.Meta { watch(mut w, i, mm) }
+            if w.machines[i].parts is .Some(p0) { let _ = p0 } else { return }
+            let .Some(p) = std.mem.replace(mut w.machines[i].parts, .None) else { return }
+            let _ = p.hand(now, move mm, mut o)
+            w.machines[i].parts = .Some(move p)
+            list.append_move(move o.mail)
+        }
+    }
+    let state: Option<base.Cluster> = .None
+    if std.mem.replace(mut w.machines[i].parts, .None) is .Some(p1) {
+        let p = move p1
+        if p.keeper.fresh { p.keeper.fresh = false; state = .Some(p.keeper.state.clone()) }
+        w.machines[i].parts = .Some(move p)
+    }
+    if state is .Some(s) { Rack.turn(i); let _ = try std.sys.Fs.write("/state", base.encode(s)) }
+}
+
+priv fn told(id: u64, a: base.HttpAct) -> str {
+    match a {
+        .Answer { status, body, .. } => "answer $id: $status ${std.text.from_utf8_lossy(body.slice(0, std.num.min(body.len(), 200)))}",
+        .Take { bytes } => "take $id: $bytes",
+        .Body { data, .. } => "body $id: ${data.len()}",
+        .Abort => "abort $id",
+    }
+}
+
+/// Planted mistakes that change a message.
+priv fn twist(w: World, now: base.Now, move m: base.Mail) -> base.Mail {
+    if w.plan.bug == .None { return move m }
+    let q = move m
+    if q.msg is .MetaReq { r } {
+        let r2 = r.clone()
+        if r is .Commit { req, docs, change } && req.session != ROOT_SESSION {
+            if w.plan.bug == .NewIds { r2 = .Commit { req: base.ReqId { session: req.session, seq: w.seq + 1_000_000, client: (0, 0) }, docs, change: change.clone() } }
+            if w.plan.bug == .NoCond && change is .Put { bucket, key, obj, import, .. } {
+                r2 = .Commit { req, docs, change: .Put { bucket: bucket.clone(), key: key.clone(), obj: obj.clone(), cond: base.Cond.none(), import } }
+            }
+        }
+        if w.plan.bug == .OldUsers {
+            r2 = match r {
+                .Commit { req, change, .. } => .Commit { req, docs: 0, change: change.clone() },
+                .Lookup { bucket, key, vid, .. } => .Lookup { bucket: bucket.clone(), key: key.clone(), vid: vid.clone(), docs: 0 },
+                .List { q: l, .. } => .List { q: l.clone(), docs: 0 },
+                _ => r.clone(),
+            }
+        }
+        q.msg = .MetaReq { r: move r2 }
+    }
+    if w.plan.bug == .FalseYes && q.to.role == base.Role.S3 && q.msg is .MetaRsp { r: .Failed { fault: .Unknown } } { q.msg = .MetaRsp { r: .Done { vid: "", pos: 0, obj: .None } } }
+    if w.plan.bug == .OwnClock && q.msg is .LogEv { e: .ReadOk { .. } } { q.msg = .LogEv { e: .ReadOk { clock: now.wall } } }
+    if w.plan.bug == .Forged && q.to.role == base.Role.S3 && q.msg is .BlobRsp { r: .Data { data, last } } && data.len() > 3 && w.seq % 4 == 0 {
+        let d = data.clone()
+        d[3] = d[3] ^ 1
+        q.msg = .BlobRsp { r: .Data { data: move d, last } }
+    }
+    q
+}
+
+/// The judge sees everything that the metadata hears and says.
+priv fn watch(mut w: World, i: u64, m: base.Mail) {
+    match m.msg {
+        .LogEv { e } => { if w.judge.on_log(i, e, EPOCH + w.now / 1000) is .Some(why) { w.wrong("machine $i: $why") } }
+        .MetaReq { r } => w.judge.on_ask(r),
+        _ => {}
+    }
+}
+
+priv fn wake_disk(mut w: World, i: u64, d: u64, mut t: std.Tape) {
+    if w.machines[i].busy[d] { return }
+    w.machines[i].busy[d] = true
+    // Mostly quick. Now and then a disk takes its time.
+    let us = if !w.calm && t.pick(200) == 0 { t.pick(1_500_000) } else { 50 + t.pick(1000) }
+    at(mut w, us, .Disk { node: w.machines[i].node, life: w.machines[i].life, i: d })
+}
+
+/// Mail for another machine.
+priv fn send(mut w: World, move m: base.Mail, mut t: std.Tape) {
+    if m.to.node.to_u64() >= w.machines.len() { return }
+    for c in w.net.cut { if c.0 == m.from.node && c.1 == m.to.node { return } }
+    if w.net.lose > 0 && t.pick(w.net.lose) == 0 { return }
+    let copies: u64 = if w.net.repeat > 0 && t.pick(w.net.repeat) == 0 { 2 } else { 1 }
+    for _ in 0..copies {
+        let us = 50 + t.pick(200 * w.net.slow)
+        if w.net.late > 0 && t.pick(w.net.late) == 0 { us += t.pick(3_000_000) }
+        at(mut w, us, .Mail { m: m.clone() })
+    }
+}
+
+// ---- events
+
+priv fn use_one(mut w: World, n: u32, d: u64, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+    let i = n.to_u64()
+    w.machines[i].busy[d] = false
+    Rack.turn(i)
+    let got: Vec<base.Mail> = []
+    if d == 0 {
+        let mail = std.mem.take(mut w.machines[i].log_mail)
+        let .Some(p) = std.mem.replace(mut w.machines[i].parts, .None) else { return }
+        got = p.write_log(mail)
+        w.machines[i].parts = .Some(move p)
+    } else {
+        let mail = std.mem.take(mut w.machines[i].disk_mail[d - 1])
+        let id = disk_id(n, d - 1)
+        for k in 0..cells.len() { if cells[k].site.id == id { got = use_disk(cells[k], mail); if t.pick(4) == 0 { let _ = cells[k].idle() }; break } }
+    }
+    if Rack.is_cut() {
+        w.count.midway += 1
+        stop(mut w, n, mut cells, mut t)
+        at(mut w, 1000 + t.pick(3_000_000), .Start { node: n })
+        return
+    }
+    settle(mut w, n, move got, mut t)
+}
+
+/// Takes one event. False if there is none.
+pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
+    let .Some(due) = w.queue.pop() else { return false }
+    let .Some(e) = w.events.remove(std.u64.MAX - due.seq) else { return true }
+    w.now = std.num.max(w.now, std.u64.MAX - due.at)
+    let who: Option<(u32, u64)> = match e {
+        .Mail { m } => .Some((m.to.node, w.machines[m.to.node.to_u64()].life)),
+        .Tick { node, life } => .Some((node, life)),
+        .Disk { node, life, .. } => .Some((node, life)),
+        _ => .None,
+    }
+    if who is .Some((n, life)) {
+        let i = n.to_u64()
+        if w.machines[i].life != life || w.machines[i].parts.is_none() { return true }
+        if w.machines[i].frozen > w.now { let left = w.machines[i].frozen - w.now; at(mut w, left, move e); return true }
+    }
+    match move e {
+        .Mail { m } => settle(mut w, m.to.node, [m.clone()], mut t),
+        .Tick { node, life } => {
+            let i = node.to_u64()
+            let now = clock(w, w.machines[i])
+            let .Some(p) = std.mem.replace(mut w.machines[i].parts, .None) else { return true }
+            let mail = p.tick(node, now)
+            w.machines[i].parts = .Some(move p)
+            at(mut w, 10_000, .Tick { node, life })
+            settle(mut w, node, move mail, mut t)
+        }
+        .Disk { node, i, .. } => use_one(mut w, node, i, mut cells, mut t),
+        .Start { node } => start(mut w, node, mut cells, mut t),
+        .Client { i } => {
+            at(mut w, 1000 + t.pick(if w.calm { 20_000 } else { 300_000 }), .Client { i })
+            // Not every client goes to a machine that is up.
+            let up: Vec<u32> = []
+            for m in w.machines { if m.parts.is_some() && m.frozen <= w.now { up.push(m.node) } }
+            if !up.is_empty() { client(mut w, i, up[t.pick(up.len())], mut t) }
+        }
+        .Visit { node } => {
+            let i = node.to_u64()
+            if w.calm || w.machines[i].parts.is_none() || w.machines[i].frozen > w.now { return true }
+            let mail = w.desk.visit(node, w.now, mut t)
+            settle(mut w, node, move mail, mut t)
+        }
+        .Cutoff { id } => w.desk.broke(id, w.now),
+        .Fault => {
+            if w.calm { return true }
+            fault(mut w, mut cells, mut t)
+            at(mut w, t.pick(w.plan.gap * 1000), .Fault)
+        }
+    }
+    true
+}
+
+priv fn client(mut w: World, i: u64, gate: u32, mut t: std.Tape) needs { std.sys.Fs, Rack } {
+    let mail = w.desk.next(i, gate, w.now, mut t)
+    settle(mut w, gate, move mail, mut t)
+}
+
+// ---- faults
+
+priv fn fault(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+    let n = t.pick(w.machines.len()).to_u32()
+    // Leaders have the most to lose.
+    if t.pick(if w.plan.only.is_some() { 5 } else { 2 }) < (if w.plan.only.is_some() { 4u64 } else { 1 }) && w.judge.leader() is .Some(l) { n = l.to_u32() }
+    let i = n.to_u64()
+    let what = t.pick(14)
+    match w.plan.only ?? what {
+        0 | 1 => if w.machines[i].parts.is_some() { w.count.crashes += 1; stop(mut w, n, mut cells, mut t); at(mut w, t.pick(4_000_000), .Start { node: n }) },
+        2 | 3 => if w.machines[i].parts.is_some() {
+            // In the middle of a write, a sync or a rename that is still to come.
+            Rack.turn(i)
+            Rack.cut(1 + t.pick(40), t.pick(2) == 0)
+        },
+        4 => {
+            // When it wakes up, it may still believe that it leads.
+            let us = 100_000 + t.pick(w.plan.gap * 4000)
+            // Alone, this fault waits until the others have gone on without the leader.
+            if w.plan.only.is_some() { for m in w.machines { if m.frozen > w.now { return } } }
+            w.machines[i].frozen = w.now + us
+            at(mut w, us, .Visit { node: n })
+            talk(w, "freeze $n")
+        }
+        5 => { for _ in 0..3 { at(mut w, t.pick(3_000_000), .Visit { node: n }) }; w.net.cut = []; for m in w.machines { if m.node != n { w.net.cut.push((n, m.node)); w.net.cut.push((m.node, n)) } } }
+        // Only one direction, or only one link.
+        6 => { let o = t.pick(w.machines.len()).to_u32(); w.net.cut.push((n, o)); if t.pick(2) == 0 { w.net.cut.push((o, n)) } }
+        7 | 8 => { w.net.cut = [] }
+        9 => { w.net = Net { lose: [0u64, 100, 20, 5][t.pick(4)], repeat: [0u64, 50, 10][t.pick(3)], late: [0u64, 100, 20][t.pick(3)], slow: [1u64, 5, 50][t.pick(3)], cut: std.mem.take(mut w.net.cut) } }
+        // Any clock may be late. Only one is ever early, as a majority with one right clock is what locks rely on.
+        10 => {
+            let ms = t.pick(100_000).to_i64()
+            if w.early is .None { w.early = .Some(n) }
+            w.machines[i].skew = if w.plan.voters > 2 && w.early == .Some(n) && t.pick(4) > 0 { ms } else { 0 - ms }
+        }
+        11 => if t.pick(6) == 0 {
+            // Everybody at once.
+            w.count.crashes += 1
+            for k in 0..w.machines.len() { if w.machines[k].parts.is_some() { stop(mut w, w.machines[k].node, mut cells, mut t); at(mut w, t.pick(1_000_000), .Start { node: w.machines[k].node }) } }
+        },
+        _ => illness(mut w, n, mut cells, mut t),
+    }
+}
+
+/// A disk that lies or rots. At most as many machines as the promise allows, and the other disks are honest.
+priv fn illness(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack } {
+    if !w.ill.contains(n) {
+        if w.ill.len() >= w.promise.to_u64() { return }
+        w.ill.push(n)
+    }
+    let _ = cells.len()
+    Rack.turn(n.to_u64())
+    // Never the note: a log and a note that lie together can't be noticed.
+    let d = t.pick(w.plan.disks)
+    let under: str = if t.pick(2) == 0 { "/d0/log/" } else { "/d$d/shards/" }
+    match t.pick(4) {
+        0 => Rack.arm(.LostWrite, under, t.pick(20)),
+        1 => Rack.arm(.Torn, under, t.pick(20)),
+        2 => Rack.arm(.SyncFails, under, t.pick(20)),
+        _ => { if Rack.rot("/d$d/shards/", t.pick(1 << 40)) { w.count.rot += 1 } }
+    }
+    w.count.lies += 1
+    talk(w, "ill $n $under")
+}
+
+/// Ends all faults and turns everything on.
+priv fn heal(mut w: World) needs { Rack } {
+    w.calm = true
+    w.net = Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }
+    for i in 0..w.machines.len() {
+        w.machines[i].frozen = 0
+        Rack.turn(i)
+        Rack.cut(0, false)
+        Rack.arm(.Honest, "", 0)
+        if w.machines[i].parts.is_none() { at(mut w, 1000, .Start { node: w.machines[i].node }) }
+    }
+}
+
+// ---- a run
+
+/// Steps until `done` or for so many milliseconds.
+priv fn go(mut w: World, ms: u64, mut cells: Vec<disk.Cell>, mut t: std.Tape, done: |World| -> bool) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
+    let end = w.now + ms * 1000
+    while w.now < end && w.bad.is_empty() {
+        if done(w) { return true }
+        if !w.step(mut cells, mut t) { return false }
+        if !w.desk.wrong.is_empty() { let why = w.desk.wrong.clone(); w.wrong(why) }
+    }
+    done(w)
+}
+
+/// One whole run. The result says in `bad` what was wrong.
+pub fn run(plan: Plan, seed: u64) -> World needs { Rack, std.sys.Fs, std.sys.Random } {
+    let t = std.tape.fresh(seed)
+    let w = World.new(plan, mut t)
+    Rack.reset(plan.machines.to_u64(), seed)
+    Rack.sloppy(plan.bug == .Sloppy)
+    let cells: Vec<disk.Cell> = Vec.new_linear()
+    story(mut w, mut cells, mut t)
+    if !w.bad.is_empty() && plan.talk {
+        for m in w.machines { if m.parts is .Some(p) { talk(w, "end ${m.node}: skew ${m.skew} term ${p.raft.hard.term} led ${p.raft.led} doubt ${p.raft.doubt} broken ${p.raft.broken} commit ${p.raft.commit} last ${p.raft.log.last()} ships ${p.raft.ships.len()} shipped ${p.raft.shipped}") } }
+    }
+    cells.drain_with { move c => disk.Cell.done(move c) }
+    w.count.leaders = w.judge.elections
+    w.count.entries = w.judge.entries()
+    w.count.ok = w.desk.ok
+    w.count.unknown = w.desk.unknown
+    w.count.reads = w.desk.reads
+    w.count.retries = w.desk.retries
+    w.count.lists = w.desk.lists
+    w.count.locks = w.desk.locks
+    w
+}
+
+/// Is there a group for new blobs that keeps the promise without these machines?
+priv fn writable(w: World, gone: Vec<u32>) -> bool {
+    for m in w.machines {
+        let .Some(p) = m.parts else { continue }
+        let c = p.keeper.state.clone()
+        for g in c.groups { if place.safe(c, g.code, g.disks, [!gone.contains(d / 100) for d in g.disks], c.promise) { return true } }
+        return false
+    }
+    false
+}
+
+priv fn story(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+    for n in 0..w.plan.machines { at(mut w, t.pick(20_000), .Start { node: n }) }
+    for i in 0..w.plan.clients { at(mut w, 100_000, .Client { i }) }
+    if !go(mut w, 60_000, mut cells, mut t, { w => w.desk.ready() }) { w.wrong("the cluster doesn't get going"); return }
+    if w.plan.faults { w.calm = false; at(mut w, 1000, .Fault) }
+    let _ = go(mut w, w.plan.ms, mut cells, mut t, { w => w.now == 0 })
+    heal(mut w)
+    w.desk.stop = true
+    if !go(mut w, 120_000, mut cells, mut t, { w => w.desk.idle() }) { w.wrong("somebody never got an answer"); return }
+    // Now as many machines go for good as was promised, first those with bad disks.
+    let gone = w.ill.clone()
+    let many = w.promise.to_u64() + if w.plan.bug == .OneMore { 1 } else { 0 }
+    while gone.len() < many { let n = t.pick(w.machines.len()).to_u32(); if !gone.contains(n) { gone.push(n) } }
+    // If the others can't write without them, no leader can confirm anything, so nothing can be read either.
+    // Then only their data goes. See "What it found" in README.md.
+    let dead = w.plan.bug == .OneMore || writable(w, gone)
+    if dead { w.count.dead = 1 }
+    for n in gone {
+        let i = n.to_u64()
+        w.machines[i].lost = dead
+        if w.machines[i].parts.is_some() { stop(mut w, n, mut cells, mut t) }
+        if dead { continue }
+        Rack.turn(i)
+        for d in 0..w.plan.disks { Rack.wipe("/d$d/shards") }
+        at(mut w, 1000, .Start { node: n })
+    }
+    w.desk.read_all(w.machines.len())
+    if !go(mut w, 120_000, mut cells, mut t, { w => w.desk.idle() }) {
+        w.wrong("something confirmed can't be read without machines $gone")
+        return
+    }
+    let fits = w.desk.history.check("clients")
+    if !(fits is .Proved { .. } | .Bounded { .. }) {
+        if w.plan.talk {
+            for l in w.desk.told { talk(w, l) }
+            match fits {
+                .Violated { detail, .. } => talk(w, detail),
+                .Unknown { detail, .. } => talk(w, "undecided: $detail"),
+                _ => {}
+            }
+        }
+        w.wrong(if fits is .Unknown { .. } { "the answers are too tangled to check" } else { "the answers don't fit one store" })
+    }
+}
+
+/// Messages worth telling about.
+priv fn kind(m: base.Msg) -> str {
+    match m {
+        .MetaReq { r } => match r { .Commit { change, .. } => "Commit ${name_of(change)}", .OpenSession { .. } => "OpenSession", .Lookup { .. } => "Lookup", .ListDocs { space } => "ListDocs $space", _ => "ask" },
+        .MetaRsp { r } => say(r),
+        .LogEv { e } => match e { .Committed { entries } => "Committed ${entries.len()}", .Led { .. } => "Led", .ReadOk { .. } => "ReadOk", .Start { .. } => "Start", _ => "no" },
+        .LogReq { r } => match r { .Propose { ops } => "Propose ${ops.len()}", _ => "Confirm" },
+        .BlobReq { r } => match r { .Put { .. } => "Put", .Read { .. } => "Read", _ => "blob" },
+        .BlobRsp { r } => match r { .Failed { fault } => "$fault", .Stored { .. } => "Stored", .Data { data, last } => "Data ${data.len()} $last", _ => "blob" },
+        .DiskReq { r } => match r { .Put { .. } => "Put", .Read { .. } => "Read", .SetMap { ver } => "SetMap $ver", .Free { .. } => "Free", _ => "disk" },
+        .DiskRsp { r } => match r { .OldMap { ver } => "OldMap $ver", .Broken { why } => "Broken $why", .Missing => "Missing", .Damaged => "Damaged", .Full => "Full", .Stored => "Stored", .Data { data, .. } => "Data ${data.len()}", _ => "disk" },
+        _ => "",
+    }
+}

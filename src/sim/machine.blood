@@ -1,0 +1,133 @@
+/// One machine: the real log, Raft, metadata, blob, disk and S3 parts, and mail among them.
+namespace sim
+
+/// Small, so that segments fill up, are cleaned and are reused within a run.
+priv const WAL_SEGMENT: u64 = 16384
+priv const DISK_SIZE: disk.Config = disk.Config { capacity: 25165824, segment: 65536, large: 16384 }
+
+/// The parts of a machine that is up. All of it is gone after a crash.
+pub struct Parts {
+    pub wal: wal.Wal
+    pub raft: raft.Raft
+    pub meta: meta.Meta
+    pub blob: blob.Blob
+    pub s3: s3.S3
+    pub repair: repair.Repair
+    pub keeper: Keeper
+}
+
+pub struct Machine {
+    pub node: u32
+    pub parts: Option<Parts>
+    /// Counts the starts. What was scheduled for an earlier life is dropped.
+    pub life: u64
+    /// What its clock shows too much or too little, in milliseconds.
+    pub skew: i64
+    /// Frozen until then: it neither hears nor does anything.
+    pub frozen: u64
+    /// Its disks are gone for good.
+    pub lost: bool
+    /// Mail that waits for the log disk, and for each data disk.
+    pub log_mail: Vec<base.Mail>
+    pub disk_mail: Vec<Vec<base.Mail>>
+    /// Those are scheduled already.
+    pub busy: Vec<bool>
+}
+
+
+pub fn disk_id(node: u32, i: u64) -> u32 { node * 100 + i.to_u32() }
+priv fn dir(i: u64, what: str) -> str { "/d$i/$what" }
+priv fn dir_of(disk: u32, what: str) -> str { dir((disk % 100).to_u64(), what) }
+
+/// What a machine needs to start.
+pub struct Boot { pub node: u32, pub disks: u64, pub voter: base.Voter, pub first: Option<base.Found>, pub seed: u64, pub plan: Vec<base.ClusterOp>, pub docs: Vec<base.Change>, pub flaw: raft.Flaw }
+
+/// Starts a machine from its disks. `Rack` has to be turned to it.
+pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Parts needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs } {
+    for i in 0..b.disks { for d in ["log", "note", "shards"] { std.sys.Fs.make_dir_all(dir(i, d))? } }
+    let state = base.Cluster.empty()
+    if std.sys.Fs.exists("/state")? { state = base.decode<base.Cluster>(std.sys.Fs.read("/state")?) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "/state"), _ => ? } }
+    let log = dir_of(b.voter.log_disk, "log")
+    let note = dir_of(b.voter.note_disk, "note")
+    let (w, found) = wal.open_sized(log, note, WAL_SEGMENT)?
+    if b.first is .Some(f) && found.hard.term == 0 && found.entries.is_empty() {
+        let _ = w.save([.Save { hard: f.hard, cut: .None, entries: f.entries.clone(), doubt: false }])
+        let (w2, found2) = wal.open_sized(log, note, WAL_SEGMENT)?
+        w = move w2
+        found = move found2
+    }
+    let r = raft.Raft.new(b.voter, found, state, b.seed)
+    r.flaw = b.flaw
+    if b.flaw == .IgnoreDoubt { r.doubt = false; r.doubt_done = false }
+    for i in 0..b.disks { cells.push_linear(disk.Cell.of(disk.open_with(dir(i, "shards"), disk_id(b.node, i), DISK_SIZE)?)) }
+    let gate = s3.S3.new(base.at(b.node, .S3), auth.Directory.empty(), crypt.Ring.none(), b.seed)
+    Parts {
+        wal: move w, raft: move r, meta: meta.Meta.new(base.at(b.node, .Meta), b.seed), blob: blob.Blob.new(base.at(b.node, .Blob), state.clone(), b.seed), s3: move gate, repair: repair.Repair.new(base.at(b.node, .Repair), state.clone(), b.seed),
+        keeper: Keeper.new(b.node, state, b.plan.clone(), b.docs.clone()),
+    }
+}
+
+/// Hands one message to its actor. False if no actor here plays that role.
+pub fn Parts.hand(mut p: Parts, now: base.Now, move m: base.Mail, mut out: base.Out) -> bool {
+    match m.to.role {
+        .Meta => base.Actor.on_mail(mut p.meta, now, move m, mut out),
+        .Log => base.Actor.on_mail(mut p.raft, now, move m, mut out),
+        .Blob => base.Actor.on_mail(mut p.blob, now, move m, mut out),
+        .S3 => base.Actor.on_mail(mut p.s3, now, move m, mut out),
+        .Repair => base.Actor.on_mail(mut p.repair, now, move m, mut out),
+        .Control => base.Actor.on_mail(mut p.keeper, now, move m, mut out),
+        _ => return false,
+    }
+    true
+}
+
+pub fn Parts.tick(mut p: Parts, node: u32, now: base.Now) -> Vec<base.Mail> {
+    let all: Vec<base.Mail> = []
+    let o = base.Out.new(base.at(node, .Log))
+    base.Actor.on_time(mut p.raft, now, mut o)
+    all.append_move(move o.mail)
+    o = base.Out.new(base.at(node, .Meta))
+    base.Actor.on_time(mut p.meta, now, mut o)
+    all.append_move(move o.mail)
+    o = base.Out.new(base.at(node, .Blob))
+    base.Actor.on_time(mut p.blob, now, mut o)
+    all.append_move(move o.mail)
+    o = base.Out.new(base.at(node, .Repair))
+    base.Actor.on_time(mut p.repair, now, mut o)
+    all.append_move(move o.mail)
+    o = base.Out.new(base.at(node, .Control))
+    base.Actor.on_time(mut p.keeper, now, mut o)
+    all.append_move(move o.mail)
+    o = base.Out.new(base.at(node, .S3))
+    base.Actor.on_time(mut p.s3, now, mut o)
+    all.append_move(move o.mail)
+    all
+}
+
+/// Answers of the log disk, in the order of `mail`.
+pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
+    let reqs: Vec<base.WalReq> = []
+    for m in mail { if m.msg is .WalReq { r } { reqs.push(r.clone()) } }
+    let got = p.wal.save(reqs)
+    let out: Vec<base.Mail> = []
+    let i: u64 = 0
+    for r in move got { out.push(base.Mail { from: mail[i].to, to: mail[i].from, id: mail[i].id, class: mail[i].class, msg: .WalRsp { r: move r } }); i += 1 }
+    out
+}
+
+priv fn only_reads(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
+
+/// Answers of a data disk: one sync for all writes, then the reads.
+pub fn use_disk(c: disk.Cell, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
+    let reqs: Vec<base.DiskReq> = []
+    let who: Vec<u64> = []
+    let out: Vec<base.Mail> = []
+    for i in 0..mail.len() { if mail[i].msg is .DiskReq { r } && !only_reads(r) { reqs.push(r.clone()); who.push(i) } }
+    if !reqs.is_empty() {
+        let i: u64 = 0
+        for r in c.write(reqs) { out.push(back(mail[who[i]], r)); i += 1 }
+    }
+    for m in mail { if m.msg is .DiskReq { r } && only_reads(r) { out.push(back(m, c.look(r))) } }
+    out
+}
+priv fn back(m: base.Mail, r: base.DiskRsp) -> base.Mail { base.Mail { from: m.to, to: m.from, id: m.id, class: m.class, msg: .DiskRsp { r: r.clone() } } }

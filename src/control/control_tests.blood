@@ -215,6 +215,32 @@ test "a machine that is back within seconds doesn't hold up the next one" {
     assert t.boxes[a].up && ok(t.run("machine.stop", [("machine", t.boxes[(a + 1) % 3].name.clone()), ("dry-run", "true")]))
 }
 
+test "a voter that lost only its log gets a new number, and the others keep theirs" {
+    let t = Town.new(20, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    t.wait(5000)
+    let before = t.state().voters.clone()
+    let a = ((t.leader ?? 0) + 1) % 3
+    let node = t.boxes[a].node
+    let old = before[0]
+    for v in before { if v.node == node { old = v } }
+    t.boxes[a].ctl.log_lost(old)
+    t.wait(1000)
+    // Also if the leader changes on the way.
+    t.any_leader()
+    calm(mut t)
+    t.wait(5000)
+    let now = t.state().voters.clone()
+    assert now.len() == 3 && !t.voters_reused
+    for v in before { assert now.contains(v) == (v.id != old.id) }
+    for v in now { if v.node == node { assert v.id > 3 && voter_on(t.state(), node) == .Some(v) } }
+    // It is said once more by a machine that knows only the old state. That changes nothing.
+    let ver = t.state().ver
+    t.wait(10_000)
+    assert t.state().ver == ver
+}
+
 test "refusals say what to do, and a dry run changes nothing" {
     let t = Town.new(9, 3, [], .None)
     t.wait(3000)
