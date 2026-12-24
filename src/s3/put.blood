@@ -2,6 +2,8 @@ namespace s3
 
 priv const WHOLE: u64 = 524288
 priv const PUT_MAX: u64 = 5368709120
+/// Bytes of each upload that are hashed in one go. Other requests wait that long.
+priv const HASH_TURN: u64 = 262144
 
 priv struct Piece { id: u64, len: u64, crc: u32, blob: Option<base.BlobRef> }
 
@@ -61,7 +63,7 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
             u.envelope = s.envelope.clone()
             u.seal = .Some(s.clone())
         }
-        if !crypt.plain_etag(x.crypt) { u.cover = cover(mut a) }
+        if !crypt.plain_etag(x.crypt) { u.cover = cover(mut a, o) }
         if !x.sums.is_empty() { u.sum = .Some(auth.Summer.new(x.sums[0].kind)) }
     } else {
         let _ = write_cond(o.r.head)?
@@ -71,12 +73,16 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
             u.envelope = s.envelope.clone()
             u.seal = .Some(s.clone())
         }
-        if !crypt.plain_etag(u.envelope) { u.cover = cover(mut a) }
+        if !crypt.plain_etag(u.envelope) { u.cover = cover(mut a, o) }
     }
     o.up = move u
 }
 
-priv fn cover(mut a: S3) -> str { cut(std.enc.hex_str(draw(mut a)), 0, 32) }
+/// The same one when a client asks again, because the first try may have been stored.
+priv fn cover(mut a: S3, o: Op) -> str {
+    let id = client_of(o, 0)
+    cut(std.enc.hex_str(if id == (0, 0) { draw(mut a) } else { std.crypto.sha256("cover ${id.0} ${id.1}") }), 0, 32)
+}
 
 priv fn write(mut a: S3, mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     o.up.plain += clean.len()
@@ -84,8 +90,48 @@ priv fn write(mut a: S3, mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     if needs_md5(o) {
         let lane = o.up.md5 ?? a.md5.start()
         o.up.md5 = .Some(lane)
-        a.md5.update(lane, clean)
+        while a.hashers.len() <= lane { a.hashers.push(0) }
+        a.hashers[lane] = o.id
+        a.md5.give(lane, move clean)
+        if !a.patient { let _ = a.md5.hash(std.u64.MAX); hashed(mut a, mut o) }
+        return
     }
+    pass_on(mut o, move clean)
+}
+
+/// Hashes what has come, of all uploads together, which is much faster than one by one, and sends it on.
+/// A patient `S3` waits for this, so the host calls it when there is nothing else to do.
+pub fn S3.hash(mut a: S3, now: base.Now, mut out: base.Out) {
+    for lane in a.md5.hash(HASH_TURN) {
+        let .Some(b) = a.ops.remove(a.hashers[lane]) else { continue }
+        hashed(mut a, mut b[0])
+        let r: Result<(), base.Fault> = try go_on(mut a, mut b[0], now, mut out)
+        if r is .Err(f) { refuse_op(mut a, mut b[0], f, now, mut out) }
+        keep(mut a, move b, mut out)
+    }
+}
+pub fn S3.unhashed(a: S3) -> u64 { a.md5.left() }
+pub fn S3.is_behind(a: S3) -> bool { !a.md5.is_idle() }
+
+priv fn hashed(mut a: S3, mut o: Op) {
+    let .Some(lane) = o.up.md5 else { return }
+    for p in move a.md5.back(lane) { pass_on(mut o, move p) }
+}
+
+/// Bytes of the upload on their way to `blob`. The beginning of a small body, which waits for the rest, doesn't count:
+/// the rest has to come whatever the windows are by now, or nobody would ever ask for it.
+priv fn backlog(a: S3, o: Op) -> u64 { (if o.up.cur != 0 { o.up.buf.len() } else { 0 }) + if o.up.md5 is .Some(lane) { a.md5.held(lane) } else { 0 } }
+
+priv fn go_on(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    pump(mut a, mut o, now, mut out)?
+    if o.stage == Stage.Upload { take_more(a, mut o, mut out) }
+    if o.stage == Stage.Copy {
+        fetch_next(mut a, mut o, now, mut out)?
+        allow_more(a, mut o, now, mut out)
+    }
+}
+
+priv fn pass_on(mut o: Op, move clean: Vec<u8>) {
     if o.up.sum.is_some() {
         let .Some(k0) = std.mem.replace(mut o.up.sum, .None) else { return }
         let k = move k0
@@ -125,7 +171,8 @@ priv fn drop_md5(mut a: S3, mut o: Op) {
 
 priv fn close_upload(mut a: S3, mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
     let md5 = if o.up.md5 is .Some(lane) { a.md5.end(lane) } else { std.crypto.md5([]) }
-    o.up.md5 = .None
+    hashed(mut a, mut o)
+    drop_md5(mut a, mut o)
     if o.src.is_none() && o.form.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
     if o.up.seal.is_some() {
         let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
@@ -183,10 +230,11 @@ priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
         if most == 0 { break }
         let data = o.up.buf.next(most)
         let n = data.len()
-        o.up.crc = coding.crc32(o.up.crc, data)
+        let sums = coding.block_sums(data, base.BLOCK)
+        o.up.crc = coding.crc32_of_blocks(o.up.crc, sums, n)
         o.up.sent += n
         o.up.room -= n
-        out.send(blob_actor(a), o.up.cur, .Upload, .BlobReq { r: .Chunk { data: move data } })
+        out.send(blob_actor(a), o.up.cur, .Upload, .BlobReq { r: .Blocks { data: move data, sums: move sums } })
         if o.up.sent == base.BLOB_MAX { close_blob(a, mut o, mut out) }
     }
     if !o.up.closing { return }

@@ -3,7 +3,7 @@ namespace s3
 pub const WINDOW: u64 = 1048576
 priv const GRANT: u64 = 262144
 /// What all requests of one gateway may have waiting together. Each gets an equal part, but at most `WINDOW`.
-priv const HOLD: u64 = 8388608
+priv const HOLD: u64 = 33554432
 priv const WINDOW_MIN: u64 = 65536
 /// What is read ahead of all clients together. Each download gets an equal part.
 priv const AHEAD: u64 = 8388608
@@ -94,6 +94,10 @@ pub struct S3 {
     blobs: Map<u64, u64>
     calls: Map<u64, u64>
     md5: coding.Md5Many
+    /// The request each stream of `md5` belongs to.
+    hashers: Vec<u64>
+    /// Whether somebody calls `hash`. If not, each piece is hashed as it comes.
+    pub patient: bool
     checked_at: u64
     stats_at: u64
     requests: u64
@@ -104,7 +108,7 @@ pub struct S3 {
 
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
-        leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.with_limit(coding.MD5_MANY_LIMIT), checked_at: 0,
+        leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.new(), hashers: [], patient: false, checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
 
@@ -278,7 +282,7 @@ priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     o.changes += 1
     let seq = next_id(mut a)
     // An answer that holds something random can't be given again, so a client that asks again gets a new upload.
-    let once = (c is .StartUpload { .. }) || !o.up.cover.is_empty()
+    let once = c is .StartUpload { .. }
     let change = seal_doc(mut a, move c)
     let req = base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }
     if o.term == 0 { .Commit { req, docs: o.docs, change: move change } } else { .CommitIn { req, docs: o.docs, change: move change, term: o.term } }
@@ -568,15 +572,11 @@ priv fn ahead(a: S3) -> u64
     std.num.max(AHEAD / std.num.max(a.blobs.len(), 1) / AHEAD_MIN * AHEAD_MIN, AHEAD_MIN)
 }
 
-/// What goes on to the blob store as it gives room. The beginning of a small body, which waits for the rest, doesn't
-/// count: it has to come whatever the windows are by now, or nobody would ever ask for it.
-priv fn going_on(o: Op) -> u64 { if o.up.cur != 0 { o.up.buf.len() } else { 0 } }
-
 priv fn take_more(a: S3, mut o: Op, mut out: base.Out)
-    ensures { _ => o.ended || o.up.cur != 0 || o.granted > o.got }
+    ensures { _ => o.ended || o.up.cur != 0 || backlog(a, o) > 0 || o.granted > o.got }
 {
     if o.ended { return }
-    let busy = o.granted - o.got + going_on(o)
+    let busy = o.granted - o.got + backlog(a, o)
     let window = window(a)
     if busy >= window { return }
     if window < WINDOW && o.up.cur != 0 {
@@ -616,8 +616,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
             feed(mut o, move data)?
             let clean = std.mem.take(mut o.body)
             write(mut a, mut o, move clean)?
-            pump(mut a, mut o, now, mut out)?
-            take_more(a, mut o, mut out)
+            go_on(mut a, mut o, now, mut out)?
         }
         _ => {}
     }
@@ -939,12 +938,7 @@ priv fn blob_said(mut a: S3, mut o: Op, id: u64, move r: base.BlobRsp, now: base
     match move r {
         .Room { bytes } => {
             if o.up.cur == id { o.up.room += bytes }
-            pump(mut a, mut o, now, mut out)?
-            if o.stage == Stage.Upload { take_more(a, mut o, mut out) }
-            if o.stage == Stage.Copy {
-                fetch_next(mut a, mut o, now, mut out)?
-                allow_more(a, mut o, now, mut out)
-            }
+            go_on(mut a, mut o, now, mut out)?
         }
         .Stored { blob, crc } => { stored(mut o, id, blob, crc)?; pump(mut a, mut o, now, mut out)? }
         .Data { data, last } => on_data(mut a, mut o, id, move data, last, now, mut out)?,

@@ -213,10 +213,10 @@ priv fn same_version(h: base.Head, x: base.Object) -> bool {
     !t.starts_with("W/") && bare_tag(t) == x.etag
 }
 
-priv fn waiting(o: Op) -> u64 { if o.stage == Stage.Copy { going_on(o) } else { o.down.unsent } }
+priv fn waiting(a: S3, o: Op) -> u64 { if o.stage == Stage.Copy { backlog(a, o) } else { o.down.unsent } }
 
 priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && waiting(o) < ahead(a) {
+    while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && waiting(a, o) < ahead(a) {
         let i = o.down.next
         if o.down.fetch[i] is .Here { .. } {
             o.down.next += 1
@@ -227,7 +227,7 @@ priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails
             .Here { .. } => {}
             .Blob { blob, off, len, .. } => {
                 // Before the new piece counts too, because `ahead` gets smaller then.
-                let room = std.num.min(ahead(a) - waiting(o), len)
+                let room = std.num.min(ahead(a) - waiting(a, o), len)
                 let id = new_piece(mut a, mut o)
                 o.down.cur = id
                 o.down.coming = room
@@ -293,7 +293,7 @@ priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, now: base.No
 }
 
 priv fn allow_more(a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
-    let busy = waiting(o) + o.down.coming
+    let busy = waiting(a, o) + o.down.coming
     let window = ahead(a)
     if o.down.cur == 0 || o.down.later == 0 || busy >= window { return }
     let n = std.num.min(window - busy, o.down.later)

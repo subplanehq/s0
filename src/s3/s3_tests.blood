@@ -237,12 +237,64 @@ test "uploads that run at once get their own ETags, and broken ones leave no pla
             r.b.send(mut r.a, ME, WEB, ids[i], .HttpEv { e: .Body { data: data.slice(350_000, n) } })
             r.b.send(mut r.a, ME, WEB, ids[i], .HttpEv { e: .End })
         }
-        assert r.a.ops.is_empty() && r.a.md5.held() == 0 && r.a.md5.len() == 5 && !r.b.taken(.Http).is_empty()
+        assert r.a.ops.is_empty() && r.a.md5.open() == 0 && r.a.hashers.len() == 5 && !r.b.taken(.Http).is_empty()
         for i in 0u64..4 {
             let data = noise(n, i + round)
             let g = call(mut r, "GET", "/box/k$i", [], [])
             assert g.body == data && g.header("etag") == "\"${std.enc.hex_str(std.crypto.md5(data))}\""
         }
+    }
+}
+
+/// Hashes only now and then, as the server does.
+priv struct Slow { a: S3, wants: u64, turns: u64 }
+impl base.Actor for Slow {
+    fn on_mail(mut s: Slow, now: base.Now, move m: base.Mail, mut out: base.Out) { s.a.on_mail(now, move m, mut out) }
+    fn on_time(mut s: Slow, now: base.Now, mut out: base.Out) {
+        s.a.on_time(now, mut out)
+        s.turns += 1
+        if s.turns % s.wants == 0 { s.a.hash(now, mut out) }
+    }
+}
+
+test "uploads whose hashing waits are stored whole, also when some end before it or break off" {
+    let r = rig_with_bucket(false)
+    let other = rig()
+    let s = Slow { a: std.mem.replace(mut r.a, move other.a), wants: 3, turns: 0 }
+    s.a.patient = true
+    let sizes: Vec<u64> = [0, 1, 4096, 70_001, 262_144, 700_000, 1_500_003, 2_097_152]
+    let sent: Vec<u64> = []
+    let granted: Vec<u64> = []
+    let ended: Vec<bool> = []
+    let status: Vec<u32> = []
+    let tags: Vec<str> = []
+    for i in 0..sizes.len() {
+        r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .Head { head: head_of("PUT", "/box/s$i", [], .Some(sizes[i]), true) } })
+        sent.push(0); granted.push(0); ended.push(false); status.push(0); tags.push("")
+    }
+    for step in 0u64..400 {
+        for m in r.b.mail(.Http) {
+            let i = m.id - 1000
+            if m.msg is .HttpAct { a: .Take { bytes } } { granted[i] += bytes }
+            if m.msg is .HttpAct { a: .Answer { status: x, headers, .. } } { status[i] = x; for h in headers { if h.0 == "etag" { tags[i] = h.1.clone() } } }
+        }
+        for i in 0..sizes.len() {
+            if ended[i] { continue }
+            let data = noise(sizes[i], i)
+            let n = std.num.min(std.num.min(sizes[i], granted[i]) - sent[i], [1u64, 64, 65_536, 100_000][(step + i) % 4])
+            if n > 0 { r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .Body { data: data.slice(sent[i], sent[i] + n) } }); sent[i] += n }
+            if i == 6 && sent[i] > 800_000 { r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .Gone }); ended[i] = true }
+            else if sent[i] == sizes[i] { r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .End }); ended[i] = true }
+        }
+        r.b.wait(mut s, ME, 10)
+    }
+    r.a = move s.a
+    assert r.a.md5.open() == 0 && r.a.ops.is_empty() && r.a.blobs.is_empty()
+    for i in 0..sizes.len() {
+        if i == 6 { assert status[i] == 0; continue }
+        let data = noise(sizes[i], i)
+        assert status[i] == 200 && tags[i] == "\"${std.enc.hex_str(std.crypto.md5(data))}\""
+        assert call(mut r, "GET", "/box/s$i", [], []).body == data
     }
 }
 
@@ -291,13 +343,13 @@ priv fn hear(mut r: Rig, mut all: Vec<Client>) {
                     if all[i].get { all[i].got.push_bytes(body); all[i].unread += body.len() }
                 }
                 .Body { data, last } => { all[i].got.push_bytes(data); all[i].unread += data.len(); all[i].done = last }
-                .Abort => { all[i].gone = true }
+                .Abort => { all[i].status = 0; all[i].done = true; all[i].unread = 0 }
             }
         }
     }
 }
 
-priv fn tell(mut r: Rig, id: u64, move e: base.HttpEv) { r.b.send(mut r.a, ME, WEB, id, .HttpEv { e: move e }) }
+priv fn tell(mut r: Rig, mut s: Slow, id: u64, move e: base.HttpEv) { r.b.send(mut s, ME, WEB, id, .HttpEv { e: move e }) }
 
 /// What the requests may hold depends on how many there are, and that changes with every event.
 priv fn crowd(mut t: std.Tape, part: Vec<u8>) -> bool {
@@ -308,16 +360,20 @@ priv fn crowd(mut t: std.Tape, part: Vec<u8>) -> bool {
     list.push("</CompleteMultipartUpload>")
     assert call(mut r, "POST", "/box/big?uploadId=$up", [], std.bytes.of_str(list)).status == 200
     assert call(mut r, "PUT", "/box/mid", [], part.slice(0, 400_000)).status == 200
+    let other = rig()
+    let s = Slow { a: std.mem.replace(mut r.a, move other.a), wants: 1, turns: 0 }
+    s.a.patient = t.bool()
     let all: Vec<Client> = []
-    let many = t.pick(3) == 0
+    let many = t.pick(3) < 2
     let steps = t.pick(if many { 400 } else { 150 })
     for n in 0..20_000 {
         if n >= steps && all.all({ c => c.gone || (c.done && c.unread == 0) }) { break }
         if n < steps && all.len() < (if many { 80 } else { 12 }) && t.pick(if many { 2 } else { 4 }) == 0 {
             let get = t.pick(if many { 8 } else { 2 }) == 0
-            let body = if get { [] } else { part.slice(0, t.pick(if many { 1_500_000 } else { part.len() + 1 })) }
+            let body = if get { [] } else { part.slice(0, t.pick(if many { 600_000 } else { part.len() + 1 })) }
             let copy: Vec<(str, str)> = if !get && t.pick(5) == 0 { body = []; [("x-amz-copy-source", "box/mid")] } else { [] }
-            let id = open(mut r, head_of(if get { "GET" } else { "PUT" }, if get { "/box/big" } else { "/box/k$n" }, copy, .Some(body.len()), true))
+            let id = all.len() + 1000
+            tell(mut r, mut s, id, .Head { head: head_of(if get { "GET" } else { "PUT" }, if get { "/box/big" } else { "/box/k$n" }, copy, .Some(body.len()), true) })
             all.push(Client { id, body: move body, get, granted: 0, sent: 0, ended: false, unread: 0, got: [], status: 0, done: false, gone: false })
             hear(mut r, mut all)
         }
@@ -325,31 +381,32 @@ priv fn crowd(mut t: std.Tape, part: Vec<u8>) -> bool {
         let i = if n < steps { t.pick(all.len()) } else { n % all.len() }
         if all[i].gone { continue }
         let most = if n < steps { [65536u64, 131072, 1048576, 4194304, 1 + t.pick(3_000_000)][t.pick(5)] } else { 8388608 }
-        if n < steps && t.pick(40) == 0 { all[i].gone = true; tell(mut r, all[i].id, .Gone) }
+        if n < steps && t.pick(40) == 0 { all[i].gone = true; tell(mut r, mut s, all[i].id, .Gone) }
         else if all[i].get && all[i].unread > 0 {
             let k = std.num.min(all[i].unread, most)
             all[i].unread -= k
-            tell(mut r, all[i].id, .Sent { bytes: k })
+            tell(mut r, mut s, all[i].id, .Sent { bytes: k })
         } else if !all[i].get && all[i].sent < std.num.min(all[i].body.len(), all[i].granted) {
             let to = std.num.min(std.num.min(all[i].body.len(), all[i].granted), all[i].sent + most)
             let d = all[i].body.slice(all[i].sent, to)
             all[i].sent = to
-            tell(mut r, all[i].id, .Body { data: move d })
+            tell(mut r, mut s, all[i].id, .Body { data: move d })
         } else if !all[i].get && !all[i].ended && all[i].sent == all[i].body.len() {
             all[i].ended = true
-            tell(mut r, all[i].id, .End)
+            tell(mut r, mut s, all[i].id, .End)
         }
+        if n >= steps || t.pick(4) == 0 { r.b.wait(mut s, ME, 10) }
         hear(mut r, mut all)
     }
     for c in all {
         if c.gone { continue }
         if !c.done || c.status != 200 || (c.get && (c.got.len() != 3 * part.len() || c.got[part.len()..2 * part.len()] != part[..] || c.got[2 * part.len()..] != part[..])) { return false }
     }
-    r.a.ops.is_empty() && r.a.blobs.is_empty()
+    s.a.ops.is_empty() && s.a.blobs.is_empty() && s.a.md5.open() == 0
 }
 test "slow uploads and downloads share what they may hold, whatever comes first" {
     let part = noise(5_242_880, 1)
-    verify.property(seed: 41, trials: 12) { mut t => crowd(mut t, part) }
+    verify.property(seed: 43, trials: 30) { mut t => crowd(mut t, part) }
 }
 
 test "new work moves to a new session long before the old one ends, and a running upload keeps its own" {

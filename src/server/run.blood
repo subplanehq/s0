@@ -71,7 +71,7 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
     let closed = false
     defer if !closed { p.gate_closed() }
     while true {
-        wait(p, seat, mut poll, mut events, if late.is_empty() { next } else { 0 })?
+        wait(p, seat, mut poll, mut events, if late.is_empty() && !c.is_behind() { next } else { 0 })?
         let t = read_clock()
         if !listening && p.is_open() && !p.stopping() {
             web.Web.start(mut w, mut poll)?
@@ -93,8 +93,12 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
         }
         sort_in(c, move sockets.mail, mut todo, mut late)
         let room = TURN
-        if todo.is_empty() { room = late.take(room, mut todo) }
-        while !todo.is_empty() {
+        let hashed = false
+        while true {
+            if todo.is_empty() { room = late.take(room, mut todo) }
+            // Once a round, so that other requests don't wait.
+            if todo.is_empty() && !hashed { hashed = true; c.catch_up(t, late.is_empty(), mut todo) }
+            if todo.is_empty() { break }
             settle(mut c, t, mut todo, mut away)
             let others: Vec<base.Mail> = []
             let all = std.mem.take(mut away)
@@ -106,7 +110,6 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
             let more = base.Out.new(http)
             web.Web.settle(mut w, mut poll, t, mut more)
             sort_in(c, move more.mail, mut todo, mut late)
-            if todo.is_empty() { room = late.take(room, mut todo) }
         }
         p.leave(seat, web.Web.left(mut w))
         // Raft, also of other machines, stores its log through the first gateway. So this one goes on until all are done.

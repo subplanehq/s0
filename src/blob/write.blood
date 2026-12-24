@@ -77,7 +77,7 @@ priv fn piece_for(share: u64) -> u64
 
 priv enum Push {
     Whole { data: Vec<u8> }
-    Chunk { data: Vec<u8> }
+    Chunk { data: Vec<u8>, sums: Vec<u32> }
     Close
     Cancel
     Freed
@@ -127,13 +127,13 @@ priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, move p
     let ahead = looks_ahead(a, w.kind, w.session)
     if ahead { swap_ahead(mut a) }
     let keep = match move p {
-        .Whole { data } => { w.len = data.len(); add(mut w.feed, move data); w.closed = true; w.len <= base.BLOB_MAX || refuse(mut a, mut w, .Damaged, mut out) }
-        .Chunk { data } => {
+        .Whole { data } => { w.len = data.len(); add(mut w.feed, move data, []); w.closed = true; w.len <= base.BLOB_MAX || refuse(mut a, mut w, .Damaged, mut out) }
+        .Chunk { data, sums } => {
             if w.closed { true }
             else if w.len + data.len() > w.granted { refuse(mut a, mut w, .Busy, mut out) }
             else {
                 w.len += data.len()
-                add(mut w.feed, move data)
+                add(mut w.feed, move data, move sums)
                 true
             }
         }
@@ -171,7 +171,8 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
             let l = w.lanes[i]
             if l.ask != 0 { continue }
             let (disk, class) = (l.disk, w.class)
-            let .Some(r) = request(w, i.to_u8(), what) else { continue }
+            let r0 = if (what is .Append { off }) && w.lanes.len() == 1 && off > 0 && l.node == a.me.node { Option.Some(last_use(mut w, off)) } else { request(w, i.to_u8(), what) }
+            let .Some(r) = move r0 else { continue }
             let id = new_ask(mut a, t, i.to_u8(), disk, what, class, now)
             w.lanes[i].ask = id
             w.lanes[i].touched = true
@@ -260,7 +261,8 @@ priv fn code_more(mut w: Write, share: u64) -> bool {
         if n == 0 { break }
         let equal = equal(w)
         let flat = take(mut w.feed, n, w.code.data() * part_size(w.code, if equal { 0 } else { w.unit }, n))
-        let .Some(s) = Stripe.make(w.code, if equal { 0 } else { w.unit }, w.cut, move flat, n, mut w.sums) else { return false }
+        let Came { data, sums } = move flat
+        let .Some(s) = Stripe.make(w.code, if equal { 0 } else { w.unit }, w.cut, move data, n, sums, mut w.sums) else { return false }
         w.cut += s.size
         w.stripes.push(move s)
     }
@@ -323,6 +325,14 @@ priv fn request(w: Write, shard: u8, what: What) -> Option<base.DiskReq> {
     }
 }
 
+/// The only disk is one of this machine, which never gets the same piece twice, and since the first piece is gone from
+/// here, no other disk could take over. So this one needs no copy.
+priv fn last_use(mut w: Write, off: u64) -> base.DiskReq {
+    let data: Vec<u8> = []
+    for s in mut w.stripes { if s.off == off { data = std.mem.take(mut s.flat) } }
+    .Append { id: w.id, shard: 0, off, data: move data }
+}
+
 priv fn lose(mut a: Blob, mut w: Write, i: u64, mut out: base.Out) {
     let _ = a.asks.remove(w.lanes[i].ask)
     w.lanes[i].ask = 0
@@ -338,10 +348,11 @@ priv fn on_answer(mut a: Blob, mut w: Write, id: u64, shard: u8, what: What, r: 
         (.Open, .Got { .. }) => { w.lanes[i].step = .Opened; w.lanes[i].upto = 0 }
         (.Append { off }, .Got { upto }) => {
             let end = off
-            for s in w.stripes { if s.off == off { end = off + s.size } }
+            let gone = false
+            for s in w.stripes { if s.off == off { end = off + s.size; gone = s.flat.is_empty() } }
             if upto >= end { w.lanes[i].upto = end }
             // It restarted and lost them.
-            else if upto < off { lose(mut a, mut w, i, mut out) }
+            else if upto < off || gone { lose(mut a, mut w, i, mut out) }
         }
         (.Seal | .Put, .Stored) => { w.lanes[i].step = .Synced }
         (_, .OldMap { ver }) => {
