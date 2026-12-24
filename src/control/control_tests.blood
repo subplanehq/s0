@@ -195,6 +195,26 @@ test "a new leader tells Blob what its log leads to, and nobody else" {
     }
 }
 
+test "a leader whose checkpoint was freed asks the log for a newer one, and then decides again" {
+    let c = place.example(3, 3)
+    let old = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C44, unit: 4096, len: 100 }
+    let new = base.BlobRef { id: base.BlobId { session: 2, seq: 1 }, ..old }
+    let at = base.LogPos { term: 1, index: 10 }
+    let later = base.LogPos { term: 1, index: 20 }
+    let a = Control.new(base.at(0, .Control), base.Cluster.empty(), 1)
+    let _ = heard_by_blob(mut a, 0, .Log, 0, .LogEv { e: .Start { checkpoint: .Some(old), at } })
+    let _ = heard_by_blob(mut a, 0, .Log, 0, .LogEv { e: .Led { term: 3 } })
+    let id = if a.load is .Some(l) { l.id } else { 0 }
+    let out = base.Out.new(base.at(0, .Control))
+    base.Actor.on_mail(mut a, base.Now { mono: 5_000_000, wall: 1 }, base.Mail { from: base.at(0, .Blob), to: base.at(0, .Control), id, class: .Read, msg: .BlobRsp { r: .Failed { fault: .Gone } } }, mut out)
+    assert out.mail.any({ m => m.to == base.at(0, .Log) && m.msg is .LogReq { r: .Gone { checkpoint } } && checkpoint == old })
+    let _ = heard_by_blob(mut a, 0, .Log, 0, .LogEv { e: .Start { checkpoint: .Some(new), at: later } })
+    id = if a.load is .Some(l) { l.id } else { 0 }
+    let k = base.Checkpoint { ver: 1, at: later, tag: base.FIRST_TAG, tables: [], packs: [], rest: [], kept: [], cluster: c.clone() }
+    let _ = heard_by_blob(mut a, id, .Blob, 1, .BlobRsp { r: .Data { data: base.encode(k), last: true } })
+    assert a.load.is_none() && a.state == c && a.at == later && a.term == .Some(3)
+}
+
 test "a voter doesn't come in any more once the log wants others" {
     let changed: u64 = 0
     for seed in 0u64..30u64 {
