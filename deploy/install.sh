@@ -14,7 +14,7 @@ usage: sudo ./install.sh --data DIR [--data DIR ...] [--address NAME] [--tls HOW
                me@example.com a certificate from Let's Encrypt. Needs a public --address, and port 443
                CERT,KEY       your own certificate and key files. The user s0-proxy must be able to read both
   --internal   this machine's address on a private network, where the other machines of the cluster reach it, on port 9001.
-               Without it, this machine stays alone for good
+               Without it, this machine stays alone
   --join       a token from `s0 token create` on a machine of the cluster. Without it, this machine starts a new cluster
   --name       what to call this machine (default: its host name)
   --zone       machines in one zone may fail together, such as those in one rack
@@ -178,7 +178,7 @@ if [ -n "$fresh" ]; then
 # Settings of s0 and its proxy. After a change: systemctl restart s0-proxy s0
 # The data folders are also named in $units/s0.service.d.
 S0_DATA="$(printf -- '--data %s ' "${data[@]}" | sed 's/ $//')"
-# This machine in its cluster. Its address can't change yet.
+# This machine in its cluster. After a change, s0 tells the cluster when it starts.
 S0_CLUSTER="$cluster"
 S0_JOIN=
 # More options, see: s0 server --help
@@ -238,5 +238,5 @@ fi
 [ -n "$address" ] || echo "  Only this machine can connect."
 if [ -n "$join" ]; then echo "  This machine is in the cluster. See: s0 status"
 elif [ -n "$internal" ]; then echo "  To add machines, run here: sudo sh -c 'set -a; . $etc/root.env; s0 token create --count 2'"
-else echo "  This machine stays alone. A cluster needs --internal from the start."; fi
+else echo "  This machine stays alone. For a cluster, every machine needs --internal."; fi
 [ ${#data[@]} -gt 1 ] || echo "  With one disk, this machine can't protect the metadata log well. Two or more are better."

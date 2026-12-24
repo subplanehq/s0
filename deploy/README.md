@@ -66,7 +66,7 @@ sudo ./install.sh --data /mnt/disk1 --data /mnt/disk2 --address 10.0.0.2 --inter
 sudo sh -c 'set -a; . /etc/s0/root.env; s0 status'
 ```
 
-- **A machine's `--internal` address can't change later,** and a machine installed without one stays alone.
+- **Give every machine `--internal` from the start,** also the first. If the address changes, correct it in `/etc/s0/s0.env` and restart s0, which then tells the cluster. That isn't tested here.
 - **Wait until `s0 status` says that any one machine may be lost.** Two machines aren't enough for that.
 - **Every machine answers clients.** Put a load balancer in front, or give clients several addresses. A proxy only knows the s0 on its own machine.
 - **Certificates:** with `--tls internal`, each machine has its own authority, so clients need all the `/etc/s0/ca.crt` files in one. Your own certificates are simpler here.
@@ -95,7 +95,7 @@ kubectl exec s0-0 -- cat /var/lib/s0/caddy/pki/authorities/local/root.crt > ca.c
 ```
 
 - Programs in the cluster use `https://s0.default.svc.cluster.local`. For another namespace or name, change `S0_NAME`.
-- **Don't raise `replicas`.** That makes separate stores, not a cluster. Machines of a cluster need addresses that never change, and pods don't have those. It has to wait until s0 takes host names.
+- **Don't raise `replicas`.** That makes separate stores, not a cluster. Pods get new addresses, and s0 doesn't take host names for its machines yet, so a cluster on Kubernetes has to wait.
 - The volumes stay when you delete the StatefulSet. An upgrade is a new `image:`, with a pause.
 
 ## Limits
@@ -123,6 +123,6 @@ They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and
 | Kubernetes, on k3s 1.33 with one node: pod deleted, pod killed, deleted and applied again | All 1,364 confirmed writes there |
 | Three containers: the leader killed, then all three at once | All 5,278 confirmed writes there. No client error on another machine, longest pause 2.1 s |
 | Three machines with systemd on Ubuntu 24.04: installed in 7 s by script, one cut off from the network, all restarted, upgraded one by one | All 9,348 confirmed writes there. No client error on another machine, longest pause 2.6 s |
-| The binary starts on Debian 12 and Rocky Linux 9 | Yes, with the build before the cluster options. The installer wasn't run there |
+| The binary starts on Debian 12 and Rocky Linux 9 | Yes, with an earlier build. The installer wasn't run there |
 
 **Not tested:** separate computers and real networks (all machines were containers on one), power cuts, a machine lost for good, Let's Encrypt, your own certificates, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
