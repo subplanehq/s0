@@ -102,6 +102,8 @@ pub struct State {
     pub spent: std.OrderedMap<base.BlobId, Spent>
     pub kept: Vec<Kept>
     pub base: Option<Rest>
+    /// The rows of the last flush. The tables have nothing newer for these keys, but their small bodies are in packs, which cost more to read.
+    pub recent: Option<Mem>
     /// Flushed rows, freed a few at a time: all at once would hold everyone up.
     pub waste: Vec<Mem>
 }
@@ -112,7 +114,7 @@ pub fn State.new() -> State {
         at: zero, pos: 0, at_ms: 0, docs_ver: 1, opened: 0, buckets: std.BTreeMap.new(), dropped: [], usage: Map.new(), docs: std.BTreeMap.new(),
         acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), answers: std.VecDeque.new(), seen: Map.new(), forgot: 0,
         seen_bytes: 0, packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
-        ver: 0, flushed: zero, tables: [], runs: [], waste: [], spent: std.OrderedMap.new(), kept: [], base: .None,
+        ver: 0, flushed: zero, tables: [], runs: [], recent: .None, waste: [], spent: std.OrderedMap.new(), kept: [], base: .None,
     }
 }
 
@@ -357,7 +359,7 @@ priv fn edit_tables(mut s: State, e: base.Edit) {
         if std.mem.replace(mut s.frozen, .None) is .Some(f0) {
             let f = move f0
             for p in e.packs { f.rest.packs.push(p.clone()) }
-            s.waste.push(move f.mem)
+            if std.mem.replace(mut s.recent, .Some(move f.mem)) is .Some(old) { s.waste.push(move old) }
             s.base = .Some(move f.rest)
         }
     }
