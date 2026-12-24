@@ -17,7 +17,7 @@
 4. **Least margin first.** The first pass over all disks fixes only blobs that can't lose another machine. Those are done without a speed limit.
 5. **A group is settled** when a whole pass has found or built everything, and no disk that may return could hold something unseen.
 6. **An old copy is freed** only in a later pass that sees the group settled and every shard of the blob in place.
-7. **A disk that says nothing** holds nobody up for more than 5 seconds, but its groups aren't settled. The leader looks again after 10 seconds, then ever more rarely.
+7. **A disk that says nothing** holds nobody up for more than 5 seconds, but its groups aren't settled. A build that has enough without it goes on after half a second, and later builds don't wait for it at all for 30 seconds. The leader looks again after 10 seconds, then ever more rarely.
 
 ## For the parts around it
 
@@ -47,7 +47,8 @@ The random runs are samples, not a proof.
 
 ## Limits
 
-- **Real disks, a real network and speed are untested.** The time to rebuild a machine is still the estimate in operations.md.
+- **Speed is only measured on one VM:** three server processes with two folders each, one of which was replaced by an empty one (2026-12-24, one run each). 1,347 shards of small objects took about 2 s, and 3,469 about 3 s. Before, builds waited for the disk that was gone, and only 32 a second were done.
+- **Real disks and a real network are untested.** The time to rebuild a machine is still the estimate in operations.md.
 - **A sweep lists every blob in the cluster**, once per level of danger. With a billion blobs that is slow (not measured).
 - **A build holds one shard in memory,** 64 MiB in all per machine. One larger shard is allowed when nothing else runs.
 - Blobs with too few shards left can't be told from uploads that never finished. Both are counted as `repair_short`.
