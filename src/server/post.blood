@@ -2,14 +2,14 @@
 namespace server
 
 /// One box per seat. A sender appends under a short lock and wakes the owner's poller.
-pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, pub seats: Seats }
+pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
 
 /// `wakers` has one for each seat, in order.
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
     for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
     let gates = seats.gates
-    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), seats: move seats }
+    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), seats: move seats }
 }
 
 /// Brings `away` to the other seats, and leaves it empty. One seat's mail to another stays in order.
@@ -64,6 +64,28 @@ pub fn Post.store_closed(p: Post) {
 }
 pub fn Post.is_store_open(p: Post) -> bool { p.store_open.load(.Acquire) }
 
+/// Host names that the links want to know. A lookup can take seconds, so another thread does it.
+pub fn Post.ask_names(p: Post, move names: Vec<str>) {
+    if names.is_empty() { return }
+    p.names.with { mut b => b.append_move(std.mem.take(mut names)) }
+}
+pub fn Post.take_names(p: Post) -> Vec<str> {
+    let got: Vec<str> = []
+    p.names.with { mut b => std.mem.swap(mut b, mut got) }
+    got
+}
+/// The addresses of `host`, or none if the lookup failed.
+pub fn Post.name_found(p: Post, host: str, ips: Vec<str>) {
+    let bag: Vec<(str, Vec<str>)> = [(host.clone(), ips.clone())]
+    p.ips.with { mut b => b.append_move(std.mem.take(mut bag)) }
+    if p.seats.links() is .Some(i) { p.wakers[i].wake() }
+}
+pub fn Post.found_names(p: Post) -> Vec<(str, Vec<str>)> {
+    let got: Vec<(str, Vec<str>)> = []
+    p.ips.with { mut b => std.mem.swap(mut b, mut got) }
+    got
+}
+
 /// The root user exists, so the gateways may let clients in.
 pub fn Post.open_doors(p: Post) {
     p.ready.store(true, .Release)
@@ -92,7 +114,7 @@ pub fn Post.fail_all(p: Post) {
 pub fn Post.has_failed(p: Post) -> bool { p.failed.load(.Acquire) }
 
 pub fn Post.close(move p: Post) {
-    let Post { calls, boxes, wakers, stop, open, store_open, failed, again, ready, .. } = move p
+    let Post { calls, boxes, wakers, stop, open, store_open, failed, again, ready, names, ips, .. } = move p
     Calls.close(move calls)
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move open)
@@ -100,6 +122,8 @@ pub fn Post.close(move p: Post) {
     let _ = std.sync.Atomic.into_inner(move failed)
     let _ = std.sync.Atomic.into_inner(move again)
     let _ = std.sync.Atomic.into_inner(move ready)
+    let _ = std.sync.Mutex.into_inner(move names)
+    let _ = std.sync.Mutex.into_inner(move ips)
     for b in move boxes { let _ = std.sync.Mutex.into_inner(move b) }
     for w in move wakers { std.sys.Waker.release(move w) }
 }
