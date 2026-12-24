@@ -100,7 +100,7 @@ priv fn from_table(xs: Vec<u64>, slip: Slip) -> Vec<str> {
                     let (at, n) = x.block(j)
                     let block = t.view_of()[at..at + n]
                     let hash_seen = if slip is .Filter { x.may_have(want.view_of()[1..]) } else { x.may_have(want) }
-                    if hash_seen { if find(block, want)? is .Some(r) { got = say(r) } }
+                    if hash_seen { if Block.open(block.to_vec())?.find(want)? is .Some(r) { got = say(r) } }
                     for r in rows(block)? { if from == "end" && !(std.bytes.cmp(r.key, want) is .Less) { from = say(r) } }
                 }
                 out.push(move got)
@@ -123,6 +123,38 @@ test "random tables agree with a sorted list, and the test notices a wrong block
     agrees(.None).assert_ok()
     verify.breaks("seek one block too far", agrees(.NextBlock), .{}).assert_caught()
     verify.breaks("filter asked about another key", agrees(.Filter), .{}).assert_caught()
+}
+
+/// Small rows over few letters: long runs of shared beginnings, keys that begin other keys, and many rows of one key.
+/// `cut_off` plants marks that say no row follows.
+priv fn searches(cut_off: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "block", seed: 13, trials: 400 }) { mut t =>
+        let all: Vec<Row> = []
+        for i in 0..t.uint_span(1, 200) {
+            let key = t.vec<u8>(6) { mut t => t.pick(3).to_u8() }
+            for _ in 0..t.uint_span(1, 3) { all.push(Row { key: key.clone(), pos: t.pick(40), dead: t.bool(), val: Vec.filled(t.pick(12), i.to_u8()) }) }
+        }
+        all.sort_by { a, b => if before(a, b) { .Less } else if before(b, a) { .Greater } else { .Equal } }
+        let b = Builder.new()
+        let kept: Vec<Row> = []
+        for r in all { if kept.is_empty() || before(kept[kept.len() - 1], r) { kept.push(r.clone()); b.add(r.clone()) } }
+        let bytes = b.finish()
+        let Ok(x) = try open(bytes) else { return false }
+        let (at, n) = x.block(0)
+        let Ok(d) = try Block.open(bytes.slice(at, at + n)) else { return false }
+        if cut_off { for i in 0..d.marks.len() { d.marks[i].left = 0 } }
+        for _ in 0..60 {
+            let want = t.vec<u8>(7) { mut t => t.pick(4).to_u8() }
+            let first: Option<Row> = .None
+            for r in kept { if first.is_none() && r.key == want { first = .Some(r.clone()) } }
+            if !((try d.find(want)) is .Ok(got) && got == first) { return false }
+        }
+        true
+    }
+}
+test "searching a block agrees with walking it, and the test notices a wrong mark" {
+    searches(false).assert_ok()
+    verify.breaks("nothing behind a mark", searches(true), .{}).assert_caught()
 }
 
 // ---- layout ----
@@ -261,9 +293,14 @@ test "hostile bytes with right checksums never trap" {
             for i in 0..y.blocks() { let _ = (y.block(i), y.last(i).len()) }
         }
         let a = try rows(d)
-        let b = try find(d, [2])
-        // Whatever `rows` refuses, `find` may only accept if it stopped before the bad place.
-        a.is_err() || b.is_ok()
+        // `Block` refuses all that `rows` refuses, and rows out of order. What it takes, it finds.
+        let Ok(b) = try Block.open(d.clone()) else { return true }
+        let Ok(all) = a else { return false }
+        for i in 0..all.len() {
+            let first = i == 0 || all[i - 1].key != all[i].key
+            if (i > 0 && !before(all[i - 1], all[i])) || !((try b.find(all[i].key)) is .Ok(.Some(r)) && (!first || r == all[i])) { return false }
+        }
+        b.size() <= d.len() * 2 && (try b.find([2])).is_ok()
     }
 }
 
