@@ -83,8 +83,8 @@ pub enum Start {
 @derive(Copy, Eq)
 pub struct Vote { pub voter: base.Voter, pub log: u64, pub note: u64, pub blank: bool, pub lost: bool }
 
-/// The decision, without I/O.
-pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
+/// The decision, without I/O. `gone` are the paths of disks that the operator says are lost.
+pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
     if looks.is_empty() { fail BadSetting { why: "--data needs at least one folder" } }
     let ready = false
     let joining = false
@@ -136,12 +136,12 @@ pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
     }
     let vote: Option<Vote> = .None
     if control.voter_on(saved.state, me.node) is .Some(v) {
-        let swapped = looks.any({ l => saved.state.disks.any({ d => (d.id == v.log_disk || d.id == v.note_disk) && !disks.contains(d.id) && d.path == l.path }) })
+        let swapped = looks.any({ l => saved.state.disks.any({ d => (d.id == v.log_disk || d.id == v.note_disk) && !disks.contains(d.id) && d.path == l.path }) }) || saved.state.disks.any({ d => (d.id == v.log_disk || d.id == v.note_disk) && gone.contains(d.path) })
         if swapped {
             // Half of what a voter has to remember went with the old disk. A restore would put its log here.
-            let gone: Vec<u32> = []
-            for d in saved.state.disks { if !disks.contains(d.id) { gone.push(d.id) } }
-            let .Some(w) = restore.seat(saved.state, me.node, v.id, gone) else { fail BadSetting { why: "no disk of this machine works" } }
+            let missing: Vec<u32> = []
+            for d in saved.state.disks { if !disks.contains(d.id) { missing.push(d.id) } }
+            let .Some(w) = restore.seat(saved.state, me.node, v.id, missing) else { fail BadSetting { why: "no disk of this machine works" } }
             vote = .Some(Vote { voter: w, log: place_of(used, disks, w.log_disk, "Raft log")?, note: place_of(used, disks, w.note_disk, "voter's note")?, blank: false, lost: true })
             return .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, saved, vote }
         }
@@ -159,7 +159,7 @@ pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
 
 priv fn place_of(looks: Vec<Look>, disks: Vec<u32>, disk: u32, what: str) -> u64 fails { BadSetting } {
     for i in 0..disks.len() { if disks[i] == disk && i < looks.len() { return i } }
-    fail BadSetting { why: "the folder with the $what (disk $disk) isn't among the --data folders. If that disk is gone, put an empty one in its place, at the same path" }
+    fail BadSetting { why: "the folder with the $what (disk $disk) isn't among the --data folders. If that disk is gone, put an empty one in its place, at the same path, or name the folder with --lost-disk" }
 }
 
 pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {

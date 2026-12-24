@@ -89,7 +89,11 @@ priv fn start_write(mut a: Blob, name: Name, class: base.Class, session: u64, ki
     let w = Write { name, class, session, kind, owner: owner.clone(), id: base.BlobId { session, seq: 0 }, group: 0, code: .C44, ver: 0, behind: .None, stream: false,
         size, feed: new_feed(false), len: 0, granted: if whole { std.u64.MAX } else { 0 }, cut: 0, closed: false, told: false, stripes: [], sums: Sums.new(0), lanes: [], tries: 0, looked: 0,
         full: false, moved: now.mono }
-    if !place_write(mut a, mut w, now) { say(name, .Failed { fault: .Unprotected }, mut out); a.failed += 1; return 0 }
+    let ahead = looks_ahead(a, kind, session)
+    if ahead { swap_ahead(mut a) }
+    let placed = place_write(mut a, mut w, now)
+    if ahead { swap_ahead(mut a) }
+    if !placed { say(name, .Failed { fault: .Unprotected }, mut out); a.failed += 1; return 0 }
     // What came whole and is longer than one stripe stays until it is safe, in case it has to move to another group.
     w.feed.keep = whole && w.stream
     a.names.insert(name, t)
@@ -118,6 +122,8 @@ priv fn place_write(mut a: Blob, mut w: Write, now: base.Now) -> bool {
 /// Takes a write out, tells it what happened, moves it on, and puts it back unless it is over.
 priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, move p: Push) {
     let .Some(w) = a.writes.remove(t) else { return }
+    let ahead = looks_ahead(a, w.kind, w.session)
+    if ahead { swap_ahead(mut a) }
     let keep = match move p {
         .Whole { data } => { w.len = data.len(); add(mut w.feed, move data); w.closed = true; w.len <= base.BLOB_MAX || refuse(mut a, mut w, .Damaged, mut out) }
         .Chunk { data } => {
@@ -139,6 +145,7 @@ priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, move p
     }
     if keep && go_on(mut a, mut w, t, now, mut out) { a.writes.insert(t, move w) }
     else if !w.told { let _ = a.names.remove(w.name) }
+    if ahead { swap_ahead(mut a) }
 }
 
 /// Everything that can be done now. False once the write is over.

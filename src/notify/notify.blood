@@ -39,7 +39,15 @@ pub fn backoff(fails: u32) -> u64
 priv struct Lane { name: str, target: Option<Target>, wait: Line, busy: u64, fails: u32, due: u64 }
 priv struct Item { event: base.Event, owner: str, rule: str }
 priv struct Call { lane: str, seq: u64, since: u64 }
-priv struct Asked { to: base.Addr, id: u64, name: str, since: u64 }
+/// What the answer of `Meta` is for.
+@derive(Copy, Eq)
+priv enum Goal {
+    List, Set
+    /// Is there such a target? Then drop it, or only say so.
+    Find { dry: bool }
+    Drop
+}
+priv struct Asked { to: base.Addr, id: u64, name: str, since: u64, goal: Goal }
 
 pub struct Notify {
     pub me: base.Addr
@@ -207,14 +215,16 @@ priv fn yes(s: str) -> bool { s is "true" | "yes" | "1" }
 priv fn tell(to: base.Addr, id: u64, status: u32, json: str, mut out: base.Out) { out.reply(to, id, .AdminRsp { r: base.AdminRsp { status, json: json.clone() } }) }
 priv fn refuse(to: base.Addr, id: u64, status: u32, why: str, mut out: base.Out) { tell(to, id, status, std.json.encode(Wrong { error: why.clone() }), mut out) }
 
+priv fn say(to: base.Addr, id: u64, dry_run: bool, note: str, mut out: base.Out) { tell(to, id, 200, std.json.encode(Said { ok: true, dry_run, note: note.clone() }), mut out) }
+
 /// `target.set`, `target.list` and `target.drop`. Answers never hold a secret.
 priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out: base.Out) {
     let name = arg(r, "name")
     let dry = yes(arg(r, "dry-run"))
     let change: base.Change = match r.name {
-        "target.list" => {
+        "target.list" | "target.drop" => {
             let n = a.feed.next_id()
-            a.admin.insert(n, Asked { to, id, name: "", since: a.now.mono })
+            a.admin.insert(n, Asked { to, id, name, since: a.now.mono, goal: if r.name == "target.list" { .List } else { .Find { dry } } })
             out.send(base.at(a.me.node, .Meta), n, .Read, .MetaReq { r: .ListDocs { space: SPACE } })
             return
         }
@@ -229,20 +239,23 @@ priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out
             let seed = std.crypto.hmac_sha256(a.pool, std.bytes.of_str("${a.drawn}"))
             .PutDoc { space: SPACE, name: name.clone(), body: seal(a.ring, name, t, seed), if_ver: .None }
         }
-        "target.drop" => {
-            if !good_name(name) { return refuse(to, id, 400, "there is no such target", mut out) }
-            .DropDoc { space: SPACE, name: name.clone() }
-        }
         _ => return refuse(to, id, 404, "there is no command ${r.name}", mut out),
     }
-    if dry { return tell(to, id, 200, std.json.encode(Said { ok: true, dry_run: true, note: "Nothing was changed" }), mut out) }
+    if dry { return say(to, id, true, "Nothing was changed", mut out) }
     let n = a.feed.commit(move change, mut out)
-    a.admin.insert(n, Asked { to, id, name, since: a.now.mono })
+    a.admin.insert(n, Asked { to, id, name, since: a.now.mono, goal: .Set })
 }
 
 priv fn on_admin(mut a: Notify, q: Asked, r: base.MetaRsp, mut out: base.Out) {
     match r {
         .Docs { docs, .. } => {
+            if q.goal is .Find { dry } {
+                if !docs.any({ d => d.name == q.name }) { return refuse(q.to, q.id, 404, "there is no target ${q.name}. `s0 target list` shows them", mut out) }
+                if dry { return say(q.to, q.id, true, "Nothing was changed", mut out) }
+                let n = a.feed.commit(.DropDoc { space: SPACE, name: q.name.clone() }, mut out)
+                a.admin.insert(n, Asked { to: q.to, id: q.id, name: q.name.clone(), since: a.now.mono, goal: .Drop })
+                return
+            }
             let all: Vec<Shown> = []
             for d in docs {
                 let s = Shown { name: d.name.clone(), kind: "", url: "", access: "", inside: false, usable: false, waiting: 0, failures: 0 }
@@ -255,7 +268,7 @@ priv fn on_admin(mut a: Notify, q: Asked, r: base.MetaRsp, mut out: base.Out) {
         .Done { .. } => {
             // Whoever set it wants to see it work now.
             a.feed.hurry()
-            tell(q.to, q.id, 200, std.json.encode(Said { ok: true, dry_run: false, note: "Done. Buckets name it as arn:s0:sqs::${q.name}:webhook for events, or arn:s0:replication::${q.name}:BUCKET for copies" }), mut out)
+            say(q.to, q.id, false, if q.goal == .Drop { "Done. Events that waited for ${q.name} are gone" } else { "Done. Buckets name it as arn:s0:sqs::${q.name}:webhook for events, or arn:s0:replication::${q.name}:BUCKET for copies" }, mut out)
         }
         .Failed { fault: .NotLeader { .. } } => refuse(q.to, q.id, 503, "another machine leads now, try again", mut out),
         _ => refuse(q.to, q.id, 503, "it may or may not have happened. Look with `s0 target list`", mut out),

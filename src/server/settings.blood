@@ -5,6 +5,8 @@ pub struct Settings {
     pub memory: bool
     /// Data folders, one per disk.
     pub data: Vec<str>
+    /// Folders of disks that the operator says are gone.
+    pub lost: Vec<str>
     pub listen: std.sys.SocketAddr
     /// Where other machines of the cluster connect to, as IP and port. Empty for a machine that stays alone.
     pub internal: str
@@ -42,7 +44,9 @@ usage: s0 server --data DIR [--data DIR ...] [--listen 127.0.0.1:9000] [--domain
   --data        an empty folder for s0 alone, on a disk of its own. Once for each disk.
   --memory      keep everything in memory. All data is gone when the server stops.
   --listen      the address for S3 clients. Only addresses of this machine itself for now.
-  --internal    the address for traffic between machines, such as 10.0.0.1:9001. Only private addresses.
+  --internal    the address for traffic between machines, such as 10.0.0.1:9001, or a host name such as
+                s0-1:9001 that the other machines can look up. Only private addresses.
+  --lost-disk   the folder of a disk that is gone, if there is no empty one to put in its place yet. Leave it out of --data.
   --join        a token from another machine of the cluster, to join it. Only needed the first time.
   --bootstrap   NAME=ADDRESS,NAME=ADDRESS,... to start all machines of a new cluster at once. The same list and
                 the same S0_BOOTSTRAP_SECRET everywhere. The first one creates the cluster. Ignored once it exists.
@@ -64,11 +68,12 @@ Metrics are at /s0/metrics, for whoever sends the bearer token in S0_METRICS_TOK
 
 The root key comes from MINIO_ROOT_USER and MINIO_ROOT_PASSWORD.
 Without them, s0 makes a random one and prints it once.
+Keys that Vault wrapped need VAULT_ADDR and VAULT_TOKEN.
 """
 
 /// `args` come after `s0 server`. `cores` is what this machine has.
 pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
-    let s = Settings { memory: false, data: [], listen: std.sys.SocketAddr.localhost(9000), internal: "", join: "", bootstrap: [], name: "", zone: "", proxies: [], gates: if cores == 0 { 1 } else if cores > 64 { 64 } else { cores }, domain: "",
+    let s = Settings { memory: false, data: [], lost: [], listen: std.sys.SocketAddr.localhost(9000), internal: "", join: "", bootstrap: [], name: "", zone: "", proxies: [], gates: if cores == 0 { 1 } else if cores > 64 { 64 } else { cores }, domain: "",
         keys: "", encrypt_all: false, customer_keys_over_http: false, block_customer_keys: false, day_ms: lifecycle.DAY_MS }
     let i: u64 = 0
     while i < args.len() {
@@ -78,12 +83,15 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
         if name == "--encrypt-all" { s.encrypt_all = true; continue }
         if name == "--customer-keys-over-http" { s.customer_keys_over_http = true; continue }
         if name == "--block-customer-keys" { s.block_customer_keys = true; continue }
-        let known: Vec<str> = ["--data", "--listen", "--internal", "--join", "--bootstrap", "--name", "--zone", "--proxy", "--domain", "--gateways", "--keys", "--lifecycle-day"]
+        let known: Vec<str> = ["--data", "--lost-disk", "--listen", "--internal", "--join", "--bootstrap", "--name", "--zone", "--proxy", "--domain", "--gateways", "--keys", "--lifecycle-day"]
         if !known.contains(name) { fail BadSetting { why: "unknown option $name" } }
         if i == args.len() { fail BadSetting { why: "$name needs a value" } }
         let v = args[i].clone()
         i += 1
-        if name == "--data" {
+        if name == "--lost-disk" {
+            if !v.starts_with("/") { fail BadSetting { why: "--lost-disk needs a full path that starts with /" } }
+            s.lost.push(std.path.normalize(v))
+        } else if name == "--data" {
             if !v.starts_with("/") { fail BadSetting { why: "--data needs a full path that starts with /" } }
             let path = std.path.normalize(v)
             if s.data.contains(path) { fail BadSetting { why: "--data $path is there twice" } }
@@ -93,9 +101,8 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
             if s.listen.port() == 0 { fail BadSetting { why: "--listen needs a port above 0" } }
             if !is_local(s.listen) { fail BadSetting { why: "--listen only takes addresses of this machine itself for now, such as 127.0.0.1:9000" } }
         } else if name == "--internal" {
-            let a = try { std.sys.SocketAddr.parse(v)? } catch { std.Malformed { .. } => fail BadSetting { why: "--internal needs an IP address and a port, such as 10.0.0.1:9001" } }
-            if a.port() == 0 { fail BadSetting { why: "--internal needs a port above 0" } }
-            s.internal = a.text()
+            if !is_place(v) { fail BadSetting { why: "--internal needs an address and a port, such as 10.0.0.1:9001 or s0-1:9001" } }
+            s.internal = move v
         } else if name == "--join" { s.join = move v } else if name == "--bootstrap" { s.bootstrap = read_list(v)? } else if name == "--name" { s.name = move v } else if name == "--zone" { s.zone = move v } else if name == "--proxy" {
             let cut = v.find("/") ?? v.len()
             let ok = try { let _ = std.sys.IpAddr.parse(v[0..cut])?; cut == v.len() || std.num.parse_u64(v[cut + 1..v.len()])? <= 128 } catch { _ => false }
@@ -114,6 +121,7 @@ pub fn parse(args: [str], cores: u64) -> Settings fails { BadSetting } {
         }
     }
     if s.memory == !s.data.is_empty() { fail BadSetting { why: "give either --memory, or --data for each data folder" } }
+    for d in s.lost { if s.data.contains(d) { fail BadSetting { why: "$d is given as --data and as --lost-disk" } } }
     if !s.bootstrap.is_empty() {
         if !s.join.is_empty() { fail BadSetting { why: "give either --join or --bootstrap" } }
         if s.name.is_empty() { fail BadSetting { why: "--bootstrap needs --name, to know which one in the list this machine is" } }
@@ -135,10 +143,26 @@ priv fn read_list(v: str) -> Vec<(str, str)> fails { BadSetting } {
         if at == 0 || at + 1 >= part.len() { fail BadSetting { why: "--bootstrap needs a list such as m1=10.0.0.1:9001,m2=10.0.0.2:9001" } }
         let name = part[0..at].clone()
         for m in out { if m.0 == name { fail BadSetting { why: "$name is twice in the --bootstrap list" } } }
+        if !is_place(part[at + 1..part.len()]) { fail BadSetting { why: "the address of $name in the --bootstrap list needs a port, as in 10.0.0.1:9001 or s0-1:9001" } }
         out.push((move name, part[at + 1..part.len()].clone()))
     }
     if out.len() < 3 { fail BadSetting { why: "--bootstrap needs at least three machines. Two can't form a safe cluster" } }
     out
+}
+
+/// An IP address or a host name, with a port.
+priv fn is_place(v: str) -> bool {
+    let p = try { wire.place_of(v)? } catch { std.Malformed { .. } => return false }
+    if p.port == 0 || p.host.is_empty() || p.host.len() > 253 { return false }
+    if (try std.sys.IpAddr.parse(p.host)) is .Ok(_) { return true }
+    // "10.0.0" is no host name but a mistake.
+    let letters = false
+    for i in 0..p.host.len() {
+        let c = p.host.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_') { return false }
+        if std.text.is_ascii_alnum(c) && !(c >= '0' && c <= '9') { letters = true }
+    }
+    letters
 }
 
 /// The shared secret of a first start from a list. Whoever has it can become part of the new cluster.

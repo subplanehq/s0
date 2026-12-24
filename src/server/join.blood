@@ -11,13 +11,27 @@ pub fn fixed(seed: [u8]) -> [u8; 32] requires seed.len() == 32 {
     out
 }
 
+/// Where to listen for other machines: `--internal` with an IP address in place of a host name.
+pub fn own_address(internal: str) -> str needs { std.sys.Dns } fails { BadSetting } {
+    if internal.is_empty() { return "" }
+    let p = try { wire.place_of(internal)? } catch { std.Malformed { .. } => fail BadSetting { why: "$internal is not an address and a port" } }
+    if (try std.sys.IpAddr.parse(p.host)) is .Ok(_) { return internal.clone() }
+    let found = wire.look_up(p.host)
+    for x in found {
+        let ip = try { std.sys.IpAddr.parse(x)? } catch { std.Malformed { .. } => continue }
+        if wire.is_private(ip) { return std.sys.SocketAddr.from_ip(ip, p.port).text() }
+    }
+    fail BadSetting { why: if found.is_empty() { "the name ${p.host} in --internal can't be looked up" } else { "the name ${p.host} in --internal stands for no private address" } }
+}
+
 /// Waits until the cluster answers, and tells the operator why if it says no. Nothing else runs yet.
 /// Answers this machine's number, and the cluster state.
 /// `door` says where to ask, and `secret` is the one in a join token.
-pub fn ask_in(s: Settings, door: wire.Door, secret: Vec<u8>, seed: [u8], disks: Vec<base.Disk>) -> (u32, base.Cluster) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn ask_in(s: Settings, door: wire.Door, secret: Vec<u8>, seed: [u8], disks: Vec<base.Disk>) -> (u32, base.Cluster) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, BadSetting } {
+    let own = own_address(s.internal)?
     let poll = std.sys.Poll.open()?
     let blank = base.Cluster.empty()
-    let w = wire.Wire.new(wire.Config { listen: s.internal.clone(), trusted: false, seed: fixed(seed), release: RELEASE, level: control.LEVEL, door: door.clone() }, blank)
+    let w = wire.Wire.new(wire.Config { listen: own.clone(), trusted: false, seed: fixed(seed), release: RELEASE, level: control.LEVEL, door: door.clone() }, blank)
     w.start(mut poll)?
     defer w.stop(mut poll)
     let me = base.at(base.NO_NODE, .Control)
@@ -37,6 +51,8 @@ pub fn ask_in(s: Settings, door: wire.Door, secret: Vec<u8>, seed: [u8], disks: 
         for m in move mail { if m.to.role is .Control { base.Actor.on_mail(mut c, t, move m, mut out) } }
         base.Actor.on_time(mut c, t, mut out)
         for m in out.mail { w.send(mut poll, m) }
+        // Nothing else runs here yet, so this may take its time.
+        for h in w.wanted() { w.found(h, wire.look_up(h)) }
         for line in w.take_notes() { std.sys.Stdio.eprintln("s0: $line") }
         for line in c.take_notices() { std.sys.Stdio.eprintln("s0: $line") }
         if c.take_joined() is .Some(node) { got = .Some((node, c.state.clone())) }
