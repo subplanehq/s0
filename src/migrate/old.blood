@@ -1,4 +1,4 @@
-/// What the old server is asked, and what its answers mean. Pure: `outbound.blood` does the sending.
+/// What the old server is asked, and what its answers mean. Pure: `notify.Outbound.Live` does the sending.
 ///
 /// Its answers are input from outside. Everything is checked, and nothing here traps on it.
 namespace migrate
@@ -15,8 +15,6 @@ pub struct Server {
 
 /// Bytes of an object that one request asks for.
 pub const CHUNK: u64 = 8388608
-/// Largest answer that is read: a chunk, or a page of a listing.
-pub const ANSWER_MAX: u64 = 33554432
 priv const TIMEOUT_MS: u64 = 60_000
 
 /// `None` if the address can be used.
@@ -52,7 +50,8 @@ pub fn call(s: Server, w: Want, now: base.Now) -> base.HttpCall {
     }
     let h: Vec<(str, str)> = [("host", host_of(s.url))]
     for x in w.headers { h.push(x.clone()) }
-    let head = base.Head { method: w.method.clone(), path, query, headers: move h, length: .Some(w.body.len()), peer: "", tls: s.url.starts_with("https://") }
+    // The operator typed the address, and an old server is mostly next door. So plain HTTP and private addresses are fine.
+    let head = base.Head { method: w.method.clone(), path, query, headers: move h, length: .Some(w.body.len()), peer: notify.INSIDE, tls: s.url.starts_with("https://") }
     let keys = auth.Keys { access: s.access.clone(), secret: s.secret.clone(), token: "", aws_region: s.aws_region.clone() }
     auth.sign(mut head, keys, std.enc.hex_str(std.crypto.sha256(w.body)), now)
     let url = s.url.clone()
@@ -224,7 +223,10 @@ pub fn read_object(r: base.HttpReply) -> Told fails { std.Malformed } {
     o.modified_ms = bucket.parse_http_date(header(r, "last-modified") ?? "") ?? (fail bad)
     o.owner = IMPORT
     for h in r.headers {
-        if bucket.one_of(KEPT, h.0) || h.0.starts_with("x-amz-meta-") { o.headers.push(h.clone()) }
+        if !bucket.one_of(KEPT, h.0) && !h.0.starts_with("x-amz-meta-") { continue }
+        // Bytes that weren't UTF-8 arrive as this mark. Better not moved than changed.
+        if h.1.contains("\u{FFFD}") { fail bad }
+        o.headers.push(h.clone())
     }
     o.lock = lock_of(r.headers)?
     let full = (header(r, "x-amz-checksum-type") ?? "") != "COMPOSITE"

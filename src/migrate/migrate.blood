@@ -31,7 +31,8 @@ priv const SECOND: u64 = 1_000_000
 priv const SILENT: u64 = 60_000_000
 /// How often a call to the old server is repeated.
 priv const TRIES: u32 = 5
-/// A check that takes longer is answered before it ends, because whoever asked gives up after a minute.
+/// A check, or a client's wait for a key, that takes longer is answered before it ends, because whoever asked gives up
+/// after a minute.
 priv const PATIENCE: u64 = 20_000_000
 /// Problems that are kept word for word. The others are counted.
 priv const SHOWN: u64 = 100
@@ -288,7 +289,7 @@ priv fn settle(mut a: Migrate, id: u64, move t: Task, went: Result<(), Stop>, mu
         fault = .Some(base.Fault.Busy)
         for x in t.asks { drop_ask(mut a, x, mut out) }
         // A client that asked is told now. Only the pass keeps books.
-        if t.waiters.is_empty() {
+        if t.wanted == 0 {
             match s {
                 .Later { why } => { a.pass.faults += 1; a.trouble = why.clone() }
                 .Moved => { a.pass.faults += 1 }
@@ -390,8 +391,9 @@ impl base.Actor for Migrate {
             if !waits_for(a, SESSION) { let _ = ask_meta(mut a, SESSION, .OpenSession { node: a.me.node, lane: 0x30000000 }, now, mut out) }
             return
         }
-        // A write from an earlier pass must not land on top of a newer one.
+        hurry(mut a, now, mut out)
         if a.trial is .Some(t) && t.2 != 0 && !(a.stage is .Rest) && now.mono - a.pass.began > PATIENCE { tell_trial(mut a, base.AdminRsp { status: 200, json: status(a) }, mut out) }
+        // A write from an earlier pass must not land on top of a newer one.
         if a.stage is .Rest && now.mono >= a.due && a.writes.is_empty() { begin(mut a, now, mut out) }
         drive(mut a, now, mut out)
     }

@@ -173,7 +173,7 @@ s0 restore                # needs a majority of the old voter machines to answer
 
 ### Steps
 
-Built in [src/migrate](../src/migrate/), not connected to the server yet.
+Built in [src/migrate](../src/migrate/) and part of `s0 server --data`. Tried with a real MinIO and s0 on one machine. Not tried yet: a cluster of several s0 machines, an old server behind HTTPS, and objects with customer keys.
 
 1. **Check:** `s0 migrate check --from http://minio:9000` lists the settings that can't move. Its key comes from `S0_FROM_ACCESS_KEY` and `S0_FROM_SECRET_KEY`. What can't move among the objects shows up in `s0 migrate status` during the first copy.
 2. **Copy early:** `s0 migrate start --from http://minio:9000`, while clients still use MinIO. s0 keeps comparing and copying.

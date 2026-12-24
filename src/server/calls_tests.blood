@@ -1,0 +1,60 @@
+namespace server
+
+priv layer Echo: base.Outbound {
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } {
+        if c.url.contains("refused") { fail base.Unreachable { why: "refused" } }
+        base.HttpReply { status: 200, headers: [], body: std.bytes.of_str(c.url) }
+    }
+}
+priv fn errand(role: base.Role, n: u64, url: str) -> Errand {
+    Errand { role, n, call: base.HttpCall { url: url.clone(), head: base.Head { method: "GET", path: "", query: "", headers: [], length: .None, peer: "", tls: false }, body: [], timeout_ms: 1000 } }
+}
+
+test "every call comes back once, with its own number and answer" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        let bell = poll.waker(std.sys.WAKE_TOKEN)?
+        let c = Calls.new()
+        let all: Vec<Errand> = []
+        for i in 0..200 { all.push(errand(.Migrate, i, if i % 7 == 0 { "refused" } else { "n$i" })) }
+        // Nobody makes calls for clients.
+        all.push(errand(.Client, 900, "x"))
+        c.send(move all)
+        let seen = std.sync.Mutex.new<Vec<Return>>([])
+        provide { std.tasks.PoolTasks, Echo } {
+            std.tasks.parallel_for(2) { i =>
+                if i == 0 { c.run(bell) } else { gather(c, seen, 201) }
+            }
+        }
+        let got = std.sync.Mutex.into_inner(move seen)
+        let ids: Vec<u64> = []
+        for r in got {
+            ids.push(r.n)
+            if r.n == 900 { assert r.role == base.Role.Client && r.got is .Err(_); continue }
+            assert r.role == base.Role.Migrate
+            match r.got {
+                .Ok(x) => { assert r.n % 7 != 0 && x.body == std.bytes.of_str("n${r.n}") }
+                .Err(e) => { assert r.n % 7 == 0 && e.why == "refused" }
+            }
+        }
+        ids.sort()
+        assert ids.len() == 201 && ids[0] == 0 && ids[199] == 199 && ids[200] == 900
+        c.close()
+        std.sys.Waker.release(move bell)
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+/// Waits for `n` results, then ends the calls.
+priv fn gather(c: Calls, into: std.sync.Mutex<Vec<Return>>, n: u64) {
+    let left = n
+    let pause = std.sync.Channel.new<u64>(1)
+    while left > 0 {
+        let got = c.take()
+        left -= got.len()
+        into.with { mut v => v.append_move(std.mem.take(mut got)) }
+        let _ = std.sync.Channel.recv_timeout(pause, 1_000_000)
+    }
+    std.sync.Channel.release(move pause)
+    c.end()
+}
