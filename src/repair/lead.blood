@@ -21,6 +21,7 @@ priv const START: base.BlobId = base.BlobId { session: 0, seq: 0 }
 priv struct Lead {
     sweep: Option<Sweep>
     due: u64
+    not_before: u64
     rest: u64
     done: Vec<u32>
     done_ver: u64
@@ -77,8 +78,10 @@ priv struct Task { blob: base.BlobRef, owner: Vec<u8>, shard: u8, disk: u32, nod
 
 priv struct Lost { group: u32, owner: Vec<u8> }
 
+/// Whoever waited for a machine to start reads first. Listing its disks takes a whole core.
+priv const FIRST_AFTER: u64 = 2_000_000
 priv fn lead_new(now: base.Now) -> Lead {
-    Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, whole: .None, beyond: [], job: 0, checked: 0, at: START, over: false, said_at: 0 }
+    Lead { sweep: .None, due: now.mono + FIRST_AFTER, not_before: now.mono + FIRST_AFTER, rest: REST_MIN, done: [], done_ver: 0, whole: .None, beyond: [], job: 0, checked: 0, at: START, over: false, said_at: 0 }
 }
 
 priv fn on_log(mut a: Repair, e: base.LogEv, now: base.Now) {
@@ -97,7 +100,7 @@ priv fn lead_state(mut a: Repair, before: Looks, now: base.Now) {
     } else { return }
     if before != after {
         drop_sweep(mut a)
-        if a.lead.take() is .Some(l) { l.due = now.mono; l.rest = REST_MIN; l.done = []; l.whole = .None; a.lead = .Some(move l) }
+        if a.lead.take() is .Some(l) { l.due = std.num.max(now.mono, l.not_before); l.rest = REST_MIN; l.done = []; l.whole = .None; a.lead = .Some(move l) }
     } else if settled {
         if a.lead.take() is .Some(l) {
             let left: Vec<u32> = []

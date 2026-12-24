@@ -293,15 +293,28 @@ priv fn open_voter(s: Settings, vote: Option<Vote>, level: u32) -> Option<(wal.W
     if vote is .Some(v) { .Some(open_log(s.data[v.log], s.data[v.note], level)?) } else { .None }
 }
 
-priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Fs, std.sys.Random, disk.Volume } fails { BadSetting, std.sys.IoError } {
+priv enum NotOpen { Bad { why: str }, Io { kind: std.sys.IoKind, dir: str } }
+/// Each reads the lists of all it has, so side by side.
+priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Fs, std.sys.Random, disk.Volume, std.tasks.Tasks } fails { BadSetting, std.sys.IoError } {
+    let rooms: Vec<(u64, bool)> = []
+    for i in 0..disks.len() { rooms.push(room_for(s, s.data[i])?) }
+    let all = std.tasks.run_workers(disks.len()) { i => open_drive(s.data[i], disks[i], rooms[i]) }
     let drives: Vec<disk.Disk> = []
-    for i in 0..disks.len() {
-        let dir = std.path.join(s.data[i], "shards")
-        let (size, shared) = room_for(s, s.data[i])?
-        let d = try { if shared { disk.open_with(dir, disks[i], disk.Config.for_size(size))? } else { disk.open(dir, disks[i])? } } catch { disk.NotOurs { why } => fail BadSetting { why }, std.sys.IoError { kind, .. } => fail std.sys.io(kind, s.data[i]) }
-        drives.push(move d)
+    for d in move all {
+        match move d {
+            .Ok(d) => drives.push(move d),
+            .Err(NotOpen.Bad { why }) => fail BadSetting { why },
+            .Err(NotOpen.Io { kind, dir }) => fail std.sys.io(kind, dir),
+        }
     }
     drives
+}
+priv fn open_drive(path: str, id: u32, room: (u64, bool)) -> Result<disk.Disk, NotOpen> needs { std.sys.Fs, std.sys.Random, disk.Volume } {
+    let dir = std.path.join(path, "shards")
+    try { .Ok(if room.1 { disk.open_with(dir, id, disk.Config.for_size(room.0))? } else { disk.open(dir, id)? }) } catch {
+        disk.NotOurs { why } => .Err(NotOpen.Bad { why })
+        std.sys.IoError { kind, .. } => .Err(NotOpen.Io { kind, dir: path.clone() })
+    }
 }
 
 priv struct Links { seed: Vec<u8>, secret: Vec<u8>, root: Option<Vec<base.Change>> }

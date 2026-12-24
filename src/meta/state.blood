@@ -127,7 +127,7 @@ pub fn State.fenced(s: State, session: u64) -> bool {
     if s.sessions.get_view(session) is .Some(x) { x.fenced } else { false }
 }
 
-pub fn State.earlier(s: State, r: base.ReqId) -> Option<base.MetaRsp> {
+pub fn State.earlier(mut s: State, r: base.ReqId) -> Option<base.MetaRsp> {
     if s.answers.find(asked(r)) is .Some(x) {
         return .Some(try { base.decode<base.MetaRsp>(x.answer)? } catch { std.Malformed { .. } => .Failed { fault: .Unknown } })
     }
@@ -299,17 +299,23 @@ priv fn put_row(mut s: State, move key: Vec<u8>, move val: Vec<u8>, dead: bool, 
     if born {
         if try { head(val)? } is .Ok(o) { let _ = s.usage.modify(bucket) { u => u.objects += 1; u.bytes += o.size } }
     }
-    let same = s.mem.rows.get_view(key)
     let gone: Option<Worth> = .None
-    let first = old.clone()
-    if same is .Some(c) {
+    let size = key.len() + 64
+    s.mem.bytes += size + val.len()
+    // Mostly the key is new, and then this is the only search.
+    let again = key.clone()
+    if move s.mem.rows.replace(move key, Cell { pos, dead, old: old.clone(), val: move val }) is .Some(c) {
         if !c.dead { gone = .Some(lost(kind, c.val, old)) }
+        s.mem.bytes -= size + c.val.len()
         // What the row in a table becomes was decided by the first row that covered it.
-        first = c.old.clone()
-        s.mem.bytes -= key.len() + c.val.len() + 64
+        if c.old != old {
+            let first = c.old.clone()
+            if move s.mem.rows.replace(again.clone(), move c) is .Some(n) {
+                n.old = move first
+                s.mem.rows.insert(move again, move n)
+            }
+        }
     }
-    s.mem.bytes += key.len() + val.len() + 64
-    s.mem.rows.insert(move key, Cell { pos, dead, old: move first, val: move val })
     if gone is .Some(w) {
         for e in w.extents { bury(mut s, e, index, pos) }
         fewer(mut s, bucket, w.objects, w.bytes)
