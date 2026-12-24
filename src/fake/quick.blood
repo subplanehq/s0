@@ -1,0 +1,139 @@
+namespace fake
+
+/// `std.sim.SimFs` with the same answers and the same losses, but a sync copies only what was written since the last one.
+pub struct QuickFs {
+    pub fs: std.sim.SimFs
+    // For files whose durable and flushed bytes were equal to the live ones at their last sync: what was written since.
+    // (from, to), or (length, 0) for a cut.
+    fresh: Map<u64, Vec<(u64, u64)>>
+}
+priv const MAX_SPANS: u64 = 64
+
+pub fn QuickFs.new() -> QuickFs { QuickFs { fs: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }), fresh: Map.new() } }
+
+priv fn slot_of(fd: i32) -> u64 { if fd < 3 { std.u64.MAX } else { (fd - 3).to_u64() } }
+priv fn opened(fs: std.sim.SimFs, fd: i32) -> Option<(u64, bool, std.sys.OpenHow)> {
+    if fs.fds.get_view(slot_of(fd)) is .Some(.Some(d)) { .Some((d.id, d.dir, d.how)) } else { .None }
+}
+
+priv fn size_of(q: QuickFs, id: u64) -> u64 { match q.fs.files_by_id.get_view(id) { .Some(b) => b.len(), .None => 0 } }
+priv fn note(mut q: QuickFs, id: u64, at: u64, len: u64) {
+    let size = size_of(q, id)
+    if len > 0 && at <= std.sys.MAX_FILE_LEN && len <= std.sys.MAX_FILE_LEN - at { add(mut q, id, (std.num.min(at, size), at + len)) }
+}
+priv fn add(mut q: QuickFs, id: u64, s: (u64, u64)) {
+    let .Some(i) = q.fresh.index_of_opt(id) else { return }
+    let many = false
+    q.fresh.with_value_mut(i, { mut spans =>
+        let n = spans.len()
+        if n > 0 && s.1 > 0 && spans[n - 1].1 > 0 && s.0 >= spans[n - 1].0 && s.0 <= spans[n - 1].1 { spans[n - 1].1 = std.num.max(spans[n - 1].1, s.1) }
+        else if n == MAX_SPANS { many = true }
+        else { spans.push(s) }
+    })
+    if many { let _ = q.fresh.remove(id) }
+}
+
+priv fn patch(mut old: Vec<u8>, now: [u8], spans: Vec<(u64, u64)>) {
+    for s in spans {
+        if s.1 == 0 { if old.len() > s.0 { old.truncate(s.0) }; continue }
+        let to = std.num.min(s.1, now.len)
+        if s.0 >= to { continue }
+        let both = std.num.min(to, std.num.max(old.len(), s.0))
+        if both > s.0 { old.copy_from_slice(s.0, now, s.0, both - s.0) }
+        if to > both { old.push_bytes(now[both..to]) }
+    }
+}
+
+priv fn plain(fs: std.sim.SimFs) -> bool {
+    fs.faults.eintr_mask == 0 && fs.faults.space == 0 && !fs.faults.ordered_volatile && !fs.faults.drop_dirty_on_sync_eio && !fs.cut_hit
+        && (fs.cut_at == 0 || fs.cut_at != fs.edges + 1) && (fs.faults.eio_at == 0 || fs.faults.eio_at != fs.ops + 1)
+        && fs.barriers.is_empty() && fs.mtime_by_id.is_empty() && fs.disk_mtime.is_empty()
+}
+
+priv fn quick_sync(mut q: QuickFs, id: u64) -> bool {
+    if !plain(q.fs) || q.fs.diverged_inodes.contains(id) { return false }
+    let .Some(f) = q.fresh.index_of_opt(id) else { return false }
+    let .Some(old) = q.fs.synced.index_of_opt(id) else { return false }
+    let .Some(cur) = q.fs.files_by_id.index_of_opt(id) else { return false }
+    let spans: Vec<(u64, u64)> = []
+    q.fresh.with_value_mut(f, { mut x => { spans = std.mem.take(mut x) } })
+    if !spans.is_empty() {
+        let live: [u8] = q.fs.files_by_id.values_view()[cur].view_of()
+        q.fs.synced.with_value_mut(old, { mut x => patch(mut x, live, spans) })
+        for i in 0..q.fs.disk_ino.len() {
+            if q.fs.disk_ino.values_view()[i] != id { continue }
+            if q.fs.disk.files.index_of_opt(q.fs.disk_ino.keys_view()[i]) is .Some(k) { q.fs.disk.files.with_value_mut(k, { mut x => patch(mut x, live, spans) }) }
+        }
+    }
+    q.fs.edges += 1
+    q.fs.ops += 1
+    true
+}
+
+priv fn quick_read(mut q: QuickFs, fd: i32, at: u64, len: u64) -> Option<Vec<u8>> {
+    let .Some((id, dir, how)) = opened(q.fs, fd) else { return .None }
+    if dir || !(how is .Read | .ReadWrite | .ReadWriteCreate) || at > std.sys.MAX_FILE_LEN || q.fs.faults.eintr_mask != 0 || q.fs.faults.read_eio_at != 0 { return .None }
+    let .Some(all) = q.fs.files_by_id.get_view(id) else { return .None }
+    let from = std.num.min(at, all.len())
+    let n = std.num.min(len, all.len() - from)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(all.view_of()[from..from + n])
+    q.fs.read_ops += 1
+    .Some(move out)
+}
+
+pub fn QuickFs.run(mut q: QuickFs, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    match op {
+        .ReadAt { fd, at, len } => { if quick_read(mut q, fd, at, len) is .Some(bytes) { return .Bytes { bytes } } }
+        .WriteAt { fd, at, bytes } => { if opened(q.fs, fd) is .Some((id, _, _)) { note(mut q, id, at, bytes.len()) } }
+        .Truncate { fd, .. } => {
+            let .Some((id, _, _)) = opened(q.fs, fd) else { return std.sim.sim_fs_run(mut q.fs, op)? }
+            let was = size_of(q, id)
+            let out = try std.sim.sim_fs_run(mut q.fs, op)
+            let size = size_of(q, id)
+            if size < was { add(mut q, id, (size, 0)) } else if size > was { add(mut q, id, (was, size)) }
+            return out?
+        }
+        .Sync { fd } => {
+            let .Some((id, false, _)) = opened(q.fs, fd) else { return std.sim.sim_fs_run(mut q.fs, op)? }
+            if quick_sync(mut q, id) { return .Done }
+            let _ = q.fresh.remove(id)
+            let out = std.sim.sim_fs_run(mut q.fs, op)?
+            q.fresh.insert(id, [])
+            return out
+        }
+        .WriteFd { fd, .. } => { if opened(q.fs, fd) is .Some((id, _, _)) { let _ = q.fresh.remove(id) } }
+        .Open { how, .. } if how is .Truncate | .ReadWriteCreateTrunc => {
+            let out = try std.sim.sim_fs_run(mut q.fs, op)
+            if out is .Ok(.Fd { raw }) && opened(q.fs, raw) is .Some((id, _, _)) { let _ = q.fresh.remove(id) } else { q.fresh = Map.new() }
+            return out?
+        }
+        .Open { .. } | .Read { .. } | .Write { .. } | .RemoveTree { .. } | .List { .. } | .Stat { .. } | .Exists { .. } | .MakeDirAll { .. } | .CreateDir { .. } | .Rename { .. } | .Remove { .. } | .StatFd { .. } | .Close { .. } | .Lock { .. } | .ReadLink { .. } | .Resolve { .. } | .ReadSome { .. } | .ReadSomeMax { .. } | .OrderedVolatile | .Cut { .. } | .CutState | .Dump => {}
+        _ => { q.fresh = Map.new() }
+    }
+    std.sim.sim_fs_run(mut q.fs, op)?
+}
+
+// A crash leaves every file as it is on the disk, except one with several names, whose names may have torn apart.
+priv fn settled(mut q: QuickFs) {
+    q.fresh = Map.new()
+    for id in q.fs.files_by_id.keys_view() { if !q.fs.diverged_inodes.contains(id) { q.fresh.insert(id, []) } }
+}
+pub fn QuickFs.crash(mut q: QuickFs, seed: u64) { std.sim.sim_fs_crash(mut q.fs, seed); settled(mut q) }
+
+priv fn set_faults(mut q: QuickFs, f: std.sim.SimFsFaults) {
+    if f.eintr_mask != q.fs.faults.eintr_mask { q.fs.eintr_ops = 0 }
+    q.fs.faults = f
+}
+
+pub layer std.sim.Disk.Quick(): std.sim.Disk {
+    let s: Shared<Mutex<QuickFs>> = Shared.new_mutex<QuickFs>(QuickFs.new())
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } { Shared.with_mutex(s) { mut q => q.run(op)? } }
+    fn crash(seed: u64) { Shared.with_mutex(s) { mut q => q.crash(seed) } }
+    fn crash_from(mut t: std.Tape) { Shared.with_mutex(s) { mut q => { std.sim.sim_fs_crash_from(mut q.fs, mut t); settled(mut q) } } }
+    fn faults(f: std.sim.SimFsFaults) { Shared.with_mutex(s) { mut q => set_faults(mut q, f) } }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        Shared.with_mutex(s) { mut q => set_faults(mut q, f) }
+    }
+}
