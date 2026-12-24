@@ -18,6 +18,7 @@
 6. **Both disks hold the log's start,** so a new checkpoint survives the loss of either write. That includes a newer checkpoint at the same place.
 7. **Dropped segments are reused.** Each record's CRC covers the one before it, so old records in a reused file don't count.
 8. **Files from a newer version** are refused, not overwritten. Damage to just the version byte looks the same, so that voter doesn't start either.
+9. **A failed `open` names the disk.** The error's path is always the log folder, the note folder or a file in one of them.
 
 ## What was tested
 
@@ -26,6 +27,7 @@ All on Blood's disk simulator, on 2026-12-23:
 - **Power cuts:** 200 voters with 25 lives each, cut at random writes and syncs, starts included. Nothing confirmed was lost, and there was no false doubt.
 - **Lies:** 13 kinds, such as a lost, torn or misplaced write and a sync that fails, at every position in three lives of 12 voters. Also old disks put back, and every byte of a synced log changed. The result was always right or in doubt.
 - **Model** (`model_tests.blood`): three terms and three entries, searched to the end. The real code agrees with it on all 2,895 edges of a smaller one, with two terms and two entries.
+- **Failures while starting:** every call of `open` on either disk failed once, except reads, which count as damage. The error always named the right disk (2026-12-24).
 - **Planted mistakes:** 3 in how files are synced and 4 in the model are part of the tests. Another 12 were put into the code by hand, and 10 were caught. The two others each switch off a check that the synced place in the note also covers.
 
 **One bug found this way:** after a failed sync, a start used to follow on from a place that was in memory only. A later power cut then put an honest voter in doubt.
