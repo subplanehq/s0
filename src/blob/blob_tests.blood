@@ -325,6 +325,49 @@ test "a machine that dies holds up writes for well under a second, and only once
     }
 }
 
+test "a silent machine that still counts as up doesn't stop log pieces, on any number of machines" {
+    // `Control` can only mark it down with a log entry, and that takes a piece.
+    for (machines, per) in [(3u32, 4u32), (4, 4), (6, 2), (6, 4), (9, 2), (12, 1)] {
+        for dead in 0..std.num.min(machines, 6) {
+            let c = place.example(machines, per)
+            place.apply(mut c, .SetGroups { groups: place.plan(c).groups })
+            place.set_voters(mut c, place.choose_voters(c, [], place.voters_of(c.promise)))
+            let b = fake.Bench.new()
+            let a = Blob.new(base.at(if dead == 0 { 1 } else { 0 }, .Blob), c.clone(), 3)
+            let me = a.me
+            for d in c.disks { if d.node == dead { b.disks.hung.push(d.id) } }
+            // Whether a log piece can outlive all voters' disks without the silent machine.
+            let possible = false
+            for g in c.groups {
+                let there: Vec<bool> = []
+                let far: u64 = 0
+                for d in g.disks { there.push(d / 100 != dead); if d / 100 != dead && !a.voter_disks.contains(d) { far += 1 } }
+                if far >= g.code.data() && place.safe(c, g.code, g.disks, there, c.promise) { possible = true; break }
+            }
+            for id in 1u64..7u64 {
+                b.send(mut a, me, ASKER, id, .BlobReq { r: .Put { session: 7, kind: if id < 5 { .Piece } else { .Data }, owner: [], data: noise(3000, id) } })
+                let t: u64 = 0
+                let blob: Option<base.BlobRef> = .None
+                while t < 1500 && blob.is_none() {
+                    for m in b.taken(.S3) { if m is .BlobRsp { r } && r is .Stored { blob: x, .. } { blob = .Some(x) } }
+                    if blob.is_none() { b.wait(mut a, me, 10); t += 10 }
+                }
+                let .Some(x) = blob else { std.test.assert_eq("$machines machines, $per disks, $dead silent, write $id", "", "stuck"); return }
+                let g = c.groups[c.group_at(x.group) ?? 0].clone()
+                let far: u64 = 0
+                let there: Vec<bool> = []
+                for s in 0..g.disks.len() {
+                    there.push(b.disks.has(g.disks[s], x.id, s.to_u8()) && g.disks[s] / 100 != dead)
+                    if there[s] && !a.voter_disks.contains(g.disks[s]) { far += 1 }
+                }
+                assert place.safe(c, g.code, g.disks, there, c.promise)
+                let k = g.code.data()
+                assert id > 4 || far >= k || (!possible && off_voters(a, g) < k)
+            }
+        }
+    }
+}
+
 test "a writer that gives up on a late write and asks again gets another group" {
     let b = fake.Bench.new()
     let a = Blob.new(ME, place.example(3, 1), 3)
