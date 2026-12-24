@@ -307,8 +307,9 @@ priv struct Spare {
     m: u32
     /// Every set of `m` machines, by index in `Site.hosts`.
     sets: Vec<Vec<u64>>
-    /// Pieces of the log have to be readable without these.
+    /// Pieces of the log have to be readable without these: disks with a voter's log or note, and those with a log.
     voters: Set<u32>
+    logs: Set<u32>
     /// Groups wanted for each set.
     each: u64
 }
@@ -316,7 +317,7 @@ priv struct Spare {
 priv const MANY: u64 = 17
 
 priv fn spare(c: base.Cluster, s: Site, o: Options, m: u32) -> Spare {
-    let x = Spare { m, sets: [], voters: Set.new(), each: 0 }
+    let x = Spare { m, sets: [], voters: Set.new(), logs: Set.new(), each: 0 }
     let n = s.hosts.len()
     if m == 0 || n >= MANY || o.flaw == .NoSpare { return x }
     x.sets.push([])
@@ -325,25 +326,28 @@ priv fn spare(c: base.Cluster, s: Site, o: Options, m: u32) -> Spare {
         for set in x.sets { for h in (if set.is_empty() { 0 } else { set[set.len() - 1] + 1 })..n { let y = set.clone(); y.push(h); more.push(move y) } }
         x.sets = move more
     }
-    for v in c.voters { let _ = x.voters.insert(v.log_disk); let _ = x.voters.insert(v.note_disk) }
-    for v in choose_voters(c, o.gone, voters_of(m)) { let _ = x.voters.insert(v.log_disk); let _ = x.voters.insert(v.note_disk) }
+    let voters = c.voters.clone()
+    voters.append_move(choose_voters(c, o.gone, voters_of(m)))
+    for v in voters { let _ = x.voters.insert(v.log_disk); let _ = x.voters.insert(v.note_disk); let _ = x.logs.insert(v.log_disk) }
     // Enough to keep all the disks busy that are left.
     x.each = std.num.max(4, std.num.min(s.spots.len() / 12, 12))
     x
 }
 
-/// Can this group be written to without these machines? `Some(true)` if it can take pieces of the log as well.
-priv fn Spare.takes(x: Spare, s: Site, g: base.Group, down: Vec<u64>) -> Option<bool> {
+/// Can this group be written to without these machines? The number says what a piece of the log in it outlives:
+/// 2 the loss of all disks that voters use, 1 of all disks with a log, 0 neither. See `avoids`.
+priv fn Spare.takes(x: Spare, s: Site, g: base.Group, down: Vec<u64>) -> Option<u64> {
     let on: [u64; 17] = [0; 17]
     let have: u64 = 0
-    let apart: u64 = 0
+    // Off all voters' disks, and off the logs. All of them, and those that are up.
+    let (off, off_up, bare, bare_up): (u64, u64, u64, u64) = (0, 0, 0, 0)
     for d in g.disks {
         let .Some(j) = s.at.lookup(d) else { return .None }
         let h = s.spots[j].host
-        if down.contains(h) { continue }
-        on[h] += 1
-        have += 1
-        if !x.voters.contains(d) { apart += 1 }
+        let up = !down.contains(h)
+        if !x.voters.contains(d) { off += 1; if up { off_up += 1 } }
+        if !x.logs.contains(d) { bare += 1; if up { bare_up += 1 } }
+        if up { on[h] += 1; have += 1 }
     }
     for _ in 0..x.m {
         let top: u64 = 0
@@ -351,7 +355,9 @@ priv fn Spare.takes(x: Spare, s: Site, g: base.Group, down: Vec<u64>) -> Option<
         have -= on[top]
         on[top] = 0
     }
-    if have < g.code.data() { .None } else { .Some(apart >= g.code.data()) }
+    let k = g.code.data()
+    if have < k { return .None }
+    .Some(if off >= k { if off_up >= k { 2 } else { 0 } } else if bare >= k && bare_up >= k { 1 } else { 0 })
 }
 
 /// The groups that stay as they are for this. Those that would be spread wider otherwise come first, so the next
@@ -366,11 +372,11 @@ priv fn Spare.pinned(x: Spare, s: Site, w: Work) -> Set<u32> {
     }
     order.append_move(move rest)
     for down in x.sets {
-        for good in [true, false] {
+        for good in [2u64, 1, 0] {
             let n: u64 = 0
             for i in order {
                 if n >= x.each { break }
-                if x.takes(s, w.groups[i], down) is .Some(t) && (t || !good) { let _ = out.insert(w.groups[i].id); n += 1 }
+                if x.takes(s, w.groups[i], down) is .Some(t) && t >= good { let _ = out.insert(w.groups[i].id); n += 1 }
             }
             if n >= x.each { break }
         }
@@ -398,23 +404,21 @@ priv fn Spare.fill(x: Spare, mut w: Work, s: Site, mut next: u32) {
     if x.sets.is_empty() { return }
     let k = base.Code.C44
     let load = weigh(s, w, [], wants(s, Limits { node: strict(k, x.m), zone: k.total() }, k.total(), x.sets.len() * x.each))
-    for i in 0..s.spots.len() { if x.voters.contains(s.spots[i].id) { load.have[i] += 1000.0 } }
+    for i in 0..s.spots.len() { if x.voters.contains(s.spots[i].id) { load.have[i] += if x.logs.contains(s.spots[i].id) { 2000.0 } else { 1000.0 } } }
     for down in x.sets {
-        let good: u64 = 0
-        let any: u64 = 0
+        // Groups that are at least this good.
+        let have: [u64; 3] = [0; 3]
         for g in w.groups {
-            if good >= x.each { break }
+            if have[2] >= x.each { break }
             if !w.keep.contains(g.id) { continue }
-            if x.takes(s, g, down) is .Some(t) { any += 1; if t { good += 1 } }
+            if x.takes(s, g, down) is .Some(t) { for i in 0..t + 1 { have[i] += 1 } }
         }
         let bar: Vec<u32> = []
         for h in down { for j in s.hosts[h].first..s.hosts[h].first + s.hosts[h].count { bar.push(s.spots[j].id) } }
-        while good < x.each {
-            let .Some(g) = x.one(s, next, bar, load, down) else { break }
-            let t = x.takes(s, g, down) == .Some(true)
-            if !t && any >= x.each { break }
-            if t { good += 1 }
-            any += 1
+        while have[2] < x.each {
+            let .Some((g, t)) = x.one(s, next, bar, load, down) else { break }
+            if have[t] >= x.each { break }
+            for i in 0..t + 1 { have[i] += 1 }
             for d in g.disks { if s.at.lookup(d) is .Some(j) { load.add(s, j, 1.0) } }
             let _ = w.touched.insert(next)
             let _ = w.keep.insert(next)
@@ -423,22 +427,23 @@ priv fn Spare.fill(x: Spare, mut w: Work, s: Site, mut next: u32) {
         }
     }
 }
-/// A group that fits without the disks in `bar`, for the log too if there is one. Zones are spread over if that is
-/// possible. Never 8+4: beside 8+4 groups these take no blobs in good times, so they don't fill disks unevenly.
-priv fn Spare.one(x: Spare, s: Site, id: u32, bar: Vec<u32>, load: Load, down: Vec<u64>) -> Option<base.Group> {
-    let some: Option<base.Group> = .None
+/// The best group for the log that fits without the disks in `bar`. Zones are spread over if that is possible.
+/// Never 8+4: beside 8+4 groups these take no blobs in good times, so they don't fill disks unevenly.
+priv fn Spare.one(x: Spare, s: Site, id: u32, bar: Vec<u32>, load: Load, down: Vec<u64>) -> Option<(base.Group, u64)> {
+    let top: Option<(base.Group, u64)> = .None
     for k in [base.Code.C44, base.Code.Copies { n: x.m + 1 }] {
         let node = strict(k, x.m)
         if node == 0 { continue }
         for zone in [k.total() - k.data(), k.total()] {
             let g = build(s, Limits { node, zone }, k, id, bar, load, .None)
             if g.disks.len() != k.total() { continue }
-            let t = x.takes(s, g, down)
-            if t == .Some(true) { return .Some(move g) }
-            if t.is_some() && some.is_none() { some = .Some(move g) }
+            let .Some(t) = x.takes(s, g, down) else { continue }
+            if t == 2 { return .Some((move g, t)) }
+            if top is .Some(o) && o.1 >= t { continue }
+            top = .Some((move g, t))
         }
     }
-    some
+    top
 }
 
 /// Disks that can still be read, also if they are leaving.
