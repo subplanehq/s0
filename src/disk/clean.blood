@@ -17,10 +17,9 @@ priv const STEP: u64 = 1048576
 priv const CHEAP: u64 = 55
 priv const DEAR: u64 = 95
 
-priv fn may_grow(w: Writer) -> bool {
-    (w.segs.len() + 1) * w.site.segment + w.space.top() * base.BLOCK <= w.cfg.capacity
-}
+priv fn may_grow(w: Writer) -> bool { room_left(w) >= w.site.segment }
 priv fn grow(mut w: Writer, v: Shared<Mutex<View>>) {
+    if (try w.share.segs.pop()).ok() is .Some(g) { w.free.push(g); return }
     w.free.push(w.segs.len().to_u32())
     w.segs.push(Seg { no: 0, state: .Free, live: 0, all: 0, dead: 0 })
     Shared.with_mutex(v) { mut x => x.segs.push(SegNote { no: 0, open: false }) }
@@ -34,6 +33,7 @@ priv fn make_room(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, want: u
         rounds -= 1
         let grows = may_grow(w)
         if grows && w.segs.len() < LOG_MIN { grow(mut w, v); continue }
+        if !grows { w.share.short = true }
         if !clean_one(mut w, v, log, if grows { CHEAP } else { DEAR })? {
             if !grows { break }
             grow(mut w, v)
@@ -189,6 +189,9 @@ priv fn read_some(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { s
     out
 }
 
+/// Free segments to have for the next burst. Cleaning earlier costs more, because segments empty by themselves.
+fn ready(w: Writer) -> u64 { std.num.max(4, w.segs.len() / 32) }
+
 /// A little work while the disk has nothing better to do. Says whether there is more.
 priv fn rest(mut w: Writer, v: Shared<Mutex<View>>) -> bool needs { std.sys.Fs } {
     if w.broken.is_some() { return false }
@@ -203,10 +206,8 @@ priv fn rest_step(mut w: Writer, v: Shared<Mutex<View>>) -> bool needs { std.sys
     let log = std.sys.Fs.open(w.site.log, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move log)
     if w.victim.is_none() {
-        // Cleaning early costs more, because segments empty by themselves. So only get ready for the next burst.
-        let ready = std.num.max(4, w.segs.len() / 32)
-        if w.free.len() >= ready || w.segs.len() < LOG_MIN { return false }
-        if !choose(mut w, log, if may_grow(w) { CHEAP } else { DEAR }) { return false }
+        if w.free.len() >= ready(w) && (!w.share.starved || w.share.never) || w.segs.len() < LOG_MIN { return false }
+        if !choose(mut w, log, if may_grow(w) || w.free.len() >= ready(w) { CHEAP } else { DEAR }) { w.share.starved = false; return false }
     }
     step(mut w, v, log)?
 }

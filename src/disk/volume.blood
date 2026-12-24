@@ -1,8 +1,16 @@
-/// How big the file system under a directory is. The standard library can't say.
+/// What the standard library can't do: ask how big a file system is, write past the page cache, and give the
+/// space in the middle of a file back. All calls to C are here.
 namespace disk
 
 pub shareable extern service Volume {
     fn statvfs(@ptr path: [u8], @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
+    fn fstat(fd: i32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "fstat"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn pwrite(fd: i32, @ptr from: [u8], n: u64, at: u64) -> i64 fails { std.os.Errno } = "pwrite"
+    /// With `n` 0 this only tells the address of `to`.
+    fn copy(@ptr mut to: [u8], @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    @target(os = "linux")
+    fn fallocate(fd: i32, mode: i32, at: u64, len: u64) -> i32 fails { std.os.Errno } = "fallocate"
 }
 
 /// Bytes that are free for s0 on the file system that holds `dir`. `None` if the system won't say.
@@ -22,17 +30,84 @@ pub fn free_in(dir: str) -> Option<u64> needs { Volume } {
 
 /// Opens the disk in `dir`, or makes a new one there that may fill the whole file system.
 /// Two disks on one file system would both count on the same space, so give those a size with `open_with`.
-pub fn open(dir: str, id: u32) -> Disk needs { std.sys.Fs, std.sys.Random, Volume } fails { std.sys.IoError, NotOurs } {
+pub fn open(dir: str, id: u32) -> Disk needs { std.sys.Fs, std.sys.Random, Volume } fails { std.sys.IoError, NotOurs } { open_with(dir, id, sized(dir)?)? }
+fn sized(dir: str) -> Config needs { std.sys.Fs, Volume } fails { std.sys.IoError, NotOurs } {
     std.sys.Fs.make_dir_all(dir)?
     let .Some(free) = free_in(dir) else { fail NotOurs { why: "can't find out how big the disk under $dir is" } }
     let own: u64 = 0
-    for name in ["log", "large", "super"] {
-        let p = std.path.join(dir, name)
-        if !std.sys.Fs.exists(p)? { continue }
-        let fd = std.sys.Fs.open(p, .Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        own += std.sys.Fs.size(fd)?
-    }
+    for name in ["log", "large", "super"] { own += taken_by(std.path.join(dir, name))? }
     // The file system needs a little for itself.
-    open_with(dir, id, Config.for_size((own + free) / 100 * 98))?
+    Config.for_size((own + free) / 100 * 98)
+}
+
+/// Bytes that a file takes on its disk. Less than its length once space in the middle was given back. 0 if there
+/// is no such file.
+pub fn taken_by(path: str) -> u64 needs { std.sys.Fs, Volume } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return 0 }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.zeroed(512)
+    let out = b.slice_mut(0, 512)
+    if (try Volume.fstat(fd.borrow().raw_fd(), mut out)).ok().is_none() { return std.sys.Fs.size(fd)? }
+    // `st_blocks` counts 512 bytes each.
+    std.bytes.load_u64_le(b.view_of(), if std.os.target() is .MacOs { 104 } else { 64 }) * 512
+}
+
+/// Gives the space of a part of a file back to the file system. The file keeps its length, and the part reads as
+/// zeros. False if the file system can't do that.
+priv fn give_back(path: str, at: u64, len: u64) -> bool needs { std.sys.Fs, Volume } {
+    if !(std.os.target() is .Linux) { return false }
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWrite)
+    if move fd is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        // Keep the size, punch a hole.
+        (try Volume.fallocate(fd.borrow().raw_fd(), 3, at, len)).ok().is_some()
+    } else { false }
+}
+
+// ---- writes past the page cache ----
+
+priv const GET_FLAGS: i32 = 3
+priv const SET_FLAGS: i32 = 4
+/// `O_DIRECT`. Its number depends on the processor.
+priv fn direct_flag() -> i32 { if std.os.host_arch_raw() is .Some(a) && a is .Aarch64 { 0x10000 } else { 0x4000 } }
+
+/// Writes to `large` past the page cache. Through it, a burst of uploads made reads wait for seconds
+/// (`docs/spikes/ai-reads.md`). The disk wants aligned memory, which Blood doesn't promise, so the bytes are copied
+/// once. File systems that can't do this get normal writes.
+pub layer std.sys.Fs.Direct(): std.sys.Fs needs { std.sys.Fs, Volume } {
+    let mem: Shared<Mutex<std.bytes.Bytes>> = Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if std.os.target() is .Linux && (how is .ReadWrite) && path.ends_with("/large") {
+            let raw = fd.borrow().raw_fd()
+            let now = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok()
+            if now is .Some(f) { let _ = (try Volume.fcntl(raw, SET_FLAGS, f | direct_flag())).ok() }
+        }
+        fd
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok() ?? 0
+        if !(std.os.target() is .Linux) || (flags & direct_flag()) == 0 { return std.sys.Fs.write_at(fd, at, bytes)? }
+        if bytes.len() % base.BLOCK == 0 && at % base.BLOCK == 0 {
+            let n = Shared.with_mutex(mem) { mut m => write_aligned(mut m, raw, at, bytes) }
+            if n is .Some(n) { return n }
+        }
+        // Normal writes for the rest of this opening.
+        let _ = (try Volume.fcntl(raw, SET_FLAGS, flags & ~direct_flag())).ok()
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+/// `None` if the disk didn't take it. The normal write that follows gets the real error.
+priv fn write_aligned(mut m: std.bytes.Bytes, raw: i32, at: u64, bytes: [u8]) -> Option<u64> needs { Volume } {
+    let n = bytes.len()
+    if m.len() < n + base.BLOCK { m = std.bytes.Bytes.zeroed(n + base.BLOCK) }
+    let all = m.slice_mut(0, n + base.BLOCK)
+    let skip = up(Volume.copy(mut all, bytes, 0), base.BLOCK) - Volume.copy(mut all, bytes, 0)
+    let to = m.slice_mut(skip, skip + n)
+    let _ = Volume.copy(mut to, bytes, n)
+    let got = (try Volume.pwrite(raw, m.view_of()[skip..skip + n], n, at)).ok()
+    if got is .Some(k) && k > 0 { .Some(k.to_u64()) } else { .None }
 }
