@@ -1,0 +1,316 @@
+/// Operator commands, as `docs/operations.md` describes them. Each one is checked against confirmed state while
+/// everything still runs, and refused with a reason that says what to do.
+namespace control
+
+// Commands return the changes to make, the HTTP status, and the JSON to answer with once they are confirmed.
+
+@derive(std.Json)
+priv struct Wrong { error: str }
+@derive(std.Json)
+priv struct Said { ok: bool, dry_run: bool, note: str }
+/// What a job that moves data will do.
+@derive(std.Json)
+priv struct Forecast { ok: bool, dry_run: bool, note: str, move_bytes: u64, seconds: u64, promise_before: u32, promise_during: u32, promise_after: u32 }
+
+priv fn no(status: u32, why: str) -> (Vec<base.ClusterOp>, u32, str) { ([], status, std.json.encode(Wrong { error: why.clone() })) }
+priv fn say_no(to: base.Addr, id: u64, status: u32, why: str, mut out: base.Out) {
+    out.reply(to, id, .AdminRsp { r: base.AdminRsp { status, json: std.json.encode(Wrong { error: why.clone() }) } })
+}
+/// Leaves the changes out of a trial run.
+priv fn yes(dry: bool, move ops: Vec<base.ClusterOp>, note: str) -> (Vec<base.ClusterOp>, u32, str) { (if dry { [] } else { move ops }, 200, std.json.encode(Said { ok: true, dry_run: dry, note: note.clone() })) }
+
+priv fn arg(r: base.AdminReq, name: str) -> str {
+    for x in r.args { if x.0 == name { return x.1.clone() } }
+    ""
+}
+priv fn flag(r: base.AdminReq, name: str) -> bool { arg(r, name) is "true" | "yes" | "1" }
+
+/// A machine by name or number.
+priv fn machine(c: base.Cluster, name: str) -> Option<base.Node> {
+    for n in c.nodes { if n.name == name || "${n.id}" == name { return .Some(n.clone()) } }
+    .None
+}
+/// A disk by number, or as `machine:/path`.
+priv fn disk(c: base.Cluster, name: str) -> Option<base.Disk> {
+    let found: Option<base.Disk> = .None
+    for d in c.disks {
+        if "${d.id}" == name { return .Some(d.clone()) }
+        for n in c.nodes { if n.id == d.node && "${n.name}:${d.path}" == name { found = .Some(d.clone()) } }
+    }
+    found
+}
+priv fn with(c: base.Cluster, ops: Vec<base.ClusterOp>) -> base.Cluster {
+    let x = c.clone()
+    for op in ops { place.apply(mut x, op) }
+    x
+}
+
+priv const SETTINGS: [str; 6] = ["promise", "code", "repair-limit", "rebalance-limit", "rebalance-paused", "upgrade-hold"]
+
+priv fn command(mut a: Control, r: base.AdminReq, mut out: base.Out) -> (Vec<base.ClusterOp>, u32, str) {
+    let dry = flag(r, "dry-run")
+    match r.name {
+        "status" => ([], 200, std.json.encode(status(a))),
+        "machine.list" => ([], 200, std.json.encode(machines(a))),
+        "disk.list" => ([], 200, std.json.encode(disks(a))),
+        "job.list" => ([], 200, std.json.encode(jobs(a))),
+        "token.list" => ([], 200, std.json.encode(tokens(a))),
+        "token.create" => make_token(mut a, r, dry),
+        "token.drop" => drop_token(a, r, dry),
+        "machine.remove" => remove(a, r, dry),
+        "machine.replace" => replace(a, r, dry),
+        "machine.stop" => stop(mut a, r, dry, mut out),
+        "disk.replace" => replace_disk(a, r, dry),
+        "disk.wipe" => wipe(a, r, dry),
+        "rebalance.pause" => yes(dry, [.Setting { name: "rebalance-paused", value: "1" }], "Data moves only to repair it or to empty a machine"),
+        "rebalance.resume" => yes(dry, [.Setting { name: "rebalance-paused", value: "" }], "Data moves again"),
+        "rebalance.limit" => set(a, "rebalance-limit", arg(r, "limit"), dry),
+        "scrub.start" => scrub(a, dry),
+        "upgrade.check" => check_upgrade(a, r),
+        "upgrade.status" => ([], 200, std.json.encode(upgrade(a))),
+        "upgrade.hold" => yes(dry, [.Setting { name: "upgrade-hold", value: if arg(r, "off") == "" { "1" } else { "" } }], if arg(r, "off") == "" { "New formats stay off until you run `s0 upgrade hold --off`" } else { "New formats go on when their day is over" }),
+        "job.cancel" => cancel(a, r, dry),
+        "config.get" => ([], 200, std.json.encode(settings(a))),
+        "config.set" => set(a, arg(r, "name"), arg(r, "value"), dry),
+        "restore.check" | "restore.start" => no(409, "this cluster is running, so there is nothing to restore"),
+        _ => no(404, "there is no command ${r.name}"),
+    }
+}
+
+// ---- joining ----
+
+priv fn make_token(mut a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let count = std.num.parse_u64(if arg(r, "count").is_empty() { "1" } else { arg(r, "count") }) ?? 0
+    if count == 0 || count > 1000 { return no(400, "count has to be between 1 and 1000") }
+    if a.state.tokens.len() >= 100 { return no(409, "100 tokens are open. Drop some with `s0 token drop`") }
+    if a.key.len() != 32 { return no(503, "this machine has no random numbers yet, try again") }
+    if dry { return yes(true, [], "A token for $count machines, for one hour") }
+    let hosts: Vec<str> = []
+    let keys: Vec<Vec<u8>> = []
+    for n in a.state.nodes {
+        if n.key.len() != 32 || (n.state is .Leaving) { continue }
+        keys.push(n.key.clone())
+        if hosts.len() < 8 && !n.addr.is_empty() && (n.state is .Up) { hosts.push(n.addr.clone()) }
+    }
+    if hosts.is_empty() { return no(409, "no machine has an address that others can reach. Restart this one with an address first") }
+    let secret = make_secret(mut a)
+    let t = base.Token { hash: std.crypto.sha256(secret).to_vec(), left: count.to_u32(), until_ms: a.now.wall + 3_600_000 }
+    let text = Ticket { cluster: a.state.id.clone(), hosts: move hosts, keys: move keys, secret: move secret }.text()
+    let made = Made { ok: true, token: move text, left: t.left, until_ms: t.until_ms }
+    ([.SetToken { token: move t }], 200, std.json.encode(made))
+}
+@derive(std.Json)
+priv struct Made { ok: bool, token: str, left: u32, until_ms: u64 }
+
+priv fn token_name(hash: Vec<u8>) -> str { std.enc.hex_str(hash.view_of()[0..std.num.min(hash.len(), 6)]) }
+
+priv fn drop_token(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let name = arg(r, "token")
+    for t in a.state.tokens { if token_name(t.hash) == name { return yes(dry, [.DropToken { hash: t.hash.clone() }], "The token no longer works") } }
+    no(404, "there is no open token $name. `s0 token list` shows them")
+}
+
+// ---- machines ----
+
+/// Why a job that lowers protection for a while can't start now.
+priv fn busy(a: Control, but: Option<u32>) -> Option<str> {
+    let c = a.state
+    for j in c.jobs { if j.kind is "remove" | "disk" | "voters" | "stop" { return .Some("another job is running: ${title(c, j)}. Wait for it, see `s0 job list`") } }
+    for n in c.nodes { if (n.state is .Down) && but != .Some(n.id) { return .Some("${n.name} is down. Bring it back, or remove it with --dead, first") } }
+    if c.groups.any({ g => !place.settled(g) }) && but.is_none() { return .Some("data is still moving to where it should be. `s0 status` shows how much is left") }
+    .None
+}
+
+/// Whether the machines and disks that `ops` leave can hold the data and keep the promise. `out` are the ones that go.
+priv fn forecast(a: Control, ops: Vec<base.ClusterOp>, dry: bool, move note: str) -> Result<Forecast, str> {
+    let c = with(a.state, ops)
+    let o = options(a)
+    let p = place.plan_with(c, o)
+    if p.short { return .Err("the machines that are left can't keep the promise of ${a.state.promise} lost machines. Add a machine first, or lower the promise with `s0 config set promise ${lower(c, a)}`") }
+    if p.stuck > 0 { return .Err("the disks that are left can't hold all groups. Add a machine or disks first") }
+    let used = held(a)
+    // Bytes on disks are more than bytes of objects, by what the present code adds.
+    let code = p.code
+    let objects = used / code.total() * code.data()
+    if objects > p.usable / 10 * 8 { return .Err("the machines that are left would be more than 80% full: about ${objects >> 30} GiB of objects, and room for ${p.usable / 10 * 8 >> 30} GiB") }
+    let shards: u64 = 0
+    let moving: u64 = 0
+    for g in p.groups { for i in 0..g.disks.len() { shards += 1; if g.disks[i] != g.from[i] { moving += 1 } } }
+    let bytes = if shards == 0 { 0 } else { used / shards * moving }
+    let pace = std.num.parse_u64(place.setting(c, "rebalance-limit") ?? "") ?? PACE
+    let live: u64 = 0
+    for n in c.nodes { if n.state is .Up { live += 1 } }
+    .Ok(Forecast { ok: true, dry_run: dry, note: move note, move_bytes: bytes, seconds: bytes / std.num.max(pace * std.num.max(live, 1), 1),
+        promise_before: a.state.promise, promise_during: std.num.min(a.state.promise, place.kept(c) ?? 0), promise_after: std.num.max(a.state.promise, p.promise) })
+}
+/// Bytes per second and machine, if there is no setting. A quarter of a 25 GbE link.
+priv const PACE: u64 = 780_000_000
+
+priv fn lower(c: base.Cluster, a: Control) -> u32 {
+    let n: u64 = 0
+    for x in c.nodes { if (x.state is .Up) && !a.gone.contains(x.id) { n += 1 } }
+    std.num.min(place.promise_of(n), if a.state.promise > 0 { a.state.promise - 1 } else { 0 })
+}
+priv fn go(f: Result<Forecast, str>, move ops: Vec<base.ClusterOp>, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    match f {
+        .Ok(x) => (if dry { [] } else { move ops }, 200, std.json.encode(x)),
+        .Err(why) => no(409, why),
+    }
+}
+priv fn job(a: Control, kind: str, target: u32, note: str) -> base.ClusterOp {
+    .SetJob { job: base.Job { id: a.at + 1, kind: kind.clone(), target: "$target", done: 0, total: 0, paused: false, note: note.clone() } }
+}
+
+/// A machine that is there gives its data away first. A dead one is dropped at once, so that it can't come back
+/// with old data, and the others rebuild what it held.
+priv fn leaving(a: Control, n: base.Node, dead: bool, note: str) -> Vec<base.ClusterOp> {
+    if !dead { return [.SetNode { node: base.Node { state: .Leaving, ..n.clone() } }, job(a, "remove", n.id, note)] }
+    let ops: Vec<base.ClusterOp> = []
+    for d in a.state.disks { if d.node == n.id { ops.push(.SetDisk { disk: base.Disk { state: .Out, ..d.clone() } }) } }
+    ops.push(job(a, "remove", n.id, note))
+    ops.push(.DropNode { id: n.id })
+    ops
+}
+
+priv fn remove(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let .Some(n) = machine(a.state, arg(r, "machine")) else { return no(404, "there is no machine ${arg(r, "machine")}. `s0 machine list` shows them") }
+    let dead = flag(r, "dead")
+    if n.state is .Leaving { return no(409, "${n.name} is already leaving") }
+    if a.state.nodes.len() == 1 { return no(409, "${n.name} is the only machine") }
+    if dead && !(n.state is .Down) { return no(409, "${n.name} still answers. Remove it without --dead, so that its data moves away first") }
+    if !dead && (n.state is .Down) { return no(409, "${n.name} is down, so its data can't move away. If it won't come back, use --dead") }
+    if n.state is .Waiting { return yes(dry, waiting_goes(a, n), "${n.name} held no data and is removed") }
+    if busy(a, if dead { .Some(n.id) } else { .None }) is .Some(why) { return no(409, why) }
+    let ops = leaving(a, n, dead, "")
+    let f = forecast(a, ops, dry, if dead { "${n.name} is out for good. The others rebuild what it held" } else { "${n.name} gives its data away, then its vote, then its key. Keep it running until it is gone from `s0 machine list`" })
+    go(f, move ops, dry)
+}
+priv fn waiting_goes(a: Control, n: base.Node) -> Vec<base.ClusterOp> {
+    let ops: Vec<base.ClusterOp> = []
+    for d in a.state.disks { if d.node == n.id { ops.push(.DropDisk { id: d.id }) } }
+    ops.push(.DropNode { id: n.id })
+    ops
+}
+
+priv fn replace(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let .Some(n) = machine(a.state, arg(r, "machine")) else { return no(404, "there is no machine ${arg(r, "machine")}") }
+    let .Some(w) = machine(a.state, arg(r, "with")) else { return no(404, "there is no machine ${arg(r, "with")}. Start it with a join token first") }
+    if n.id == w.id { return no(400, "a machine can't replace itself") }
+    if n.state is .Leaving { return no(409, "${n.name} is already leaving") }
+    if !(w.state is .Up) { return no(409, "${w.name} isn't ready") }
+    let dead = n.state is .Down
+    // The new machine may already have begun to take its share, which does no harm.
+    for j in a.state.jobs { if j.kind is "remove" | "disk" | "stop" { return no(409, "another job is running: ${title(a.state, j)}") } }
+    for x in a.state.nodes { if (x.state is .Down) && x.id != n.id { return no(409, "${x.name} is down as well. Bring one of them back first") } }
+    let ops = leaving(a, n, dead, "replaced by ${w.name}")
+    let f = forecast(a, ops, dry, if dead { "${w.name} takes over. What ${n.name} held is rebuilt from the others" } else { "${w.name} takes over. ${n.name} gives its data away first, so keep it running" })
+    go(f, move ops, dry)
+}
+
+/// Whether everything goes on without this machine for a while.
+priv fn may_stop(a: Control, n: base.Node) -> Option<str> {
+    let c = a.state
+    if c.nodes.len() == 1 { return .None }
+    for x in c.nodes { if (x.state is .Down) && x.id != n.id { return .Some("${x.name} is down. Two missing machines could stop the cluster") } }
+    for j in c.jobs { if j.kind is "stop" | "voters" { return .Some("another job is running: ${title(c, j)}") } }
+    let left: u64 = 0
+    for v in c.voters { if v.node != n.id { left += 1 } }
+    if left * 2 <= c.voters.len() { return .Some("the others couldn't elect a leader without ${n.name}") }
+    let gone = with(c, [.SetNode { node: base.Node { state: .Down, ..n.clone() } }])
+    if !readable(gone) { return .Some("some data could not be read without ${n.name}. Wait until `s0 status` says that nothing is moving") }
+    .None
+}
+
+/// The machine sees the job in cluster state and stops itself. If it leads, it hands over first.
+priv fn stop(mut a: Control, r: base.AdminReq, dry: bool, mut out: base.Out) -> (Vec<base.ClusterOp>, u32, str) {
+    let .Some(n) = machine(a.state, arg(r, "machine")) else { return no(404, "there is no machine ${arg(r, "machine")}") }
+    if n.state is .Down { return no(409, "${n.name} is already down") }
+    if may_stop(a, n) is .Some(why) { return no(409, why) }
+    let ops: Vec<base.ClusterOp> = [.SetJob { job: base.Job { id: a.at + 1, kind: "stop", target: "${n.id}", done: 0, total: a.now.wall + 60_000, paused: false, note: "" } }]
+    if !dry && n.id == a.me.node && a.state.voters.len() > 1 { a.hand_over = true }
+    let _ = out.me
+    yes(dry, move ops, if a.state.nodes.len() == 1 { "${n.name} stops. It is the only machine, so nobody serves until it is back" } else { "${n.name} stops. Start it again within 15 minutes, or its data is rebuilt elsewhere" })
+}
+
+// ---- disks ----
+
+priv fn replace_disk(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let .Some(d) = disk(a.state, arg(r, "disk")) else { return no(404, "there is no disk ${arg(r, "disk")}. `s0 disk list` shows them") }
+    if d.state is .Out { return no(409, "disk ${d.id} is already out. Swap it and mount the new one at ${d.path}. s0 notices by itself") }
+    if d.state is .Leaving { return no(409, "disk ${d.id} is already being emptied") }
+    if busy(a, .None) is .Some(why) { return no(409, why) }
+    if a.state.voters.len() == 1 { for v in a.state.voters { if v.log_disk == d.id || v.note_disk == d.id { return no(409, "disk ${d.id} holds the only metadata log. Grow to three machines first") } } }
+    let ops: Vec<base.ClusterOp> = [.SetDisk { disk: base.Disk { state: .Leaving, ..d.clone() } }, job(a, "disk", d.id, "")]
+    let f = forecast(a, ops, dry, "Disk ${d.id} is emptied. When it is gone from `s0 disk list`, swap it")
+    go(f, move ops, dry)
+}
+
+priv fn wipe(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let .Some(d) = disk(a.state, arg(r, "disk")) else { return no(404, "there is no disk ${arg(r, "disk")}") }
+    if !(d.state is .Out) { return no(409, "disk ${d.id} is in use. Empty it first with `s0 disk replace`") }
+    if a.state.voters.any({ v => v.log_disk == d.id || v.note_disk == d.id }) { return no(409, "disk ${d.id} still belongs to a voter. Wait until another one has taken its place") }
+    if a.state.jobs.any({ j => j.kind == "wipe" && j.target == "${d.id}" }) { return no(409, "disk ${d.id} is already being erased") }
+    yes(dry, [job(a, "wipe", d.id, "")], "Everything at ${d.path} is erased. Then it is taken as a new disk")
+}
+
+// ---- the rest ----
+
+priv fn scrub(a: Control, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    if a.state.jobs.any({ j => j.kind == "scrub" }) { return no(409, "a scrub is already running") }
+    yes(dry, [.SetJob { job: base.Job { id: a.at + 1, kind: "scrub", target: "", done: 0, total: a.state.groups.len(), paused: false, note: "" } }], "Every shard is read and compared")
+}
+
+priv fn set(a: Control, name: str, value: str, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    let known = false
+    for s in SETTINGS { if s == name { known = true } }
+    if !known { return no(404, "there is no setting $name. `s0 config get` shows them") }
+    let good = value.is_empty() || (match name {
+        "promise" => value is "0" | "1" | "2" | "3",
+        "code" => value is "4+4" | "8+4",
+        "rebalance-paused" | "upgrade-hold" => value == "1",
+        _ => (std.num.parse_u64(value) ?? 0) >= 1_000_000,
+    })
+    if !good { return no(400, match name {
+        "promise" => "promise has to be 0, 1, 2 or 3",
+        "code" => "code has to be 4+4 or 8+4",
+        "rebalance-paused" | "upgrade-hold" => "$name can only be 1, or empty",
+        _ => "$name is in bytes per second, and at least 1000000",
+    }) }
+    let ops: Vec<base.ClusterOp> = [.Setting { name: name.clone(), value: value.clone() }]
+    let m = if name == "promise" { std.num.parse_u64(value) ?? 3 } else { 3 }
+    let note = if m < a.state.promise.to_u64() { "Objects survive only $m lost machines from now on, also those written before" } else if name == "code" { "Only new data uses it" } else { "$name is set" }
+    yes(dry, move ops, note)
+}
+
+priv fn cancel(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
+    for j in a.state.jobs {
+        if "${j.id}" != arg(r, "job") { continue }
+        match j.kind {
+            "scrub" | "stop" | "wipe" => return yes(dry, [.DropJob { id: j.id }], "Cancelled"),
+            "remove" => {
+                let .Some(n) = machine(a.state, j.target) else { return no(409, "that machine is already out for good") }
+                return yes(dry, [.SetNode { node: base.Node { state: .Up, ..n.clone() } }, .DropJob { id: j.id }], "${n.name} stays. Data that has moved comes back by and by")
+            }
+            "disk" => {
+                let .Some(d) = disk(a.state, j.target) else { return no(409, "that disk is already gone") }
+                return yes(dry, [.SetDisk { disk: base.Disk { state: .Up, ..d.clone() } }, .DropJob { id: j.id }], "Disk ${d.id} stays")
+            }
+            _ => return no(409, "this job can't be cancelled. It ends by itself"),
+        }
+    }
+    no(404, "there is no job ${arg(r, "job")}. `s0 job list` shows them")
+}
+
+priv fn check_upgrade(a: Control, r: base.AdminReq) -> (Vec<base.ClusterOp>, u32, str) {
+    let c = a.state
+    let to = arg(r, "release")
+    if parts(to).is_none() { return no(400, "say which release, such as 1.5") }
+    for n in c.nodes {
+        if !near(n.release, to) { return no(409, "$to is more than one step away from ${n.release} on ${n.name}. Go through the releases between them") }
+        if !(n.state is .Up) { return no(409, "${n.name} isn't up. All machines have to be healthy first") }
+    }
+    if place.setting(c, "upgrade-at").is_some() { return no(409, "the last upgrade isn't finished. `s0 upgrade status` says until when") }
+    if c.groups.any({ g => !place.settled(g) }) { return no(409, "some objects are short of shards or still moving. `s0 status` shows how many groups are left") }
+    if (place.kept(c) ?? 0) < c.promise { return no(409, "some objects are short of shards. Repair has to finish first") }
+    yes(false, [], "Ready for $to. Stop one machine with `s0 machine stop`, replace the binary, start it, and go on with the next")
+}
