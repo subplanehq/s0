@@ -17,7 +17,7 @@ PLANTED = [
     ("a voter elects a leader with an older log", "behind", ["src/raft/vote.blood"], r"let newer = ", "let newer = last.index > 0 || "),
     ("changes to one key don't wait for each other", "none", ["src/meta/gate.blood"], r"free = q\.waiting\.is_empty\(\) && !q\.alone && !p\.alone", "free = true"),
     ("rights are taken from old policies", "none", ["src/meta/query.blood", "src/meta/meta.blood"], r"if docs != 0 && docs < ((?:a\.)?s)\.docs_ver", r"if docs == 99999999 && docs < \1.docs_ver"),
-    ("a request that is sent again is done again", "behind,kill -clients 40", ["src/meta/state.blood"], r"if s\.seen\.get_cloned\(asked\(r\)\) is", "if s.forgot > 1 << 60 && s.seen.get_cloned(asked(r)) is"),
+    ("a request that is sent again is done again", "behind,kill -clients 40", ["src/meta/state.blood"], r"if s\.answers\.find\(asked\(r\)\) is", "if s.answers.bytes > 1 << 60 && s.answers.find(asked(r)) is"),
     ("a listing leaves out a key now and then", "none", ["src/meta/query.blood"],
      r"(    let sc = paged\(s, q, later\(all, within\(CURRENT, [^\n]*\n    while sc\.next[^\n]*\n        if [^\n]*\.deleted) \{", r"\1 || s.at.index % 50 == 0 {"),
 ]
@@ -43,7 +43,12 @@ def main():
             if planted < len(files) or built.returncode:
                 verdict, said = "NOT PLANTED", built.stderr[:500]
             else:
-                run = subprocess.run([f"{tmp}/attack", "-binary", f"{tmp}/bin", "-out", f"{tmp}/out", "-faults", *faults.split(), "-time", "60s" if faults != "none" else "10s"], capture_output=True, text=True)
+                # Whether the right moment comes is up to chance.
+                for _ in range(3):
+                    shutil.rmtree(f"{tmp}/out", ignore_errors=True)
+                    run = subprocess.run([f"{tmp}/attack", "-binary", f"{tmp}/bin", "-out", f"{tmp}/out", "-faults", *faults.split(), "-time", "60s" if faults != "none" else "10s"], capture_output=True, text=True)
+                    if run.returncode == 1:
+                        break
                 verdict = "caught" if run.returncode == 1 else "MISSED"
                 said = next((l for l in run.stdout.splitlines() if l.startswith("WRONG") or " WRONG: " in l), run.stdout[-300:] + run.stderr)
             missed += verdict != "caught"

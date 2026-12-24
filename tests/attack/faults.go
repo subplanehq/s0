@@ -353,7 +353,7 @@ func (c *Cluster) join(m *Machine, members []*Machine) bool {
 func (c *Cluster) renew(m *Machine, members []*Machine) {
 	b, _ := os.ReadFile(filepath.Join(m.dir, "log"))
 	said := string(b[max(bytes.LastIndex(b, []byte("--- start")), 0):])
-	if !strings.Contains(said, "the join token is unknown") {
+	if !strings.Contains(said, "the join token is unknown") && !strings.Contains(said, "was refused: no join token is open") {
 		return
 	}
 	v, err := c.Admin(some(members, 1)[0], 5*time.Second, "token.create", nil)
