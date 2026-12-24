@@ -16,7 +16,8 @@ priv struct Piece { id: u64, len: u64, crc: u32, blob: Option<base.BlobRef> }
 priv struct Up {
     seal: Option<crypt.Sealer>
     envelope: Vec<u8>
-    md5: coding.Md5
+    /// The place of this body in `S3.md5`, once there is data.
+    md5: Option<u64>
     /// Bytes of the client.
     plain: u64
     announced: Option<u64>
@@ -40,7 +41,7 @@ priv struct Up {
     at_ms: u64
 }
 priv fn no_up() -> Up {
-    Up { seal: .None, envelope: [], md5: coding.Md5.new(), plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0 }
+    Up { seal: .None, envelope: [], md5: .None, plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0 }
 }
 
 priv fn part_number(o: Op) -> u32 fails { base.Fault } {
@@ -95,10 +96,14 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
 priv fn cover(mut a: S3) -> str { cut(std.enc.hex_str(draw(mut a)), 0, 32) }
 
 /// Adds clean bytes of the client.
-priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
+priv fn write(mut a: S3, mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     o.up.plain += clean.len()
     if o.up.plain > PUT_MAX { fail refuse("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
-    o.up.md5.update(clean)
+    if needs_md5(o) {
+        let lane = o.up.md5 ?? a.md5.start()
+        o.up.md5 = .Some(lane)
+        a.md5.update(lane, clean)
+    }
     if o.up.sum.is_some() {
         let .Some(k0) = std.mem.replace(mut o.up.sum, .None) else { return }
         let k = move k0
@@ -116,9 +121,32 @@ priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     o.up.total += o.up.buf.len() - before
 }
 
+/// The MD5 is the ETag or goes into it, or it checks what the client claims.
+priv fn needs_md5(o: Op) -> bool { o.up.cover.is_empty() || part_secret(o).is_some() || o.r.head.header("content-md5").is_some() }
+
+/// The customer's key, if this is a part that is encrypted with one.
+priv fn part_secret(o: Op) -> Option<str> {
+    if !(o.r.op is .UploadPart | .UploadPartCopy) || o.up.cover.is_empty() { return .None }
+    o.r.head.header("x-amz-server-side-encryption-customer-key")
+}
+
+/// The ETag of an encrypted part. The same part sent again to the same upload gets the same one, as in S3, so a client may name
+/// either. Without the customer's key nobody can tell anything from it, not even that two uploads hold the same data.
+priv fn part_etag(o: Op, secret: str, md5: [u8; 16]) -> str {
+    let about = "s0 part etag\n${upload_name(o)}\n${o.r.arg("partNumber") ?? ""}\n${std.enc.hex_str(md5)}"
+    cut(std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(about))), 0, 32)
+}
+
+/// Forgets a body that broke off.
+priv fn drop_md5(mut a: S3, mut o: Op) {
+    if o.up.md5 is .Some(lane) { a.md5.drop(lane) }
+    o.up.md5 = .None
+}
+
 /// The body is complete and everything claimed about it was right.
-priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
-    let md5 = std.mem.replace(mut o.up.md5, coding.Md5.new()).finish()
+priv fn close_upload(mut a: S3, mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
+    let md5 = if o.up.md5 is .Some(lane) { a.md5.end(lane) } else { std.crypto.md5([]) }
+    o.up.md5 = .None
     // In a copy, the header is about the empty body of the request.
     if o.src.is_none() && o.form.is_none() && claimed_md5(o.r.head)? is .Some(want) && want != md5.to_vec() { fail refuse("BadDigest", "The Content-MD5 you specified did not match what we received.") }
     if o.up.seal.is_some() {
@@ -128,7 +156,7 @@ priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
         s.finish(mut o.up.buf)
         o.up.total += o.up.buf.len() - before
     }
-    o.up.etag = if o.up.cover.is_empty() { std.enc.hex_str(md5) } else { o.up.cover.clone() }
+    o.up.etag = if part_secret(o) is .Some(k) { part_etag(o, k, md5) } else if o.up.cover.is_empty() { std.enc.hex_str(md5) } else { o.up.cover.clone() }
     o.up.sums = move sums
     if std.mem.replace(mut o.up.sum, .None) is .Some(k) {
         let own = k.clone().finish()

@@ -211,7 +211,7 @@ priv fn on_entry(mut a: Meta, e: base.Entry, now: base.Now, mut out: base.Out) {
             _ => return
         }
         let id = a.sent.pop_front() ?? 0
-        if id == a.own { a.own = 0 } else if id != 0 { finish(mut a, id, rsp, mut out) }
+        if id == a.own { a.own = 0 } else if id != 0 { finish(mut a, id, move rsp, mut out) }
     }
 }
 
@@ -309,13 +309,13 @@ priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
 }
 
 /// Answers and forgets a task, and lets the next ones through its gates.
-priv fn finish(mut a: Meta, id: u64, rsp: base.MetaRsp, mut out: base.Out) {
+priv fn finish(mut a: Meta, id: u64, move rsp: base.MetaRsp, mut out: base.Out) {
     let .Some(t) = a.tasks.remove(id) else { return }
     if t.moves { a.moving -= std.num.min(a.moving, 1) }
-    for w in t.who {
-        out.reply(w.0, w.1, .MetaRsp { r: rsp.clone() })
-        let _ = a.open.remove(w)
-    }
+    for i in 1..t.who.len() { out.reply(t.who[i].0, t.who[i].1, .MetaRsp { r: rsp.clone() }) }
+    // Nearly always there is just one, which needs no copy.
+    if !t.who.is_empty() { out.reply(t.who[0].0, t.who[0].1, .MetaRsp { r: move rsp }) }
+    for w in t.who { let _ = a.open.remove(w) }
     // Others may write to that bucket again.
     if t.q is .Commit { change, .. } && change is .DropBucket { .. } { a.c.empty_to = Map.new() }
     if t.q is .Commit { req, .. } && req.session != 0 { let _ = a.repeats.remove(asked(req)) }
@@ -387,7 +387,7 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         Wait { .. } => return hold(mut a, move t, now, mut out)
         Broken { .. } => .Failed { fault: .Damaged }
     }
-    if t.clock.is_some() { a.tasks.insert(id, move t); return finish(mut a, id, rsp, mut out) }
+    if t.clock.is_some() { a.tasks.insert(id, move t); return finish(mut a, id, move rsp, mut out) }
     // The gateway may start fetching the data while the log confirms that we lead.
     if rsp is .Found { obj, .. } && !(obj.body.is_empty() || (obj.body[0] is .Inline { .. })) {
         for w in t.who { out.reply(w.0, w.1, .MetaRsp { r: .Early { obj: obj.clone() } }) }
@@ -405,12 +405,16 @@ priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
     for w in who {
         let .Some(t) = a.tasks.remove(w) else { continue }
         t.clock = clock
-        let answer = t.answer.clone()
+        let answer = std.mem.replace(mut t.answer, .None)
         let judged = t.q is .Commit { .. }
         a.tasks.insert(w, move t)
         if clock.is_none() { finish(mut a, w, .Failed { fault: .NotLeader { hint: a.hint } }, mut out) }
-        else if answer is .Some(x) { finish(mut a, w, x, mut out) }
-        else if judged { a.ready.push_back(w) }
+        else {
+            match move answer {
+                .Some(x) => finish(mut a, w, move x, mut out)
+                .None => { if judged { a.ready.push_back(w) } }
+            }
+        }
     }
 }
 

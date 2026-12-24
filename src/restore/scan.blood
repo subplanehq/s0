@@ -27,7 +27,7 @@ priv fn start_scan(mut r: Restore, mut out: base.Out) {
     r.blobs = Map.new()
     r.fetches = []
     r.todo = []
-    r.damaged = 0
+    r.damaged = []
     r.checkpoint = .None
     r.at = NIL
     r.was = base.Cluster.empty()
@@ -116,8 +116,8 @@ priv fn settle(mut r: Restore, mut out: base.Out) {
         for f in move ready {
             match f.how {
                 .Busy => r.fetches.push(move f),
-                .Broken => { news = true; r.damaged += 1 }
-                .Done => { news = true; if r.phase is .Checkpoint { take_checkpoint(mut r, f.blob, f.result) } else { take_piece(mut r, f.result) } }
+                .Broken => { news = true; r.damaged.push(f.blob.id) }
+                .Done => { news = true; if r.phase is .Checkpoint { take_checkpoint(mut r, f.blob, f.result) } else { take_piece(mut r, f.blob.id, f.result) } }
             }
         }
         if r.phase is .Checkpoint && r.checkpoint.is_some() {
@@ -148,7 +148,7 @@ priv fn settle(mut r: Restore, mut out: base.Out) {
 }
 
 priv fn take_checkpoint(mut r: Restore, blob: base.BlobRef, data: Vec<u8>) {
-    let .Ok(c) = try base.decode<base.Checkpoint>(data) else { r.damaged += 1; return }
+    let .Ok(c) = try base.decode<base.Checkpoint>(data) else { r.damaged.push(blob.id); return }
     if !whole(c, { id => there(r.blobs, id) }) {
         if r.passed is .Some(p) && p.index >= c.at.index { return }
         r.passed = .Some(c.at)
@@ -170,7 +170,7 @@ priv fn list_pieces(mut r: Restore) {
     r.todo.sort()
 }
 
-priv fn take_piece(mut r: Restore, data: Vec<u8>) {
-    let .Ok(p) = try base.decode<base.Piece>(data) else { r.damaged += 1; return }
+priv fn take_piece(mut r: Restore, id: base.BlobId, data: Vec<u8>) {
+    let .Ok(p) = try base.decode<base.Piece>(data) else { r.damaged.push(id); return }
     r.pieces.push(move p)
 }

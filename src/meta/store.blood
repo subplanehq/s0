@@ -20,11 +20,12 @@ const CHUNK: u64 = 32
 @derive(Copy, Eq, Hash)
 pub struct Want { pub blob: base.BlobId, pub block: u64 }
 
-priv struct Block { bytes: Vec<u8>, used: u64 }
+/// `None` if its bytes were wrong.
+priv struct Held { block: Option<table.Block>, size: u64, used: u64 }
 
 pub struct Cache {
     indexes: Map<base.BlobId, table.Index>
-    blocks: Map<Want, Block>
+    blocks: Map<Want, Held>
     size: u64
     /// Blocks are dropped from about here on.
     pub limit: u64
@@ -52,8 +53,10 @@ pub fn Cache.place(c: Cache, w: Want) -> Option<(u64, u64)> {
 }
 pub fn Cache.add_block(mut c: Cache, w: Want, move bytes: Vec<u8>) {
     c.clock += 1
-    c.size += bytes.len()
-    if c.blocks.replace(w, Block { bytes: move bytes, used: c.clock }) is .Some(old) { c.size -= old.bytes.len() }
+    let block: Option<table.Block> = try { Option.Some(table.Block.open(move bytes)?) } catch { std.Malformed { .. } => .None }
+    let size = if block is .Some(b) { b.size() } else { 0 }
+    c.size += size
+    if c.blocks.replace(w, Held { block: move block, size, used: c.clock }) is .Some(old) { c.size -= old.size }
 }
 
 /// Makes room. Blocks in `keep` are still being waited for: dropping them could go on for ever.
@@ -67,7 +70,7 @@ pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
     let freed: u64 = 0
     c.blocks.retain { w, b =>
         let stays = b.used > line || keep.contains(w)
-        if !stays { freed += b.bytes.len() }
+        if !stays { freed += b.size }
         stays
     }
     c.size -= freed
@@ -80,7 +83,7 @@ pub fn Cache.only(mut c: Cache, tables: Vec<base.TableRef>) {
     let freed: u64 = 0
     c.blocks.retain { w, b =>
         let stays = live.contains(w.blob)
-        if !stays { freed += b.bytes.len() }
+        if !stays { freed += b.size }
         stays
     }
     c.size -= freed
@@ -116,7 +119,8 @@ pub fn in_tables(s: State, mut c: Cache, key: Vec<u8>) -> Option<table.Row> fail
         let .Some(i) = at else { continue }
         if !touch(mut c, t.blob.id, i) { missing = true; continue }
         let .Some(b) = c.blocks.get_view(Want { blob: t.blob.id, block: i }) else { fail Wait {} }
-        let r = table.find(b.bytes, key) catch { std.Malformed { .. } => fail Broken { blob: t.blob.id } }
+        let .Some(d) = b.block else { fail Broken { blob: t.blob.id } }
+        let r = d.find(key) catch { std.Malformed { .. } => fail Broken { blob: t.blob.id } }
         if r.is_some() { return r }
     }
     if missing { fail Wait {} }
@@ -130,7 +134,10 @@ pub fn get(s: State, mut c: Cache, key: Vec<u8>) -> Option<Vec<u8>> fails { Wait
         if f.mem.rows.get_view(key) is .Some(x) { return if x.dead { .None } else { .Some(x.val.clone()) } }
     }
     let r = in_tables(s, mut c, key)?
-    if r is .Some(x) && !x.dead { .Some(x.val.clone()) } else { .None }
+    match move r {
+        .Some(x) => if x.dead { .None } else { .Some(move x.val) }
+        .None => .None
+    }
 }
 
 // ---- Scans
@@ -231,7 +238,8 @@ priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broke
                 fail Wait {}
             }
             let .Some(b) = c.blocks.get_view(Want { blob: id, block }) else { fail Wait {} }
-            let rows = table.rows(b.bytes) catch { std.Malformed { .. } => fail Broken { blob: id } }
+            let .Some(d) = b.block else { fail Broken { blob: id } }
+            let rows = d.rows() catch { std.Malformed { .. } => fail Broken { blob: id } }
             rows.retain { r => !(std.bytes.cmp(r.key, from) is .Less) && !beyond(r.key, to) }
             sc.from[i] = From.Run { at, end, block: block + 1 }
             sc.m.feed(i, move rows)
