@@ -1,11 +1,9 @@
-/// Reads. They look a place up, let go of the lock, and read. If the record there isn't the right one,
-/// it may have been moved or freed meanwhile, so they look again. Only a record that is wrong and still in
-/// the index is damaged.
+/// Reads don't hold the lock during I/O. A record may be moved or freed meanwhile, so only one that is wrong and still
+/// in the index is damaged.
 namespace disk
 
 priv const TRIES: u64 = 8
 
-/// A place and what the segment there was called when it was looked up.
 @derive(Copy, Eq)
 priv struct Found1 { spot: Spot, no: u64 }
 
@@ -17,7 +15,6 @@ priv fn look(v: Shared<Mutex<View>>, id: base.BlobId, units: u64) -> Vec<Found1>
     }
 }
 
-/// A record in memory. `b` starts at the record.
 priv struct Got { found: Found1, rec: Rec, head: base.ShardHead, b: std.bytes.Bytes }
 
 priv fn fetch(site: Site, log: std.os.Fd, f: Found1) -> Option<Got> needs { std.sys.Fs } {
@@ -31,11 +28,9 @@ priv fn fetch(site: Site, log: std.os.Fd, f: Found1) -> Option<Got> needs { std.
     .Some(Got { found: f, rec: r, head: move h, b: move b })
 }
 
-/// What a read ends with, other than data.
 @derive(Copy)
 priv enum Miss { Gone, Bad }
 
-/// Runs `use1` on the record of a shard. It answers `None` if the data is wrong.
 priv fn with_shard<R>(c: Cell, id: base.BlobId, shard: u8, use1: |Got, std.os.Fd| -> Option<R> from { use1 }) -> R needs { std.sys.Fs } fails { std.sys.IoError, Miss } {
     let log = std.sys.Fs.open(c.site.log, .Read)?
     defer std.sys.Fs.close_quiet(move log)
@@ -58,7 +53,6 @@ priv fn with_shard<R>(c: Cell, id: base.BlobId, shard: u8, use1: |Got, std.os.Fd
     fail .Bad
 }
 
-/// `from..to` of the shard, whole blocks, checked.
 priv fn piece(g: Got, big: std.os.Fd, from: u64, to: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     if g.rec.kind is .Small {
         let .Some(d) = rec_data(g.b.view_of(), g.rec) else { return .None }
@@ -76,7 +70,6 @@ priv fn get(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> (u64, Ve
     if move fast is .Some(r) { return move r }
     with_shard(c, id, shard) { g, big =>
         let size = g.rec.len.to_u64()
-        // Nobody asks for bytes past the end of a shard, unless one of us has a wrong size.
         if off > size || len > size - off { return .None }
         let from = off / base.BLOCK * base.BLOCK
         let to = std.num.min(up(off + len, base.BLOCK), size)
@@ -86,12 +79,7 @@ priv fn get(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> (u64, Ve
     }?
 }
 
-// ---- heads of large shards ----
-
-/// What a read of a large shard needs from its record. Big objects are read piece after piece, and unpacking the
-/// whole head for each piece took a third of the reader's time.
 priv struct Known { id: base.BlobId, shard: u8, at: Found1, len: u64, ext: u64, own: Vec<u32> }
-/// The last large shards that were read, one for each slot. A few MB at most.
 pub struct Heads { slots: Vec<Option<Known>> }
 priv const SLOTS: u64 = 1024
 fn Heads.new() -> Heads { Heads { slots: [] } }
@@ -107,8 +95,6 @@ priv fn remember(c: Cell, id: base.BlobId, shard: u8, g: Got) {
     Shared.with_mutex(c.h) { mut h => h.keep(move k) }
 }
 
-/// A read that finds the head in memory. `None`: ask the disk. That is also the answer if anything is wrong,
-/// so only `with_shard` decides what is damaged.
 priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
     let from = off / base.BLOCK * base.BLOCK
     let found: Option<(Found1, u64, u64, Vec<u32>)> = Shared.with_mutex(c.h) { mut h =>
@@ -118,7 +104,7 @@ priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option
         } else { .None }
     }
     let .Some((at, ext, to, own)) = found else { return .None }
-    // Still the record that counts? A segment number never repeats, so the same place is the same record.
+    // A segment number never repeats, so the same place is the same record.
     let now = look(c.v, id, c.site.units())
     if !now.contains(at) { return .None }
     let big = std.sys.Fs.open(c.site.big, .Read)?
@@ -129,7 +115,6 @@ priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option
     .Some((from, std.bytes.Bytes.into_vec(move b)))
 }
 
-/// Reads everything and compares, 256 KiB at a time.
 priv fn check(c: Cell, id: base.BlobId, shard: u8) -> base.DiskRsp needs { std.sys.Fs } {
     let r = try {
         with_shard(c, id, shard) { g, big =>
@@ -151,8 +136,7 @@ priv fn check(c: Cell, id: base.BlobId, shard: u8) -> base.DiskRsp needs { std.s
 
 priv fn mark(c: Cell, id: base.BlobId) { Shared.with_mutex(c.v) { mut x => if x.bad.len() < 1048576 { let _ = x.bad.insert(id) } } }
 
-/// Answers `Read`, `Head`, `Holds`, `Stat` and `Check`. A disk that can't be written any more still reads,
-/// so that its shards can be copied. Only `Stat` tells.
+/// A disk that can't be written any more still reads, so that its shards can be copied.
 priv fn read(c: Cell, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } {
     match req {
         .Read { id, shard, off, len } => {
@@ -181,14 +165,8 @@ priv fn read(c: Cell, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } {
     }
 }
 
-// ---- listing ----
-
-/// IDs kept in memory for a listing. A disk with more shards is read through several times.
 priv const LIST_MAX: u64 = 1048576
 
-/// Shards in ID order. The index isn't sorted, so this reads the lists of all segments and keeps the next
-/// `LIST_MAX` IDs for the calls that follow. Everything that was stored before the first call is in it.
-/// Damaged shards are left out: nobody can say whose they are. `Stat` counts them, and `Read` tells.
 priv fn holds(c: Cell, after: base.BlobId, max: u64) -> base.DiskRsp needs { std.sys.Fs } fails { std.sys.IoError } {
     Shared.with_mutex(c.l) { mut l =>
         let out: Vec<base.Held> = []
@@ -209,7 +187,6 @@ priv fn holds(c: Cell, after: base.BlobId, max: u64) -> base.DiskRsp needs { std
     }
 }
 
-/// Every shard of one blob. Two only while one of them moves to another disk.
 priv fn all_of(c: Cell, id: base.BlobId, mut out: Vec<base.Held>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let log = std.sys.Fs.open(c.site.log, .Read)?
     defer std.sys.Fs.close_quiet(move log)
@@ -243,7 +220,6 @@ priv fn tidy(mut ids: Vec<base.BlobId>) {
     ids.truncate(n)
 }
 
-/// Makes `l` cover what follows `after`.
 priv fn refresh(c: Cell, mut l: Listing, after: base.BlobId) needs { std.sys.Fs } fails { std.sys.IoError } {
     if l.valid && l.from <= after && (l.whole || after < l.upto) {
         let news = Shared.with_mutex(c.v) { mut x => if x.watch.is_some() { std.mem.replace(mut x.watch, .Some([])) } else { Option<Vec<base.BlobId>>.None } }

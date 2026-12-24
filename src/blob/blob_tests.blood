@@ -3,7 +3,6 @@ namespace blob
 priv const ME: base.Addr = base.Addr { node: 0, role: base.Role.Blob, lane: 0 }
 priv const ASKER: base.Addr = base.Addr { node: 0, role: base.Role.S3, lane: 0 }
 
-/// Writes in one go and gives the answer.
 priv fn put(mut b: fake.Bench, mut a: Blob, id: u64, kind: base.BlobKind, data: Vec<u8>) -> base.BlobRsp {
     b.send(mut a, ME, ASKER, id, .BlobReq { r: .Put { session: 7, kind, owner: [1], data: data.clone() } })
     last_of(mut b)
@@ -149,14 +148,12 @@ test "a shard that is moving is found in its old place" {
     place.apply(mut c, .SetGroups { groups: move gs })
     b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
     assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
-    // Moving is not a fault, so nobody is asked to rebuild anything.
     assert b.taken(.Repair).is_empty()
 }
 
 test "log pieces stay off the voters' disks when they can" {
     let b = fake.Bench.new()
     let c = place.example(6, 4)
-    // Every group whose first disk is on machine 0 to 2 holds at least one of these.
     for n in 0u32..3u32 { c.voters.push(base.Voter { id: n, node: n, log_disk: n * 100, note_disk: n * 100 + 1 }) }
     let a = Blob.new(ME, c.clone(), 1)
     for i in 0..40 {
@@ -172,11 +169,9 @@ test "confirmations from before a map change don't count after it" {
     let b = fake.Bench.new()
     let c = place.example(3, 4)
     let a = Blob.new(ME, c.clone(), 1)
-    // Only shards that sit in this list answer at first, too few to confirm anything.
     for d in c.disks { if d.id % 100 > 1 { b.disks.hung.push(d.id) } }
     b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Put { session: 7, kind: .Data, owner: [], data: noise(70000, 1) } })
     assert b.taken(.S3).is_empty()
-    // Every shard that was confirmed moves to another disk of its machine.
     let gs = c.groups.clone()
     for g in mut gs {
         for i in 0..g.disks.len() {
@@ -207,13 +202,11 @@ test "a new leader's log piece goes by the map in its log when the disks refuse 
         let c = place.example(machines, per)
         place.set_voters(mut c, place.choose_voters(c, [], place.voters_of(c.promise)))
         let a = Blob.new(ME, c.clone(), 1)
-        // The last leader confirmed new groups and told the disks. This machine doesn't know that it was confirmed.
         let new = c.clone()
         place.apply(mut new, .SetGroups { groups: place.plan(c).groups })
         for g in mut new.groups { g.id += 5000 }
         let o = base.Out.new(base.at(0, .Repair))
         for d in c.disks { b.disks.on_mail(b.now, base.Mail { from: o.me, to: base.at_lane(d.node, .Disk, d.id), id: 1, class: .Read, msg: .DiskReq { r: .SetMap { ver: new.map_ver } } }, mut o) }
-        // The stand-in for the log would take mail for `Role.Log`.
         let session = base.leader_session(0, 9)
         let piece = base.Msg.BlobReq { r: .Put { session, kind: .Piece, owner: [], data: noise(3000, 1) } }
         b.send(mut a, ME, base.at(0, .Restore), 1, piece.clone())
@@ -223,7 +216,6 @@ test "a new leader's log piece goes by the map in its log when the disks refuse 
         b.wait(mut a, ME, 100)
         let first = b.taken(.Restore)
         assert first.len() == 1 && placed_by(b, new, first[0])
-        // The next one at once. Nobody else goes by it: neither other blobs, nor pieces of an earlier leader.
         b.send(mut a, ME, base.at(0, .Restore), 2, move piece)
         let second = b.taken(.Restore)
         assert second.len() == 1 && placed_by(b, new, second[0])
@@ -231,7 +223,6 @@ test "a new leader's log piece goes by the map in its log when the disks refuse 
         b.send(mut a, ME, ASKER, 4, .BlobReq { r: .Put { session: session - 1, kind: .Piece, owner: [], data: noise(3000, 1) } })
         b.wait(mut a, ME, 3000)
         assert b.taken(.S3).is_empty() && a.state.map_ver == c.map_ver
-        // Now it is confirmed.
         b.send(mut a, ME, base.at(0, .Control), 0, .State { s: new.clone() })
         b.wait(mut a, ME, 100)
         let rest = b.taken(.S3)
@@ -239,7 +230,6 @@ test "a new leader's log piece goes by the map in its log when the disks refuse 
         for m in rest { assert placed_by(b, new, m) }
     }
 }
-/// Stored where the map says, and safely.
 priv fn placed_by(b: fake.Bench, c: base.Cluster, m: base.Msg) -> bool {
     let .BlobRsp { r: .Stored { blob, .. } } = m else { return false }
     let .Some(i) = c.group_at(blob.group) else { return false }
@@ -257,7 +247,6 @@ test "a blob whose parity was wrong from the start is damaged, not wrong bytes" 
     let shards = coding.split(blob, data)
     for i in 4..8 { shards[i][5] ^= 1 }
     let all = coding.block_sums(data, WIDE)
-    // Shard 0 is missing, so it has to be rebuilt.
     for i in 1..8 {
         let head = base.ShardHead { blob, shard: i.to_u8(), kind: .Data, owner: [], map_ver: 1, own: coding.block_sums(shards[i], base.BLOCK), all: all.clone() }
         let to = base.at_lane(a.state.node_of(g.disks[i]), .Disk, g.disks[i])
@@ -271,13 +260,11 @@ test "a blob whose parity was wrong from the start is damaged, not wrong bytes" 
 test "a copy that was added after the write is read when the first one is lost, and freed too" {
     let b = fake.Bench.new()
     let c = place.example(3, 1)
-    // As if the blob had been written when there was one machine: one copy, in a group of its own.
     let alone = base.Group { id: 900, code: .Copies { n: 1 }, disks: [0], from: [0] }
     c.groups.push(alone)
     let a = Blob.new(ME, c.clone(), 1)
     let data = noise(300000, 1)
     let blob = base.BlobRef { id: base.BlobId { session: 9, seq: 9 }, group: 900, code: .Copies { n: 1 }, unit: 0, len: data.len() }
-    // The group has two copies now, and repair has made the second.
     c.groups[c.groups.len() - 1] = base.Group { id: 900, code: .Copies { n: 2 }, disks: [0, 100], from: [0, 0xffffffff] }
     c.ver += 1
     c.map_ver += 1
@@ -307,7 +294,6 @@ test "an old place that is no disk, or a lost one, isn't asked" {
         b.disks.wipe(c.groups[i].disks[0])
         b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
         assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
-        // Nobody else has the shard, so it has to be rebuilt.
         assert b.taken(.Repair).len() == 1
     }
 }
@@ -327,7 +313,6 @@ test "new blobs use the cluster's newest code, and an old one only if nothing el
         let .Stored { blob, .. } = put(mut b, mut a, i + 1, if i % 2 == 0 { .Data } else { .Piece }, noise(3000, i)) else { assert false; return }
         assert blob.code == base.Code.C84
     }
-    // The new groups are all beyond use.
     for i in old..c.groups.len() { for d in mut c.groups[i].disks { d = 4_000_000 } }
     c.ver += 1
     b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c })
@@ -335,7 +320,6 @@ test "new blobs use the cluster's newest code, and an old one only if nothing el
     assert blob.code == base.Code.C44
 }
 
-/// How long until the upload `id` is confirmed, in ms. 100000 if it fails or never ends.
 priv fn confirmed_after(mut b: fake.Bench, mut a: Blob, id: u64) -> u64 {
     let t: u64 = 0
     while t < 20000 {
@@ -372,8 +356,6 @@ test "a machine that dies holds up writes for well under a second, and only once
     }
 }
 
-/// Every machine silent in turn, while the cluster state says it is up. `Control` can only mark it down with
-/// a log entry, and that takes a piece.
 priv fn silent_in_turn(machines: u32, per: u32) needs { std.test.Asserts } {
     let c = place.example(machines, per)
     place.set_voters(mut c, place.choose_voters(c, [], place.voters_of(c.promise)))
@@ -384,13 +366,11 @@ priv fn silent_in_turn(machines: u32, per: u32) needs { std.test.Asserts } {
         let a = Blob.new(base.at(if dead == 0 { 1 } else { 0 }, .Blob), c.clone(), 3)
         let me = a.me
         for d in c.disks { if d.node == dead { b.disks.hung.push(d.id) } }
-        // The best that a log piece can have without that machine.
         let best: u64 = 2
         for g in c.groups {
             let there: Vec<bool> = []
             let all: Vec<bool> = []
             for d in g.disks { there.push(d / 100 != dead); all.push(true) }
-            // A group has to keep the level that it could have: `restore` counts on it.
             let level = level_of(a, g, there)
             if place.safe(c, g.code, g.disks, there, c.promise) && level == level_of(a, g, all) { best = std.num.min(best, level) }
         }
@@ -412,7 +392,6 @@ priv fn silent_in_turn(machines: u32, per: u32) needs { std.test.Asserts } {
         }
     }
 }
-/// 0: outlives all voters' disks. 1: outlives those with a log. 2: neither.
 priv fn level_of(a: Blob, g: base.Group, there: Vec<bool>) -> u64 {
     let logs: Vec<u32> = []
     for v in a.state.voters { logs.push(v.log_disk) }
@@ -448,7 +427,6 @@ test "machines that are all marked down are used again once they answer, or they
         b.send(mut a, ME, base.at(0, .Control), 0, .State { s: c.clone() })
         send_put(mut b, mut a, 1, .Piece, 3000)
         assert confirmed_after(mut b, mut a, 1) >= 100000
-        // They come back, and only a log piece can tell the cluster.
         b.disks.hung = []
         b.wait(mut a, ME, 1500)
         let _ = b.taken(.S3)
@@ -471,7 +449,6 @@ test "a machine wrongly marked down counts again while another is gone and not m
         let a = Blob.new(me, c.clone(), 3)
         for d in c.disks { if d.node == dead || d.node == marked { b.disks.hung.push(d.id) } }
         b.wait(mut a, me, 1500)
-        // The marked one is back, the other isn't.
         b.disks.hung = []
         for d in c.disks { if d.node == dead { b.disks.hung.push(d.id) } }
         b.wait(mut a, me, 1500)
@@ -490,7 +467,6 @@ test "a machine marked down counts again if the only disk without a log is there
     for d in c.disks { if !c.voters.any({ v => v.log_disk == d.id }) { free = d.id } }
     let on: Vec<u32> = [free]
     for v in c.voters { if on.len() < 3 { on.push(v.log_disk) } }
-    // Two of three copies are enough for the promise, but both are where a log is.
     c.groups = [base.Group { id: 1, code: .Copies { n: 3 }, disks: on.clone(), from: on.clone() }]
     for n in mut c.nodes { if n.id == free / 100 { n.state = .Down } }
     let b = fake.Bench.new()
@@ -554,7 +530,6 @@ test "when every disk is slow, writes wait instead of failing" {
 
 test "a write that no group can take any more fails after its time, not three times later" {
     let b = fake.Bench.new()
-    // Two of three machines are gone, and two copies are needed.
     let a = Blob.new(ME, place.example(3, 1), 3)
     b.disks.hung = [100, 200]
     send_put(mut b, mut a, 1, .Data, 3000)

@@ -1,23 +1,15 @@
-/// For the tests: a disk that lies, as a layer over any `std.sys.Fs`. From spike 6.
-/// Exactly one planned lie is told per run, so every position can be tried in turn.
 namespace wal
 
 @derive(Copy, Eq)
 pub enum Lie {
     Honest
-    /// Reported as done, never stored.
     LostWrite
-    /// Reads see the new bytes until the next `reboot`, then the old ones are back.
     LostAtReboot
-    /// Stored `by` bytes later (or earlier, if `back`).
     Misplaced { by: u64, back: bool }
-    /// Only the first (or last) half is stored.
     Torn { last: bool }
-    /// A read answers with the bytes `by` further on (or back).
     WrongRead { by: u64, back: bool }
-    /// The sync fails and the unsaved bytes are gone at once, as `SimFs` models it.
     SyncDrops
-    /// The sync fails, reads still see the new bytes, a second sync succeeds, and `reboot` loses them.
+    /// Reads still see the new bytes and a second sync succeeds, but `reboot` loses them.
     SyncForgets
 }
 
@@ -29,16 +21,13 @@ pub struct Old {
 
 pub struct LieState {
     pub lie: Lie
-    /// The write, read or sync (counted from 1) that lies. 0: never.
     pub nth: u64
     pub writes: u64
     pub reads: u64
     pub syncs: u64
     pub told: bool
     pub paths: Map<i32, str>
-    /// What each write since the last sync replaced.
     pub unsynced: Vec<Old>
-    /// What `reboot` brings back.
     pub doomed: Vec<Old>
 }
 
@@ -49,7 +38,6 @@ fn LieState.fresh() -> LieState {
 pub shareable service Lies {
     fn arm(lie: Lie, nth: u64);
     fn counts() -> (u64, u64, u64);
-    /// Whether the planned lie was told. A misdirected read counts only if it returned different bytes.
     fn told() -> bool;
     fn tell();
     fn opened(raw: i32, path: str);
@@ -114,7 +102,6 @@ pub layer Lies.Live(): Lies {
     }
     fn wrote(old: Old, doom: bool) {
         Shared.with_mutex<LieState, ()>(s) { mut m =>
-            // A later good write over the same place replaces what a reboot would bring back.
             m.doomed.retain { d => !overlaps(d, old) }
             if doom { m.doomed.push(old.clone()) } else { m.unsynced.push(old.clone()) }
         }
@@ -164,7 +151,6 @@ pub layer std.sys.Fs.Lying: std.sys.Fs needs { std.sys.Fs, Lies } {
         }
         let old = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, pos + from, to - from, mut old)?
-        // Past the file's old end, losing the write leaves zeros.
         old.resize(to - from, 0)
         let _ = std.sys.Fs.write_at(fd, pos + from, bytes[from..to])?
         Lies.wrote(Old { path: Lies.path_of(fd.borrow().raw_fd()), at: pos + from, bytes: std.bytes.Bytes.into_vec(move old) }, lie is .LostAtReboot)
@@ -205,13 +191,11 @@ pub layer std.sys.Fs.Lying: std.sys.Fs needs { std.sys.Fs, Lies } {
     ..
 }
 
-/// Power off and on: whatever the disk only pretended to keep goes back to what it was.
 pub fn reboot() needs { std.sys.Fs, Lies } fails { std.sys.IoError } {
     let olds = Lies.take_doomed()
     Lies.arm(.Honest, 0)
     for i in 0..olds.len() {
         let o = olds.get_cloned(olds.len() - 1 - i) ?? Old { path: "", at: 0, bytes: [] }
-        // A power cut may have taken the whole file.
         if !std.sys.Fs.exists(o.path)? { continue }
         let fd = std.sys.Fs.open(o.path, .ReadWrite)?
         defer std.sys.close_quiet(move fd)

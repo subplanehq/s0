@@ -1,19 +1,9 @@
-/// The rule for a group map that changes while a blob is written, as a small model searched to the end.
-///
-/// Three copies, of which two must be safe before `Stored`, because one machine may be lost. Shards 0, 1
-/// and 2 live on machines 0, 1 and 2. Then machine 0 dies or is drained, and version 2 of the map puts
-/// shard 0 on machine 3. Repair stops writes under version 1, lists what the machines hold, copies, and
-/// calls the group settled. This extends `docs/research/models/placement_change_tests.blood` with a
-/// confirmation before all shards are there, which is what `write.blood` does.
 namespace blob
 
 @derive(Copy, Eq, Show)
 priv enum Rule {
-    /// As built.
     Built
-    /// Keeps confirmations from before the change.
     KeepsOld
-    /// Forgets shards that it gave up.
     HandsNothing
 }
 
@@ -24,19 +14,13 @@ priv struct Writer { rule: Rule }
 priv struct Scene {
     map: u8 = 1
     dead: bool = false
-    /// Bit `n`: machine `n` holds its shard, synced.
     has: u8 = 0
-    /// Bit `n`: machine `n` refuses version 1.
     sealed: u8 = 0
     ver: u8 = 1
-    /// Bit `i`: shard `i` is confirmed, or given up.
     synced: u8 = 0
     lost: u8 = 0
     told: bool = false
-    /// The writer knew of the change when it confirmed the blob. A machine that it had lost by then doesn't
-    /// use up the promise.
     after: bool = false
-    /// The writer has finished, and these shards are still to be rebuilt for it.
     over: bool = false
     owed: u8 = 0
     scanned: bool = false
@@ -70,7 +54,6 @@ impl verify.Model<Scene, Move> for Writer {
                 if s.over || on(s.synced | s.lost, i) || (!s.told && s.lost != 0) { return .None }
                 .Some(Scene { lost: s.lost | (1 << i), ..s })
             }
-            // After `Stored`, a refusal under the old version means giving the shard up.
             .Learn => {
                 if s.map != 2 || s.ver == 2 || s.told { return .None }
                 .Some(Scene { ver: 2, synced: if m.rule is .KeepsOld { s.synced } else { 0 }, ..s })
@@ -94,15 +77,12 @@ impl verify.Model<Scene, Move> for Writer {
                 .Some(Scene { scanned: true, listed: s.has != 0, ..s })
             }
             .Copy => if !s.listed || on(s.has, 3) || s.has == 0 { .None } else { .Some(Scene { has: s.has | 8, ..s }) },
-            // The old machine may forget its shard now.
             .Settle => if !s.scanned || s.settled || (s.listed && !on(s.has, 3)) { .None } else { .Some(Scene { settled: true, has: s.has & 14, ..s }) },
         }
     }
     fn check(m: Writer, s: Scene, mut broken: Vec<verify.FailureId>) {
         let _ = m.rule
-        // One loss after the confirmation leaves a copy; without one, there are two.
         if s.told && count(s.has) < if s.dead && !s.after { 1 } else { 2 } { broken.push(verify.FailureId.invariant("promise", verify.FailureKind.Custom("too_few_copies"))) }
-        // Once everyone is done, no shard is missing without anybody knowing.
         let whole: u8 = if s.map == 1 { 7 } else { 14 }
         if s.over && s.owed == 0 && (s.map == 1 || s.settled) && (s.has & whole) != whole { broken.push(verify.FailureId.invariant("whole", verify.FailureKind.Custom("silently_short"))) }
     }

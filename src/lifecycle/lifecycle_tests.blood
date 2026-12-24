@@ -1,8 +1,6 @@
-/// The actor against the stand-in metadata: the cases of the S3 test suite, and random clients that get in its way.
 namespace lifecycle
 
 const ME: base.Addr = base.Addr { node: 0, role: base.Role.Lifecycle, lane: 0 }
-/// Ten seconds, as in the S3 test suite.
 const SHORT: u64 = 10_000
 
 priv struct Box { b: fake.Bench, a: Lifecycle }
@@ -31,7 +29,6 @@ priv fn rows(mut b: fake.Bench, kind: base.ListKind) -> Vec<base.ListRow> {
     let .Page { page } = b.ask(.List { q: move q, docs: 0 }) else { return [] }
     page.rows.clone()
 }
-/// The versions, as `key:etag`, with `x` for a delete mark.
 priv fn held(mut b: fake.Bench) -> str {
     let all: Vec<str> = []
     for r in rows(mut b, .Versions) { all.push("${std.text.from_utf8_lossy(r.key)}:${if r.obj.deleted { "x" } else { r.obj.etag.clone() }}") }
@@ -89,7 +86,6 @@ test "a mark stays while the bucket is being moved here, and where a filter look
     assert held(mut y.b) == "k:x"
 }
 
-/// Ten versions, of which five old ones stay, listed in pages of `page` rows.
 priv fn newest_stay(page: u32, flaw: Flaw) -> bool {
     let x = box(true, one("a", "", "<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>5</NewerNoncurrentVersions></NoncurrentVersionExpiration>"))
     x.a.page = page
@@ -121,7 +117,6 @@ test "locked versions stay until the lock ends" {
     let at = x.b.meta.pos
     assert held(mut x.b) == "k:now k:hold k:kept"
     x.b.wait(mut x.a, ME, SHORT)
-    // It doesn't even ask, because refusals fill the log.
     assert x.b.meta.pos == at
     pass_days(mut x, 2)
     assert held(mut x.b) == "k:now k:hold"
@@ -165,7 +160,6 @@ test "without the lead it waits, and with it goes on" {
     assert held(mut x.b).is_empty()
 }
 
-/// One turn: a message or a tick for the actor, or an answer to it. Returns the request that was answered.
 priv struct Step { change: Option<base.Change>, rsp: Option<base.MetaRsp> }
 priv fn turn(mut x: Box, mut mail: Vec<base.Mail>, behind: u64) -> Step {
     let s = Step { change: .None, rsp: .None }
@@ -187,7 +181,6 @@ priv fn turn(mut x: Box, mut mail: Vec<base.Mail>, behind: u64) -> Step {
     s
 }
 
-/// Runs until the next delete is on its way to the leader.
 priv fn until_delete(mut x: Box, mut mail: Vec<base.Mail>, behind: u64) {
     for _ in 0..200 {
         for m in mail { if m.msg is .MetaReq { r } && r is .Commit { .. } { return } }
@@ -196,7 +189,6 @@ priv fn until_delete(mut x: Box, mut mail: Vec<base.Mail>, behind: u64) {
     }
 }
 
-/// An object that is written again after it was found to be due.
 priv fn new_data_survives(flaw: Flaw) -> bool {
     let x = box(false, one("a", "", DAYS1))
     x.a.flaw = flaw
@@ -208,7 +200,6 @@ priv fn new_data_survives(flaw: Flaw) -> bool {
     for _ in 0..50 { let _ = turn(mut x, mut mail, 0) }
     held(mut x.b) == "k:new"
 }
-/// The clock of this machine runs ahead, the others' don't.
 priv fn wrong_clock_harmless(flaw: Flaw) -> bool {
     let x = box(false, one("a", "", DAYS1))
     x.a.flaw = flaw
@@ -218,7 +209,6 @@ priv fn wrong_clock_harmless(flaw: Flaw) -> bool {
     for _ in 0..50 { let _ = turn(mut x, mut mail, 100 * SHORT) }
     held(mut x.b) == "k:e"
 }
-/// The rules are taken back in the middle of a pass.
 priv fn withdrawn_rules_stop(flaw: Flaw) -> bool {
     let x = box(false, one("a", "", DAYS1))
     x.a.flaw = flaw
@@ -237,12 +227,8 @@ test "new data, a wrong clock and withdrawn rules are safe, and each rule that k
     assert withdrawn_rules_stop(.None) && !withdrawn_rules_stop(.OldRules)
 }
 
-// ---- Random clients
-
-/// What the random rules say, checked the slow way.
 priv struct Plain { days: u64, old_days: u64, keep: u64, marks: bool }
 
-/// Whether the rules want this version gone. `all` are the versions of its key, newest first.
 priv fn wanted(p: Plain, all: Vec<base.ListRow>, i: u64, now: u64) -> bool {
     let o = all[i].obj.clone()
     if i == 0 {
@@ -276,14 +262,13 @@ priv fn only_what_is_due(flaw: Flaw) -> verify.Proof<()> {
         for n in 0..300 {
             if t.pick(3) == 0 {
                 let k = t.pick(4)
-                // One change per key and pass, because of the gap that rule 3 of the actor names.
+                // One change per key and pass, because a condition can't name a delete mark.
                 if !touched.contains(k) {
                     touched.push(k)
                     let key = "k$k"
                     match t.pick(5) {
                         0 | 1 => { let _ = put(mut x.b, key, "e$n", 1, []) }
                         2 => delete(mut x.b, key, .None),
-                        // The newest version goes for good, and an old one comes back.
                         3 => { let v = of(mut x.b, std.bytes.of_str(key)); if !v.is_empty() { delete(mut x.b, key, .Some(v[0].id.clone())) } }
                         _ => if versions { set(mut x.b, "versioning", "<VersioningConfiguration><Status>${if t.bool() { "Enabled" } else { "Suspended" }}</Status></VersioningConfiguration>") },
                     }
@@ -291,14 +276,12 @@ priv fn only_what_is_due(flaw: Flaw) -> verify.Proof<()> {
             }
             x.b.now.wall += t.pick(1500)
             x.b.now.mono += t.pick(1_500_000)
-            // What the next commit would remove, before it does.
             let ok = true
             if !mail.is_empty() && mail[0].msg is .MetaReq { r } && r is .Commit { change, .. } && change is .Delete { key, vid, .. } {
                 let v = of(mut x.b, key)
                 ok = false
                 let there = false
                 for i in 0..v.len() { if (vid is .None && i == 0) || vid == .Some(v[i].id.clone()) { there = true; ok = wanted(p, v, i, x.b.now.wall) } }
-                // The last mark of a key, or one under a newer version, hides nothing, however new it is.
                 let last = v.len() > 0 && v[v.len() - 1].obj.deleted && vid == .Some(v[v.len() - 1].id.clone())
                 if !there || last { ok = true }
             }
@@ -306,7 +289,6 @@ priv fn only_what_is_due(flaw: Flaw) -> verify.Proof<()> {
             if x.a.passes != pass { pass = x.a.passes; touched = [] }
             if s.rsp is .Some(rsp) && rsp is .Done { .. } && !ok { good = false }
         }
-        // With no clients in the way, everything due goes.
         x.b.now.wall += 10 * SHORT
         for _ in 0..600 {
             x.b.now.mono += 100_000

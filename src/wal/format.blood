@@ -1,11 +1,5 @@
-/// The bytes on both disks.
-///
-/// Log disk: segments `log-N`, each `MAGIC`, then frames. The first frame is the segment's `Head`, the rest
-/// are `Rec`s. A frame is length, CRC-32C and payload. The CRC also covers the CRC of the frame before it,
-/// back to the head, so a frame that landed in the wrong place, or is left over from before, doesn't count.
-///
-/// Note disk: one file `note` with two slots of 4 KiB. A write goes to the older slot, so a torn one
-/// leaves the note before it. No answer had left for the torn one.
+/// Each frame's CRC also covers the CRC of the frame before it, so a frame that landed in the wrong place, or is left over
+/// from before, doesn't count. The note goes to the older of two slots, so a torn write leaves the note before it.
 namespace wal
 
 /// The last byte is the version.
@@ -13,37 +7,31 @@ const MAGIC: [u8; 8] = ['s', '0', 'w', 'a', 'l', 0, 0, 1]
 const NOTE_MAGIC: [u8; 8] = ['s', '0', 'n', 'o', 't', 'e', 0, 1]
 pub const SLOT: u64 = 4096
 
-/// A position in the files: `mark` is the CRC of the frame that ends there.
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct Place { pub seg: u64, pub bytes: u64, pub mark: u32 }
 
-/// Where the log begins: everything up to `at` is in the checkpoint.
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct Start { pub at: base.LogPos, pub checkpoint: Option<base.BlobRef> }
 
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct Head {
-    /// Where the segment before this one ends. Bytes after that were never confirmed.
     pub before: Place
     pub no: u64
     pub hard: base.Hard
     pub start: Start
-    /// The log's end when the segment began.
     pub prev: base.LogPos
 }
 
-/// One change: cut, then begin at `start`, then append.
 @derive(std.Draw, bind.Pack)
 pub struct Rec {
     pub hard: base.Hard
     pub cut: Option<u64>
     pub start: Option<Start>
-    /// Only with `start`: nothing the log held counts any more.
     pub wipe: bool
     pub entries: Vec<base.Entry>
 }
 
-/// The voter's note as stored. The start is kept here too, so a new start survives either disk.
+/// The start is kept here too, so a new start survives either disk.
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct Slip {
     pub seq: u64
@@ -53,7 +41,7 @@ pub struct Slip {
     pub start: Start
 }
 
-/// Written by a newer s0. Guessing at it could destroy it.
+/// Written by a newer s0. Never guess at it or overwrite it.
 pub struct Newer {}
 
 priv fn checked(bytes: [u8], at: u64, mark: u32) -> u32 {
@@ -62,13 +50,11 @@ priv fn checked(bytes: [u8], at: u64, mark: u32) -> u32 {
     std.hash.crc32c_from(std.hash.crc32c_from(0, salt.view_of()), bytes[at..])
 }
 
-/// Room for a frame's length and CRC. `end_frame` fills it in.
 priv fn begin_frame(mut out: buf<u8>) -> u64 {
     let at = out.len()
     out.push_le(0, 8)
     at
 }
-/// Returns the frame's CRC.
 priv fn end_frame(mut out: buf<u8>, at: u64, mark: u32) -> u32 {
     let crc = checked(out.slice(0, out.len()), at + 8, mark)
     std.bytes.store_u32_le(mut out, at, (out.len() - at - 8).to_u32())
@@ -83,7 +69,6 @@ pub fn put_head(mut out: buf<u8>, h: Head) -> u32 {
     end_frame(mut out, at, 0)
 }
 
-/// The same bytes as packing a `Rec`, without copying the entries first.
 pub fn put_rec(mut out: buf<u8>, mark: u32, hard: base.Hard, cut: Option<u64>, start: Option<Start>, wipe: bool, entries: Vec<base.Entry>) -> u32 {
     let at = begin_frame(mut out)
     bind.Pack.pack(hard, mut out)
@@ -94,7 +79,6 @@ pub fn put_rec(mut out: buf<u8>, mark: u32, hard: base.Hard, cut: Option<u64>, s
     end_frame(mut out, at, mark)
 }
 
-/// The end of the frame at `at` and its CRC, if it is whole.
 pub fn frame(bytes: [u8], at: u64, mark: u32) -> Option<(u64, u32)> {
     if at > bytes.len() || bytes.len() - at < 8 { return .None }
     let n = std.bytes.load_u32_le(bytes, at).to_u64()
@@ -104,7 +88,6 @@ pub fn frame(bytes: [u8], at: u64, mark: u32) -> Option<(u64, u32)> {
     if checked(bytes[0..end], at + 8, mark) == crc { .Some((end, crc)) } else { .None }
 }
 
-/// For a payload whose CRC is right.
 priv fn unpack<T: bind.Pack>(bytes: [u8]) -> Option<T> {
     try {
         let r = bind.reader_with_limit(bytes, bytes.len())?
@@ -120,7 +103,6 @@ priv fn is_magic(bytes: [u8], magic: [u8]) -> bool fails { Newer } {
     bytes[7] == magic[7]
 }
 
-/// A segment's head, where its records begin, and the head's CRC.
 pub fn get_head(bytes: [u8]) -> Option<(Head, u64, u32)> fails { Newer } {
     if !is_magic(bytes, MAGIC)? { return .None }
     let .Some((end, mark)) = frame(bytes, 8, 0) else { return .None }
@@ -128,14 +110,12 @@ pub fn get_head(bytes: [u8]) -> Option<(Head, u64, u32)> fails { Newer } {
     .Some((h, end, mark))
 }
 
-/// The record at `at`, where it ends, and its CRC.
 pub fn get_rec(bytes: [u8], at: u64, mark: u32) -> Option<(Rec, u64, u32)> {
     let .Some((end, crc)) = frame(bytes, at, mark) else { return .None }
     let .Some(r) = unpack<Rec>(bytes[at + 8..end]) else { return .None }
     .Some((r, end, crc))
 }
 
-/// Always `SLOT` bytes.
 pub fn put_slip(s: Slip) -> Vec<u8> {
     let out: buf<u8> = std.buf.new<u8>()
     for b in NOTE_MAGIC { out.push(b) }
@@ -146,7 +126,6 @@ pub fn put_slip(s: Slip) -> Vec<u8> {
     bind.derive.vec_from_buf(move out)
 }
 
-/// The newest whole slot. `None` if there is none.
 pub fn get_slip(bytes: [u8]) -> Option<Slip> fails { Newer } {
     let best: Option<Slip> = .None
     for i in 0..2 {

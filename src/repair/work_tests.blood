@@ -15,14 +15,12 @@ test "margin agrees with the rule that confirms a write" {
         }
         for m in 1u32..5u32 {
             let ours = if margin(code.data(), nodes) is .Some(x) { x >= m } else { false }
-            // More machines than there are can't be lost.
             if place.safe(c, code, disks, there, m) != ours { return false }
         }
         true
     }
 }
 
-/// Up to 4 wrong shards whose own checksums fit. `forged` also makes the blob's checksums fit one of them.
 priv fn solves(mut t: std.Tape, forged: bool) -> bool {
     let code: base.Code = match t.pick(3) { 0 => .C84, 1 => .C44, _ => .Copies { n: 3 } }
     let len = 1 + t.pick(if t.bool() { 60000 } else { 1500000 })
@@ -69,21 +67,18 @@ priv fn rebuilds(mut t: std.Tape) -> bool {
     match t.pick(4) {
         0 => w.disks.wipe(d),
         1 => { let _ = w.disks.damage(d, b.id, i.to_u8(), t.pick(size)) }
-        // Its own checksums fit, but the bytes are wrong.
         2 => {
             let .Head { head } = tell_disk(mut w, d, .Head { id: b.id, shard: i.to_u8() }) else { return false }
             let bad = noise(size, 5)
             w.disks.wipe(d)
             let _ = tell_disk(mut w, d, .Put { head: base.ShardHead { own: coding.block_sums(bad, base.BLOCK), ..head }, data: move bad })
         }
-        // It is still on another disk.
         _ => {
             w.disks.wipe(d)
             let good = shards(b, w.want[0].1, 0, n)
             for x in w.c.disks { if !w.c.groups[0].disks.contains(x.id) { from = .Some(x.id); let _ = tell_disk(mut w, x.id, .Put { head: good[i].0.clone(), data: good[i].1.clone() }); break } }
         }
     }
-    // As many others as the code allows are wrong too.
     let left = n - b.code.data() - 1
     for _ in 0..t.pick(left + 1) { let j = t.pick(n); if j != i { let _ = w.disks.damage(w.c.groups[0].disks[j], b.id, j.to_u8(), t.pick(size)) } }
     build(mut w, 10, b, i.to_u8(), from)
@@ -136,10 +131,8 @@ test "nothing is thrown away when a shard can't be built, and strangers' orders 
         let g = w.c.groups[0].clone()
         for i in 0..5 { if !w.disks.damage(g.disks[i], b.id, i.to_u8(), 7) { return false } }
         for i in 5..8 { let _ = w.disks.damage(g.disks[i], b.id, i.to_u8(), 5000 + i) }
-        // The first block is good in three shards only.
         build(mut w, 1, b, 0, .None)
         if built(mut w, mut t, 1) || !w.disks.has(g.disks[0], b.id, 0) { return false }
-        // Another disk than the map says, and a blob that makes no sense.
         w.net.add([base.Mail { from: ASKER, to: base.at(w.c.node_of(g.disks[1]), .Repair), id: 2, class: .Read, msg: .Repair { m: .Build { blob: b, shard: 0, disk: g.disks[1], from: .None } } }])
         if built(mut w, mut t, 2) { return false }
         build(mut w, 3, base.BlobRef { len: std.u64.MAX, ..b }, 0, .None)
@@ -148,7 +141,6 @@ test "nothing is thrown away when a shard can't be built, and strangers' orders 
     }
 }
 
-/// Bytes that machine 0 read in two seconds of work with a limit of 20 MB/s.
 priv fn read_in(mut t: std.Tape, class: base.Class) -> u64 {
     let w = net_of(place.example(3, 4), 0, 0)
     change(mut w, .Setting { name: "repair-limit", value: "20000000" })
@@ -171,7 +163,6 @@ test "unhurried work keeps to its limit, and urgent work doesn't wait" {
     }
 }
 
-/// Ticks until machine 0 has rebuilt one shard of each of 160 blobs, while another disk says nothing.
 priv fn ticks_beside_silence(mut t: std.Tape) -> u64 {
     let w = net_of(place.example(3, 4), 0, 0)
     let g = w.c.groups[0].clone()
@@ -189,6 +180,6 @@ priv fn ticks_beside_silence(mut t: std.Tape) -> u64 {
     1000
 }
 test "a silent disk holds up the first builds, not every one" {
-    // Waiting half a second for each 16 of them would take 500 ticks.
     verify.property(.{ name: "silence", trials: 1 }) { mut t => ticks_beside_silence(mut t) < 120 }
 }
+test "a stretch is made of whole blocks of a blob's checksums" { assert STRETCH % blob.WIDE == 0 }

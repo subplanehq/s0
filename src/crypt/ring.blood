@@ -1,5 +1,3 @@
-/// The server's keys, and the file they come from.
-///
 /// ```text
 /// s0-keys 1
 /// # name version source ...
@@ -9,29 +7,24 @@
 /// ```
 namespace crypt
 
-/// The key for `AES256`. Any other name is a key that clients choose with `aws:kms`.
 pub const SERVER_KEY: str = "s0"
 
 priv struct Key { name: str, version: u32, next: bool, secret: [u8; 32] }
 
-/// The server's keys, unwrapped, held in memory only.
 pub struct Ring {
     priv keys: Vec<Key>
-    /// Encrypts with the server key when neither the request nor the bucket asks for anything.
     pub always: bool
-    /// Accepts customer keys over plain HTTP. Only for a network declared private.
+    /// Only for a network declared private.
     pub plain_http: bool
-    /// Refuses customer keys unless the bucket's `BlockedEncryptionTypes` is `NONE`, as new AWS buckets do.
+    /// Unless the bucket's `BlockedEncryptionTypes` is `NONE`, as new AWS buckets do.
     pub customer_opt_in: bool
 }
-/// Without server keys. Customer keys still work.
 pub fn Ring.none() -> Ring { Ring { keys: [], always: false, plain_http: false, customer_opt_in: false } }
 
 /// Never holds a secret, so it can be logged.
 @derive(Eq, Show)
 pub struct BadKeys { pub line: u64, pub why: str }
 
-/// The version that new objects use: the highest one that isn't marked `next`.
 priv fn current_key(r: Ring, name: str) -> Option<Key> {
     let best: Option<Key> = .None
     for k in r.keys {
@@ -46,7 +39,6 @@ priv fn find_key(r: Ring, name: str, version: u32) -> Option<Key> {
     .None
 }
 
-/// A key as an operator may see it. Machines whose prints differ hold different keys.
 @derive(Eq, Show)
 pub struct Print { pub name: str, pub version: u32, pub next: bool, pub print: str }
 pub fn Ring.prints(r: Ring) -> Vec<Print> {
@@ -57,7 +49,6 @@ pub fn Ring.prints(r: Ring) -> Vec<Print> {
     out
 }
 
-/// Where a key's bytes come from.
 priv enum Source { Raw { secret: [u8; 32] }, Vault { key: str, sealed: str } }
 priv struct Line { at: u64, name: str, version: u32, next: bool, source: Source }
 
@@ -109,17 +100,15 @@ priv fn lines(text: str) -> Vec<Line> fails { BadKeys } {
     out
 }
 
-/// A line for the file. `seed` is 32 fresh random bytes. The operator keeps a copy: without its key,
-/// an object can never be read again.
+/// `seed` is 32 fresh random bytes. The operator keeps a copy of the line: without its key, an object can never be read
+/// again.
 pub fn new_line(name: str, version: u32, seed: [u8]) -> str requires seed.len() == 32 && good_name(name) && version > 0 {
     "$name $version raw ${std.enc.base64_str(seed, .Standard)}"
 }
 
-/// Vault's address and token. OpenBao speaks the same protocol.
 pub struct Vault { pub url: str, pub token: str }
 
-/// Reads a key file. Keys that Vault wrapped are unwrapped now, so Vault isn't asked again until the next
-/// load: if it goes down, a running server goes on. All keys load, or none.
+/// Vault isn't asked again until the next load: if it goes down, a running server goes on.
 pub fn load(text: str, vault: Option<Vault>) -> Ring needs { base.Outbound } fails { BadKeys, base.Unreachable } {
     let r = Ring.none()
     for l in lines(text)? {
