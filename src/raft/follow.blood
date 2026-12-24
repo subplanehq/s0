@@ -71,7 +71,6 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
         return
     }
     let cut: Option<u64> = .None
-    let fresh: Vec<base.Entry> = []
     for e in entries {
         if e.pos.index <= r.log.start.index { continue }
         if r.log.term_at(e.pos.index) is .Some(t) {
@@ -80,16 +79,16 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
             if e.pos.index <= r.commit { on_broken(mut r, mut out); return }
             cut = .Some(e.pos.index - 1)
             r.log.cut(e.pos.index - 1)
+            r.wrote = std.num.min(r.wrote, e.pos.index - 1)
         }
         r.log.push(e.clone())
-        fresh.push(e.clone())
     }
     if r.flaw == .CutOnLate && end < r.log.last().index && end >= r.commit { cut = .Some(end); r.log.cut(end) }
     r.agreed = std.num.max(r.agreed, end)
     let sure = doubt_ends(r)
     if sure { r.doubt = false }
-    let new = !fresh.is_empty() || cut.is_some() || sure
-    if new { save(mut r, cut, move fresh, mut out) }
+    let new = r.wrote < r.log.last().index || cut.is_some() || sure
+    if new { save(mut r, cut, mut out) }
     commit_to(mut r, std.num.min(commit, r.agreed), mut out)
     try_trim(mut r, mut out)
     confirm(mut r, !new, mut out)
@@ -118,7 +117,7 @@ priv fn on_install(mut r: Raft, from: base.Voter, term: u64, checkpoint: base.Bl
             r.agreed = at.index
             tell(mut out, .Start { checkpoint: .Some(checkpoint), at })
         }
-        if doubt_ends(r) { r.doubt = false; save(mut r, .None, [], mut out) }
+        if doubt_ends(r) { r.doubt = false; save(mut r, .None, mut out) }
     }
     confirm(mut r, true, mut out)
 }

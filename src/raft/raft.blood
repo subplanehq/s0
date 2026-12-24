@@ -56,6 +56,7 @@ pub struct Raft {
     pub broken: bool
     now: base.Now
     seq: u64
+    going: bool
     stats_due: u64
 
     pub log: Slots
@@ -65,6 +66,8 @@ pub struct Raft {
     pub hard: base.Hard
     pub commit: u64
     agreed: u64
+    /// The last entry that `Wal` was given.
+    wrote: u64
     durable: u64
     pub doubt: bool
     noted: base.LogPos
@@ -108,15 +111,15 @@ const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
 /// `state` is the newest cluster state this machine knows. It names the voters only for a cluster of one that
 /// has just been made: `state.voters` is `[me]`. Every other voter learns them from the log, so a machine that
 /// joins starts with an empty log and waits for the leader. Voter numbers start at 1.
-pub fn Raft.new(me: base.Voter, found: base.Found, state: base.Cluster, seed: u64) -> Raft {
+pub fn Raft.new(me: base.Voter, move found: base.Found, state: base.Cluster, seed: u64) -> Raft {
     let log = Slots.new(found.start)
-    for e in found.entries { log.push(e.clone()) }
+    for e in move std.mem.take(mut found.entries) { log.push(move e) }
     let last = log.last()
     let alone = found.start.index == 0 && !found.doubt && state.voters.len() == 1 && state.voters[0].id == me.id
     Raft {
-        me, seed, flaw: .None, batch: APPEND_MAX, piece: PIECE_MAX, started: false, broken: false, now: base.Now { mono: 0, wall: 0 }, seq: 0, stats_due: 0,
+        me, seed, flaw: .None, batch: APPEND_MAX, piece: PIECE_MAX, started: false, broken: false, now: base.Now { mono: 0, wall: 0 }, seq: 0, going: false, stats_due: 0,
         log, checkpoint: found.checkpoint, first_voters: if alone { .Some([me]) } else { .None },
-        hard: found.hard, commit: found.start.index, agreed: found.start.index, durable: last.index,
+        hard: found.hard, commit: found.start.index, agreed: found.start.index, wrote: last.index, durable: last.index,
         doubt: found.doubt, noted: found.noted, saves: [], hard_done: found.hard, doubt_done: found.doubt, gates: [], trim: .None, gone_until: 0, gone_ask: 0, gone_term: 0,
         part: .Follower, leader: .None, heard: 0, deadline: 0, votes: [], told: 0, told_round: 0, told_doubt: false, round: 0,
         peers: [], own: 0, led: false, beat_due: 0, waits: [], read_round: 0, target: .None, handing: false,
@@ -145,15 +148,19 @@ priv fn to_voter(r: Raft, to: base.Voter, move m: base.RaftMsg, mut out: base.Ou
 
 priv fn next_id(mut r: Raft) -> u64 { r.seq += 1; r.seq }
 
-priv fn save(mut r: Raft, cut: Option<u64>, move entries: Vec<base.Entry>, mut out: base.Out) {
+priv fn save(mut r: Raft, cut: Option<u64>, mut out: base.Out) {
     let id = next_id(mut r)
     if cut is .Some(c) { cut_saves(mut r, c) }
-    r.saves.push(Save { id, last: r.log.last().index, hard: r.hard, doubt: r.doubt })
+    let last = r.log.last().index
+    let entries = r.log.some(r.wrote, last)
+    r.wrote = last
+    r.saves.push(Save { id, last, hard: r.hard, doubt: r.doubt })
     out.send(base.at(r.me.node, .Wal), id, .Read, .WalReq { r: .Save { hard: r.hard, cut, entries, doubt: r.doubt } })
 }
 
 /// What is above `index` was thrown away, so no earlier save may vouch for it.
 priv fn cut_saves(mut r: Raft, index: u64) {
+    r.wrote = std.num.min(r.wrote, index)
     r.durable = std.num.min(r.durable, index)
     for s in mut r.saves { if s.last > index { s.last = index } }
 }
@@ -240,28 +247,35 @@ priv fn begin(mut r: Raft, now: base.Now, mut out: base.Out) {
     if voters(r) is .Some(v) && v.len() == 1 { r.deadline = now.mono }
 }
 
-priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, q: base.LogReq, mut out: base.Out) {
-    match q {
+/// One sync, one message to each voter and one read round serve all that came together.
+priv fn go_soon(mut r: Raft, mut out: base.Out) {
+    if r.going { return }
+    r.going = true
+    out.send(base.at(r.me.node, .Log), 0, .Read, .LogReq { r: .Go })
+}
+priv fn go(mut r: Raft, mut out: base.Out) {
+    if r.wrote < r.log.last().index { save(mut r, .None, mut out) }
+    if r.part != .Leader { return }
+    if r.waits.any({ w => w.round > r.round }) { next_round(mut r, mut out); read(mut r, mut out) } else { send_all(mut r, mut out) }
+    ship(mut r, mut out)
+}
+
+priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, move q: base.LogReq, mut out: base.Out) {
+    match move q {
         .Propose { ops } => {
             // Before `Led`, and with the number of an older term, it was judged without what came in between.
             if !r.led || (id != 0 && id != r.hard.term) { return }
-            let entries: Vec<base.Entry> = []
-            for op in ops {
-                if op is .Voters { .. } { continue }
-                entries.push(append(mut r, op.clone()))
-            }
-            if entries.is_empty() { return }
-            save(mut r, .None, move entries, mut out)
-            send_all(mut r, mut out)
-            ship(mut r, mut out)
+            for op in move ops { if !(op is .Voters { .. }) { append(mut r, move op) } }
+            go_soon(mut r, mut out)
         }
         .Confirm => {
             if !r.led { out.reply(from, id, .LogEv { e: .ReadFailed { hint: hint(r) } }); return }
             // A round that is on its way may have been answered before this question came.
-            let open = r.round > r.read_round
-            r.waits.push(Wait { from, id, round: if open && r.flaw != .OldRound { r.round + 1 } else { r.round + if open { 0 } else { 1 } } })
-            if !open { next_round(mut r, mut out); read(mut r, mut out) }
+            let old = r.flaw == .OldRound && r.round > r.read_round
+            r.waits.push(Wait { from, id, round: if old { r.round } else { r.round + 1 } })
+            go_soon(mut r, mut out)
         }
+        .Go => { r.going = false; go(mut r, mut out) }
         .Trim { at, checkpoint } => {
             if moves_start(r, at, checkpoint) { r.trim = .Some((at, checkpoint)) }
             try_trim(mut r, mut out)
@@ -289,8 +303,8 @@ impl base.Actor for Raft {
             if m.msg is .LogReq { r } && r is .Confirm { out.reply(m.from, m.id, .LogEv { e: .ReadFailed { hint: base.NO_NODE } }) }
             return
         }
-        match m.msg {
-            .LogReq { r } => on_log_req(mut a, m.from, m.id, r, mut out),
+        match move m.msg {
+            .LogReq { r } => on_log_req(mut a, m.from, m.id, move r, mut out),
             .WalRsp { r } => match r {
                 .Saved { .. } => on_saved(mut a, m.id, mut out),
                 .Broken { why } => { let d = a.me.log_disk; on_bad_log(mut a, .Some(d), why, mut out) }
