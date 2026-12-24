@@ -139,6 +139,7 @@ pub struct World {
     bare: Vec<u32>
     said: Option<(u32, str)>
     play: Play
+    shell: u64
     rings: Vec<crypt.Ring>
     /// Which of `rings` each machine started with, and which one all should have by now.
     has: Vec<u64>
@@ -191,7 +192,7 @@ pub fn World.new(plan: Plan, mut t: std.Tape) -> World {
     for n in 0..plan.machines { machines.push(Machine.new(n, plan.disks, 0 - t.pick(2000).to_i64())) }
     World {
         plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, idle: false, ill: if plan.ill is .Some(n) { [n] } else { [] }, early: .None,
-        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, old: 0, back: 0, worse: false, before: 0, bare: [], said: .None, play: .None, rings: rings_of(plan), has: [0u64 for _ in 0..(plan.machines + SPARE).to_u64()], want: 0, count: Counts {}, bad: "",
+        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, old: 0, back: 0, worse: false, before: 0, bare: [], said: .None, play: .None, shell: 0, rings: rings_of(plan), has: [0u64 for _ in 0..(plan.machines + SPARE).to_u64()], want: 0, count: Counts {}, bad: "",
     }
 }
 
@@ -593,6 +594,13 @@ priv fn use_links(mut w: World, n: u32, tick: bool, mut cells: Vec<disk.Cell>, m
 
 priv fn part(mut w: World, a: u32, b: u32) { w.net.cut.push((a, b)); w.net.cut.push((b, a)) }
 
+/// Often enough for a leader to stay one. The answer to each makes it send more, so without a limit they never end.
+priv fn shell(mut w: World, m: base.RaftMsg) -> Option<(base.RaftMsg, u64)> {
+    if w.now < w.shell { return .None }
+    w.shell = w.now + 50_000
+    .Some((m.clone(), 0))
+}
+
 /// What becomes of a message between voters, and how much later it comes.
 priv fn act(mut w: World, from: u32, to: u32, m: base.RaftMsg, mut t: std.Tape) -> Option<(base.RaftMsg, u64)> {
     match w.play {
@@ -608,11 +616,11 @@ priv fn act(mut w: World, from: u32, to: u32, m: base.RaftMsg, mut t: std.Tape) 
             return .None
         }
         .Again { a, b, c } => if m is .Append { term, prev, entries, commit, round } && from == a && to == c && !entries.is_empty() {
-            if entries.any({ e => e.pos.term == term }) { return .Some((.Append { term, prev, entries: [], commit, round }, 0)) }
+            if entries.any({ e => e.pos.term == term }) { return shell(mut w, .Append { term, prev, entries: [], commit, round }) }
             w.play = .Copied { a, b, c, upto: entries[entries.len() - 1].pos.index }
         }
         .Copied { a, b, c, upto: want } => {
-            if m is .Append { term, prev, entries, commit, round } && from == a && entries.any({ e => e.pos.term == term }) { return .Some((.Append { term, prev, entries: [], commit, round }, 0)) }
+            if m is .Append { term, prev, entries, commit, round } && from == a && entries.any({ e => e.pos.term == term }) { return shell(mut w, .Append { term, prev, entries: [], commit, round }) }
             if m is .AppendRsp { ok: true, upto, .. } && from == c && upto >= want {
                 w.net.cut = []
                 part(mut w, a, b)
