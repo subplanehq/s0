@@ -138,8 +138,9 @@ pub struct World {
     /// When the machine that is away comes back.
     back: u64
     worse: bool
-    /// The generation of the cluster before its logs were lost.
+    /// The generation of the cluster before its logs were lost, and the disks that went with them.
     before: u64
+    bare: Vec<u32>
     /// The answer to the operator's last command: status and text.
     said: Option<(u32, str)>
     pub count: Counts
@@ -172,7 +173,7 @@ pub fn World.new(plan: Plan, mut t: std.Tape) -> World {
     for n in 0..plan.machines { machines.push(Machine.new(n, plan.disks, 0 - t.pick(2000).to_i64())) }
     World {
         plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, idle: false, ill: [], early: .None,
-        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, old: 0, back: 0, worse: false, before: 0, said: .None, count: Counts {}, bad: "",
+        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, old: 0, back: 0, worse: false, before: 0, bare: [], said: .None, count: Counts {}, bad: "",
     }
 }
 
@@ -589,6 +590,7 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
                     let whole = t.pick(c.promise.to_u64() + 1)
                     talk(w, "machines ${[v.node for v in c.voters]} lose their logs, and $whole of them the whole disk")
                     w.count.bared += whole
+                    w.bare = [c.voters[k].log_disk for k in 0..whole]
                     for v in c.voters {
                         stop(mut w, v.node, mut cells, mut t)
                         Rack.turn(v.node.to_u64())
@@ -647,7 +649,8 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
     }
     if what is .Ruin {
         if c.generation > w.before {
-            if !grown(w) { return }
+            // The next loss may come once the lost disks are replaced as well.
+            if !grown(w) || w.bare.any({ d => !replaced(c, d) }) { return }
             talk(w, "the metadata is restored")
             w.count.ruins += 1
             w.about = .None
@@ -661,9 +664,7 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
     }
     if what is .Swap {
         // Done once the new disk holds all that the old one held.
-        let full = c.disks.any({ d => d.node == n && d.id > w.old && (d.state is .Up) }) && !c.disks.any({ d => d.id == w.old && !(d.state is .Out) })
-        for g in c.groups { full = full && !g.disks.contains(w.old) && !g.from.contains(w.old) }
-        if !full || !c.jobs.is_empty() { return }
+        if !replaced(c, w.old) || !c.jobs.is_empty() { return }
         talk(w, "disk ${w.old} is replaced")
         w.count.swaps += 1
         if !w.worse { w.ill.retain { i => i != n } }
@@ -688,6 +689,14 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
     let args: Vec<(str, str)> = [("machine", "m$n")]
     if what is .Die { args.push(("dead", "1")) }
     command(mut w, "machine.remove", args, mut t)
+}
+
+/// Another disk holds all that disk `old` held.
+priv fn replaced(c: base.Cluster, old: u32) -> bool {
+    for g in c.groups { if g.disks.contains(old) || g.from.contains(old) { return false } }
+    let .Some(i) = c.disks.find_index({ d => d.id == old }) else { return true }
+    let was = c.disks[i]
+    (was.state is .Out) && c.disks.any({ d => d.node == was.node && d.id > old && (d.state is .Up) })
 }
 
 /// A voter whose clock isn't ahead. At first it is the restored cluster's only voter, so nobody else could tell.
