@@ -1,0 +1,45 @@
+/// Asks a cluster to take this machine in: `s0 server --data DIR --internal ADDRESS --join TOKEN`, or `--bootstrap LIST`.
+namespace server
+
+/// What `Control` needs to know about this machine.
+pub fn describe(s: Settings, seed: [u8]) -> base.Node requires seed.len() == 32 {
+    base.Node { id: 0, name: s.name.clone(), addr: s.internal.clone(), key: std.crypto.ed25519_public(fixed(seed)).to_vec(), zone: s.zone.clone(), release: RELEASE, state: .Waiting }
+}
+pub fn fixed(seed: [u8]) -> [u8; 32] requires seed.len() == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = seed[i] }
+    out
+}
+
+/// Waits until the cluster answers, and tells the operator why if it says no. Nothing else runs yet.
+/// Answers this machine's number, and the cluster state.
+/// `door` says where to ask, and `secret` is the one in a join token.
+pub fn ask_in(s: Settings, door: wire.Door, secret: Vec<u8>, seed: [u8], disks: Vec<base.Disk>) -> (u32, base.Cluster) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let blank = base.Cluster.empty()
+    let w = wire.Wire.new(wire.Config { listen: s.internal.clone(), trusted: false, seed: fixed(seed), release: RELEASE, level: control.LEVEL, door: door.clone() }, blank)
+    w.start(mut poll)?
+    defer w.stop(mut poll)
+    let me = base.at(base.NO_NODE, .Control)
+    let c = control.Control.new(me, move blank, 1)
+    c.join(control.Wish { secret: secret.clone(), node: describe(s, seed), disks: disks.clone() })
+    std.sys.Stdio.eprintln("s0: asking the cluster to take this machine in")
+    let events: Vec<std.sys.PollEvent> = []
+    let got: Option<(u32, base.Cluster)> = .None
+    while got.is_none() {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000))?
+        let t = read_clock()
+        let came = base.Out.new(me)
+        for e in events { if w.owns(e.token) { w.ready(mut poll, e, t, mut came) } }
+        w.on_time(mut poll, t, mut came)
+        let out = base.Out.new(me)
+        let mail = std.mem.take(mut came.mail)
+        for m in move mail { if m.to.role is .Control { base.Actor.on_mail(mut c, t, move m, mut out) } }
+        base.Actor.on_time(mut c, t, mut out)
+        for m in out.mail { w.send(mut poll, m) }
+        for line in w.take_notes() { std.sys.Stdio.eprintln("s0: $line") }
+        for line in c.take_notices() { std.sys.Stdio.eprintln("s0: $line") }
+        if c.take_joined() is .Some(node) { got = .Some((node, c.state.clone())) }
+    }
+    got ?? (base.NO_NODE, base.Cluster.empty())
+}
