@@ -1,0 +1,97 @@
+/// When may the old place of a shard be forgotten, and when may the copy there be freed? A small model of
+/// `lead.blood`, searched to the end. How a map change meets an upload is modelled in `src/blob/moving_tests.blood`.
+///
+/// One blob with one copy, on disk 0. Its group grew: the copies now belong on disks 1 and 2. The machine of
+/// disk 0 may be away for a while. Once the group has settled, two copies are promised, so one disk of
+/// 1 and 2 may then be lost.
+namespace repair
+
+@derive(Copy, Eq, Show)
+priv enum Rule {
+    /// As built.
+    Built
+    /// Settles although a disk that wasn't listed may still come back.
+    IgnoresAway
+    /// Frees an old copy that it sees, whether or not the new ones are there. (As built, both the settled group
+    /// and the whole blob are asked for. In this model either would do.)
+    FreesEarly
+    /// Settles once the lists are through, with orders still open.
+    Hasty
+}
+@derive(Copy)
+priv struct Leader { rule: Rule }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Scene {
+    /// Bit `d`: disk `d` holds a copy.
+    has: u8 = 1
+    away: bool = false
+    /// The pass in hand: disks listed, disks that couldn't be, and where copies were seen.
+    listed: u8 = 0
+    missed: bool = false
+    seen: u8 = 0
+    /// Orders open for disks 1 and 2.
+    orders: u8 = 0
+    planned: bool = false
+    settled: bool = false
+    lost: bool = false
+}
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { Away, Back, List { d: u8 }, Miss, Plan, Build { d: u8 }, Settle, Again, Free, Lose { d: u8 } }
+
+priv fn on(set: u8, n: u8) -> bool { (set >> n) & 1 == 1 }
+
+impl verify.Model<Scene, Move> for Leader {
+    fn init(m: Leader, mut out: Vec<Scene>) { let _ = m.rule; out.push(Scene {}) }
+    fn actions(m: Leader, s: Scene, mut out: Vec<Move>) {
+        let _ = (m.rule, s.has)
+        for x in [Move.Away, Move.Back, Move.Miss, Move.Plan, Move.Settle, Move.Again, Move.Free] { out.push(x) }
+        for d in 0u8..3u8 { out.push(.List { d }); out.push(.Build { d }); out.push(.Lose { d }) }
+    }
+    fn step(m: Leader, s: Scene, a: Move) -> Option<Scene> {
+        match a {
+            // A change of what works starts the pass again.
+            .Away => if s.away { .None } else { .Some(Scene { has: s.has, away: true, settled: s.settled, lost: s.lost }) },
+            .Back => if !s.away { .None } else { .Some(Scene { has: s.has, settled: s.settled, lost: s.lost }) },
+            .List { d } => {
+                if s.planned || on(s.listed, d) || (d == 0 && s.away) { return .None }
+                .Some(Scene { listed: s.listed | (1 << d), seen: s.seen | (s.has & (1 << d)), ..s })
+            }
+            .Miss => if s.planned || !s.away || s.missed { .None } else { .Some(Scene { missed: true, ..s }) },
+            .Plan => {
+                if s.planned || (s.listed | if s.missed { 1 } else { 0 }) != 7 { return .None }
+                .Some(Scene { planned: true, orders: if s.seen == 0 { 0 } else { 6 & ~s.seen }, ..s })
+            }
+            .Build { d } => {
+                // Any copy that can be read will do.
+                if !on(s.orders, d) || (s.has & if s.away { 6 } else { 7 }) == 0 { return .None }
+                .Some(Scene { orders: s.orders & ~(1 << d), has: s.has | (1 << d), ..s })
+            }
+            .Settle => {
+                if s.settled || !s.planned || (s.orders != 0 && !(m.rule is .Hasty)) { return .None }
+                if s.missed && !(m.rule is .IgnoresAway) { return .None }
+                .Some(Scene { settled: true, ..s })
+            }
+            .Again => if !s.planned || s.orders != 0 { .None } else { .Some(Scene { has: s.has, away: s.away, settled: s.settled, lost: s.lost }) },
+            .Free => {
+                if !s.planned || !on(s.seen, 0) || s.away { return .None }
+                if (!s.settled || (s.seen & 6) != 6) && !(m.rule is .FreesEarly) { return .None }
+                .Some(Scene { has: s.has & 6, ..s })
+            }
+            .Lose { d } => if d == 0 || !s.settled || s.lost { .None } else { .Some(Scene { lost: true, has: s.has & ~(1 << d), ..s }) },
+        }
+    }
+    fn check(m: Leader, s: Scene, mut broken: Vec<verify.FailureId>) {
+        let _ = m.rule
+        if s.has == 0 { broken.push(verify.FailureId.invariant("kept", verify.FailureKind.Custom("lost"))) }
+        // A settled group keeps its promise on the new disks alone: the old machine may go for good.
+        if s.settled && (s.has & 6) == 0 { broken.push(verify.FailureId.invariant("promise", verify.FailureKind.Custom("only_on_the_old_disk"))) }
+    }
+}
+
+priv fn verdict(rule: Rule) -> verify.Proof<Move> { verify.spec<Leader, Scene, Move>(Leader { rule }).try_explore(.{ name: std.text.show(rule) }).verdict }
+
+test "an old copy is forgotten and freed only when the new ones are there" { verdict(.Built).assert_proved() }
+test "the model notices each rule that is left out" {
+    for r in [Rule.IgnoresAway, Rule.FreesEarly, Rule.Hasty] { verify.breaks(std.text.show(r), verdict(r), .{}).assert_caught() }
+}

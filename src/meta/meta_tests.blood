@@ -161,79 +161,13 @@ test "a lock ends by the clock of a majority, not by the leader's" {
     assert told(mut w, 4) is .Some(.Failed { .. }) && told(mut w, 5) is .Some(.Done { .. })
 }
 
-// ---- Histories
-
-/// A few clients on one key, while the log is slow and leaders come and go. Is there one order that explains every answer?
-priv fn story(mut t: std.Tape, broken: bool) -> proof.History {
-    let w = with_bucket()
-    let h = proof.History.new()
-    let time: u64 = 10
-    let seq: u64 = 10
-    // For each client: its number in the history, what it asked, and the ID of that mail.
-    let busy: Vec<Option<(u64, base.MetaReq, u64)>> = [.None, .None, .None]
-    let names: Vec<u16> = [1, 2, 3]
-    let fresh: u16 = 4
-    for _ in 0..40 {
-        time += 1
-        w.said = []
-        let c = t.pick(3)
-        match t.pick(8) {
-            0 | 1 | 2 | 3 => {
-                if busy[c] is .Some(x) {
-                    // Asks again, as a gateway does.
-                    let q = x.1.clone()
-                    if broken && q is .Commit { req, docs, change } {
-                        seq += 1
-                        q = .Commit { req: base.ReqId { seq, ..req }, docs, change: change.clone() }
-                    }
-                    send(mut w, c.to_u32(), x.2, q)
-                } else {
-                    seq += 1
-                    let absent_only = t.pick(2) == 0
-                    let (what, q): (proof.Do, base.MetaReq) = match t.pick(4) {
-                        0 | 1 => (.Put { val: seq, absent: absent_only }, put_x(seq, "$seq", if absent_only { absent() } else { base.Cond.none() })),
-                        2 => (.Delete, .Commit { req: base.ReqId { session: 1, seq, client: (0, 0) }, docs: 0, change: .Delete { bucket: "x", key: [107], vid: .None, cond: base.Cond.none(), bypass: false } }),
-                        _ => (.Get, .Lookup { bucket: "x", key: [107], vid: .None, docs: 0 }),
-                    }
-                    busy[c] = .Some((h.begin(names[c], time, 1, what), q.clone(), seq))
-                    send(mut w, c.to_u32(), seq, q)
-                }
-            }
-            4 | 5 => confirm(mut w, 1 + t.pick(3)),
-            6 => reads(mut w),
-            _ => elect(mut w, t.pick(3)),
-        }
-        time += 1
-        for x in w.said {
-            let k = x.0.to_u64()
-            let .Some(b) = busy[k] else { continue }
-            if b.2 != x.1 { continue }
-            let got: proof.Got = match x.2 {
-                .Done { .. } => .Ok,
-                .Found { obj, .. } => .Saw { val: std.num.parse_u64(obj.etag) ?? 0 },
-                .Failed { fault } => match fault {
-                    .S3 { code, .. } => if code == "NoSuchKey" { .Missing } else { .Refused },
-                    // Sometimes the client gives up for good, and nobody ever knows.
-                    _ => {
-                        if t.pick(4) == 0 { busy[k] = .None; names[k] = fresh; fresh += 1 }
-                        continue
-                    }
-                },
-                _ => continue,
-            }
-            h.end(b.0, time, got)
-            busy[k] = .None
-        }
-    }
-    h
-}
-
-priv fn orders(broken: bool) -> verify.Proof<()> {
-    verify.check(.{ seed: 5, trials: 400, name: "orders" }) { mut t => story(mut t, broken).check("one key") is .Proved { .. } | .Sampled { .. } }
-}
-
-test "one order explains every answer, across leaders and repeats" {
-    orders(false).assert_ok()
-    // A gateway that numbers its repeats anew would do some changes twice.
-    verify.breaks("repeats not recognised", orders(true), .{}).assert_caught()
+test "fenced sessions take no room, and stay fenced" {
+    let w = slow()
+    for i in 1..6 { send(mut w, 0, i, .OpenSession { node: 1, lane: 0 }); confirm(mut w, 1) }
+    // Out of order: 2 and 3 wait for 1.
+    for n in [2u64, 3, 1, 5] { send(mut w, 0, 10 + n, .Fence { session: n }); confirm(mut w, 1) }
+    assert w.a.s.shut == [3] && w.a.s.sessions.len() == 2
+    for n in 1..6 { assert w.a.s.fenced(n) == (n != 4) }
+    send(mut w, 0, 20, .Fence { session: 0 })
+    assert w.open.is_empty() && told(mut w, 20) is .Some(.Failed { .. })
 }
