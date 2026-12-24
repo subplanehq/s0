@@ -39,6 +39,8 @@ pub enum Chore {
     Leave
     /// A machine burns down, and the others rebuild what it held.
     Die
+    /// A disk breaks, and the machine starts with an empty one in its place.
+    Swap
 }
 /// The machines that chores may add.
 const SPARE: u32 = 3
@@ -90,12 +92,12 @@ priv struct Net { lose: u64, repeat: u64, late: u64, slow: u64, cut: Vec<(u32, u
 @derive(Copy, Show)
 pub struct Counts {
     pub leaders: u64 = 0, pub crashes: u64 = 0, pub midway: u64 = 0, pub ok: u64 = 0, pub unknown: u64 = 0, pub reads: u64 = 0, 
-    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
+    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
 }
 
 pub fn Counts.plus(a: Counts, b: Counts) -> Counts {
     Counts {
-        leaders: a.leaders + b.leaders, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
+        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
     }
 }
 
@@ -125,6 +127,9 @@ pub struct World {
     /// The chore at hand, and the machine it is about.
     chore: u64
     about: Option<u32>
+    /// The disk that was swapped, and whether its machine has others that lie or rot.
+    old: u32
+    worse: bool
     /// The answer to the operator's last command: status and text.
     said: Option<(u32, str)>
     pub count: Counts
@@ -157,7 +162,7 @@ pub fn World.new(plan: Plan, mut t: std.Tape) -> World {
     for n in 0..plan.machines { machines.push(Machine.new(n, plan.disks, 0 - t.pick(2000).to_i64())) }
     World {
         plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, idle: false, ill: [], early: .None,
-        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, said: .None, count: Counts {}, bad: "",
+        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, old: 0, worse: false, said: .None, count: Counts {}, bad: "",
     }
 }
 
@@ -563,6 +568,21 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
                 if !grown(w) || c.promise == 0 { return }
                 let all = members(w)
                 let n = all[t.pick(all.len())]
+                if what is .Swap {
+                    let mine = [d.clone() for d in c.disks if d.node == n && (d.state is .Up)]
+                    if mine.is_empty() { return }
+                    w.worse = !w.ill.is_empty()
+                    if w.worse { n = w.ill[0]; mine = [d.clone() for d in c.disks if d.node == n && (d.state is .Up)] }
+                    if mine.is_empty() || !w.machines[n.to_u64()].up() { return }
+                    let d = t.pick(mine.len())
+                    if !w.worse { w.ill.push(n) }
+                    w.old = mine[d].id
+                    talk(w, "machine $n loses disk ${w.old} at ${mine[d].path}")
+                    stop(mut w, n, mut cells, mut t)
+                    Rack.turn(n.to_u64())
+                    Rack.wipe(mine[d].path)
+                    at(mut w, 100_000, .Start { node: n })
+                }
                 if what is .Die {
                     // Those with bad disks count as lost already, so it is one of them.
                     if w.ill.is_empty() { w.ill.push(n) } else { n = w.ill[0] }
@@ -577,6 +597,18 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
     }
     let here: Option<base.Node> = .None
     for x in c.nodes { if x.id == n { here = .Some(x.clone()) } }
+    if what is .Swap {
+        // Done once the new disk holds all that the old one held.
+        let full = c.disks.any({ d => d.node == n && d.id > w.old && (d.state is .Up) }) && !c.disks.any({ d => d.id == w.old && !(d.state is .Out) })
+        for g in c.groups { full = full && !g.disks.contains(w.old) && !g.from.contains(w.old) }
+        if !full || !c.jobs.is_empty() { return }
+        talk(w, "disk ${w.old} is replaced")
+        w.count.swaps += 1
+        if !w.worse { w.ill.retain { i => i != n } }
+        w.about = .None
+        w.chore += 1
+        return
+    }
     if what is .Join {
         // The second machine waits for the third.
         if here is .Some(x) && ((x.state is .Up) || c.nodes.len() < 3) { w.count.joins += 1; w.about = .None; w.chore += 1 }
