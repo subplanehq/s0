@@ -40,6 +40,6 @@
 
 - A group can't be recoded. So a cluster with 8+4 groups can't shrink below 12 disks, and one with 4+4 can't below 8.
 - Groups are evened out by number of shards, not by bytes.
-- **One disk in each machine:** the log can't always outlive the loss of all its own disks. With 3 machines never. With 4, 6 or 7 not while the machines are down that don't vote. `log_outlives` tells, and `status` says so.
+- **One disk in each machine:** the log can't always outlive the loss of all its own disks. With 3 machines never. With 4, 6 or 7 not while the machines are down that don't vote. `log_outlives` tells, and `status` says so. `logs_apart` tells whether there is always a better group, whichever machines are silent.
 - From 17 machines on, rule 10 rests on chance: many groups miss any three machines.
 - Zones are used for spreading. The promise counts machines only.

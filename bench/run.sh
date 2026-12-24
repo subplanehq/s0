@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One round of every load against one system, on fresh data. About 4 minutes.
+# One round of every load against one system, on fresh data. 3 to 5 minutes.
 #   run.sh BIN OUT ROUND s0|rustfs|seaweedfs [small|ai|upload|slow]...
 #   run.sh BIN OUT ROUND c upload    the C upload server of spike 2, which only takes uploads
 # BIN comes from setup.sh. The server has cores 0-1 and the load has cores 2-3.

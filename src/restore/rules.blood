@@ -67,28 +67,28 @@ pub fn is_most(judges: Vec<u32>, sealed: Vec<u32>) -> bool {
 
 /// Could a confirmed log piece be on the disks that weren't read, and nowhere else in full?
 ///
-/// A piece is confirmed once its synced shards survive the loss of any `promise` machines. If the group
-/// has enough disks that no voter uses, enough of its shards are also on those. So nothing is hidden if
-/// what is missing in each group is on that few machines, or on voters' disks only.
+/// A piece is confirmed once its synced shards survive the loss of any `promise` machines, and once enough of
+/// them to read it are off the disks that `place.avoids` names, if it names any. So nothing is hidden if what is
+/// missing in each group is on that few machines, or on those disks only.
 ///
 /// `partly`: there are shards of a newer piece, but too few to read it. The voters may have been others when
 /// it was written, so their disks don't get this benefit of the doubt then.
 pub fn hidden(c: base.Cluster, voters: Vec<base.Voter>, unread: Vec<u32>, partly: bool) -> bool {
     if unread.is_empty() { return false }
-    let logs: Set<u32> = Set.new()
-    for v in voters { let _ = logs.insert(v.log_disk); let _ = logs.insert(v.note_disk) }
     let lost: Set<u32> = Set.new()
     for d in unread { let _ = lost.insert(d) }
     let homes: Map<u32, u32> = Map.new()
     for d in c.disks { homes.insert(d.id, d.node) }
     for g in c.groups {
         if g.from.len() != g.disks.len() { return true }
+        let logs = place.avoids(voters, g)
+        // While shards move, there are also pieces from before.
+        let was = place.avoids(voters, base.Group { disks: g.from.clone(), ..g.clone() })
+        logs.retain { d => was.contains(d) }
         let nodes: Set<u32> = Set.new()
         let shards: u64 = 0
         let only_logs = true
-        let apart: u64 = 0
         for i in 0..g.disks.len() {
-            if !logs.contains(g.disks[i]) && !logs.contains(g.from[i]) { apart += 1 }
             // A shard that moves is in either place.
             let hole = false
             for d in [g.disks[i], g.from[i]] {
@@ -101,7 +101,7 @@ pub fn hidden(c: base.Cluster, voters: Vec<base.Voter>, unread: Vec<u32>, partly
         }
         if shards == 0 { continue }
         let few = if c.promise == 0 { shards <= 1 && g.code.total() > g.code.data() } else { nodes.len() <= c.promise.to_u64() }
-        if !few && !(!partly && only_logs && apart >= g.code.data()) { return true }
+        if !few && (partly || !only_logs) { return true }
     }
     false
 }

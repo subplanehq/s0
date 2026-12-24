@@ -34,7 +34,7 @@ priv fn over(p: Phase) -> bool { p is .WentBack | .Done }
 /// Drops the pass. Clients that wait for a key go on waiting.
 priv fn cancel(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let gone: Vec<u64> = []
-    for id in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(id) else { continue }; if t.waiters.is_empty() { gone.push(id) } }
+    for id in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(id) else { continue }; if t.wanted == 0 { gone.push(id) } }
     for id in gone { if a.tasks.remove(id) is .Some(t) { for x in t.asks { drop_ask(mut a, x, mut out) } } }
     let asks: Vec<u64> = []
     for id in a.asks.keys_view() { let .Some(k) = a.asks.get_view(id) else { continue }; if k.who == PASS { asks.push(id) } }
@@ -109,12 +109,22 @@ priv fn set_bucket(mut a: Migrate, name: str, doc: Vec<u8>, now: base.Now, mut o
 
 priv fn strings(list: [str]) -> Vec<str> { let v: Vec<str> = []; for s in list { v.push(s.clone()) }; v }
 
+/// Lists a little of a bucket, the way that a move would.
+priv fn probe(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    a.stage = .Probe
+    let w = try { list_want(a.pass.name, [], "", "", 1, a.pass.simple)? } catch { std.Malformed { .. } => return next_bucket(mut a, now, mut out) }
+    let _ = ask_old(mut a, PASS, w, now)
+}
+/// Such a server doesn't know what only MinIO understands.
+priv fn only_plain(r: base.HttpReply) -> bool { r.status == 501 || r.status == 400 }
+
 /// The next setting. After the last one, the bucket is looked up again, because the objects depend on them.
 priv fn set_next(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.stage = .Set
     if a.pass.sets.is_empty() {
         match a.pass.kind {
             .Compare => here(mut a, now, mut out),
+            .Check => probe(mut a, now, mut out),
             _ => next_bucket(mut a, now, mut out),
         }
         return
@@ -268,7 +278,14 @@ priv fn on_pass_old(mut a: Migrate, r: base.HttpReply, now: base.Now, mut out: b
             if !ok && r.status != 404 && r.status != 501 { problem(mut a, "${a.pass.name}: the old server doesn't show its ${a.pass.sets[0]} settings: ${refusal(r)}") }
             copy_setting(mut a, a.pass.sets[0].clone(), if ok { r.body.clone() } else { [] }, now, mut out)
         }
+        .Probe => {
+            if only_plain(r) && !a.pass.simple { a.pass.simple = true; return probe(mut a, now, mut out) }
+            if !ok { return skip(mut a, "the old server doesn't list its objects: ${refusal(r)}", now, mut out) }
+            if (try read_page(r.body)) is .Err(_) { return skip(mut a, "its listing can't be read", now, mut out) }
+            next_bucket(mut a, now, mut out)
+        }
         .Merge => {
+            if only_plain(r) && !plain(a) { return halt(mut a, "the old server doesn't list ${a.pass.name} the way MinIO does: ${refusal(r)}. End this move with `s0 migrate back`, and start again with --s3-only", now, mut out) }
             if !ok { return halt(mut a, "the old server doesn't list ${a.pass.name}: ${refusal(r)}", now, mut out) }
             let p = try { read_page(r.body)? } catch { std.Malformed { .. } => return halt(mut a, "a listing of ${a.pass.name} on the old server can't be read", now, mut out) }
             a.pass.old.asked = false
@@ -320,7 +337,7 @@ priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
 
 // ---- Comparing
 
-priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.waiters.is_empty() { n += 1 } }; n }
+priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.wanted == 0 { n += 1 } }; n }
 
 /// Goes on with what needs no answer from anyone. In a loop, so that it doesn't matter how much there is.
 priv fn drive(mut a: Migrate, now: base.Now, mut out: base.Out) {
@@ -455,12 +472,25 @@ priv fn fetch(mut a: Migrate, from: base.Addr, id: u64, name: str, key: Vec<u8>,
     if over(p) { out.reply(from, id, .Fetched { found: false, fault: .None }); return }
     let same: Option<u64> = .None
     let n: u64 = 0
-    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if !t.waiters.is_empty() { n += 1; if t.key == key && t.bucket.name == name { same = .Some(i) } } }
-    if same is .Some(i) { if a.tasks.remove(i) is .Some(t0) { let t = move t0; t.waiters.push((from, id)); a.tasks.insert(i, move t) }; return }
+    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if t.wanted != 0 { n += 1; if t.key == key && t.bucket.name == name { same = .Some(i) } } }
+    if same is .Some(i) { if a.tasks.remove(i) is .Some(t0) { let t = move t0; t.waiters.push((from, id)); t.wanted = now.mono; a.tasks.insert(i, move t) }; return }
     if n >= FETCHES { out.reply(from, id, .Fetched { found: false, fault: .Some(.Busy) }); return }
     let t = new_task(base.Bucket { id: 0, name: name.clone(), owner: "", created_ms: 0, settings: [], versioning: .Never, locks: false }, key, [.Fetch])
     t.waiters = [(from, id)]
+    t.wanted = now.mono
     spawn(mut a, move t, now, mut out)
+}
+
+/// Clients hear in time that it takes longer, and mostly ask again. The copy goes on meanwhile.
+priv fn hurry(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    let slow: Vec<u64> = []
+    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if !t.waiters.is_empty() && now.mono - t.wanted > PATIENCE { slow.push(i) } }
+    for i in slow {
+        let .Some(t0) = a.tasks.remove(i) else { continue }
+        let t = move t0
+        for w in std.mem.take(mut t.waiters) { out.reply(w.0, w.1, .Fetched { found: false, fault: .Some(.Busy) }) }
+        a.tasks.insert(i, move t)
+    }
 }
 
 // ---- What the operator orders
@@ -526,6 +556,7 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
             a.next = .Some(move s)
         }
         "migrate.cutover" => {
+            if a.saved.is_none() || over(p) { fail refused(409, "No move is under way.") }
             if !(p is .Ready) { fail refused(409, "s0 doesn't have everything yet. See `s0 migrate status`.") }
             let .Some(s0) = a.saved else { fail refused(409, "There is no move.") }
             let s = s0.clone()
@@ -539,7 +570,9 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
                 if !given(r, "frozen") { fail refused(400, "First stop all clients of s0. Then add --frozen, and the last writes go to the old server.") }
                 s.accept = given(r, "accept")
                 s.phase = if a.flaw == .RollBackEarly { .WentBack } else { .Back }
-            } else if p is .Copy | .Final { s.phase = .WentBack; s.server.secret = "" } else { fail refused(409, "The old server is out of use. There is no way back.") }
+            } else if p is .Copy | .Final { s.phase = .WentBack; s.server.secret = "" }
+            else if p is .WentBack { fail refused(409, "This move already went back. Clients can use the old server.") }
+            else { fail refused(409, "The old server is out of use. There is no way back.") }
             a.next = .Some(move s)
         }
         _ => fail refused(404, "There is no such command."),
@@ -556,7 +589,8 @@ priv fn hint(a: Migrate) -> str {
     if a.pass.kind is .Check {
         if !(a.stage is .Rest) { return "The old server is being checked, ${a.pass.names.len()} more buckets to go. See `s0 migrate status`." }
         if !a.trouble.is_empty() { return "The check didn't get to its end, see `trouble`." }
-        return if a.pass.stuck == 0 { "Every setting can move. Start with `s0 migrate start`." } else { "Everything but the `problems` can move. Start with `s0 migrate start`." }
+        let what = if a.pass.stuck == 0 { "Every setting can move." } else { "Everything but the `problems` can move." }
+        return if a.pass.simple { "$what The old server doesn't list like MinIO, so start with `s0 migrate start --s3-only`." } else { "$what Start with `s0 migrate start`." }
     }
     match phase(a) ?? (return "Nothing moves. Start with `s0 migrate start`.") {
         .Copy => if a.n.passes == 0 { "The first copy is being made. Clients go on using the old server." } else { "The copy is kept up to date. When you are ready, stop all writes to the old server and run `s0 migrate freeze`." },

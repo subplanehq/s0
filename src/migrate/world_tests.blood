@@ -3,8 +3,8 @@ namespace migrate
 
 pub struct OldObject { key: Vec<u8>, vid: str, mark: bool, data: Vec<u8>, etag: str, sizes: Vec<u64>, at: u64, headers: Vec<(str, str)>, tags: Vec<(str, str)> }
 pub struct OldBucket { name: str, status: str, locks: bool, settings: Vec<(str, str)>, objects: Vec<OldObject> }
-pub struct Minio { buckets: Vec<OldBucket>, uploads: Vec<(str, Vec<(str, str)>, Vec<Vec<u8>>)>, refuses: str, n: u64, calls: u64, now: u64 }
-priv fn minio() -> Minio { Minio { buckets: [], uploads: [], refuses: "", n: 0, calls: 0, now: 1_797_000_000_000 } }
+pub struct Minio { buckets: Vec<OldBucket>, uploads: Vec<(str, Vec<(str, str)>, Vec<Vec<u8>>)>, refuses: str, n: u64, calls: u64, now: u64, simple: bool }
+priv fn minio() -> Minio { Minio { buckets: [], uploads: [], refuses: "", n: 0, calls: 0, now: 1_797_000_000_000, simple: false } }
 
 priv fn some_md5(d: [u8]) -> str { std.enc.hex_str(std.crypto.md5(d)) }
 
@@ -142,6 +142,7 @@ pub fn Minio.answer(mut m: Minio, c: base.HttpCall) -> base.HttpReply {
     if key.is_empty() {
         let b = m.buckets[bi].clone()
         match what {
+            "versions" if m.simple && args.contains(("metadata", "true")) => return sorry(501, "NotImplemented"),
             "versions" => return fine(200, listing_of(m, b, args)),
             "object-lock" => return if b.locks { fine(200, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>") } else { sorry(404, "ObjectLockConfigurationNotFoundError") },
             "versioning" => return fine(200, if b.status.is_empty() { "<VersioningConfiguration/>" } else { "<VersioningConfiguration><Status>${b.status}</Status><ExcludeFolders>false</ExcludeFolders></VersioningConfiguration>" }),
@@ -221,7 +222,8 @@ pub fn Minio.answer(mut m: Minio, c: base.HttpCall) -> base.HttpReply {
 // ---- The actor with its calls
 
 /// Plays the threads that call the old server: a call is answered at the next tick, or not at all.
-pub struct Pair { a: Migrate, m: Minio, seed: u64, trouble: u64 }
+/// While `silent`, calls wait in `held`.
+pub struct Pair { a: Migrate, m: Minio, seed: u64, trouble: u64, silent: bool, held: Vec<Job> }
 priv fn roll(mut p: Pair, n: u64) -> u64 {
     p.seed = std.u64.wrapping_add(std.u64.wrapping_mul(p.seed, 6364136223846793005), 1442695040888963407)
     (p.seed >> 33) % n
@@ -230,7 +232,9 @@ impl base.Actor for Pair {
     fn on_mail(mut p: Pair, now: base.Now, move m: base.Mail, mut out: base.Out) { p.a.on_mail(now, move m, mut out) }
     fn on_time(mut p: Pair, now: base.Now, mut out: base.Out) {
         p.a.on_time(now, mut out)
-        for j in jobs(mut p.a) {
+        p.held.append_move(jobs(mut p.a))
+        if p.silent { return }
+        for j in std.mem.take(mut p.held) {
             // The old server may have done it, and only its answer is lost.
             let r = p.m.answer(j.call)
             let bad = p.trouble > 0 && roll(mut p, p.trouble) == 0
@@ -245,7 +249,7 @@ priv fn world(seed: u64, flaw: Flaw) -> World {
     let a = Migrate.new(ME, crypt.Ring.none(), [7; 32])
     a.flaw = flaw
     a.chunk = 1000
-    World { b: fake.Bench.new(), p: Pair { a: move a, m: minio(), seed, trouble: 0 } }
+    World { b: fake.Bench.new(), p: Pair { a: move a, m: minio(), seed, trouble: 0, silent: false, held: [] } }
 }
 pub fn World.crash(mut w: World) {
     let flaw = w.p.a.flaw

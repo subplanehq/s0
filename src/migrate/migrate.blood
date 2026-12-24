@@ -31,7 +31,8 @@ priv const SECOND: u64 = 1_000_000
 priv const SILENT: u64 = 60_000_000
 /// How often a call to the old server is repeated.
 priv const TRIES: u32 = 5
-/// A check that takes longer is answered before it ends, because whoever asked gives up after a minute.
+/// A check, or a client's wait for a key, that takes longer is answered before it ends, because whoever asked gives up
+/// after a minute.
 priv const PATIENCE: u64 = 20_000_000
 /// Problems that are kept word for word. The others are counted.
 priv const SHOWN: u64 = 100
@@ -93,6 +94,8 @@ priv enum Stage {
     Empty
     Create
     Set
+    /// A check tries one listing.
+    Probe
     Merge
 }
 
@@ -119,6 +122,8 @@ priv struct Pass {
     old_locks: bool
     lock_doc: Vec<u8>
     sets: Vec<str>
+    /// In a check: the old server refuses to list the way MinIO does.
+    simple: bool
     old: Side
     olds: Vec<Row>
     here: Side
@@ -132,7 +137,7 @@ priv struct Pass {
     theirs: u64
 }
 priv fn no_pass(move kind: Kind) -> Pass {
-    Pass { kind, began: 0, frozen: false, pos: 0, names: [], name: "", ours: [], hidden: [], lists: [], hidden_at: 0, b: .None, old_locks: false, lock_doc: [], sets: [], old: no_side(), olds: [], here: no_side(), heres: [],
+    Pass { kind, began: 0, frozen: false, pos: 0, names: [], name: "", ours: [], hidden: [], lists: [], hidden_at: 0, b: .None, old_locks: false, lock_doc: [], sets: [], simple: false, old: no_side(), olds: [], here: no_side(), heres: [],
         acts: 0, faults: 0, stuck: 0, problems: [], keys: 0, theirs: 0 }
 }
 
@@ -240,7 +245,8 @@ pub fn finished(mut a: Migrate, now: base.Now, move d: Done, mut out: base.Out) 
     let _ = a.writes.remove(d.id)
     let .Some(k0) = a.asks.remove(d.id) else { return }
     let k = move k0
-    let bad = match d.reply { .Ok(r) => r.status >= 500 || r.status == 429, .Err(_) => true }
+    // 501 is a lasting no, not trouble.
+    let bad = match d.reply { .Ok(r) => (r.status >= 500 && r.status != 501) || r.status == 429, .Err(_) => true }
     if bad && k.tries < TRIES {
         k.due = .Some(now.mono + (SECOND / 2 << k.tries.to_u64()))
         k.tries += 1
@@ -288,7 +294,7 @@ priv fn settle(mut a: Migrate, id: u64, move t: Task, went: Result<(), Stop>, mu
         fault = .Some(base.Fault.Busy)
         for x in t.asks { drop_ask(mut a, x, mut out) }
         // A client that asked is told now. Only the pass keeps books.
-        if t.waiters.is_empty() {
+        if t.wanted == 0 {
             match s {
                 .Later { why } => { a.pass.faults += 1; a.trouble = why.clone() }
                 .Moved => { a.pass.faults += 1 }
@@ -390,8 +396,9 @@ impl base.Actor for Migrate {
             if !waits_for(a, SESSION) { let _ = ask_meta(mut a, SESSION, .OpenSession { node: a.me.node, lane: 0x30000000 }, now, mut out) }
             return
         }
-        // A write from an earlier pass must not land on top of a newer one.
+        hurry(mut a, now, mut out)
         if a.trial is .Some(t) && t.2 != 0 && !(a.stage is .Rest) && now.mono - a.pass.began > PATIENCE { tell_trial(mut a, base.AdminRsp { status: 200, json: status(a) }, mut out) }
+        // A write from an earlier pass must not land on top of a newer one.
         if a.stage is .Rest && now.mono >= a.due && a.writes.is_empty() { begin(mut a, now, mut out) }
         drive(mut a, now, mut out)
     }

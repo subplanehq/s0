@@ -7,6 +7,8 @@
 ///     five more per disk   one that writes and four that read, see `worker.blood`
 ///     one more             the links to other machines, if there is an address for them
 ///     the last             counters, health and the audit log
+///
+/// Calls to other servers have threads without a seat, see `calls.blood`.
 namespace server
 
 pub trait Crew {
@@ -16,8 +18,14 @@ pub trait Crew {
     fn hand(mut c: Self, now: base.Now, move m: base.Mail, mut out: base.Out);
     /// Tells every actor the time, and adds what they send to `todo`.
     fn tick(mut c: Self, now: base.Now, mut todo: Vec<base.Mail>);
+    /// Calls to other servers that may start now, see `calls.blood`.
+    fn errands(mut c: Self) -> Vec<Errand>;
+    /// The result of one of them.
+    fn returned(mut c: Self, now: base.Now, move r: Return, mut todo: Vec<base.Mail>);
     /// Cluster state that the thread should now write to every data folder.
     fn news(mut c: Self) -> Option<Saved>;
+    /// What `news` gave is safe on every data folder.
+    fn kept(mut c: Self);
     /// Lines for the operator, or nothing.
     fn notice(mut c: Self) -> str;
     /// Whether clients may be let in: there is a root user.
@@ -105,24 +113,30 @@ pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
 /// With data disks it also runs its own `Blob` actor.
 pub struct Gateway {
     pub s3: s3.S3
+    /// None or one. Then this gateway serves the operator and nobody else.
+    keeper: Vec<Keeper>
     /// None or one.
     blobs: Vec<blob.Blob>
 }
 
 /// `random` is 32 fresh bytes from the system. Upload IDs and encryption keys come from it.
 /// `state` is the cluster state for the `Blob` actor, or `None` if the store has the blobs.
-pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: crypt.Ring, state: Option<base.Cluster>) -> Gateway {
+/// `keeper` holds the root user's documents if the metadata is out of reach, see `keeper.blood`.
+pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: crypt.Ring, state: Option<base.Cluster>, keeper: Option<Vec<base.Change>>) -> Gateway {
     let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), move ring, 0)
     a.mix(random)
     a.domain = domain.clone()
     let blobs: Vec<blob.Blob> = []
     if state is .Some(s) { blobs.push(blob.Blob.new(base.at_lane(node, .Blob, lane), s.clone(), std.bytes.load_u64_le(random, 0))) }
-    Gateway { s3: move a, blobs: move blobs }
+    let keep: Vec<Keeper> = []
+    if keeper is .Some(docs) { keep.push(Keeper.new(docs)) }
+    Gateway { s3: move a, keeper: move keep, blobs: move blobs }
 }
 
 impl Crew for Gateway {
-    fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me || (!c.blobs.is_empty() && to == base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane)) }
+    fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me || (!c.keeper.is_empty() && (to.role is .Meta)) || (!c.blobs.is_empty() && to == base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane)) }
     fn hand(mut c: Gateway, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        if !c.keeper.is_empty() && ((m.to.role is .Meta) || ((m.to.role is .Blob) && (m.from.role is .S3))) { c.keeper[0].answer(m, mut out); return }
         if m.to.role is .S3 { base.Actor.on_mail(mut c.s3, now, move m, mut out) }
         else { base.Actor.on_mail(mut c.blobs[0], now, move m, mut out) }
     }
@@ -130,7 +144,10 @@ impl Crew for Gateway {
         tick_one(mut c.s3, base.at_lane(c.s3.me.node, .S3, c.s3.me.lane), now, mut todo)
         if !c.blobs.is_empty() { tick_one(mut c.blobs[0], base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane), now, mut todo) }
     }
+    fn errands(mut c: Gateway) -> Vec<Errand> { let _ = c.s3.me; [] }
+    fn returned(mut c: Gateway, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.s3.me, now.mono, r.n, todo.len()) }
     fn news(mut c: Gateway) -> Option<Saved> { let _ = c.s3.me; .None }
+    fn kept(mut c: Gateway) { let _ = c.s3.me }
     fn notice(mut c: Gateway) -> str { let _ = c.s3.me; "" }
     fn ready(c: Gateway) -> bool { let _ = c.s3.me; true }
     fn over(c: Gateway) -> Option<End> { let _ = c.s3.me; .None }
@@ -173,24 +190,38 @@ impl Crew for MemoryStore {
         tick_one(mut c.log, base.at(c.node, .Log), now, mut todo)
         tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
     }
+    fn errands(mut c: MemoryStore) -> Vec<Errand> { let _ = c.node; [] }
+    fn returned(mut c: MemoryStore, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.node, now.mono, r.n, todo.len()) }
     fn news(mut c: MemoryStore) -> Option<Saved> { let _ = c.node; .None }
+    fn kept(mut c: MemoryStore) { let _ = c.node }
     fn notice(mut c: MemoryStore) -> str { let _ = c.node; "" }
     fn ready(c: MemoryStore) -> bool { let _ = c.node; true }
     fn over(c: MemoryStore) -> Option<End> { let _ = c.node; .None }
 }
 
 /// The store of a machine with data disks. `M` is the `Meta` actor.
+/// `random` is fresh from the system, and `ring` has the server's encryption keys.
 /// A machine that doesn't vote has no Raft log. `voter` is its number as a voter, or 0.
-pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, roots: Vec<base.Mail>, old: bool }
+///
+/// What a restore of the metadata changes here:
+/// - `lost`: the log of this voter is gone. The machine doesn't vote, and an operator can start a restore on it.
+/// - Once `control` is sealed, nothing of the old cluster goes on: Raft falls silent at once, before the promise leaves.
+///   The server then starts again, and serves only the operator until it hears of the new cluster.
+/// - The end of a restore, here or elsewhere, starts everything again as part of the new cluster.
+pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, opened: bool, promised: bool, wrong: bool }
 
-pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, seed: u64) -> DiskStore<M> {
+pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32], saved: Saved, lost: Option<base.Voter>) -> DiskStore<M> {
     let node = c.me.node
     let old = !c.state.id.is_empty()
     let logs: Vec<raft.Raft> = []
     let voter: u32 = 0
     if move r is .Some(x) { voter = x.me.id; logs.push(move x) }
+    if lost is .Some(v) { voter = v.id }
+    let seed = std.bytes.load_u64_le(random, 0)
+    let rescue = restore.Rescue.new(base.at(node, .Restore), saved.state, lost.is_some(), seed ^ 1)
+    let quiet = lost.is_some() || saved.sealed()
     let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), seed)
-    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), roots: [], old }
+    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), opened: false, promised: false, wrong: false }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
@@ -198,33 +229,70 @@ impl<M: base.Actor> Crew for DiskStore<M> {
     fn hand(mut c: DiskStore<M>, now: base.Now, move m: base.Mail, mut out: base.Out) {
         match m.to.role {
             .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
-            .Log => if !c.raft.is_empty() { base.Actor.on_mail(mut c.raft[0], now, move m, mut out) } else { no_log(m, mut out) },
+            .Log => if !c.raft.is_empty() && !c.control.sealed() { base.Actor.on_mail(mut c.raft[0], now, move m, mut out) } else { no_log(m, mut out) },
             .Control => {
                 if m.to.lane == ROOT_LANE { if m.msg is .MetaRsp { r } { c.root.answer(m.id, r, mut out) }; return }
+                if (m.msg is .AdminReq { r }) && r.name.starts_with("restore.") { base.Actor.on_mail(mut c.rescue, now, move m, mut out); return }
                 if m.from.node == c.node && (m.msg is .LogEv { e }) && (e is .Led { term }) { c.root.led(term, mut c.roots) }
                 base.Actor.on_mail(mut c.control, now, move m, mut out)
                 out.mail.append_move(std.mem.take(mut c.roots))
             }
             .Lifecycle => base.Actor.on_mail(mut c.life, now, move m, mut out),
-            .Repair => base.Actor.on_mail(mut c.repair, now, move m, mut out),
+            .Repair => {
+                // `control` doesn't send its state to `Restore`.
+                if m.msg is .State { .. } { base.Actor.on_mail(mut c.rescue, now, m.clone(), mut out) }
+                base.Actor.on_mail(mut c.repair, now, move m, mut out)
+            }
             .Gc => base.Actor.on_mail(mut c.gc, now, move m, mut out),
+            .Restore => base.Actor.on_mail(mut c.rescue, now, move m, mut out),
+            .Migrate => base.Actor.on_mail(mut c.mover, now, move m, mut out),
             _ => refuse(move m, mut out),
         }
     }
     fn tick(mut c: DiskStore<M>, now: base.Now, mut todo: Vec<base.Mail>) {
-        if !c.raft.is_empty() { tick_one(mut c.raft[0], base.at(c.node, .Log), now, mut todo) }
+        if !c.raft.is_empty() && !c.control.sealed() {
+            tick_one(mut c.raft[0], base.at(c.node, .Log), now, mut todo)
+            c.rescue.confirmed(base.LogPos { term: c.raft[0].hard.term, index: c.raft[0].commit })
+        }
+        tick_one(mut c.rescue, base.at(c.node, .Restore), now, mut todo)
         tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
         tick_one(mut c.control, base.at(c.node, .Control), now, mut todo)
         tick_one(mut c.repair, base.at(c.node, .Repair), now, mut todo)
         tick_one(mut c.gc, base.at(c.node, .Gc), now, mut todo)
         tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
+        tick_one(mut c.mover, base.at(c.node, .Migrate), now, mut todo)
+    }
+    fn errands(mut c: DiskStore<M>) -> Vec<Errand> {
+        let all: Vec<Errand> = []
+        for j in migrate.jobs(mut c.mover) { all.push(Errand { role: .Migrate, n: j.id, call: move j.call }) }
+        all
+    }
+    fn returned(mut c: DiskStore<M>, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) {
+        let out = base.Out.new(base.at(c.node, r.role))
+        if r.role is .Migrate { migrate.finished(mut c.mover, now, migrate.Done { id: r.n, reply: move r.got }, mut out) }
+        todo.append_move(move out.mail)
     }
     fn news(mut c: DiskStore<M>) -> Option<Saved> {
-        let .Some((state, at)) = c.control.take_saved() else { return .None }
-        .Some(Saved { at, state: move state })
+        // `control` hears of the restored cluster as well, but doesn't know that its log is already here.
+        if c.opened { return .None }
+        if (c.lost is .Some(old)) && (c.rescue.finished() is .Some(x)) {
+            if x.1.log_disk == old.log_disk && x.1.note_disk == old.note_disk {
+                c.opened = true
+                c.last = Saved { at: NOWHERE, state: x.0.clone(), seal: c.control.seal.clone(), log: x.1.id }
+                return .Some(c.last.clone())
+            }
+            c.wrong = true
+            return .None
+        }
+        let news = false
+        if c.control.take_seal() is .Some(x) { c.last.seal = x.clone(); c.promised = true; news = true }
+        if c.control.take_saved() is .Some(x) { c.last.state = x.0.clone(); c.last.at = x.1; c.last.log = 0; news = true }
+        if news { .Some(c.last.clone()) } else { .None }
     }
+    fn kept(mut c: DiskStore<M>) { if c.promised { c.promised = false; c.control.seal_saved() } }
     fn notice(mut c: DiskStore<M>) -> str {
         let lines = c.control.take_notices()
+        if c.wrong { lines.push("s0: the restored log is on other disks than this machine's old one, which doesn't work yet. Restore on another machine") }
         let root = c.root.take_notice()
         if !root.is_empty() { lines.push(move root) }
         std.text.join(lines, "\n")
@@ -232,7 +300,9 @@ impl<M: base.Actor> Crew for DiskStore<M> {
     /// A cluster that existed before this start has had its root user since its first one.
     fn ready(c: DiskStore<M>) -> bool { c.old || c.root.done }
     fn over(c: DiskStore<M>) -> Option<End> {
-        if c.control.should_stop() { return .Some(.Stop) }
+        if c.control.should_stop() || c.wrong { return .Some(.Stop) }
+        if c.opened || c.control.restored() { return .Some(.Again) }
+        if c.control.sealed() { return if c.quiet { .None } else { .Some(.Again) } }
         // Before the cluster exists, the state doesn't name anybody yet.
         if c.control.state.id.is_empty() { return .None }
         let voter = if control.voter_on(c.control.state, c.node) is .Some(v) { v.id } else { 0 }

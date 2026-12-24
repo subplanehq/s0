@@ -7,8 +7,9 @@ import statistics
 import sys
 
 out = pathlib.Path(sys.argv[1])
-SYSTEMS = ["s0", "rustfs", "seaweedfs", "c"]
-NAMES = {"s0": "s0", "rustfs": "RustFS strict", "seaweedfs": "SeaweedFS synced", "c": "C upload server"}
+# "s0-before" is an earlier s0. Rename "s0" in its results to that, to see what a change did.
+SYSTEMS = ["s0", "s0-before", "rustfs", "seaweedfs", "c"]
+NAMES = {"s0": "s0", "s0-before": "s0 before", "rustfs": "RustFS strict", "seaweedfs": "SeaweedFS synced", "c": "C upload server"}
 SERVER_CORES = 2
 
 
@@ -63,7 +64,11 @@ def cell(load, system, key):
     return s + (f" ({bad} failed)" if bad else "")
 
 
-def table(rows, systems=SYSTEMS[:3]):
+SYSTEMS = [s for s in SYSTEMS if any(key[1] == s for key in runs)]
+
+
+def table(rows, systems=None):
+    systems = systems or [s for s in SYSTEMS if s != "c"]
     print("| Load | " + " | ".join(NAMES[s] for s in systems) + " |\n|---|" + "---|" * len(systems))
     for text, load, key in rows:
         print(f"| {text} | " + " | ".join(cell(load, s, key) for s in systems) + " |")
@@ -115,11 +120,12 @@ TARGETS = [
     ("List 20,000 keys, s", 0.5, False, lambda s: middle("list-records", s, "Seconds")),
 ]
 
-print("### Against the targets\n\n| Target | Mark | s0 | | RustFS strict | SeaweedFS synced |\n|---|---|---|---|---|---|")
+others = [s for s in SYSTEMS if s not in ("s0", "c")]
+print("### Against the targets\n\n| Target | Mark | s0 | | " + " | ".join(NAMES[s] for s in others) + " |\n|" + "---|" * (4 + len(others)))
 for text, mark, more, of in TARGETS:
     v = of("s0")
     verdict = "not run" if v is None else "pass" if (v >= mark if more else v <= mark) else "**MISS**"
-    print(f"| {text} | {'≥' if more else '≤'} {mark:,} | {show(v)} | {verdict} | {show(of('rustfs'))} | {show(of('seaweedfs'))} |")
+    print(f"| {text} | {'≥' if more else '≤'} {mark:,} | {show(v)} | {verdict} | " + " | ".join(show(of(s)) for s in others) + " |")
 
 print("\n### Small objects, 4 KB\n")
 table([(f"PUT/s, {c} connections", f"put-{c}", "ops_per_s") for c in (1, 16, 64, 256)]

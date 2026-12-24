@@ -292,3 +292,48 @@ test "a check of very many buckets answers in time, and the status tells the res
     let s = w.order("migrate.status", [])
     assert s.json.contains("bucket-599: its notification settings don't move") && s.json.contains("Everything but the `problems` can move")
 }
+
+test "a client that asks for a key while the old server is silent hears so in time" {
+    let w = filled(1)
+    let _ = w.order("migrate.start", from_old())
+    w.wait(3000)
+    let _ = w.order("migrate.freeze", [("hidden", "plain/hidden.txt")])
+    assert_same(w.reach("ready"), "")
+    w.p.m.put("plain", "late", [1, 2, 3], [])
+    w.p.silent = true
+    let ask: base.Msg = .Fetch { bucket: "plain", key: std.bytes.of_str("late") }
+    w.b.send(mut w.p, ME, base.at_lane(0, .S3, 0), 7, ask.clone())
+    w.wait(19000)
+    assert w.b.taken(.S3).is_empty()
+    w.wait(2000)
+    let got = w.b.taken(.S3)
+    assert got.len() == 1 && (got[0] is .Fetched { found: false, fault: .Some(.Busy) })
+    // The next try gets the copy that went on meanwhile.
+    w.b.send(mut w.p, ME, base.at_lane(0, .S3, 0), 8, ask.clone())
+    w.p.silent = false
+    w.wait(1000)
+    let then = w.b.taken(.S3)
+    assert then.len() == 1 && (then[0] is .Fetched { found: true, fault: .None })
+    assert_same(w.shown("plain", "late"), "3 bytes, deleted false, by s0:import")
+}
+
+test "a server that doesn't list like MinIO: the check says so, and so does a start without --s3-only" {
+    let w = filled(11)
+    w.p.m.simple = true
+    let c = w.order("migrate.check", from_old())
+    assert c.status == 200 && c.json.contains("--s3-only") && c.json.contains("\"problem_count\":0")
+    let _ = w.order("migrate.start", from_old())
+    w.wait(1000)
+    assert w.order("migrate.status", []).json.contains("start again with --s3-only")
+    let _ = w.order("migrate.back", [])
+    assert_same(w.reach("went back"), "")
+    assert w.order("migrate.back", [("frozen", "true")]).json.contains("already went back")
+    assert w.order("migrate.cutover", []).json.contains("No move is under way")
+    let plain = from_old()
+    plain.push(("s3-only", "true"))
+    assert_same(good(w.order("migrate.start", plain)), "")
+    w.wait(3000)
+    assert_same(good(w.order("migrate.freeze", [("hidden", "plain/hidden.txt")])), "")
+    assert_same(w.reach("ready"), "")
+    assert_same(w.differs(), "")
+}

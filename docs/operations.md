@@ -1,7 +1,7 @@
 # Running s0: install, grow, repair, upgrade, move in
 
 **Date:** 2026-12-23
-**Status:** design proposal, waiting for the owner. Nothing here was measured on s0. The commands exist, and `s0 help` shows them as they are. `migrate` and `target` wait for the server to include those parts.
+**Status:** design proposal, waiting for the owner. Nothing here was measured on s0. The commands exist, and `s0 help` shows them as they are. `target` waits for the server to include that part.
 
 Labels: **measured**, **modelled** (a TLA+ model within small bounds), **derived** (arithmetic in [growth.py](operations/growth.py)), **proposed** (judgment). Steps and commands are proposed unless marked otherwise.
 
@@ -174,7 +174,7 @@ s0 restore                # needs a majority of the old voter machines to answer
 
 ### Steps
 
-Built in [src/migrate](../src/migrate/), not connected to the server yet.
+Built in [src/migrate](../src/migrate/) and part of `s0 server --data`. Tried with a real MinIO, into one s0 server and into a cluster of three on one computer, also with the leader killed during the copy. Not tried yet: s0 on several computers, an old server behind HTTPS, and objects with customer keys.
 
 1. **Check:** `s0 migrate check --from http://minio:9000` lists the settings that can't move. Its key comes from `S0_FROM_ACCESS_KEY` and `S0_FROM_SECRET_KEY`. What can't move among the objects shows up in `s0 migrate status` during the first copy.
 2. **Copy early:** `s0 migrate start --from http://minio:9000`, while clients still use MinIO. s0 keeps comparing and copying.
