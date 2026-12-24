@@ -1,0 +1,112 @@
+/// Two guests with one token that lets one machine in, and two of four machines that are asked to leave, of which
+/// one may. Requests are repeated, and leaders change at any moment. A small model of `step.blood`, searched to the end.
+///
+/// Changes are applied without another check, because every machine has to do the same. So what counts is that the
+/// leader decides only when it knows everything that came before.
+namespace control
+
+@derive(Copy, Eq, Show)
+priv enum Rule {
+    /// As built.
+    Built
+    /// Decides while an earlier change is on its way.
+    Hurries
+    /// A new leader decides before it has the changes of the old one.
+    Eager
+    /// Lets a machine in again that asks again.
+    Forgetful
+}
+@derive(Copy)
+priv struct Desk { rule: Rule }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Change { Nothing, Admit { guest: u8, id: u8 }, Leave { n: u8 } }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Books {
+    /// Confirmed: the number of each guest, uses of the token, the next number, and who is leaving.
+    ids: [u8; 2] = [0; 2]
+    uses: u8 = 1
+    next: u8 = 1
+    leaving: u8 = 0
+    /// In the log, not confirmed yet.
+    tail: [Change; 2] = [.Nothing; 2]
+    /// How many of these the leader proposed itself, so that it waits for them.
+    open: u8 = 0
+    broken: bool = false
+}
+@derive(Copy, Eq, Hash, Show)
+priv enum Turn { Ask { guest: u8 }, Remove { n: u8 }, Confirm, NewLeader { keeps: u8 } }
+
+priv fn length(b: Books) -> u8 { let n: u8 = 0; for c in b.tail { if c != .Nothing { n += 1 } }; n }
+priv fn put(b: Books, c: Change) -> Option<Books> {
+    let n = length(b)
+    if n >= 2 { return .None }
+    let x = b
+    x.tail[n.to_u64()] = c
+    x.open += 1
+    .Some(x)
+}
+priv fn confirm(b: Books) -> Books {
+    let x = b
+    match b.tail[0] {
+        .Nothing => return x,
+        .Admit { guest, id } => {
+            let g = guest.to_u64()
+            if x.ids[g] != 0 || x.uses == 0 || x.ids[1 - g] == id { x.broken = true }
+            x.ids[g] = id
+            x.uses = 0
+            x.next = std.num.max(x.next, id + 1)
+        }
+        .Leave { n } => { x.leaving |= 1 << n; if x.leaving == 3 { x.broken = true } }
+    }
+    x.tail = [b.tail[1], .Nothing]
+    if x.open > 0 { x.open -= 1 }
+    x
+}
+
+impl verify.Model<Books, Turn> for Desk {
+    fn init(m: Desk, mut out: Vec<Books>) { let _ = m.rule; out.push(Books {}) }
+    fn actions(m: Desk, b: Books, mut out: Vec<Turn>) {
+        let _ = (m.rule, b.next)
+        for i in 0u8..2u8 { out.push(.Ask { guest: i }); out.push(.Remove { n: i }) }
+        out.push(.Confirm)
+        for i in 0u8..3u8 { out.push(.NewLeader { keeps: i }) }
+    }
+    fn step(m: Desk, b: Books, a: Turn) -> Option<Books> {
+        if b.broken { return .None }
+        match a {
+            .Ask { guest } => {
+                if b.open > 0 && !(m.rule is .Hurries) { return .None }
+                // A member hears its number again.
+                if m.rule is .Forgetful { if b.ids[guest.to_u64()] == 0 && b.uses == 0 { return .None } } else if b.ids[guest.to_u64()] != 0 || b.uses == 0 { return .None }
+                put(b, .Admit { guest, id: b.next })
+            }
+            .Remove { n } => {
+                if (b.open > 0 && !(m.rule is .Hurries)) || b.leaving != 0 { return .None }
+                put(b, .Leave { n })
+            }
+            .Confirm => if length(b) == 0 { .None } else { .Some(confirm(b)) },
+            .NewLeader { keeps } => {
+                // Any end of the tail can be lost. The rest is confirmed before the new leader hears that it leads.
+                if keeps > length(b) { return .None }
+                let x = b
+                for i in keeps.to_u64()..2 { x.tail[i] = .Nothing }
+                x.open = 0
+                if !(m.rule is .Eager) { for _ in 0..keeps { x = confirm(x) } }
+                if x == b { .None } else { .Some(x) }
+            }
+        }
+    }
+    fn check(m: Desk, b: Books, mut broken: Vec<verify.FailureId>) {
+        let _ = m.rule
+        if b.broken { broken.push(verify.FailureId.invariant("rules", verify.FailureKind.Custom("two at once"))) }
+    }
+}
+
+priv fn verdict(rule: Rule) -> verify.Proof<Turn> { verify.spec<Desk, Books, Turn>(Desk { rule }).try_explore(.{ name: std.text.show(rule) }).verdict }
+
+test "model: one token lets one machine in, and one of two leaves" { verdict(.Built).assert_proved() }
+test "model: each rule that is left out is noticed" {
+    for r in [Rule.Hurries, Rule.Eager, Rule.Forgetful] { verify.breaks(std.text.show(r), verdict(r), .{}).assert_caught() }
+}
