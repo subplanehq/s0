@@ -1,0 +1,53 @@
+/// What a move remembers across restarts. Everything else is found out again by comparing.
+namespace migrate
+
+@derive(Copy, Eq, Hash, Show, std.Draw, bind.Pack)
+pub enum Phase {
+    /// Clients use the old server, and s0 copies.
+    Copy
+    /// The operator says the old server takes no more writes. s0 compares until nothing differs.
+    Final
+    /// Clients may use s0. It repeats their writes on the old server, so that going back stays possible.
+    Ready
+    /// Forgetting the old server.
+    Cutover
+    /// Clients have stopped. The last writes go to the old server.
+    Back
+    /// The old server has everything.
+    WentBack
+    Done
+}
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Saved {
+    pub phase: Phase
+    pub server: Server
+    pub buckets: Vec<str>
+    /// Objects on the old server, as `bucket/key`, that list the hidden keys.
+    pub hidden: Vec<str>
+    /// The operator goes on without the objects that can't move.
+    pub accept: bool
+    /// Changes of clients up to this log position are on the old server.
+    pub pushed: u64
+    pub at_ms: u64
+    /// Who started it. Buckets that the move creates are theirs.
+    pub who: str
+    /// Only what every S3 server understands is asked for.
+    pub plain: bool
+}
+
+pub const SPACE: str = "setting"
+pub const NAME: str = "migrate"
+priv const MAGIC: [u8; 5] = ['s', '0', 'm', 'g', 1]
+
+pub fn Saved.encode(s: Saved) -> Vec<u8> {
+    let b: Vec<u8> = MAGIC.to_vec()
+    b.push_bytes(base.encode(s))
+    b.push_u32_le(coding.crc32(0, b))
+    b
+}
+pub fn Saved.decode(d: [u8]) -> Saved fails { std.Malformed } {
+    let n = d.len()
+    if n < 9 || !std.bytes.eq(d[..5], MAGIC) || std.bytes.load_u32_le(d, n - 4) != coding.crc32(0, d[..(n - 4)]) { fail std.Malformed { at: 0 } }
+    base.decode<Saved>(d[5..(n - 4)])?
+}
