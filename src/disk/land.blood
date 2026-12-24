@@ -6,25 +6,27 @@ priv const LAND_MAX: u64 = 2097152
 priv fn land_max(p: Place) -> u64 { std.num.min(LAND_MAX, Shared.with_mutex(p.fast[0].w) { mut w => w.cfg.capacity / 64 }) }
 priv const MOVE: u64 = 4194304
 
-linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>> }
+linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, aligned: Shared<Mutex<std.bytes.Bytes>> }
 struct Move1 { past: u64, count: u64 }
 
 fn Place.of(move d: Disk) -> Place {
     let Disk { writer, view, fast } = move d
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for f in move fast { cells.push_linear(Cell.of(move f)) }
-    Place { main: Cell.of(Disk { writer: move writer, view: move view, fast: [] }), fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }) }
+    let main = Cell.of(Disk { writer: move writer, view: move view, fast: [] })
+    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), aligned: Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()) }
 }
-fn Place.done(move p: Place) {
-    let Place { main, fast, moving } = move p
+fn Place.done(move p: Place) needs { std.sys.Fs } {
+    let Place { main, fast, moving, aligned } = move p
     Cell.done(move main)
     fast.drain_with { move c => Cell.done(move c) }
     Shared.release_mutex(move moving)
+    Shared.release_mutex(move aligned)
 }
 fn Place.again(p: Place) -> Place {
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for i in 0..p.fast.len() { cells.push_linear(p.fast[i].again()) }
-    Place { main: p.main.again(), fast: move cells, moving: p.moving.share() }
+    Place { main: p.main.again(), fast: move cells, moving: p.moving.share(), aligned: p.aligned.share() }
 }
 
 fn Place.took(p: Place, which: u64, from: u64, bytes: u64) needs { std.sys.Clock } {
@@ -185,10 +187,10 @@ priv fn move_on(p: Place, mut m: Move1) -> bool needs { std.sys.Fs } {
 
 /// A blob with two shards here waits: a free would take both.
 priv fn oldest(c: Cell, g: u64, no: u64) -> Vec<(base.BlobId, u8)> needs { std.sys.Fs } {
-    let fd: Option<std.os.Fd> = try std.sys.Fs.open(c.site.log, .Read)
-    if move fd is .Some(log) {
-        defer std.sys.Fs.close_quiet(move log)
-        let l = load(c.site, log, g)
+    let files: Option<Files> = try c.take()
+    if move files is .Some(f) {
+        defer c.give(move f)
+        let l = load(c.site, f.log, g)
         let out: Vec<(base.BlobId, u8)> = []
         if l.head.no != no { return out }
         let size: u64 = 0

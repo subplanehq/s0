@@ -3,8 +3,9 @@
 namespace wal
 
 pub const SEGMENT: u64 = 67108864
-/// Kept for reuse: overwriting syncs in half the time of growing a file.
-const SPARES: u64 = 2
+/// Kept for reuse, as many as the last trim gave back: overwriting syncs in half the time of growing a file.
+const SPARES_MIN: u64 = 2
+const SPARES_MAX: u64 = 8
 
 pub struct Wal {
     log_dir: str
@@ -40,16 +41,21 @@ priv fn put(dir: str, path: str, fresh: bool, at: u64, bytes: [u8]) needs { std.
     if fresh { sync_dir(dir)? }
 }
 
-priv fn read_some(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
+/// What can be read of the file's first `most` bytes.
+priv fn read_some(path: str, most: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
+    let size = std.num.min(std.sys.Fs.size(fd)?, most)
+    out.reserve(size)
+    let step: u64 = 1048576
     while out.len() < size {
-        let n = try { std.sys.Fs.read_at(fd, out.len(), std.num.min(size - out.len(), 65536), mut out)? } catch { std.sys.IoError { .. } => 0 }
-        if n == 0 { break }
+        let n = try { std.sys.Fs.read_at(fd, out.len(), std.num.min(size - out.len(), step), mut out)? } catch { std.sys.IoError { .. } => 0 }
+        if n > 0 { continue }
+        // Smaller reads get closer to a bad sector.
+        if step == 65536 { break }
+        step = 65536
     }
-    out
 }
 
 priv fn newer(path: str) -> std.sys.IoError { std.sys.io(.Invalid, "$path: written by a newer version of s0") }
@@ -64,19 +70,18 @@ priv fn list(dir: str, kind: str) -> Vec<u64> needs { std.sys.Fs } fails { std.s
     out
 }
 
-priv struct Part { head: Head, body: u64, mark: u32, bytes: std.bytes.Bytes }
-
-priv fn read_part(dir: str, no: u64) -> Option<Part> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv const HEAD_MAX: u64 = 4096
+priv fn read_top(dir: str, no: u64) -> Option<Top> needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = seg_path(dir, no)
-    let bytes = read_some(path)?
-    let h = try { get_head(bytes)? } catch { Newer {} => fail newer(path) }
-    let .Some((head, body, mark)) = h else { return .None }
-    if head.no != no { return .None }
-    .Some(Part { head, body, mark, bytes: move bytes })
+    let bytes = std.bytes.Bytes.new()
+    read_some(path, HEAD_MAX, mut bytes)?
+    let t = try { get_top(bytes)? } catch { Newer {} => fail newer(path) }
+    if t is .Some(t) && t.head.no == no { .Some(t) } else { .None }
 }
 
 priv fn read_note(path: str) -> Option<Slip> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = read_some(path)?
+    let bytes = std.bytes.Bytes.new()
+    read_some(path, SLOT * 2, mut bytes)?
     try { get_slip(bytes)? } catch { Newer {} => fail newer(path) }
 }
 
@@ -85,22 +90,23 @@ priv fn read_log(log_dir: str, want: Place) -> (Replay, Vec<u64>) needs { std.sy
     let r = Replay.new(want)
     // A last segment without a whole head was being made when the power went.
     let i: u64 = 0
-    let part: Option<Part> = .None
-    while i < nos.len() && part.is_none() {
-        part = read_part(log_dir, nos[i])?
+    let top: Option<Top> = .None
+    while i < nos.len() && top.is_none() {
+        top = read_top(log_dir, nos[i])?
         i += 1
-        if part.is_none() && i < nos.len() { r.damaged = true }
+        if top.is_none() && i < nos.len() { r.damaged = true }
     }
-    while part is .Some(p) {
-        let after: Option<Part> = .None
+    let bytes = std.bytes.Bytes.new()
+    while top is .Some(t) {
+        let after: Option<Top> = .None
         if i < nos.len() {
-            after = if nos[i] == p.head.no + 1 { read_part(log_dir, nos[i])? } else { .None }
-            if after.is_none() && (i + 1 < nos.len() || nos[i] != p.head.no + 1) { r.damaged = true }
+            after = if nos[i] == t.head.no + 1 { read_top(log_dir, nos[i])? } else { .None }
+            if after.is_none() && (i + 1 < nos.len() || nos[i] != t.head.no + 1) { r.damaged = true }
             i += 1
         }
-        let next: Option<Head> = if after is .Some(a) { .Some(a.head) } else { .None }
-        if !r.segment(p.bytes, p.head, p.body, p.mark, next) { break }
-        part = move after
+        read_some(seg_path(log_dir, t.head.no), std.u64.MAX, mut bytes)?
+        if !r.segment(bytes, t, after) { break }
+        top = after
     }
     (move r, move nos)
 }
@@ -175,7 +181,7 @@ priv fn start(log_dir: str, note_dir: str, segment: u64, mut in_note: bool) -> (
     let keep: Vec<u64> = []
     for s in segs { keep.push(s.no) }
     for no in nos { if !keep.contains(no) { std.sys.Fs.remove(seg_path(log_dir, no))? } }
-    (Wal { log_dir: log_dir.clone(), note_dir: note_dir.clone(), segment, broken: .None, in_note: false, blameless: false, room, spares: list(log_dir, "spare-")?, log: Log { hard: f.hard, start, end, terms: move terms, at, segs: move segs, slip: old } }, move f)
+    (Wal { log_dir: log_dir.clone(), note_dir: note_dir.clone(), segment, broken: .None, in_note: false, blameless: false, room, spares: list(log_dir, "spare-")?, log: Log { hard: f.hard, start, end, terms: move terms, at, segs: move segs, slip: old, room: std.buf.new<u8>() } }, move f)
 }
 
 priv fn put_note(dir: str, s: Slip) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -233,15 +239,18 @@ priv fn Wal.write(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs 
             bytes.resize_u8(w.room - p.from, 0)
         }
         put(w.log_dir, path, fresh, p.from, bytes)?
+        w.log.room = std.Vec.into_buf(move bytes)
     }
     if p.slip is .Some(s) { w.in_note = true; put_note(w.note_dir, s)?; w.in_note = false }
+    let most = std.num.clamp(p.drop.len(), SPARES_MIN, SPARES_MAX)
     for no in p.drop {
         let path = seg_path(w.log_dir, no)
-        if w.spares.len() < SPARES {
+        if w.spares.len() < most {
             std.sys.Fs.rename(path, spare_path(w.log_dir, no))?
             w.spares.push(no)
         } else { std.sys.Fs.remove(path)? }
     }
+    while !p.drop.is_empty() && w.spares.len() > most { std.sys.Fs.remove(spare_path(w.log_dir, w.spares.pop() catch { _ => 0 }))? }
     p.answers.clone()
 }
 
