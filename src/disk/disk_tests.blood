@@ -181,6 +181,27 @@ test "a full disk refuses new shards, still frees, and has room again" {
     }
 }
 
+test "a disk that is full for data still takes what the metadata's leader stores" {
+    provide { std.sim.Disk.Quick(), std.sys.SimFs, std.sys.Random.Fixed } {
+        let cfg = Config { capacity: 8388608, segment: 131072, large: 8192 }
+        let c = Cell.of(open_with("/d", 1, cfg)?)
+        let n: u64 = 0
+        while !(one(c, put(n + 1, 20000)) is .Full) { n += 1 }
+        let own: u64 = 0
+        for i in 0..200u64 {
+            let data = bytes_of(i, 5000)
+            let h = head_of(i, 0, data)
+            h.blob.id = base.BlobId { session: base.leader_session(1, 7), seq: i }
+            if one(c, .Put { head: h, data }) is .Stored { own += 5000 }
+        }
+        assert own > cfg.capacity * 7 / 100 && own < cfg.capacity * 11 / 100
+        assert one(c, put(n + 1, 20000)) is .Full
+        assert one(c, .Free { ids: [bid(1), bid(2), bid(3)] }) is .Ok
+        assert audit(c) == .None
+        Cell.done(move c)
+    }
+}
+
 test "large shards can use what the log had, and the other way round, on the real file system" {
     provide { std.sys.Host, std.os.Libc, Volume } {
         let t = std.test.TempDir.with_prefix("s0-share")?
@@ -283,6 +304,17 @@ test "a disk finds out how big it is, and opens again" {
             assert one(c, put(1, 70000)) is .Stored
             assert one(c, .Stat) is .Stat { s } && s.size > 1048576 && s.used >= 70000 && s.used < 200000
             Cell.done(move c)
+        }
+    }
+}
+
+test "a disk whose own numbers are impossible is refused" {
+    provide { std.sim.Disk.Quick(), std.sys.SimFs, std.sys.Random.Fixed } {
+        for (life, segment, good) in [(1u32, 32768u64, true), (1u32, 1u64 << 40, false), (std.u32.MAX, 32768u64, false), (1u32, 0u64, false)] {
+            Cell.done(Cell.of(open_with("/d$life$segment", 4, SMALL)?))
+            std.sys.Fs.write("/d$life$segment/super", put_super(Super { disk: 4, key: 1, life, segment, map_ver: 0, seq: 1000 }))?
+            let got: Option<Disk> = try open_with("/d$life$segment", 4, SMALL)
+            assert got.is_some() == good
         }
     }
 }

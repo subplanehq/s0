@@ -118,7 +118,11 @@ pub fn Flow.step(mut f: Flow) {
 }
 
 priv fn Flow.step_head(mut f: Flow) -> bool {
-    if f.scan.at == 0 && f.rx.len() >= 2 && f.rx.byte(0) == '\r' && f.rx.byte(1) == '\n' { f.rx.consume(2) }
+    if f.scan.at == 0 {
+        let n: u64 = 0
+        while n + 1 < f.rx.len() && f.rx.byte(n) == '\r' && f.rx.byte(n + 1) == '\n' { n += 2 }
+        f.rx.consume(n)
+    }
     if f.rx.is_empty() || f.rx.len() == 1 && f.rx.byte(0) == '\r' { return false }
     let got: Result<Option<(Request, u64)>, Refusal> = try {
         match head_end(f.rx.view_of(), mut f.scan)? {
@@ -247,12 +251,9 @@ pub fn Flow.cut(mut f: Flow) {
 priv fn Flow.refuse(mut f: Flow, r: Refusal) {
     let begun = f.stage == Stage.Body && (f.answered || !f.open)
     f.tell(.Gone)
+    let whole = !f.open
     f.open = false
-    if begun { f.cut(); return }
-    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>${r.code()}</Code><Message>${r.text()}</Message></Error>"
-    let o = std.bytes.Bytes.with_capacity(512)
-    push_line(mut o, r.status())
-    o.push_str("Server: s0\r\nContent-Type: application/xml\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    if begun && !(whole && !f.tx.is_empty()) { f.cut(); return }
     f.keep = false
     f.expect = false
     f.chunked = false
@@ -260,6 +261,11 @@ priv fn Flow.refuse(mut f: Flow, r: Refusal) {
     f.stage = .Body
     f.wait = .Nothing
     f.rx = std.bytes.Bytes.new()
+    if begun { return }
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>${r.code()}</Code><Message>${r.text()}</Message></Error>"
+    let o = std.bytes.Bytes.with_capacity(512)
+    push_line(mut o, r.status())
+    o.push_str("Server: s0\r\nContent-Type: application/xml\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
     f.put(std.bytes.Bytes.into_vec(move o), false)
 }
 
@@ -361,6 +367,9 @@ pub fn Flow.tick(mut f: Flow, now: u64) {
 }
 
 pub fn Flow.idle(f: Flow) -> bool { f.stage == Stage.Head && f.rx.is_empty() && f.tx.is_empty() }
+
+/// Nothing came yet that S3 knows of.
+pub fn Flow.unasked(f: Flow) -> bool { f.stage == Stage.Head && f.tx.is_empty() }
 
 pub fn Flow.finish(mut f: Flow) { if f.idle() { f.cut() } else { f.keep = false } }
 

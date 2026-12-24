@@ -1,0 +1,21 @@
+namespace server
+
+pub shareable extern service Limits {
+    fn getrlimit(what: i32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, @ptr to: [u8]) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+/// Many systems start programs with 1,024 open files, although they allow far more. Answers how many it may be now.
+fn raise_files() -> u64 needs { Limits } {
+    let what: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
+    let b = std.bytes.Bytes.zeroed(16)
+    let out = b.slice_mut(0, 16)
+    if (try Limits.getrlimit(what, mut out)).ok().is_none() { return 1024 }
+    let (now, most) = (std.bytes.load_u64_le(b.view_of(), 0), std.bytes.load_u64_le(b.view_of(), 8))
+    let want = std.bytes.Bytes.new()
+    for _ in 0..2 { want.push_u64_le(most) }
+    if now < most && (try Limits.setrlimit(what, want.view_of())).ok().is_some() { most } else { now }
+}
+
+/// How many connections each gateway takes. A quarter of the files stays free for disks, other machines and webhooks.
+fn conns_for(files: u64, gates: u64) -> u64 { std.num.clamp((files - files / 4) / gates, 1, 10_000) }

@@ -36,12 +36,13 @@ pub fn RootMaker.new(node: u32, move root: Root, ring: crypt.Ring) -> RootMaker 
 
 pub fn RootMaker.take_notice(mut a: RootMaker) -> str { std.mem.take(mut a.say) }
 
+/// The key is written last, so that a start which the power interrupted before is made again.
 /// The term makes the request numbers new for each leader, so that a key from the operator isn't taken for a repeat.
 pub fn RootMaker.led(mut a: RootMaker, term: u64, mut todo: Vec<base.Mail>) {
     a.asked = term << 8
     a.open = 0
     let out = base.Out.new(a.me)
-    out.send(base.at(a.me.node, .Meta), a.asked, .Read, .MetaReq { r: .GetDoc { space: "user", name: auth.ROOT } })
+    out.send(base.at(a.me.node, .Meta), a.asked, .Read, .MetaReq { r: .GetDoc { space: "key", name: auth.ROOT } })
     todo.append_move(move out.mail)
 }
 
@@ -94,16 +95,9 @@ pub fn RootMaker.answer(mut a: RootMaker, now: base.Now, id: u64, r: base.MetaRs
     }
     if id == a.asked {
         let .Docs { docs, .. } = r else { return }
-        if a.open == 0 && !docs.is_empty() {
-            if !a.root.given { a.done = true; return }
-            a.asked += 1
-            a.open = 1
-            out.send(base.at(a.me.node, .Meta), a.asked, .Read, .MetaReq { r: .GetDoc { space: "key", name: auth.ROOT } })
-            return
-        }
+        if !docs.is_empty() && !a.root.given { a.done = true; return }
         // Never over a key that this machine can't open: that would store it as plain text.
         if !a.root.lost_keys && docs.any({ d => crypt.open_doc(a.ring, d.space, d.name, d.body) is .Err(_) }) {
-            a.open = 0
             if !a.refused { a.say = "s0: the root key in the environment isn't used, because this machine's encryption keys can't open the stored one" }
             return
         }
@@ -116,7 +110,8 @@ pub fn RootMaker.answer(mut a: RootMaker, now: base.Now, id: u64, r: base.MetaRs
         return
     }
     if id < a.asked || a.open == 0 { return }
-    if r is .Done { .. } {
+    let there = (r is .Failed { fault: .S3 { code, .. } }) && code == "PreconditionFailed"
+    if (r is .Done { .. }) || there {
         a.open -= 1
         if a.open == 0 { a.done = true; a.say = std.mem.take(mut a.root.notice) }
     }
