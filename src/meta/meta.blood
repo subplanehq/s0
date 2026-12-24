@@ -29,6 +29,8 @@ priv struct Task {
     asked: bool = false
     answer: Option<base.MetaRsp> = .None
     logged: bool = false
+    /// Background work: moves the bodies of the key in `q` out of the pack that is emptied.
+    moves: bool = false
 }
 
 /// Bytes on their way from the blob store.
@@ -67,6 +69,24 @@ pub struct Meta {
     waiting: Map<Want, Vec<u64>>
     /// Rows that one listing may look at.
     pub list_work: u64
+
+    // Background work, see `flush.blood`.
+    pub tune: Tune
+    job: Option<Job>
+    /// The task number of its entry that isn't confirmed yet, or 0.
+    own: u64
+    /// Blocks it waits for.
+    missing: u64
+    rest_until: u64
+    look_again: u64
+    /// Keys on their way out of a pack.
+    moving: u64
+    /// Packs that were emptied, or couldn't be, and when.
+    left: Map<base.BlobId, u64>
+    /// Nothing of a dropped bucket is left before this key.
+    swept: Vec<u8>
+    /// Since when something waits for a flush.
+    dirty: Option<u64>
 }
 
 /// `seed` is unused so far: nothing here is random.
@@ -76,6 +96,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
         gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], round: .None,
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
+        tune: Tune {}, job: .None, own: 0, missing: 0, rest_until: 0, look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
     }
 }
 pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
@@ -93,7 +114,12 @@ impl base.Actor for Meta {
                 if a.loading is .Some(_) { busy = !(e is .Start { .. }) }
                 if busy { wait_for_state(mut a, e) } else { on_log(mut a, m.id, e, now, mut out) }
             }
-            .BlobRsp { r } => on_blob(mut a, m.id, r, now, mut out),
+            .BlobRsp { r } => {
+                if on_work(mut a, m.id, r, now) { work(mut a, now, mut out) } else {
+                    on_blob(mut a, m.id, r, now, mut out)
+                    if a.job.is_some() { work(mut a, now, mut out) }
+                }
+            }
             _ => return
         }
         settle(mut a, now, mut out)
@@ -115,6 +141,7 @@ impl base.Actor for Meta {
             if !f.idle { out.send(blob_at(a), id, .Read, .BlobReq { r: .Cancel }) }
             retry(mut a, move f, now, mut out)
         }
+        work(mut a, now, mut out)
         settle(mut a, now, mut out)
     }
 }
@@ -135,6 +162,7 @@ priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base
             a.s = State.new()
             a.c = Cache.new(a.c.limit)
             a.loading = .None
+            a.dirty = .None
             if checkpoint is .Some(blob) {
                 a.loading = .Some(Loading { blob, id: 0, data: [], at: 0, idle: true, later: [] })
                 read_state(mut a, now, mut out)
@@ -147,7 +175,7 @@ priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base
             a.next_session = a.s.opened + 1
         }
         .Lost { hint, .. } => step_down(mut a, hint, mut out),
-        .Committed { entries } => for x in entries { on_entry(mut a, x, mut out) },
+        .Committed { entries } => for x in entries { on_entry(mut a, x, now, mut out) },
         .ReadOk { clock } => on_round(mut a, id, .Some(clock), mut out),
         .ReadFailed { hint } => {
             a.hint = hint
@@ -156,21 +184,34 @@ priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base
     }
 }
 
-priv fn on_entry(mut a: Meta, e: base.Entry, mut out: base.Out) {
+priv fn on_entry(mut a: Meta, e: base.Entry, now: base.Now, mut out: base.Out) {
     // After a restart the log may begin before the checkpoint ends.
     if e.pos.index <= a.s.at.index { return }
+    let ver = a.s.ver
     a.s.apply(e)
+    let quiet = match e.op {
+        .Noop | .Voters { .. } | .Edit { .. } => true,
+        .Apply { req, .. } => req == OWN && a.s.mem.rows.is_empty(),
+        _ => false,
+    }
+    if a.s.frozen is .Some(f) && f.at == e.pos { a.dirty = .None }
+    if !quiet && a.dirty.is_none() { a.dirty = .Some(now.mono) }
+    if a.s.ver != ver {
+        a.c.only(a.s.tables)
+        // Every voter shortens its own log, now that the table list is confirmed.
+        out.send(log_at(a), 0, .Read, .LogReq { r: .Trim { at: a.s.flushed, checkpoint: a.s.kept[a.s.kept.len() - 1].blob } })
+    }
     if a.term is .Some(t) && t == e.pos.term {
         // Nobody else proposes these, and they are confirmed in the order they were proposed.
         let rsp: base.MetaRsp = match e.op {
             .Apply { answer, .. } => base.decode<base.MetaRsp>(answer) catch { std.Malformed { .. } => base.MetaRsp.Failed { fault: .Unknown } },
             .Session { n, .. } => .Session { n },
             .Fence { n } => { let _ = a.fencing.remove(n); .Ok }
-            .Freed { .. } | .Edit { .. } => .Ok,
+            .Edit { .. } => .Ok,
             _ => return
         }
         let id = a.sent.pop_front() ?? 0
-        if id != 0 { finish(mut a, id, rsp, mut out) }
+        if id == a.own { a.own = 0 } else if id != 0 { finish(mut a, id, rsp, mut out) }
     }
 }
 
@@ -196,6 +237,12 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.fetches = Map.new()
     a.fetching = Map.new()
     a.waiting = Map.new()
+    a.job = .None
+    a.own = 0
+    a.missing = 0
+    a.moving = 0
+    a.left = Map.new()
+    a.c.empty_to = Map.new()
 }
 
 // ---- Requests
@@ -227,16 +274,14 @@ priv fn request(mut a: Meta, from: base.Addr, id: u64, r: base.MetaReq, mut out:
             go = false
         }
         .Fence { session } => {
+            // Session 0 is s0's own work.
+            if session == 0 { return fail_to(from, id, base.s3("InvalidArgument"), mut out) }
             let _ = a.fencing.insert(session)
             propose(mut a, t.id, .Fence { n: session })
             t.logged = true
             go = false
         }
-        .Freed { blobs } => {
-            propose(mut a, t.id, .Freed { blobs: blobs.clone() })
-            t.logged = true
-            go = false
-        }
+        .Freed { .. } => {}
         _ => { a.asking.push(t.id); t.asked = true }
     }
     a.open.insert((from, id), t.id)
@@ -266,10 +311,13 @@ priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
 /// Answers and forgets a task, and lets the next ones through its gates.
 priv fn finish(mut a: Meta, id: u64, rsp: base.MetaRsp, mut out: base.Out) {
     let .Some(t) = a.tasks.remove(id) else { return }
+    if t.moves { a.moving -= std.num.min(a.moving, 1) }
     for w in t.who {
         out.reply(w.0, w.1, .MetaRsp { r: rsp.clone() })
         let _ = a.open.remove(w)
     }
+    // Others may write to that bucket again.
+    if t.q is .Commit { change, .. } && change is .DropBucket { .. } { a.c.empty_to = Map.new() }
     if t.q is .Commit { req, .. } && req.session != 0 { let _ = a.repeats.remove(asked(req)) }
     for i in 0..t.inside {
         for next in a.gates.leave(t.passes[i]) {
@@ -304,6 +352,35 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         a.tasks.insert(id, move t)
         // Refusals are remembered too. Otherwise a late copy of a refused PUT could succeed after its data was freed.
         propose(mut a, id, .Apply { req, pos: k.pos, at_ms: now.wall, answer: base.encode(v.answer), effects: if v.effects.is_empty() { [] } else { base.encode(v.effects) } })
+        return
+    }
+    if t.moves {
+        let effects: Vec<Effect> = []
+        // Without the job there are no bytes to move.
+        if a.job is .Some(j) && t.q is .Lookup { bucket, key, .. } {
+            let r = try { moved(a.s, mut a.c, bucket, key, j.old.id, j.bytes)? } catch {
+                Wait { .. } => return hold(mut a, move t, now, mut out)
+                // It stays where it is.
+                Broken { .. } => []
+            }
+            effects = move r
+        }
+        a.tasks.insert(id, move t)
+        if effects.is_empty() { return finish(mut a, id, .Ok, mut out) }
+        let pos = a.next_pos
+        a.next_pos += 1
+        return propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: base.encode(base.MetaRsp.Ok), effects: base.encode(effects) })
+    }
+    if t.q is .Freed { blobs } {
+        let effects: Vec<Effect> = try { freed(a.s, mut a.c, blobs)? } catch {
+            Wait { .. } => return hold(mut a, move t, now, mut out)
+            Broken { .. } => { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: .Damaged }, mut out) }
+        }
+        let pos = a.next_pos
+        a.next_pos += 1
+        t.logged = true
+        a.tasks.insert(id, move t)
+        propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: base.encode(base.MetaRsp.Ok), effects: base.encode(effects) })
         return
     }
     let rsp: base.MetaRsp = try { query(a.s, mut a.c, t.q, a.list_work)? } catch {
@@ -359,11 +436,12 @@ priv fn hold(mut a: Meta, move t: Task, now: base.Now, mut out: base.Out) {
     assert !wants.is_empty()
     t.missing = wants.len()
     a.tasks.insert(id, move t)
-    for w in wants {
-        a.waiting.push_entry(w, id)
-        if a.fetching.contains(w) { continue }
-        start(mut a, w, 0, now, mut out)
-    }
+    for w in wants { ask_block(mut a, w, id, now, mut out) }
+}
+/// `who` is a task, or 0 for the background work.
+priv fn ask_block(mut a: Meta, w: Want, who: u64, now: base.Now, mut out: base.Out) {
+    a.waiting.push_entry(w, who)
+    if !a.fetching.contains(w) { start(mut a, w, 0, now, mut out) }
 }
 
 /// Asks for a block, or for the index: its footer first, then the rest.
@@ -387,13 +465,17 @@ priv fn retry(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
     if f.tries < TRIES { return start(mut a, f.what, f.tries + 1, now, mut out) }
     let _ = a.fetching.remove(f.what)
     // Nothing was judged or logged, so asking again is safe.
-    for id in a.waiting.remove(f.what) ?? [] { finish(mut a, id, .Failed { fault: .Busy }, mut out) }
+    for id in a.waiting.remove(f.what) ?? [] {
+        if id == 0 { a.missing -= std.num.min(a.missing, 1); continue }
+        finish(mut a, id, .Failed { fault: .Busy }, mut out)
+    }
 }
 
 /// Wakes everybody who waited for a block.
 priv fn arrived(mut a: Meta, w: Want) {
     let _ = a.fetching.remove(w)
     for id in a.waiting.remove(w) ?? [] {
+        if id == 0 { a.missing -= std.num.min(a.missing, 1); continue }
         let .Some(t) = a.tasks.remove(id) else { continue }
         t.missing -= std.num.min(t.missing, 1)
         let go = t.missing == 0

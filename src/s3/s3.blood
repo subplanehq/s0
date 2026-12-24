@@ -21,6 +21,8 @@ pub const WINDOW: u64 = 1048576
 priv const PATIENCE: u64 = 20_000_000
 /// After this long without an answer, ask again.
 priv const RESEND: u64 = 1_000_000
+/// The leader ends sessions after about a day, so that forgotten blobs can go. New work moves to a new one well before.
+priv const SESSION_AGE: u64 = 43_200_000_000
 /// How long the blob store may be silent.
 priv const STALLED: u64 = 60_000_000
 /// Spaces of the documents that `auth` reads.
@@ -87,8 +89,9 @@ priv struct Op {
     done: bool = false
 }
 
-/// A question to the leader. `op` 0 means the actor's own.
-priv struct Ask { op: u64, slot: u64, q: base.MetaReq, first: u64, again: u64, stale: bool }
+/// A question to the leader. `op` 0 means the actor's own. `to` is the machine that owes an answer, or
+/// `NO_NODE` while the question only waits to be sent again.
+priv struct Ask { op: u64, slot: u64, q: base.MetaReq, first: u64, again: u64, stale: bool, to: u32 }
 
 /// The slot of the question how new the documents are. Smaller ones are `SPACES`, and 0 opens a session.
 priv const NEWEST: u64 = 99
@@ -108,6 +111,7 @@ pub struct S3 {
     voters: Vec<u32>
     session: u64
     opening: bool
+    opened_at: u64
     loading: Option<Loading>
     /// The documents must be at least this new.
     want_docs: u64
@@ -131,7 +135,7 @@ pub struct S3 {
 /// `dir` is `Directory.empty()` in a server: the actor loads the documents itself.
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, ring: move ring, pool: std.crypto.sha256(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
-        leader: me.node, voters: [], session: 0, opening: false, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), checked_at: 0,
+        leader: me.node, voters: [], session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
 
@@ -159,7 +163,7 @@ priv fn next_id(mut a: S3) -> u64 {
 priv fn send_ask(mut a: S3, op: u64, slot: u64, move q: base.MetaReq, now: base.Now, mut out: base.Out) {
     let id = next_id(mut a)
     out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: q.clone() })
-    a.asks.insert(id, Ask { op, slot, q: move q, first: now.mono, again: now.mono + RESEND, stale: false })
+    a.asks.insert(id, Ask { op, slot, q: move q, first: now.mono, again: now.mono + RESEND, stale: false, to: a.leader })
 }
 
 /// Starts a round. `resume` goes on once every answer is there.
@@ -181,7 +185,7 @@ priv fn docs_ver(a: S3) -> u64 { if a.dir.fixed() { 0 } else { a.dir.ver } }
 priv fn ready(a: S3) -> bool { a.session != 0 && (a.dir.fixed() || a.dir.ver >= a.want_docs) }
 
 priv fn prepare(mut a: S3, now: base.Now, mut out: base.Out) {
-    if a.session == 0 && !a.opening {
+    if (a.session == 0 || now.mono - a.opened_at > SESSION_AGE) && !a.opening {
         a.opening = true
         send_ask(mut a, 0, 0, .OpenSession { node: a.me.node, lane: a.me.lane }, now, mut out)
     }
@@ -195,7 +199,11 @@ priv fn prepare(mut a: S3, now: base.Now, mut out: base.Out) {
 priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: base.Out) {
     if slot == 0 {
         a.opening = false
-        if rsp is .Session { n } { a.session = n }
+        if rsp is .Session { n } {
+            // Running requests keep the one they started with.
+            a.session = n
+            a.opened_at = now.mono
+        }
     } else if slot == NEWEST {
         if rsp is .Docs { ver, .. } && ver > a.want_docs { a.want_docs = ver }
     } else if std.mem.replace(mut a.loading, .None) is .Some(l0) {
@@ -326,6 +334,7 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
             if ver > a.want_docs { a.want_docs = ver }
             // Even if newer documents are already here, the request was judged by the old ones.
             k.stale = true
+            k.to = base.NO_NODE
             a.asks.insert(id, move k)
             prepare(mut a, now, mut out)
             if ready(a) { wake(mut a, now, mut out) }
@@ -342,6 +351,7 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
         }
     }
     if wait == 0 { out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: k.q.clone() }) }
+    k.to = if wait == 0 { a.leader } else { base.NO_NODE }
     k.again = now.mono + (if wait == 0 { RESEND } else { wait })
     a.asks.insert(id, move k)
     prepare(mut a, now, mut out)
@@ -895,7 +905,6 @@ priv fn on_blob(mut a: S3, id: u64, r: base.BlobRsp, now: base.Now, mut out: bas
 priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
     let late: Vec<u64> = []
     for id in a.asks.keys_view() { if a.asks.get_view(id) is .Some(k) && (now.mono >= k.again || now.mono - k.first > PATIENCE) { late.push(id) } }
-    let lost = false
     for id in late {
         let .Some(k) = a.asks.remove(id) else { continue }
         if k.op != 0 && !a.ops.contains(k.op) { continue }
@@ -909,8 +918,10 @@ priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
         if k.stale {
             k.again = now.mono + RESEND
         } else {
-            // Silence may mean that the leader is gone.
-            if !lost && now.mono - k.first >= RESEND { lost = true; a.leader = next_voter(a) }
+            // Silence may mean that the leader is gone. Who only waited here has asked nobody, and moving on
+            // for that too would skip voters, always the same ones.
+            if k.to == a.leader { a.leader = next_voter(a) }
+            k.to = a.leader
             out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: k.q.clone() })
             k.again = now.mono + RESEND
         }

@@ -1,0 +1,52 @@
+/// Join tokens. The text holds all that a new machine needs, once: `s0j_` and base64 of a `Ticket` with a checksum.
+namespace control
+
+priv const PREFIX: str = "s0j_"
+priv const VERSION: u8 = 1
+
+@derive(Eq, std.Draw, bind.Pack)
+pub struct Ticket {
+    pub cluster: Vec<u8>
+    /// Addresses of some members, and the keys of all of them, to recognize who answers.
+    pub hosts: Vec<str>
+    pub keys: Vec<Vec<u8>>
+    /// The cluster stores only its SHA-256.
+    pub secret: Vec<u8>
+}
+
+pub fn Ticket.text(t: Ticket) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(VERSION)
+    b.push_bytes(base.encode(t))
+    let sum = std.hash.crc32c(b.view_of())
+    b.push_u32_le(sum)
+    "$PREFIX${std.enc.base64_str(b.view_of(), .Url)}"
+}
+
+/// Reads what an operator pasted.
+pub fn read_ticket(text: str) -> Ticket fails { std.Malformed } {
+    let s = text.trim()
+    if !s.starts_with(PREFIX) || s.len() > 65536 { fail std.Malformed { at: 0 } }
+    let raw = std.enc.base64_decode_vec(s[PREFIX.len()..s.len()], .Url)?
+    if raw.len() < 6 || raw[0] != VERSION { fail std.Malformed { at: 0 } }
+    let end = raw.len() - 4
+    if std.hash.crc32c(raw.view_of()[0..end]) != std.bytes.load_u32_le(raw, end) { fail std.Malformed { at: end } }
+    let t: Ticket = base.decode(raw.view_of()[1..end])?
+    if t.secret.len() != 32 || t.keys.any({ k => k.len() != 32 }) { fail std.Malformed { at: 1 } }
+    t
+}
+
+/// A secret for one token. The key moves on, so an old secret can't be worked out later.
+priv fn make_secret(mut a: Control) -> Vec<u8>
+    requires a.key.len() == 32
+{
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(a.key)
+    b.push_str("secret")
+    let secret = std.crypto.sha256(b.view_of()).to_vec()
+    b.clear()
+    b.push_bytes(a.key)
+    b.push_str("next")
+    a.key = std.crypto.sha256(b.view_of()).to_vec()
+    secret
+}
