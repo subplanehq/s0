@@ -15,9 +15,9 @@
 3. **Bytes after that place prove nothing.** No answer had left for them, so a torn write there is no reason for doubt.
 4. **A start writes again whatever the note didn't cover,** in a new segment that follows the last *synced* place. After a failed sync, such entries can still be read but may not be on the disk.
 5. **After a failed write or sync,** every answer is `Broken` until a restart.
-6. **Both disks hold the log's start,** so a new checkpoint survives the loss of either write.
+6. **Both disks hold the log's start,** so a new checkpoint survives the loss of either write. That includes a newer checkpoint at the same place.
 7. **Dropped segments are reused.** Each record's CRC covers the one before it, so old records in a reused file don't count.
-8. **Files from a newer version** are refused, not overwritten.
+8. **Files from a newer version** are refused, not overwritten. Damage to just the version byte looks the same, so that voter doesn't start either.
 
 ## What was tested
 
