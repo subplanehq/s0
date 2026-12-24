@@ -1,0 +1,259 @@
+namespace migrate
+
+priv fn body(n: u64, x: u64) -> Vec<u8> { let d: Vec<u8> = []; for i in 0..n { d.push(((i * 7 + x) % 251).to_u8()) }; d }
+
+/// A server with a bit of everything.
+priv fn filled(seed: u64) -> World {
+    let w = world(seed, .None)
+    w.p.m.bucket("plain", "")
+    w.p.m.bucket("versions", "Enabled")
+    w.p.m.put("plain", "a", body(5, 1), [])
+    w.p.m.put("plain", "a/b", body(2500, 2), [])
+    w.p.m.put("plain", "empty", [], [])
+    w.p.m.put("plain", "large", body(40000, 3), [])
+    w.p.m.put("plain", "parts", body(23000, 4), [9000, 9000, 5000])
+    for i in 0..60 { w.p.m.put("plain", "many/$i", body(i, i), []) }
+    w.p.m.put("versions", "x", body(10, 5), [])
+    w.p.m.put("versions", "x", body(11, 6), [])
+    w.p.m.delete("versions", "x")
+    w.p.m.put("versions", "x", body(12, 7), [])
+    w.p.m.put("versions", "gone", body(13, 8), [])
+    w.p.m.delete("versions", "gone")
+    w.p.m.buckets[1].objects[0].tags = [("k", "v")]
+    w.p.m.put("plain", "hidden.txt", std.bytes.of_str("plain/a%2Fb\n"), [])
+    w
+}
+
+test "everything moves, a key that MinIO hides too" {
+    let w = filled(1)
+    let r = w.order("migrate.start", from_old())
+    assert_same(good(r), "")
+    w.wait(3000)
+    let f = w.order("migrate.freeze", [("hidden", "plain/hidden.txt")])
+    assert_same(good(f), "")
+    assert_same(w.reach("ready"), "")
+    assert_same(w.differs(), "")
+    let c = w.order("migrate.cutover", [])
+    assert_same(good(c), "")
+    assert_same(w.reach("done"), "")
+    assert_same(w.differs(), "")
+}
+
+test "a copy that MinIO's listing no longer shows stays" { assert_same(hides_later(.None), "") }
+test "mistake: the old server's listing is believed" { assert hides_later(.TrustListing) != "" }
+priv fn hides_later(flaw: Flaw) -> str {
+    let w = world(2, flaw)
+    w.p.m.bucket("plain", "")
+    w.p.m.put("plain", "a/b", body(10, 2), [])
+    let _ = w.order("migrate.start", from_old())
+    w.wait(2000)
+    w.p.m.put("plain", "a", body(5, 1), [])
+    let _ = w.order("migrate.freeze", [("hidden", "none")])
+    let r = w.reach("ready")
+    if !r.is_empty() { return r }
+    if w.look("plain", "a/b", .None).is_none() { "a/b is lost" } else { "" }
+}
+
+// ---- Stories: random work on both servers, crashes and lost answers, from start to end
+
+priv const KEYS: [str; 5] = ["a", "a/b", "a/b/c", "k", "z"]
+priv const BUCKETS: [str; 2] = ["plain", "versions"]
+/// What clients should see: bucket, key, bytes.
+priv struct Truth { all: Vec<(str, str, Vec<u8>)> }
+priv fn truth_set(mut t: Truth, b: str, k: str, d: Option<Vec<u8>>) {
+    let next: Vec<(str, str, Vec<u8>)> = []
+    for x in t.all { if x.0 != b || x.1 != k { next.push(x.clone()) } }
+    if d is .Some(v) { next.push((b.clone(), k.clone(), v.clone())) }
+    t.all = move next
+}
+priv fn truth_of(t: Truth, b: str, k: str) -> Option<Vec<u8>> { for x in t.all { if x.0 == b && x.1 == k { return .Some(x.2.clone()) } }; .None }
+
+/// A client of the old server.
+priv fn on_old(mut w: World, mut t: Truth, mut tape: std.Tape, n: u64) {
+    let b = BUCKETS[tape.pick(2)].clone()
+    let k = KEYS[tape.pick(5)].clone()
+    if tape.pick(4) == 0 { w.p.m.delete(b, k); truth_set(mut t, b, k, .None); return }
+    let d = body([0u64, 7, 900, 3500, 30000][tape.pick(5)], n)
+    let sizes: Vec<u64> = if d.len() == 3500 && tape.pick(2) == 0 { [1500, 1500, 500] } else { [] }
+    w.p.m.put(b, k, d, sizes)
+    truth_set(mut t, b, k, .Some(d))
+}
+/// A client of s0. Reads a key as the S3 part does: if nothing at all is there, it asks for it.
+priv fn read_new(mut w: World, b: str, k: str) -> Option<Vec<u8>> {
+    for _ in 0..200 {
+        if w.look(b, k, .None) is .Some(o) { return if o.deleted { .None } else { .Some(w.bytes(o)) } }
+        if w.b.ask(.GetBucket { name: b.clone() }) is .Bucket { bucket: x } && bucket.setting(x, "migrate").is_none() && w.p.a.flaw != .NoMarks { return .None }
+        w.b.send(mut w.p, ME, base.at(0, .S3), 5, .Fetch { bucket: b.clone(), key: std.bytes.of_str(k) })
+        for _ in 0..400 {
+            w.wait(20)
+            let got: Option<bool> = .None
+            for m in w.b.taken(.S3) { if m is .Fetched { found, fault } { got = .Some(found || fault.is_some()) } }
+            if got is .Some(again) { if again { break }; return .None }
+        }
+    }
+    .Some(std.bytes.of_str("never answered"))
+}
+priv fn write_new(mut w: World, mut t: Truth, b: str, k: str, d: Option<Vec<u8>>) {
+    let key = std.bytes.of_str(k)
+    if d is .Some(v) {
+        let o = base.Object.new(v.len(), some_md5(v), [.Inline { data: v.clone() }])
+        o.owner = "ann"
+        let _ = w.b.change(.Put { bucket: b.clone(), key: move key, obj: move o, cond: base.Cond.none(), import: false })
+    } else { let _ = w.b.change(.Delete { bucket: b.clone(), key: move key, vid: .None, cond: base.Cond.none(), bypass: false }) }
+    truth_set(mut t, b, k, d)
+}
+priv fn maybe_crash(mut w: World, mut tape: std.Tape) { if tape.pick(4) == 0 { w.crash() } }
+
+priv fn size_of(d: Option<Vec<u8>>) -> str { if d is .Some(x) { "${x.len()} bytes" } else { "nothing" } }
+/// Empty, or what a client lost.
+priv fn story(mut tape: std.Tape, flaw: Flaw) -> str {
+    let w = world(tape.pick(1000000), flaw)
+    let t = Truth { all: [] }
+    w.p.m.bucket("plain", "")
+    w.p.m.bucket("versions", "Enabled")
+    let n: u64 = 0
+    for _ in 0..tape.pick(8) { n += 1; on_old(mut w, mut t, mut tape, n) }
+    w.p.trouble = [0u64, 0, 30, 6][tape.pick(4)]
+    let begun = good(w.order("migrate.start", from_old()))
+    if !begun.is_empty() { return begun }
+    for _ in 0..tape.pick(6) {
+        n += 1
+        on_old(mut w, mut t, mut tape, n)
+        w.wait([10u64, 50, 1000, 70000][tape.pick(4)])
+        maybe_crash(mut w, mut tape)
+    }
+    // From here on the old server takes no writes. The list of hidden keys may be missing something.
+    let honest = tape.pick(2) == 0
+    let lists = ""
+    if honest { for b in w.p.m.buckets { for k in KEYS { if hides(b, std.bytes.of_str(k)) && w.p.m.newest(b.name, std.bytes.of_str(k)).is_some() { lists.push("${b.name}/$k\n") } } } }
+    let named: Vec<(str, str)> = [("hidden", "none")]
+    if !lists.is_empty() {
+        w.p.m.put("plain", "list", std.bytes.of_str(lists), [])
+        truth_set(mut t, "plain", "list", .Some(std.bytes.of_str(lists)))
+        named = [("hidden", "plain/list")]
+    }
+    let f = good(w.order("migrate.freeze", named))
+    if !f.is_empty() { return f }
+    w.wait(tape.pick(300))
+    maybe_crash(mut w, mut tape)
+    let r = w.reach("ready")
+    if !r.is_empty() { return r }
+    let early = honest && tape.pick(4) == 0
+    for _ in 0..tape.pick(8) {
+        if early { break }
+        n += 1
+        let b = BUCKETS[tape.pick(2)].clone()
+        let k = KEYS[tape.pick(5)].clone()
+        match tape.pick(5) {
+            0 => write_new(mut w, mut t, b, k, .None),
+            1 | 2 => {
+                // While somebody else is asking for the same key.
+                if w.look(b, k, .None).is_none() { w.b.send(mut w.p, ME, base.at(0, .Client), 6, .Fetch { bucket: b.clone(), key: std.bytes.of_str(k) }); w.wait(tape.pick(4) * 10) }
+                write_new(mut w, mut t, b, k, .Some(body(tape.pick(3000), n)))
+                w.wait(tape.pick(3) * 30)
+                let _ = w.b.taken(.Client)
+            }
+            _ => { if read_new(mut w, b, k) != truth_of(t, b, k) { return "$b/$k: a client of s0 sees something else" } }
+        }
+        if tape.pick(6) == 0 { w.wait(70000) }
+        maybe_crash(mut w, mut tape)
+        let again = w.reach("ready")
+        if !again.is_empty() { return again }
+    }
+    if tape.pick(2) == 0 {
+        for b in BUCKETS { for k in KEYS { if !honest && read_new(mut w, b, k) != truth_of(t, b, k) { return "$b/$k: a client of s0 finds something else: ${w.shown(b, k)}, right is ${size_of(truth_of(t, b, k))}, old ${if w.p.m.newest(b, std.bytes.of_str(k)) is .Some(o) { "${o.data.len()}" } else { "none" }}, hidden ${hides(w.p.m.buckets[0], std.bytes.of_str(k))}" } } }
+        let c = good(w.order("migrate.cutover", []))
+        if !c.is_empty() { return c }
+        maybe_crash(mut w, mut tape)
+        let e = w.reach("done")
+        if !e.is_empty() { return e }
+        for b in BUCKETS { for k in KEYS {
+            let o = w.look(b, k, .None)
+            if o is .Some(x) && x.deleted && b == "plain" { return "a mark is left at $k" }
+            if read_new(mut w, b, k) != truth_of(t, b, k) { return "$b/$k: after the cutover it is something else" }
+        } }
+        return ""
+    }
+    let c = good(w.order("migrate.back", [("frozen", "yes")]))
+    if !c.is_empty() { return c }
+    maybe_crash(mut w, mut tape)
+    let e = w.reach("went back")
+    if !e.is_empty() { return e }
+    for b in BUCKETS { for k in KEYS {
+        let d: Option<Vec<u8>> = if w.p.m.newest(b, std.bytes.of_str(k)) is .Some(o) { .Some(o.data.clone()) } else { .None }
+        if d != truth_of(t, b, k) { return "$b/$k: the old server has something else. old ${size_of(d)}, s0 ${w.shown(b, k)}, right is ${size_of(truth_of(t, b, k))}" }
+    } }
+    ""
+}
+priv fn told(flaw: Flaw, seed: u64, trials: u64) -> verify.Proof<()> {
+    verify.check(.{ name: "no client loses anything", seed, trials, shrink_replays: 0 }) { mut t => story(mut t, flaw) == "" }
+}
+test "no client loses anything, whatever happens" {
+    verify.property(seed: 40, trials: 1500) { mut t => { assert_same(story(mut t, .None), ""); true } }
+}
+test "mistake: a copy goes over what a client wrote" { verify.breaks("CopyOverwrites", told(.CopyOverwrites, 41, 600), .{}).assert_caught() }
+test "mistake: a delete leaves no mark" { verify.breaks("NoMarks", told(.NoMarks, 42, 300), .{}).assert_caught() }
+test "mistake: a pass from before the freeze counts" { verify.breaks("TrustEarlyCopy", told(.TrustEarlyCopy, 43, 300), .{}).assert_caught() }
+test "mistake: no last look" { verify.breaks("NoFinalCompare", told(.NoFinalCompare, 44, 300), .{}).assert_caught() }
+test "mistake: back without a last look" { verify.breaks("RollBackEarly", told(.RollBackEarly, 45, 600), .{}).assert_caught() }
+
+// ---- What the operator sees
+
+test "check changes nothing and names what stays behind" {
+    let w = filled(3)
+    w.p.m.buckets[0].settings = [("lifecycle", "<LifecycleConfiguration><Rule><ID>x</ID><Status>Enabled</Status><Filter><Prefix/></Filter><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>"),
+        ("notification", "<NotificationConfiguration><QueueConfiguration><Queue>q</Queue></QueueConfiguration></NotificationConfiguration>")]
+    let r = w.order("migrate.check", from_old())
+    assert_same(good(r), "")
+    assert r.json.contains("\"problem_count\":1,\"problems\":[\"plain: its notification settings don't move")
+    assert w.b.meta.buckets.is_empty() && w.at() == "none"
+}
+test "settings come along, rules that delete only at the end" {
+    let w = filled(4)
+    w.p.m.buckets[0].settings = [("lifecycle", "<LifecycleConfiguration><Rule><ID>x</ID><Status>Enabled</Status><Filter><Prefix/></Filter><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>")]
+    w.p.m.buckets[1].locks = true
+    assert_same(good(w.order("migrate.start", from_old())), "")
+    w.wait(3000)
+    let .Bucket { bucket: early } = w.b.ask(.GetBucket { name: "plain" }) else { assert false; return }
+    assert bucket.setting(early, "lifecycle").is_none() && early.owner == "ann"
+    assert_same(good(w.order("migrate.freeze", [("hidden", "plain/hidden.txt")])), "")
+    assert_same(w.reach("ready"), "")
+    let .Bucket { bucket: b } = w.b.ask(.GetBucket { name: "plain" }) else { assert false; return }
+    assert bucket.setting(b, "lifecycle").is_some()
+    let .Bucket { bucket: v } = w.b.ask(.GetBucket { name: "versions" }) else { assert false; return }
+    assert v.locks && (v.versioning is .On)
+}
+test "a bucket that s0 already uses isn't touched, and the move waits for a decision" {
+    let w = filled(5)
+    let _ = w.b.change(.CreateBucket { name: "plain", owner: "bob", locks: false })
+    let _ = w.b.change(.Put { bucket: "plain", key: [97], obj: base.Object.new(0, "x", []), cond: base.Cond.none(), import: false })
+    assert_same(good(w.order("migrate.start", from_old())), "")
+    w.wait(2000)
+    assert_same(good(w.order("migrate.freeze", [("hidden", "plain/hidden.txt")])), "")
+    w.wait(60000)
+    assert w.at() == "finishing" && status(w.p.a).contains("plain: s0 already has a bucket with this name")
+    assert_same(good(w.order("migrate.freeze", [("hidden", "none"), ("accept", "yes")])), "")
+    assert_same(w.reach("ready"), "")
+    assert_same(good(w.order("migrate.cutover", [])), "")
+    assert_same(w.reach("done"), "")
+    assert w.look("plain", "a", .None) is .Some(o) && o.etag == "x"
+    assert w.look("plain", "large", .None).is_none()
+}
+test "orders at the wrong time are refused" {
+    let w = filled(6)
+    assert w.order("migrate.cutover", []).status == 409
+    assert w.order("migrate.start", [("from", "old:9000"), ("access-key", "k"), ("secret-key", "s")]).status == 400
+    assert_same(good(w.order("migrate.start", from_old())), "")
+    assert w.order("migrate.start", from_old()).status == 409
+    assert w.order("migrate.cutover", []).status == 409
+    assert w.order("migrate.freeze", []).status == 400
+    assert !w.order("migrate.status", []).json.contains("secret")
+}
+test "without encryption keys an encrypted object isn't stored in the clear" {
+    let w = filled(7)
+    w.p.m.buckets[0].objects[0].headers = [("content-type", "text/plain"), ("x-amz-server-side-encryption", "AES256")]
+    assert_same(good(w.order("migrate.start", from_old())), "")
+    w.wait(3000)
+    assert w.look("plain", "a", .None).is_none()
+    assert status(w.p.a).contains("it is encrypted on the old server, and s0 has no key")
+}

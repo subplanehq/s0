@@ -1,0 +1,452 @@
+/// Work on one key: copying a version here, and what else the plan says. One act after the other.
+namespace migrate
+
+priv enum Step {
+    Next
+    /// Waits for the leader's answer to the act.
+    Commit
+    Head
+    Sizes
+    Body
+    Tags
+    /// All bytes are here, not all blobs are stored.
+    Store
+    LookHere
+    Where
+    ByName
+    NameTags
+    // Going back, see push.blood
+    Find
+    Read
+    Start
+    Part
+    Sent
+}
+
+/// One blob of the body.
+priv struct Piece { id: u64, len: u64, crc: u32, blob: Option<base.BlobRef> }
+
+/// A version on its way here.
+priv struct Copy {
+    row: Row
+    over: base.Cond
+    told: Option<Told>
+    /// Sizes of the parts of a multipart upload.
+    sizes: Vec<u64>
+    /// Bytes that came, and those of the part at hand.
+    got: u64
+    in_part: u64
+    part: u64
+    md5: coding.Md5
+    etags: Vec<str>
+    summer: Option<auth.Summer>
+    seal: Option<crypt.Sealer>
+    envelope: Vec<u8>
+    total: u64
+    buf: Vec<u8>
+    /// The blob being written, or 0.
+    cur: u64
+    room: u64
+    sent: u64
+    crc: u32
+    pieces: Vec<Piece>
+    closing: bool
+}
+
+priv struct Task {
+    bucket: base.Bucket
+    key: Vec<u8>
+    acts: Vec<Act>
+    at: u64
+    step: Step
+    copy: Option<Copy>
+    up: Option<Up>
+    /// The version that the old server showed for a key asked by name, and what s0 has of it.
+    row: Option<Row>
+    have: Vec<Have>
+    asks: Vec<u64>
+    done: bool
+    /// Clients that wait for the key.
+    waiters: Vec<(base.Addr, u64)>
+    found: bool
+}
+priv fn new_task(b: base.Bucket, key: Vec<u8>, acts: Vec<Act>) -> Task {
+    Task { bucket: b.clone(), key: key.clone(), acts: acts.clone(), at: 0, step: .Next, copy: .None, up: .None, row: .None, have: [], asks: [], done: false, waiters: [], found: false }
+}
+
+priv fn spawn(mut a: Migrate, move t0: Task, now: base.Now, mut out: base.Out) {
+    let t = move t0
+    let id = new_id(mut a)
+    let went: Result<(), Stop> = try { next_act(mut a, id, mut t, now, mut out)? }
+    settle(mut a, id, move t, went, mut out)
+}
+
+priv fn old_call(mut a: Migrate, id: u64, mut t: Task, move step: Step, move w: Want, now: base.Now) { t.step = step; t.asks.push(ask_old(mut a, id, move w, now)) }
+priv fn meta_call(mut a: Migrate, id: u64, mut t: Task, move step: Step, r: base.MetaReq, now: base.Now, mut out: base.Out) { t.step = step; t.asks.push(ask_meta(mut a, id, r, now, mut out)) }
+priv fn meta_commit(mut a: Migrate, id: u64, mut t: Task, move c: base.Change, now: base.Now, mut out: base.Out) { t.step = .Commit; t.asks.push(commit(mut a, id, move c, now, mut out)) }
+
+/// A bucket that never had versions knows only `null`, which not every server takes as a name.
+priv fn vid_args(t: Task, vid: str) -> Vec<(str, str)> { if vid.is_empty() || (vid == "null" && (t.bucket.versioning is .Never)) { [] } else { [("versionId", vid.clone())] } }
+
+priv fn next_act(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
+    t.copy = .None
+    if t.at >= t.acts.len() { t.done = true; return }
+    if a.flaw == .TrustListing && t.acts[t.at] is .Probe { have } { t.acts = drop_all(have) }
+    let b = t.bucket.name.clone()
+    match t.acts[t.at].clone() {
+        .Take { row, over } => {
+            let c = Copy { row: row.clone(), over: if a.flaw == .CopyOverwrites { base.Cond.none() } else { over.clone() }, told: .None, sizes: [], got: 0, in_part: 0, part: 0, md5: coding.Md5.new(), etags: [], summer: .None,
+                seal: .None, envelope: [], total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false }
+            if row.mark {
+                let o = base.Object.new(0, "", [])
+                o.vid = row.vid.clone()
+                o.deleted = true
+                o.modified_ms = row.modified_ms
+                o.owner = IMPORT
+                meta_commit(mut a, id, mut t, .Put { bucket: b, key: t.key.clone(), obj: move o, cond: move c.over, import: true }, now, mut out)
+                return
+            }
+            t.copy = .Some(move c)
+            if row.size > a.chunk || parts_in(row.etag) > 0 {
+                let w = want("HEAD", b, t.key, vid_args(t, row.vid))
+                w.headers.push(("x-amz-checksum-mode", "ENABLED"))
+                old_call(mut a, id, mut t, .Head, move w, now)
+            } else { get_more(mut a, id, mut t, now) }
+        }
+        .Drop { vid, over } => meta_commit(mut a, id, mut t, .Delete { bucket: b, key: t.key.clone(), vid: .Some(vid), cond: move over, bypass: true }, now, mut out),
+        .Unmark => meta_commit(mut a, id, mut t, .Delete { bucket: b, key: t.key.clone(), vid: .Some("null"), cond: absent(), bypass: false }, now, mut out),
+        .Tags { vid, tags } => meta_commit(mut a, id, mut t, .SetTags { bucket: b, key: t.key.clone(), vid: .Some(vid), tags: move tags }, now, mut out),
+        .Lock { vid, lock } => meta_commit(mut a, id, mut t, .SetLock { bucket: b, key: t.key.clone(), vid: .Some(vid), lock, bypass: true }, now, mut out),
+        .Probe { have } => {
+            t.have = have.clone()
+            by_name(mut a, id, mut t, now)
+        }
+        .Look => meta_call(mut a, id, mut t, .LookHere, .List { q: base.ListReq { kind: .Versions, bucket: b, prefix: t.key.clone(), delimiter: [], after: [], after_id: "", max: PAGE }, docs: 0 }, now, mut out),
+        .Fetch => meta_call(mut a, id, mut t, .Where, .GetBucket { name: b }, now, mut out),
+        .Push => find(mut a, id, mut t, now, mut out),
+    }
+}
+priv fn by_name(mut a: Migrate, id: u64, mut t: Task, now: base.Now) {
+    old_call(mut a, id, mut t, .ByName, want("HEAD", t.bucket.name, t.key, []), now)
+}
+
+priv fn on_task(mut a: Migrate, id: u64, mut t: Task, ask: u64, got: Got, now: base.Now, mut out: base.Out) fails { Stop } {
+    match got {
+        .Lost { why } => fail later(why),
+        .Meta { r } => match r {
+            .Failed { fault } => match fault {
+                .S3 { code, .. } if code == "PreconditionFailed" || code == "NoSuchKey" || code == "NoSuchVersion" || code == "NoSuchBucket" => {
+                    // Whoever was first has the say. For a client that waits, the key is there now.
+                    t.found = true
+                    if t.acts[t.at] is .Push { t.done = true; return }
+                    fail .Moved
+                }
+                .S3 { code, detail } => fail never("s0 refuses it: $code $detail"),
+                _ => fail later("s0 can't take it right now: ${fault.code()}"),
+            },
+            .Done { .. } if t.step is .Commit => {
+                match t.acts[t.at] {
+                    .Take { row, .. } => { a.n.copied += 1; a.n.bytes += row.size; t.found = true; if !t.waiters.is_empty() { a.n.fetched += 1 } }
+                    .Drop { .. } => a.n.dropped += 1,
+                    _ => {}
+                }
+                a.pass.acts += 1
+                t.at += 1
+                next_act(mut a, id, mut t, now, mut out)?
+            }
+            .Bucket { bucket: b } if t.step is .Where => { t.bucket = b.clone(); by_name(mut a, id, mut t, now) }
+            .Page { page } if t.step is .LookHere => {
+                for x in page.rows { if x.key == t.key { t.have.push(have_of(x.obj)) } }
+                by_name(mut a, id, mut t, now)
+            }
+            _ => on_push(mut a, id, mut t, got, now, mut out)?,
+        },
+        .Blob { r } => match r {
+            .Room { bytes } => {
+                if t.copy is .Some(c) && c.cur == ask { room(mut t, bytes) }
+                store(mut a, id, mut t, now, mut out)?
+            }
+            .Stored { blob, crc } => { stored(mut t, ask, blob, crc)?; store(mut a, id, mut t, now, mut out)? }
+            .Failed { fault } => { if fault is .Fenced { a.session = 0 }; fail later("the blob store can't take it: ${fault.code()}") }
+            _ => on_push(mut a, id, mut t, got, now, mut out)?,
+        },
+        .Old { r } => match t.step {
+            .Head => headed(mut a, id, mut t, r, now)?,
+            .Sizes => sized(mut a, id, mut t, r, now)?,
+            .Body => received(mut a, id, mut t, r, now, mut out)?,
+            .Tags => {
+                if r.status != 200 { fail .Moved }
+                let tags = try { read_tags(r.body)? } catch { std.Malformed { .. } => fail never("its tags can't be read") }
+                describe(mut t, tags)
+                store(mut a, id, mut t, now, mut out)?
+            }
+            .ByName | .NameTags => named(mut a, id, mut t, r, now, mut out)?,
+            _ => on_push(mut a, id, mut t, got, now, mut out)?,
+        },
+    }
+}
+priv fn room(mut t: Task, bytes: u64) { if std.mem.replace(mut t.copy, .None) is .Some(c0) { let c = move c0; c.room += bytes; t.copy = .Some(move c) } }
+priv fn describe(mut t: Task, tags: Vec<(str, str)>) {
+    if std.mem.replace(mut t.copy, .None) is .Some(c0) { let c = move c0; c.row.told = true; c.row.tags = tags.clone(); t.copy = .Some(move c) }
+}
+
+// ---- Asked by name
+
+/// The answer for a key that isn't in the listing. MinIO hides `a/b` when there is an object `a`.
+priv fn named(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base.Now, mut out: base.Out) fails { Stop } {
+    let fetching = t.acts[t.at] is .Fetch
+    match t.step {
+        .ByName => {
+            if r.status == 404 || r.status == 405 {
+                // Not there, or deleted there.
+                if fetching { t.done = true; return }
+                t.acts = drop_all(t.have)
+                t.at = 0
+                return next_act(mut a, id, mut t, now, mut out)?
+            }
+            if r.status != 200 { fail never("the old server answers ${refusal(r)}") }
+            let x = try { read_object(r)? } catch { std.Malformed { .. } => fail never("the old server's answer can't be read") }
+            t.row = .Some(Row { key: t.key.clone(), vid: x.obj.vid.clone(), mark: false, etag: x.obj.etag.clone(), size: x.obj.size, modified_ms: x.obj.modified_ms, told: true, tags: [], lock: x.obj.lock })
+            if x.tags > 0 {
+                old_call(mut a, id, mut t, .NameTags, want("GET", t.bucket.name, t.key, [("tagging", "")]), now)
+                return
+            }
+        }
+        .NameTags => {
+            if r.status != 200 { fail .Moved }
+            let tags = try { read_tags(r.body)? } catch { std.Malformed { .. } => fail never("its tags can't be read") }
+            if std.mem.replace(mut t.row, .None) is .Some(w0) { let w = move w0; w.tags = move tags; t.row = .Some(move w) }
+        }
+        _ => {}
+    }
+    let .Some(w) = t.row else { fail .Moved }
+    t.at = 0
+    if fetching {
+        // Listed there or not, it must come. A key that seemed moved may only have been hidden until somebody deleted
+        // the one above it. Deleted here is something else: that left a mark, and then nobody asks.
+        t.acts = [.Take { row: w.clone(), over: absent() }]
+        return next_act(mut a, id, mut t, now, mut out)?
+    }
+    for h in t.have { if h.owner != IMPORT { a.pass.theirs += 1; t.done = true; return } }
+    // Only the newest version can be seen. Older ones that were copied earlier stay.
+    if t.have.is_empty() { t.acts = [.Take { row: w.clone(), over: absent() }] }
+    else if !same(w, t.have[0]) { t.acts = [.Take { row: w.clone(), over: upon(t.have[0].mark, t.have[0].etag, t.have[0].size, t.have[0].modified_ms) }] }
+    else if plan([w.clone()], [t.have[0].clone()]) is .Do { acts } { t.acts = acts.clone() }
+    else { t.done = true; return }
+    next_act(mut a, id, mut t, now, mut out)?
+}
+
+// ---- Copying here
+
+priv fn get_more(mut a: Migrate, id: u64, mut t: Task, now: base.Now) {
+    let .Some(c) = t.copy else { return }
+    let w = want("GET", t.bucket.name, t.key, vid_args(t, c.row.vid))
+    if c.told.is_some() {
+        w.headers.push(("range", "bytes=${c.got}-${std.num.min(c.got + a.chunk, c.row.size) - 1}"))
+        w.headers.push(("if-match", "\"${c.row.etag}\""))
+    } else { w.headers.push(("x-amz-checksum-mode", "ENABLED")) }
+    old_call(mut a, id, mut t, .Body, move w, now)
+}
+
+/// Why the old server doesn't hand out a version.
+priv fn refused_by(r: base.HttpReply) -> Stop {
+    if r.status == 404 || r.status == 412 || r.status == 405 || r.status == 416 { return .Moved }
+    never("the old server answers ${refusal(r)}")
+}
+
+/// Checks that it is the version from the listing, and gets ready to store it.
+priv fn begin_copy(mut a: Migrate, mut t: Task, mut c: Copy, r: base.HttpReply) fails { Stop } {
+    let told = try { read_object(r)? } catch { std.Malformed { .. } => fail never("the old server's answer can't be read") }
+    let o = told.obj.clone()
+    if o.etag != c.row.etag || o.size != c.row.size || o.modified_ms / 1000 != c.row.modified_ms / 1000 { fail .Moved }
+    for s in o.sums { if s.full && c.summer.is_none() { c.summer = .Some(auth.Summer.new(s.kind)) } }
+    let h = base.Head { method: "PUT", path: "", query: "", headers: [], length: .None, peer: "", tls: true }
+    let first = match crypt.begin(a.ring, t.bucket, h, draw(mut a)) { .Ok(s) => move s, .Err(f) => fail never("s0 can't encrypt it: ${f.code()}") }
+    if first.is_none() && told.sealed && !accepts(a) {
+        // It was encrypted there, so it must not lie here in the clear.
+        h.headers.push(("x-amz-server-side-encryption", "AES256"))
+        first = match crypt.begin(a.ring, t.bucket, h, draw(mut a)) { .Ok(s) => move s, .Err(_) => fail never("it is encrypted on the old server, and s0 has no key. Give s0 one, or accept that it is stored unencrypted") }
+    }
+    if std.mem.replace(mut first, .None) is .Some(s) { c.envelope = s.envelope.clone(); c.seal = .Some(move s) }
+    c.told = .Some(move told)
+}
+
+priv fn headed(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base.Now) fails { Stop } {
+    if r.status != 200 { fail refused_by(r) }
+    let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
+    let c = move c0
+    begin_copy(mut a, mut t, mut c, r)?
+    let multi = parts_in(c.row.etag) > 0
+    t.copy = .Some(move c)
+    if multi { ask_size(mut a, id, mut t, now) } else { get_more(mut a, id, mut t, now) }
+}
+priv fn ask_size(mut a: Migrate, id: u64, mut t: Task, now: base.Now) {
+    let .Some(c) = t.copy else { return }
+    let args: Vec<(str, str)> = [("partNumber", "${c.sizes.len() + 1}")]
+    args.append_move(vid_args(t, c.row.vid))
+    let w = want("HEAD", t.bucket.name, t.key, args)
+    w.headers.push(("if-match", "\"${c.row.etag}\""))
+    old_call(mut a, id, mut t, .Sizes, move w, now)
+}
+priv fn sized(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base.Now) fails { Stop } {
+    let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
+    let c = move c0
+    let n = std.num.parse_u64(header(r, "content-length") ?? "") ?? 0
+    let parts = parts_in(c.row.etag).to_u64()
+    let whole = false
+    if r.status == 206 || r.status == 200 {
+        c.sizes.push(n)
+        whole = c.sizes.len() == parts
+        if whole {
+            let sum: u64 = 0
+            for s in c.sizes { sum = std.u64.saturating_add(sum, s) }
+            // Then the server doesn't really know the parts, and the data can't be checked by them.
+            if sum != c.row.size { c.sizes = [] }
+        }
+    } else if r.status == 404 || r.status == 412 { fail .Moved } else { c.sizes = []; whole = true }
+    let empty = c.row.size == 0
+    t.copy = .Some(move c)
+    if !whole { ask_size(mut a, id, mut t, now); return }
+    if empty { fail never("an empty multipart upload can't be copied") }
+    get_more(mut a, id, mut t, now)
+}
+
+priv fn received(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base.Now, mut out: base.Out) fails { Stop } {
+    if r.status != 200 && r.status != 206 { fail refused_by(r) }
+    let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
+    let c = move c0
+    if c.told.is_none() { begin_copy(mut a, mut t, mut c, r)? }
+    let due = std.num.min(a.chunk, c.row.size - c.got)
+    if r.body.len() != due { fail later("the old server sent ${r.body.len()} bytes instead of $due") }
+    digest(mut c, r.body)
+    if std.mem.replace(mut c.summer, .None) is .Some(s0) { let s = move s0; s.add(r.body); c.summer = .Some(move s) }
+    let before = c.buf.len()
+    // Moved, never cloned: a sealer that runs twice would encrypt twice with one nonce.
+    if std.mem.replace(mut c.seal, .None) is .Some(s0) { let s = move s0; s.feed(r.body, mut c.buf); c.seal = .Some(move s) } else { c.buf.push_bytes(r.body) }
+    c.got += due
+    let tags = false
+    if c.got == c.row.size {
+        check(mut a, mut c)?
+        if std.mem.replace(mut c.seal, .None) is .Some(s0) { let s = move s0; s.finish(mut c.buf) }
+        c.closing = true
+        if !c.row.told { if c.told is .Some(x) { tags = x.tags > 0 } }
+    }
+    c.total += c.buf.len() - before
+    let vid = c.row.vid.clone()
+    t.copy = .Some(move c)
+    if tags {
+        let args: Vec<(str, str)> = [("tagging", "")]
+        args.append_move(vid_args(t, vid))
+        old_call(mut a, id, mut t, .Tags, want("GET", t.bucket.name, t.key, args), now)
+        return
+    }
+    store(mut a, id, mut t, now, mut out)?
+}
+
+/// Runs the MD5 over the data, part by part if the parts are known.
+priv fn digest(mut c: Copy, data: Vec<u8>) {
+    if c.sizes.is_empty() { c.md5.update(data); return }
+    let at: u64 = 0
+    while c.part < c.sizes.len() {
+        let n = std.num.min(c.sizes[c.part] - c.in_part, data.len() - at)
+        c.md5.update(data[at..(at + n)])
+        at += n
+        c.in_part += n
+        if c.in_part < c.sizes[c.part] { return }
+        c.etags.push(std.enc.hex_str(std.mem.replace(mut c.md5, coding.Md5.new()).finish()))
+        c.part += 1
+        c.in_part = 0
+    }
+}
+
+/// Everything came. Is it what the old server once stored?
+priv fn check(mut a: Migrate, mut c: Copy) fails { Stop } {
+    let etag = c.row.etag.clone()
+    let mine = if c.sizes.is_empty() { std.enc.hex_str(std.mem.replace(mut c.md5, coding.Md5.new()).finish()) } else { listing.etag_of(c.etags) }
+    if mine == etag { return }
+    let summed = false
+    if std.mem.replace(mut c.summer, .None) is .Some(s0) && c.told is .Some(x) {
+        let s = move s0
+        let own = s.finish()
+        for w in x.obj.sums {
+            if !w.full || w.kind != own.kind { continue }
+            if w.value != own.value { fail never("its data doesn't match its checksum on the old server") }
+            summed = true
+        }
+    }
+    if summed { return }
+    let sealed = if c.told is .Some(x) { x.sealed } else { false }
+    // Some ETags are no MD5 at all, but nobody can tell which. So the operator is asked once.
+    if (is_md5(etag) || !c.sizes.is_empty()) && !sealed && !accepts(a) { fail never("its data doesn't match its ETag on the old server") }
+    a.n.unverified += 1
+}
+
+// ---- Storing
+
+/// Moves what is here into blobs, as far as there is room. Then asks for more, or commits.
+priv fn store(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
+    let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
+    let c = move c0
+    let owner = base.owner_of(t.bucket.name, t.key)
+    let small = c.closing && c.total <= base.INLINE_MAX && c.cur == 0 && c.pieces.is_empty()
+    while !c.buf.is_empty() && !small {
+        if c.cur == 0 {
+            c.cur = blob_ask(mut a, id, now)
+            t.asks.push(c.cur)
+            c.room = 0
+            c.sent = 0
+            c.crc = 0
+            // The size is only a promise if nothing is added to the bytes.
+            let size = if c.envelope.is_empty() { std.num.min(c.row.size - (c.total - c.buf.len()), base.BLOB_MAX) } else { 0 }
+            out.send(blobs(a), c.cur, .Background, .BlobReq { r: .Open { session: a.session, kind: .Data, owner: owner.clone(), size } })
+        }
+        let n = std.num.min(std.num.min(c.buf.len(), c.room), base.BLOB_MAX - c.sent)
+        if n == 0 { break }
+        let all = std.mem.take(mut c.buf)
+        c.buf = all.slice(n, all.len())
+        all.truncate(n)
+        c.crc = coding.crc32(c.crc, all)
+        c.sent += n
+        c.room -= n
+        out.send(blobs(a), c.cur, .Background, .BlobReq { r: .Chunk { data: move all } })
+        if c.sent == base.BLOB_MAX { close(a, mut c, mut out) }
+    }
+    if c.closing && c.buf.is_empty() && c.cur != 0 { close(a, mut c, mut out) }
+    let hungry = !c.closing && c.buf.is_empty() && !(t.step is .Body && waits_old(a, t))
+    let ready = c.closing && c.cur == 0 && (c.buf.is_empty() || small)
+    let body: Vec<base.Extent> = []
+    for p in c.pieces { if p.blob is .Some(b) { body.push(.Whole { blob: b }) } else { ready = false } }
+    if hungry { t.copy = .Some(move c); get_more(mut a, id, mut t, now); return }
+    if !ready { if c.closing { t.step = .Store }; t.copy = .Some(move c); return }
+    if !c.buf.is_empty() { body.push(.Inline { data: std.mem.take(mut c.buf) }) }
+    let .Some(told) = c.told else { fail .Moved }
+    let o = told.obj.clone()
+    o.vid = c.row.vid.clone()
+    o.modified_ms = c.row.modified_ms
+    o.body = move body
+    o.crypt = c.envelope.clone()
+    if c.row.told { o.tags = c.row.tags.clone(); o.lock = c.row.lock }
+    // s0 encrypts part by part, so an object that was encrypted here as one piece has no parts.
+    if c.envelope.is_empty() {
+        for i in 0..c.etags.len() { o.parts.push(base.Part { n: i.to_u32() + 1, size: c.sizes[i], etag: c.etags[i].clone(), modified_ms: o.modified_ms, body: [], sums: [], crypt: [] }) }
+    }
+    if o.parts.is_empty() { o.sums.retain { s => s.full } }
+    meta_commit(mut a, id, mut t, .Put { bucket: t.bucket.name.clone(), key: t.key.clone(), obj: move o, cond: c.over.clone(), import: true }, now, mut out)
+}
+/// Whether the next chunk is already on its way.
+priv fn waits_old(a: Migrate, t: Task) -> bool { for x in t.asks { if a.asks.get_view(x) is .Some(k) && k.what is .Old { .. } { return true } }; false }
+
+priv fn close(a: Migrate, mut c: Copy, mut out: base.Out) {
+    out.send(blobs(a), c.cur, .Background, .BlobReq { r: .Close })
+    c.pieces.push(Piece { id: c.cur, len: c.sent, crc: c.crc, blob: .None })
+    c.cur = 0
+}
+/// A blob is safe. What the disks hold must be what we sent, or the object must not exist.
+priv fn stored(mut t: Task, ask: u64, blob: base.BlobRef, crc: u32) fails { Stop } {
+    let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
+    let c = move c0
+    let ok = false
+    for p in mut c.pieces { if p.id == ask && p.crc == crc && p.len == blob.len { p.blob = .Some(blob); ok = true } }
+    t.copy = .Some(move c)
+    if !ok { fail later("the blob store returned another checksum") }
+}
