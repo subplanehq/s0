@@ -124,14 +124,14 @@ The effect on a whole server hasn't been measured.
 
 ## What is connected
 
-On 2026-12-23:
+On 2026-12-24:
 
 | Piece | State |
 |---|---|
-| Plain uploads, downloads, HEAD, and copies of whole objects | Call `src/crypt`. No test runs them with encryption through the S3 part yet |
-| Multipart uploads | `begin_part` and `open_part` are ready. The S3 part still refuses encrypted ones |
+| Uploads, downloads, HEAD and copies | Work with all three kinds of keys. Tested through the S3 part, and with the AWS client on simulated storage |
+| Multipart uploads | The same. Completing one that has a customer key needs that key too |
 | Key file and Vault | `load` is ready. The server doesn't read a key file yet, so only customer keys can work |
-| Users' secret keys | `seal_doc` and `open_doc` are ready. **Nothing calls them, so these keys are still stored as plain text** |
+| Users' secret keys | The S3 part encrypts them if the server has the key `s0`. **Without a key file they are stored as plain text.** So are keys made before the file existed, and the first root key, until they are written again |
 
 ## Tested, and not
 
