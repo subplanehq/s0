@@ -1,0 +1,149 @@
+/// Random bytes for everything that reads the disk, and random operations for the two tables in memory.
+namespace disk
+
+/// Changes one random byte.
+priv fn spoil(mut b: Vec<u8>, i: u64, by: u8) { b[i] = b[i] ^ (by | 1) }
+
+test "no bytes trap the readers" {
+    verify.property(seed: 11, trials: 2000) { mut t =>
+        let n = t.pick(9000)
+        let b: Vec<u8> = []
+        let few = t.bool()
+        for _ in 0..n { b.push(if few { t.pick(2).to_u8() } else { t.draw<u8>() }) }
+        // A right start gets further.
+        let magics = [SUPER_MAGIC, SEG_MAGIC, LIST_MAGIC, REC_MAGIC]
+        if n >= 4 { let m = magics[t.pick(4)]; for i in 0u64..4 { b[i] = (m >> (8 * i).to_u32() & 255).to_u8() } }
+        let none = (try { get_super(b)?.is_none() } catch { Newer {} => true })
+        let _ = get_dead(b)
+        let _ = unpack_head(b)
+        let _ = claimed_no(b)
+        none && get_seg(b, 1).is_none() && get_tail(b, 1, 1).is_none() && get_rec(b, 1, 1, 1).is_none() && get_list(b, t.pick(200), 5).is_none()
+    }
+}
+
+test "super blocks and segment heads come back, and one wrong byte is noticed" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        let s = t.draw<Super>()
+        let one = put_super(s)
+        let all: Vec<u8> = Vec.zeroed_u8(base.BLOCK * 2)
+        let at = s.seq % 2 * base.BLOCK
+        all.copy_from_slice(at, one, 0, base.BLOCK)
+        let good = try { get_super(all)? == .Some(s) } catch { Newer {} => false }
+        spoil(mut all, at + t.pick(base.BLOCK), t.draw<u8>())
+        let gone = try { get_super(all)?.is_none() } catch { Newer {} => false }
+        let h = t.draw<SegHead>()
+        let b = put_seg(h, 77)
+        let same = get_seg(b, 77) == .Some(h) && get_seg(b, 78).is_none()
+        spoil(mut b, t.pick(64), t.draw<u8>())
+        good && gone && same && get_seg(b, 77).is_none()
+    }
+}
+
+test "lists and records come back, and one wrong byte is noticed" {
+    verify.property(seed: 13, trials: 400) { mut t =>
+        let es: Vec<Entry> = []
+        for _ in 0..t.pick(200) { es.push(t.draw<Entry>()) }
+        let b = put_list(es, 9, 77)
+        let last = b.len() - base.BLOCK
+        let Option.Some((n, sum)) = get_tail(b[last..], 9, 77) else { return false }
+        let same = n == es.len() && get_list(b[0..last], n, sum) == .Some(es) && get_tail(b[last..], 8, 77).is_none() && get_tail(b[last..], 9, 78).is_none()
+        if last > 0 { spoil(mut b, t.pick(last), t.draw<u8>()); same = same && get_list(b[0..last], n, sum).is_none() }
+        spoil(mut b, last + t.pick(64), t.draw<u8>())
+        same = same && get_tail(b[last..], 9, 77).is_none()
+
+        let data = bytes_of(t.pick(1000), t.pick(5000))
+        let head = base.encode(head_of(5, 3, data))
+        let r = Rec { kind: .Small, shard: 3, order: t.draw<u64>(), head: head.len().to_u32(), len: data.len().to_u32(), ext: 0, batch: t.draw<u32>() }
+        let out = std.bytes.Bytes.new()
+        put_rec(mut out, r, 9, 40, 77, head, data)
+        let c = std.bytes.Bytes.into_vec(move out)
+        let back = get_rec(c, 9, 40, 77) == .Some(r) && rec_data(c, r) == .Some(data.view_of()) && unpack_head(rec_head(c, r)) is .Some(h) && sums_match(h.own, 0, data)
+        // Another place, segment or disk.
+        let other = get_rec(c, 9, 41, 77).is_none() && get_rec(c, 8, 40, 77).is_none() && get_rec(c, 9, 40, 78).is_none()
+        spoil(mut c, t.pick(HEAD + head.len()), t.draw<u8>())
+        same && back && other && get_rec(c, 9, 40, 77).is_none()
+    }
+}
+
+/// The index against a plain list. `mistake`: equal hashes overwrite each other.
+priv fn index_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "index", seed: 14, trials: 60 }) { mut t =>
+        let x = Index.new()
+        let all: Vec<(u64, Spot)> = []
+        // Few tables and few hashes, so that they fill up, and some are equal.
+        let hashes: Vec<u64> = []
+        for _ in 0..1 + t.pick(300) { hashes.push((t.draw<u64>() >> 11) | (t.pick(2) << 63)) }
+        let next: u64 = 0
+        for _ in 0..600 {
+            let h = hashes[t.pick(hashes.len())]
+            let to = Spot { place: if t.pick(9) == 0 { PLACE_MAX - next } else { next }, units: t.pick(256).to_u32(), large: t.bool() }
+            next += 1
+            match t.pick(4) {
+                0 => if !all.is_empty() { let i = t.pick(all.len()); if !x.drop(all[i].0, all[i].1.place) { return false }; let _ = try all.swap_remove(i) },
+                1 => if !all.is_empty() { let i = t.pick(all.len()); if !x.moved(all[i].0, all[i].1.place, to) { return false }; all[i] = (all[i].0, to) },
+                _ => {
+                    if mistake && all.any({ e => e.0 == h }) { continue }
+                    x.add(h, to)
+                    all.push((h, to))
+                    if mistake { all.push((h, to)) }
+                }
+            }
+        }
+        if x.len() != all.len() { return false }
+        for h in hashes {
+            let want: Vec<u64> = []
+            for (g, s) in all { if g == h { want.push(s.place) } }
+            let got: Vec<u64> = []
+            let k: u64 = 0
+            while x.nth(h, k) is .Some(s) { if !all.any({ e => e.0 == h && e.1 == s }) || !x.is_at(h, s.place) { return false }; got.push(s.place); k += 1 }
+            want.sort()
+            got.sort()
+            if want != got || x.is_at(h, next + 5) { return false }
+        }
+        true
+    }
+}
+test "the index answers like a list" {
+    index_agrees(false).assert_ok()
+    verify.breaks("counted twice", index_agrees(true), .{}).assert_caught()
+}
+
+/// Free space against a list of flags.
+priv fn space_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "space", seed: 15, trials: 60 }) { mut t =>
+        let s = Space.new()
+        let limit = 1 + t.pick(9000)
+        let used: Vec<bool> = Vec.filled(limit, false)
+        let runs: Vec<(u64, u64)> = []
+        let long = 1 + t.pick(400)
+        for _ in 0..300 {
+            if t.pick(5) < 2 && !runs.is_empty() {
+                let i = t.pick(runs.len())
+                let (at, n) = runs[i]
+                if !s.all(at, n) { return false }
+                s.give(at, n)
+                for b in at..at + n { used[b] = false }
+                let _ = try runs.swap_remove(i)
+                continue
+            }
+            let n = 1 + t.pick(long)
+            let got = s.find(n, if mistake { limit + 1 } else { limit })
+            if got is .Some(at) {
+                if at + n > limit { return false }
+                for b in at..at + n { if used[b] { return false }; used[b] = true }
+                runs.push((at, n))
+            } else {
+                let run: u64 = 0
+                for b in 0..limit { run = if used[b] { 0 } else { run + 1 }; if run >= n { return false } }
+            }
+        }
+        let count: u64 = 0
+        let top: u64 = 0
+        for b in 0..limit { if used[b] { count += 1; top = b + 1 }; if s.any(b, 1) != used[b] { return false } }
+        count == s.used() && top == s.top()
+    }
+}
+test "free space answers like a list of flags" {
+    space_agrees(false).assert_ok()
+    verify.breaks("one block past the end", space_agrees(true), .{}).assert_caught()
+}
