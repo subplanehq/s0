@@ -16,29 +16,30 @@ fi
 
 # These parts compute a lot, so their tests run optimized. The groups run side by side, each with its own store,
 # because a store runs one test command at a time. They should take about equally long.
-groups="disk|restore repair gc raft|sim replicate control wal|blob s3 meta place migrate table coding notify wire"
+groups="disk repair gc|restore raft|sim replicate control wal|blob s3 meta place migrate table coding notify wire"
 store=
 find_store() { # the store of one part, or nothing for a part that runs in the main store
     store=$(echo "$groups" | tr '|' '\n' | grep -nw -- "$1" | cut -d: -f1)
 }
+seed() { # GROUP: hands the main store's answers to the group's, which saves checking everything again there
+    mkdir -p ".blood/store-$1"
+    rm -rf ".blood/store-$1/k2" ".blood/store-$1/k2-cache"
+    cp -r .blood/store-main/k2 .blood/store-main/k2-cache ".blood/store-$1"
+}
 optimized() { # GROUP PART...
     db=.blood/store-$1; shift
-    if [ ! -d "$db" ] && [ -d .blood/store-main/k2 ]; then
-        rm -rf "$db.new"; mkdir "$db.new"; cp -r .blood/store-main/k2* "$db.new"; rm -rf "$db.new/k2-objects" "$db.new/k2-tests"; mv "$db.new" "$db"
-    fi
-    # Only a check of everything saves its answers. Without it, every later test run works them out again.
-    blood --db "$db" check && blood --db "$db" test $(printf 'src/%s ' "$@") --release
+    blood --db "$db" test $(printf 'src/%s ' "$@") --release
 }
+blood pkg fetch
+blood check
 if [ $# -gt 0 ]; then
     for part in "$@"; do
         find_store "$part"
-        if [ -n "$store" ]; then optimized "$store" "$part"; else blood test "src/$part"; fi
+        if [ -n "$store" ]; then seed "$store"; optimized "$store" "$part"; else blood test "src/$part"; fi
     done
     exit
 fi
 
-blood pkg fetch
-blood check
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 rest() {
@@ -50,6 +51,7 @@ rest() {
     blood test $parts && blood build server.main -o .blood/s0
 }
 start() { log=$logs/$1; shift; { "$@" > "$log" 2>&1 && touch "$log.ok"; } & }
+for name in $(seq "$(echo "$groups" | tr '|' '\n' | wc -l)"); do seed "$name"; done
 start rest rest
 IFS='|'; n=0
 for group in $groups; do
