@@ -7,6 +7,8 @@
 ///     five more per disk   one that writes and four that read, see `worker.blood`
 ///     one more             the links to other machines, if there is an address for them
 ///     the last             counters, health and the audit log
+///
+/// Calls to other servers have threads without a seat, see `calls.blood`.
 namespace server
 
 pub trait Crew {
@@ -16,6 +18,10 @@ pub trait Crew {
     fn hand(mut c: Self, now: base.Now, move m: base.Mail, mut out: base.Out);
     /// Tells every actor the time, and adds what they send to `todo`.
     fn tick(mut c: Self, now: base.Now, mut todo: Vec<base.Mail>);
+    /// Calls to other servers that may start now, see `calls.blood`.
+    fn errands(mut c: Self) -> Vec<Errand>;
+    /// The result of one of them.
+    fn returned(mut c: Self, now: base.Now, move r: Return, mut todo: Vec<base.Mail>);
     /// Cluster state that the thread should now write to every data folder.
     fn news(mut c: Self) -> Option<Saved>;
     /// Lines for the operator, or nothing.
@@ -130,6 +136,8 @@ impl Crew for Gateway {
         tick_one(mut c.s3, base.at_lane(c.s3.me.node, .S3, c.s3.me.lane), now, mut todo)
         if !c.blobs.is_empty() { tick_one(mut c.blobs[0], base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane), now, mut todo) }
     }
+    fn errands(mut c: Gateway) -> Vec<Errand> { let _ = c.s3.me; [] }
+    fn returned(mut c: Gateway, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.s3.me, now.mono, r.n, todo.len()) }
     fn news(mut c: Gateway) -> Option<Saved> { let _ = c.s3.me; .None }
     fn notice(mut c: Gateway) -> str { let _ = c.s3.me; "" }
     fn ready(c: Gateway) -> bool { let _ = c.s3.me; true }
@@ -173,6 +181,8 @@ impl Crew for MemoryStore {
         tick_one(mut c.log, base.at(c.node, .Log), now, mut todo)
         tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
     }
+    fn errands(mut c: MemoryStore) -> Vec<Errand> { let _ = c.node; [] }
+    fn returned(mut c: MemoryStore, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.node, now.mono, r.n, todo.len()) }
     fn news(mut c: MemoryStore) -> Option<Saved> { let _ = c.node; .None }
     fn notice(mut c: MemoryStore) -> str { let _ = c.node; "" }
     fn ready(c: MemoryStore) -> bool { let _ = c.node; true }
@@ -180,17 +190,18 @@ impl Crew for MemoryStore {
 }
 
 /// The store of a machine with data disks. `M` is the `Meta` actor.
+/// `random` is fresh from the system, and `ring` has the server's encryption keys.
 /// A machine that doesn't vote has no Raft log. `voter` is its number as a voter, or 0.
-pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, roots: Vec<base.Mail>, old: bool }
+pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, roots: Vec<base.Mail>, old: bool }
 
-pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, seed: u64) -> DiskStore<M> {
+pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32]) -> DiskStore<M> {
     let node = c.me.node
     let old = !c.state.id.is_empty()
     let logs: Vec<raft.Raft> = []
     let voter: u32 = 0
     if move r is .Some(x) { voter = x.me.id; logs.push(move x) }
-    let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), seed)
-    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), roots: [], old }
+    let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), std.bytes.load_u64_le(random, 0))
+    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), roots: [], old }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
@@ -208,6 +219,7 @@ impl<M: base.Actor> Crew for DiskStore<M> {
             .Lifecycle => base.Actor.on_mail(mut c.life, now, move m, mut out),
             .Repair => base.Actor.on_mail(mut c.repair, now, move m, mut out),
             .Gc => base.Actor.on_mail(mut c.gc, now, move m, mut out),
+            .Migrate => base.Actor.on_mail(mut c.mover, now, move m, mut out),
             _ => refuse(move m, mut out),
         }
     }
@@ -218,6 +230,17 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         tick_one(mut c.repair, base.at(c.node, .Repair), now, mut todo)
         tick_one(mut c.gc, base.at(c.node, .Gc), now, mut todo)
         tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
+        tick_one(mut c.mover, base.at(c.node, .Migrate), now, mut todo)
+    }
+    fn errands(mut c: DiskStore<M>) -> Vec<Errand> {
+        let all: Vec<Errand> = []
+        for j in migrate.jobs(mut c.mover) { all.push(Errand { role: .Migrate, n: j.id, call: move j.call }) }
+        all
+    }
+    fn returned(mut c: DiskStore<M>, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) {
+        let out = base.Out.new(base.at(c.node, r.role))
+        if r.role is .Migrate { migrate.finished(mut c.mover, now, migrate.Done { id: r.n, reply: move r.got }, mut out) }
+        todo.append_move(move out.mail)
     }
     fn news(mut c: DiskStore<M>) -> Option<Saved> {
         let .Some((state, at)) = c.control.take_saved() else { return .None }

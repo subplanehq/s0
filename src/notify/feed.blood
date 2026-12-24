@@ -1,0 +1,227 @@
+/// Reads one of the two event queues on the leader and says how far everything is done. `Notify` and `Replicate`
+/// share it, and decide themselves what an event leads to.
+///
+/// 1. An event is written by the same log entry as the change, and stays there until it is acknowledged.
+/// 2. An event is acknowledged only when it and all events before it are done. After a failure or on a new leader,
+///    everything that isn't acknowledged comes again: an event may be handled twice, but never not at all.
+namespace notify
+
+/// Events asked for at once, and events kept in memory.
+priv const PAGE: u32 = 1000
+pub const WINDOW: u64 = 50_000
+/// Microseconds: between two looks for events, after a refusal, and until an answer counts as lost.
+priv const POLL: u64 = 250_000
+priv const PAUSE: u64 = 1_000_000
+pub const SILENT: u64 = 60_000_000
+/// How often targets are read again.
+priv const REFRESH: u64 = 5_000_000
+
+/// Planted mistakes, for tests only.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Acknowledges what was read, not what was done.
+    AckRead
+    /// Acknowledges up to the newest event that is done, although older ones still wait.
+    AckNewest
+    /// Takes any answer for a success.
+    AnyAnswer
+}
+
+/// First in, first out.
+pub struct Line { items: Vec<u64>, head: u64 }
+pub fn Line.new() -> Line { Line { items: [], head: 0 } }
+pub fn Line.len(l: Line) -> u64 { l.items.len() - l.head }
+pub fn Line.push(mut l: Line, x: u64) { l.items.push(x) }
+pub fn Line.first(l: Line) -> Option<u64> { if l.head == l.items.len() { .None } else { .Some(l.items[l.head]) } }
+pub fn Line.take(mut l: Line) -> Option<u64> {
+    let .Some(x) = l.first() else { return .None }
+    l.head += 1
+    if l.head > 64 && l.head * 2 > l.items.len() { l.items.drop_front(l.head); l.head = 0 }
+    .Some(x)
+}
+
+priv enum Stage { Rest, Targets, Events, Buckets }
+
+/// What the caller has to act on.
+pub enum News {
+    Nothing
+    /// Another machine leads, or nobody answers. Forget everything: whoever leads begins with the oldest event that isn't acknowledged.
+    Lost
+    Targets { docs: Vec<base.Doc> }
+    /// Call `hold` for each event that leads to something, before the feed gets its next call. `None` is a bucket that is gone.
+    Events { events: Vec<base.Event>, buckets: Vec<(str, Option<base.Bucket>)> }
+}
+
+pub struct Feed {
+    pub me: base.Addr
+    pub flaw: Flaw
+    queue: base.Queue
+    now: base.Now
+    stage: Stage
+    due: u64
+    asked: u64
+    since: u64
+    last_id: u64
+    /// The newest event that was read, and up to where everything was reported as done.
+    read: u64
+    acked: u64
+    newest: u64
+    ack_id: u64
+    ack_since: u64
+    /// When `Meta` last answered as the leader, or 0. And when this machine began to lead.
+    pub heard: u64
+    pub leads_since: u64
+    fresh: Vec<base.Event>
+    buckets: Vec<(str, Option<base.Bucket>)>
+    looked: u64
+    /// The numbers of the held events, in order, and how many targets each still waits for.
+    order: Line
+    left: Map<u64, u32>
+}
+
+pub fn Feed.new(me: base.Addr, queue: base.Queue) -> Feed {
+    Feed { me, flaw: .None, queue, now: base.Now { mono: 0, wall: 0 }, stage: .Rest, due: 0, asked: 0, since: 0, last_id: 0, read: 0, acked: 0, newest: 0, ack_id: 0, ack_since: 0,
+        heard: 0, leads_since: 0, fresh: [], buckets: [], looked: 0, order: Line.new(), left: Map.new() }
+}
+
+/// Numbers for mail and jobs. They are never used twice, so an answer to something forgotten finds nobody.
+pub fn Feed.next_id(mut f: Feed) -> u64 { f.last_id += 1; f.last_id }
+
+priv fn Feed.ask(mut f: Feed, move stage: Stage, move r: base.MetaReq, mut out: base.Out) {
+    f.stage = move stage
+    f.asked = f.next_id()
+    f.since = f.now.mono
+    out.send(base.at(f.me.node, .Meta), f.asked, .Background, .MetaReq { r: move r })
+}
+/// s0's own changes. `Meta` doesn't remember them, so doing one twice has to be harmless.
+pub fn Feed.commit(mut f: Feed, move c: base.Change, mut out: base.Out) -> u64 {
+    let id = f.next_id()
+    out.send(base.at(f.me.node, .Meta), id, .Background, .MetaReq { r: .Commit { req: base.ReqId { session: 0, seq: id, client: (0, 0) }, docs: 0, change: move c } })
+    id
+}
+
+priv fn Feed.rest(mut f: Feed, pause: u64) {
+    f.stage = .Rest
+    f.asked = 0
+    f.fresh = []
+    f.buckets = []
+    f.due = f.now.mono + pause
+}
+priv fn Feed.give_up(mut f: Feed) -> News {
+    f.rest(PAUSE)
+    f.read = 0
+    f.acked = 0
+    f.newest = 0
+    f.ack_id = 0
+    f.heard = 0
+    f.leads_since = 0
+    f.looked = 0
+    f.order = Line.new()
+    f.left = Map.new()
+    .Lost
+}
+
+/// The event waits for `n` targets.
+pub fn Feed.hold(mut f: Feed, seq: u64, n: u32) requires n > 0 { f.order.push(seq); f.left.insert(seq, n) }
+/// One of them is done. True if it was the last.
+pub fn Feed.settle(mut f: Feed, seq: u64) -> bool {
+    let .Some(n) = f.left.remove(seq) else { return false }
+    if n > 1 { f.left.insert(seq, n - 1); return false }
+    f.newest = std.num.max(f.newest, seq)
+    true
+}
+pub fn Feed.waiting(f: Feed) -> u64 { f.left.len() }
+pub fn Feed.oldest(f: Feed) -> Option<u64> { f.order.first() }
+/// Reads targets and events as soon as possible.
+pub fn Feed.hurry(mut f: Feed) { f.due = 0; f.looked = 0 }
+
+/// Goes on with the bucket that isn't known yet, or hands over the events.
+priv fn Feed.next_bucket(mut f: Feed, mut out: base.Out) -> News {
+    for e in f.fresh {
+        if f.buckets.any({ b => b.0 == e.bucket }) { continue }
+        let name = e.bucket.clone()
+        f.ask(.Buckets, .GetBucket { name }, mut out)
+        return .Nothing
+    }
+    let events = std.mem.take(mut f.fresh)
+    let buckets = std.mem.take(mut f.buckets)
+    f.rest(if events.len() >= PAGE.to_u64() { 0 } else { POLL })
+    if events.is_empty() { return .Nothing }
+    f.read = events[events.len() - 1].seq
+    .Events { events: move events, buckets: move buckets }
+}
+
+/// Takes an answer of `Meta`. `None` if it belongs to somebody else.
+pub fn Feed.hear(mut f: Feed, now: base.Now, id: u64, r: base.MetaRsp, mut out: base.Out) -> Option<News> {
+    f.now = now
+    if id == 0 { return .None }
+    if id == f.ack_id {
+        f.ack_id = 0
+        // If it didn't work, the next one says the same again.
+        if !(r is .Done { .. }) { f.acked = 0 }
+        return .Some(if r is .Failed { fault: .NotLeader { .. } } { f.give_up() } else { .Nothing })
+    }
+    if id != f.asked { return .None }
+    .Some(match r {
+        .Docs { docs, .. } if f.stage is .Targets => {
+            f.looked = now.mono
+            f.lead()
+            if f.left.len() >= WINDOW { f.rest(PAUSE) } else { f.look(mut out) }
+            News.Targets { docs: docs.clone() }
+        }
+        .Events { events } if f.stage is .Events => {
+            f.lead()
+            f.fresh = events.clone()
+            f.buckets = []
+            f.next_bucket(mut out)
+        }
+        .Bucket { bucket: b } if f.stage is .Buckets => { f.buckets.push((b.name.clone(), .Some(b.clone()))); f.next_bucket(mut out) }
+        .Failed { fault } => match fault {
+            .NotLeader { .. } => f.give_up(),
+            .S3 { code, .. } if code == "NoSuchBucket" && (f.stage is .Buckets) => {
+                for e in f.fresh { if !f.buckets.any({ b => b.0 == e.bucket }) { f.buckets.push((e.bucket.clone(), .None)); break } }
+                f.next_bucket(mut out)
+            }
+            _ => { f.rest(PAUSE); .Nothing }
+        },
+        _ => .Nothing,
+    })
+}
+priv fn Feed.lead(mut f: Feed) {
+    f.heard = f.now.mono
+    if f.leads_since == 0 { f.leads_since = f.now.mono }
+}
+priv fn Feed.look(mut f: Feed, mut out: base.Out) {
+    let after = f.read
+    let queue = f.queue
+    f.ask(.Events, .Events { queue, after, max: PAGE }, mut out)
+}
+
+/// Call it in every `on_time`.
+pub fn Feed.tick(mut f: Feed, now: base.Now, mut out: base.Out) -> News {
+    f.now = now
+    f.acknowledge(mut out)
+    if !(f.stage is .Rest) { return if now.mono - f.since > SILENT { f.give_up() } else { .Nothing } }
+    if now.mono < f.due { return .Nothing }
+    if f.looked == 0 || now.mono - f.looked > REFRESH { f.ask(.Targets, .ListDocs { space: SPACE }, mut out) }
+    else if f.left.len() < WINDOW { f.look(mut out) }
+    else { f.due = now.mono + PAUSE }
+    .Nothing
+}
+
+/// Tells `Meta` how far everything is done.
+priv fn Feed.acknowledge(mut f: Feed, mut out: base.Out) {
+    while f.order.first() is .Some(seq) && !f.left.contains(seq) { let _ = f.order.take() }
+    let upto = match f.flaw {
+        .AckRead => f.read,
+        .AckNewest => f.newest,
+        _ => if f.order.first() is .Some(seq) { seq - 1 } else { f.read },
+    }
+    if f.ack_id != 0 && f.now.mono - f.ack_since > SILENT { f.ack_id = 0; f.acked = 0 }
+    if f.ack_id != 0 || upto <= f.acked || f.now.mono - f.ack_since < POLL { return }
+    f.acked = upto
+    f.ack_since = f.now.mono
+    let queue = f.queue
+    f.ack_id = f.commit(.AckEvents { queue, upto }, mut out)
+}
