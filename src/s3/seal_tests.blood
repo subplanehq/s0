@@ -163,13 +163,59 @@ test "parts are encrypted as the upload was started" {
     assert c.status == 200
     let finish_z = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${between(c.text(), "<ETag>&quot;", "&quot;")}</ETag></Part></CompleteMultipartUpload>"
     assert call(mut r, "POST", "/box/z?uploadId=$id", own_key(1, false), bytes(finish_z)).status == 400
-    assert call(mut r, "POST", "/box/z?uploadId=$id", [], bytes(finish_z)).status == 400
     let done = call(mut r, "POST", "/box/z?uploadId=$id", own_key(3, false), bytes(finish_z))
     let named: u64 = 0
     for h in done.headers { if h.0 == "x-amz-server-side-encryption-customer-algorithm" { named += 1 } }
     assert named == 1
     assert done.status == 200
     assert call(mut r, "GET", "/box/z", own_key(3, false), []).body == whole.slice(5_299_990, 5_300_010)
+}
+
+test "completing an upload with a customer's key needs the key only if there are checksums" {
+    let r = sealed_rig(false)
+    for sums in [false, true] {
+        let start = own_key(3, false)
+        if sums { start.push(("x-amz-checksum-algorithm", "SHA256")) }
+        let id = between(call(mut r, "POST", "/box/z?uploads", start, []).text(), "<UploadId>", "</UploadId>")
+        let p = call(mut r, "PUT", "/box/z?partNumber=1&uploadId=$id", own_key(3, false), [5])
+        assert p.status == 200
+        let sum = if sums { "<ChecksumSHA256>${p.header("x-amz-checksum-sha256")}</ChecksumSHA256>" } else { "" }
+        let list = bytes("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p.header("etag")}</ETag>$sum</Part></CompleteMultipartUpload>")
+        assert call(mut r, "POST", "/box/z?uploadId=$id", own_key(1, false), list).status == 400
+        let bare = call(mut r, "POST", "/box/z?uploadId=$id", [], list)
+        if sums {
+            assert bare.status == 400 && bare.text().contains("InvalidArgument")
+            assert call(mut r, "POST", "/box/z?uploadId=$id", own_key(3, false), list).status == 200
+        } else { assert bare.status == 200 }
+        assert call(mut r, "GET", "/box/z", own_key(3, false), []).body == [5]
+    }
+}
+
+test "blocking customers' keys stops uploads that began with one" {
+    let r = sealed_rig(false)
+    let id = between(call(mut r, "POST", "/box/z?uploads", own_key(3, false), []).text(), "<UploadId>", "</UploadId>")
+    let p = call(mut r, "PUT", "/box/z?partNumber=1&uploadId=$id", own_key(3, false), [5])
+    assert p.status == 200
+    let block = "<ServerSideEncryptionConfiguration><Rule><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes></Rule></ServerSideEncryptionConfiguration>"
+    assert call(mut r, "PUT", "/box?encryption", [], bytes(block)).status == 200
+    let list = bytes("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${p.header("etag")}</ETag></Part></CompleteMultipartUpload>")
+    assert call(mut r, "PUT", "/box/z?partNumber=2&uploadId=$id", own_key(3, false), [5]).status == 403
+    for k in [own_key(3, false), []] { assert call(mut r, "POST", "/box/z?uploadId=$id", k, list).status == 403 }
+    assert call(mut r, "DELETE", "/box/z?uploadId=$id", [], []).status == 204
+}
+
+test "a bucket says that customers' keys are blocked if the operator blocks them" {
+    let r = sealed_rig(false)
+    assert call(mut r, "GET", "/box?encryption", [], []).status == 404
+    r.a.ring.customer_opt_in = true
+    let g = call(mut r, "GET", "/box?encryption", [], [])
+    assert g.status == 200 && g.text().contains("<BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes>")
+    // It says no more than what may be set.
+    assert call(mut r, "PUT", "/box?encryption", [], g.body).status == 200
+    assert call(mut r, "PUT", "/box/k", own_key(1, false), [1]).status == 403
+    assert call(mut r, "PUT", "/box?encryption", [], bytes(std.text.replace(g.text(), "SSE-C", "NONE"))).status == 200
+    assert call(mut r, "PUT", "/box/k", own_key(1, false), [1]).status == 200
+    assert call(mut r, "GET", "/none?encryption", [], []).status == 404
 }
 
 test "an operator can have everything encrypted" {

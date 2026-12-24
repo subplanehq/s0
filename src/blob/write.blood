@@ -34,9 +34,8 @@ priv struct Write {
     behind: Option<u64>
     stream: bool
     size: u64
-    /// Came from the client but isn't coded yet: `buf[done..]`.
-    buf: Vec<u8>
-    done: u64
+    /// Came from the client but isn't coded yet.
+    feed: Feed
     /// Bytes received, granted, and the length of each shard so far.
     len: u64
     granted: u64
@@ -48,16 +47,18 @@ priv struct Write {
     sums: Sums
     lanes: Vec<Lane>
     tries: u64
+    /// When a better group was last looked for.
+    looked: u64
     full: bool
     moved: u64
 }
 
 priv fn kept(w: Write) -> u64 {
-    let n = w.buf.len() - w.done
+    let n = w.feed.left
     for s in w.stripes { n += s.real }
     n
 }
-priv fn over(w: Write) -> bool { w.closed && w.done == w.buf.len() }
+priv fn over(w: Write) -> bool { w.closed && w.feed.left == 0 }
 priv fn equal(w: Write) -> bool { !w.stream && (w.kind is .Data) && w.len <= 1048576 && w.code.data() > 1 }
 priv fn ref_of(w: Write) -> base.BlobRef {
     base.BlobRef { id: w.id, group: w.group, code: w.code, unit: if equal(w) { 0 } else { 131072 }, len: w.len }
@@ -86,9 +87,11 @@ priv enum Push {
 priv fn start_write(mut a: Blob, name: Name, class: base.Class, session: u64, kind: base.BlobKind, owner: Vec<u8>, size: u64, whole: bool, now: base.Now, mut out: base.Out) -> u64 {
     let t = next(mut a)
     let w = Write { name, class, session, kind, owner: owner.clone(), id: base.BlobId { session, seq: 0 }, group: 0, code: .C44, ver: 0, behind: .None, stream: false,
-        size, buf: [], done: 0, len: 0, granted: if whole { std.u64.MAX } else { 0 }, cut: 0, closed: false, told: false, stripes: [], sums: Sums.new(0), lanes: [], tries: 0,
+        size, feed: new_feed(false), len: 0, granted: if whole { std.u64.MAX } else { 0 }, cut: 0, closed: false, told: false, stripes: [], sums: Sums.new(0), lanes: [], tries: 0, looked: 0,
         full: false, moved: now.mono }
     if !place_write(mut a, mut w, now) { say(name, .Failed { fault: .Unprotected }, mut out); a.failed += 1; return 0 }
+    // What came whole and is longer than one stripe stays until it is safe, in case it has to move to another group.
+    w.feed.keep = whole && w.stream
     a.names.insert(name, t)
     a.writes.insert(t, move w)
     with_write(mut a, t, now, mut out, .Tick)
@@ -97,7 +100,7 @@ priv fn start_write(mut a: Blob, name: Name, class: base.Class, session: u64, ki
 
 /// Gives a write a group and an ID. False if no group can keep the promise now.
 priv fn place_write(mut a: Blob, mut w: Write, now: base.Now) -> bool {
-    let .Some(g) = pick_group(mut a, w.kind, now) else { return false }
+    let .Some((g, _)) = pick_group(mut a, w.kind, now) else { return false }
     w.group = g.id
     w.code = g.code
     w.ver = a.state.map_ver
@@ -113,17 +116,16 @@ priv fn place_write(mut a: Blob, mut w: Write, now: base.Now) -> bool {
 }
 
 /// Takes a write out, tells it what happened, moves it on, and puts it back unless it is over.
-priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, p: Push) {
+priv fn with_write(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, move p: Push) {
     let .Some(w) = a.writes.remove(t) else { return }
-    let keep = match p {
-        .Whole { data } => { w.len = data.len(); w.buf = data.clone(); w.closed = true; w.len <= base.BLOB_MAX || refuse(mut a, mut w, .Damaged, mut out) }
+    let keep = match move p {
+        .Whole { data } => { w.len = data.len(); add(mut w.feed, move data); w.closed = true; w.len <= base.BLOB_MAX || refuse(mut a, mut w, .Damaged, mut out) }
         .Chunk { data } => {
             if w.closed { true }
             else if w.len + data.len() > w.granted { refuse(mut a, mut w, .Busy, mut out) }
             else {
                 w.len += data.len()
-                if w.done > 0 { w.buf = part_of(w.buf, w.done, w.buf.len()); w.done = 0 }
-                w.buf.append_copy(data)
+                add(mut w.feed, move data)
                 true
             }
         }
@@ -165,11 +167,11 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
             let id = new_ask(mut a, t, i.to_u8(), disk, what, class, now)
             w.lanes[i].ask = id
             w.lanes[i].touched = true
-            tell_disk(a, disk, id, class, r.clone(), mut out)
+            tell_disk(a, disk, id, class, move r, mut out)
         }
         drop_stripes(mut w)
         // Stripes that everyone has make room for more.
-        if w.stripes.len() < 4 && ready_to_cut(w) { return go_on(mut a, mut w, t, now, mut out) }
+        if w.stripes.len() < 4 && next_cut(w) > 0 { return go_on(mut a, mut w, t, now, mut out) }
         grant(mut w, mut out)
     }
     if w.told {
@@ -188,16 +190,33 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
     }
     if !protected(a, w, false) {
         // Everything is still here, so it can go to another group, under another ID.
-        if !w.stream && w.tries < 3 {
-            w.tries += 1
-            clean(mut a, mut w, mut out)
-            w.done = 0
-            if place_write(mut a, mut w, now) { return go_on(mut a, mut w, t, now, mut out) }
-        }
+        if w.tries < 3 && all_here(w) && elsewhere(mut a, w.kind, now) && move_on(mut a, mut w, now, mut out) { return go_on(mut a, mut w, t, now, mut out) }
         let fault: base.Fault = if w.full { .Full } else { .Unprotected }
         return refuse(mut a, mut w, fault, mut out)
     }
     true
+}
+
+/// Whether every byte of a write is still in memory, so that it can start again elsewhere.
+priv fn all_here(w: Write) -> bool { !w.told && (w.feed.keep || kept(w) == w.len) }
+
+/// Whether some group keeps the promise with only the disks that answer.
+priv fn elsewhere(mut a: Blob, kind: base.BlobKind, now: base.Now) -> bool {
+    if pick_group(mut a, kind, now) is .Some(x) { x.1 } else { false }
+}
+
+/// Starts a write again in another group, under another ID. False if there is no group for it.
+priv fn move_on(mut a: Blob, mut w: Write, now: base.Now, mut out: base.Out) -> bool
+    requires all_here(w)
+{
+    clean(mut a, mut w, mut out)
+    if w.feed.keep { rewind(mut w.feed) } else {
+        let front: Vec<Vec<u8>> = []
+        for s in mut w.stripes { let part = std.mem.take(mut s.flat); part.truncate(s.real); front.push(move part) }
+        put_back(mut w.feed, move front)
+    }
+    w.tries += 1
+    place_write(mut a, mut w, now)
 }
 
 /// Whether the shards keep the promise: those that are synced, or all that aren't lost.
@@ -219,25 +238,29 @@ priv fn protected(a: Blob, w: Write, synced: bool) -> bool {
 
 // ---- coding ----
 
-priv fn ready_to_cut(w: Write) -> bool {
-    let left = w.buf.len() - w.done
-    if !w.stream && !w.closed { return left > whole_max(w.kind, w.code) }
-    left > 0 && (w.closed || left >= stripe_len(w.code))
+/// How many bytes the next stripe takes. 0 if more have to come first.
+priv fn next_cut(w: Write) -> u64 {
+    let left = w.feed.left
+    let full = stripe_len(w.code)
+    if !w.stream { return if left > whole_max(w.kind, w.code) { full } else if w.closed { left } else { 0 } }
+    // Copies aren't cut in units, so a piece can stay as it came.
+    let came = next_whole(w.feed)
+    if w.code.data() == 1 && came >= PIECE / 2 && came <= PIECE && came % WIDE == 0 { return came }
+    if left >= full { full } else if w.closed { left } else { 0 }
 }
 
 /// Codes what can be coded. False if this machine made a mistake.
 priv fn code_more(mut w: Write) -> bool {
-    if !w.stream && w.buf.len() - w.done > whole_max(w.kind, w.code) { w.stream = true }
-    while w.stripes.len() < 4 && ready_to_cut(w) {
-        let left = w.buf.len() - w.done
-        let n = if w.stream { std.num.min(left, stripe_len(w.code)) } else { left }
-        let .Some(s) = Stripe.make(w.code, equal(w), w.cut, w.buf.view_of()[w.done..w.done + n], mut w.sums) else { return false }
+    if !w.stream && w.feed.left > whole_max(w.kind, w.code) { w.stream = true }
+    while w.stripes.len() < 4 {
+        let n = next_cut(w)
+        if n == 0 { break }
+        let equal = equal(w)
+        let flat = take(mut w.feed, n, w.code.data() * part_size(w.code, equal, n))
+        let .Some(s) = Stripe.make(w.code, equal, w.cut, move flat, n, mut w.sums) else { return false }
         w.cut += s.size
         w.stripes.push(move s)
-        w.done += n
     }
-    // Small blobs stay in `buf` too, in case they have to move to another group.
-    if w.stream && w.done == w.buf.len() { w.buf = []; w.done = 0 }
     true
 }
 
@@ -330,13 +353,19 @@ priv fn on_late(mut a: Blob, mut w: Write, id: u64, shard: u8, given_up: bool, n
     if i >= w.lanes.len() || w.lanes[i].ask != id { return }
     let step = w.lanes[i].step
     let drop = given_up
-    if !drop && !w.told && w.stream && w.stripes.len() >= 4 {
+    if !drop && !w.told {
         w.lanes[i].step = .Lost
-        drop = protected(a, w, false)
+        let others = protected(a, w, false)
         w.lanes[i].step = step
+        if others { drop = w.stream && w.stripes.len() >= 4 }
+        else if w.tries < 3 && all_here(w) && now.mono - w.looked > LATE {
+            w.looked = now.mono
+            // If all are slow, moving wouldn't help.
+            if elsewhere(mut a, w.kind, now) { let _ = move_on(mut a, mut w, now, mut out) }
+            return
+        }
     }
     if !drop { return }
-    doubt(mut a, w.lanes[i].disk, now)
     lose(mut a, mut w, i, mut out)
 }
 
