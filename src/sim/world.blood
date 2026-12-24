@@ -60,6 +60,8 @@ pub struct Plan {
     pub big: bool = false
     pub flaw: raft.Flaw = raft.Flaw.None
     pub bug: Bug = Bug.None
+    /// Saves the metadata every few seconds, merges its tables, drops old ones and frees what nobody needs.
+    pub brisk: bool = false
     pub chores: [Option<Chore>; 3] = [Option<Chore>.None, Option<Chore>.None, Option<Chore>.None]
     pub talk: bool = false
     /// Only this kind of fault, mostly to the leader. See `fault`.
@@ -92,12 +94,12 @@ priv struct Net { lose: u64, repeat: u64, late: u64, slow: u64, cut: Vec<(u32, u
 @derive(Copy, Show)
 pub struct Counts {
     pub leaders: u64 = 0, pub crashes: u64 = 0, pub midway: u64 = 0, pub ok: u64 = 0, pub unknown: u64 = 0, pub reads: u64 = 0, 
-    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
+    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub saves: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
 }
 
 pub fn Counts.plus(a: Counts, b: Counts) -> Counts {
     Counts {
-        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
+        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, saves: a.saves + b.saves, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
     }
 }
 
@@ -195,7 +197,7 @@ priv fn start(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) 
 priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
     let i = n.to_u64()
     Rack.turn(i)
-    let b = Boot { node: n, disks: w.plan.disks, expect: w.expect.clone(), secret: w.machines[i].secret.clone(), seed: t.pick(1 << 40), docs: w.docs.clone(), flaw: w.plan.flaw }
+    let b = Boot { node: n, disks: w.plan.disks, expect: w.expect.clone(), secret: w.machines[i].secret.clone(), seed: t.pick(1 << 40), docs: w.docs.clone(), flaw: w.plan.flaw, brisk: w.plan.brisk }
     w.machines[i].life += 1
     let why: str = ""
     let got: Option<Life> = try { .Some(if state is .Some(s) { enter(b, s, mut cells)? } else { boot(b, mut cells)? }) } catch {
@@ -745,6 +747,7 @@ pub fn run(plan: Plan, seed: u64) -> World needs { Rack, std.sys.Fs, std.sys.Ran
     cells.drain_with { move c => disk.Cell.done(move c) }
     w.count.leaders = w.judge.elections
     w.count.entries = w.judge.entries()
+    w.count.saves = w.judge.saves
     w.count.ok = w.desk.ok
     w.count.unknown = w.desk.unknown
     w.count.reads = w.desk.reads
@@ -829,11 +832,11 @@ priv fn kind(m: base.Msg) -> str {
     match m {
         .MetaReq { r } => match r { .Commit { change, .. } => "Commit ${name_of(change)}", .OpenSession { .. } => "OpenSession", .Lookup { .. } => "Lookup", .ListDocs { space } => "ListDocs $space", _ => "ask" },
         .MetaRsp { r } => say(r),
-        .LogEv { e } => match e { .Committed { entries } => "Committed ${entries.len()}", .Led { .. } => "Led", .ReadOk { .. } => "ReadOk", .Start { .. } => "Start", _ => "no" },
-        .Raft { m } => match m { .Vote { term, last, pre } => "Vote $term $last pre $pre", .VoteRsp { term, pre, yes } => "VoteRsp $term pre $pre $yes", .Append { term, prev, .. } => "Append $term after $prev", .AppendRsp { term, ok, upto, doubt, .. } => "AppendRsp $term $ok $upto doubt $doubt", _ => "raft" },
-        .LogReq { r } => match r { .Propose { ops } => "Propose ${ops.len()}", _ => "Confirm" },
-        .BlobReq { r } => match r { .Put { .. } => "Put", .Read { .. } => "Read", _ => "blob" },
-        .BlobRsp { r } => match r { .Failed { fault } => "$fault", .Stored { .. } => "Stored", .Data { data, last } => "Data ${data.len()} $last", _ => "blob" },
+        .LogEv { e } => match e { .Committed { entries } => "Committed ${entries.len()}", .Led { .. } => "Led", .ReadOk { .. } => "ReadOk", .Start { checkpoint, at } => "Start at $at from ${if checkpoint is .Some(c) { "${c.id}" } else { "nothing" }}", _ => "no" },
+        .Raft { m } => match m { .Vote { term, last, pre } => "Vote $term $last pre $pre", .VoteRsp { term, pre, yes } => "VoteRsp $term pre $pre $yes", .Append { term, prev, .. } => "Append $term after $prev", .AppendRsp { term, ok, upto, doubt, .. } => "AppendRsp $term $ok $upto doubt $doubt", .Install { at, checkpoint, .. } => "Install at $at from ${checkpoint.id}", _ => "raft" },
+        .LogReq { r } => match r { .Propose { ops } => "Propose ${ops.len()}", .Trim { at, checkpoint } => "Trim at $at, saved in ${checkpoint.id}", _ => "Confirm" },
+        .BlobReq { r } => match r { .Put { .. } => "Put", .Read { blob, .. } => "Read ${blob.id}", .Free { blobs } => "Free ${[b.id for b in blobs]}", _ => "blob" },
+        .BlobRsp { r } => match r { .Failed { fault } => "$fault", .Stored { blob, .. } => "Stored ${blob.id}", .Data { data, last } => "Data ${data.len()} $last", _ => "blob" },
         .DiskReq { r } => match r { .Put { .. } => "Put", .Read { .. } => "Read", .SetMap { ver } => "SetMap $ver", .Free { .. } => "Free", _ => "disk" },
         .DiskRsp { r } => match r { .OldMap { ver } => "OldMap $ver", .Broken { why } => "Broken $why", .Missing => "Missing", .Damaged => "Damaged", .Full => "Full", .Stored => "Stored", .Data { data, .. } => "Data ${data.len()}", _ => "disk" },
         _ => "",
