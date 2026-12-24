@@ -4,6 +4,7 @@ const ID: [u8] = b"0123456789abcdef"
 priv const SEED: [u8] = b"0123456789abcdef0123456789abcdef"
 
 const VOTER: base.Voter = base.Voter { id: 1, node: 0, log_disk: 1, note_disk: 2 }
+priv const OTHER: base.Voter = base.Voter { id: 10, node: 1, log_disk: 3, note_disk: 3 }
 priv fn blank(path: str) -> Look { Look { path: path.clone(), label: .None, state: .None, bad: false, strangers: false, log: false, note: false, shards: false } }
 priv fn used(path: str, disk: u32) -> Look {
     let state = base.Cluster.empty()
@@ -92,6 +93,24 @@ test "folders: joining, and a voter with a new number" {
     assert refusal([c, d]).contains("older")
 }
 
+test "folders: the only voter never starts with an empty log" {
+    let state = base.Cluster.empty()
+    state.id = ID.to_vec()
+    state.disks = [base.Disk { id: i, node: 0, path: "/a", serial: "s", size: 0, ssd: true, state: .Up } for i in 1u32..3]
+    let next = base.Voter { id: 9, ..VOTER }
+    let some: Vec<Vec<base.Voter>> = [[next], [next, OTHER]]
+    for voters in some {
+        state.voters = voters.clone()
+        let looks: Vec<Look> = [used("/a", 1), used("/b", 2)]
+        for l in mut looks { l.state = .Some(Saved.of(state)) }
+        let .Again { vote: .Some(v), .. } = judge(looks, [])? else { assert false; return }
+        assert v.lost == (voters.len() == 1) && v.blank != v.lost
+        for l in mut looks { l.state = .Some(Saved { log: 9, ..Saved.of(state) }) }
+        let .Again { vote: .Some(w), .. } = judge(looks, [])? else { assert false; return }
+        assert !w.lost && !w.blank
+    }
+}
+
 test "a crash at any point of the first start leaves folders that start" {
     let dirs: Vec<str> = ["/a", "/b"]
     let vote = Vote { voter: VOTER, log: 0, note: 1, blank: true, lost: false }
@@ -139,7 +158,7 @@ test "a machine that joined finds its disks under their new numbers" {
         assert node == 3 && ids == [8, 7] && vote.is_none()
         for n in [4u32, 9] {
             state.ver += 1
-            state.voters = [base.Voter { id: n, node: 3, log_disk: 7, note_disk: 8 }]
+            state.voters = [base.Voter { id: n, node: 3, log_disk: 7, note_disk: 8 }, OTHER]
             for d in dirs { put_state(d, Saved.of(state))? }
             let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
             assert v.blank && v.log == 1 && v.note == 0
@@ -228,7 +247,7 @@ test "a swapped disk becomes a new one, and takes the vote with it if it held th
         number_disks(used, disks, like)?
         std.sys.Fs.write("/b/shards/super", [1])?
         state.ver = 3
-        state.voters = [base.Voter { id: 2, node: 0, log_disk: 1, note_disk: 9 }]
+        state.voters = [base.Voter { id: 2, node: 0, log_disk: 1, note_disk: 9 }, OTHER]
         put_state("/a", Saved.of(state))?
         let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
         assert v.blank && !v.lost && v.voter.id == 2 && v.note == 1
