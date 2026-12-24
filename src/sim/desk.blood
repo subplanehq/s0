@@ -1,0 +1,397 @@
+/// The clients. They speak to the real gateways, with signed requests, and write down what they were told.
+///
+/// A client that gets 503, no answer or a broken connection asks again elsewhere, with the same
+/// `amz-sdk-invocation-id`, as the AWS clients do. After a few times it gives up, and the outcome is unknown.
+namespace sim
+
+pub const ROOT: (str, str) = ("ROOTACCESSKEY0000000", "rootsecretrootsecretrootsecret00")
+
+@derive(Copy, Eq, Show)
+pub enum Want {
+    /// Step of the setup.
+    Setup { n: u64 }
+    Put { key: u64, val: u64, absent: bool }
+    Get { key: u64 }
+    Delete { key: u64 }
+    List
+    /// Writes an object that nobody may delete for a while.
+    Lock { n: u64, until: u64 }
+    /// Tries to delete it.
+    Break { n: u64 }
+    /// Reads it, at the end.
+    See { n: u64 }
+    /// Takes away the key of the user `ann`.
+    Shut
+    /// By someone who has no right to it: 0 `ann`, 1 a wrong secret, 2 nobody.
+    Sneak { key: u64, who: u64 }
+}
+
+/// What a client wants, over all its tries.
+@derive(Copy)
+priv struct Job { n: u64, want: Want, began: u64, tries: u64, conn: u64, again: u64 }
+
+/// One request on one connection.
+priv struct Conn { client: u64, node: u32, until: u64, body: Vec<u8>, sent: u64, granted: u64, ended: bool, status: u32, headers: Vec<(str, str)>, got: Vec<u8> }
+
+priv struct Vault { vid: str, until: u64, val: u64, gone: bool }
+
+pub struct Desk {
+    plan: Plan
+    jobs: Vec<Option<Job>>
+    conns: Map<u64, Conn>
+    last: u64
+    val: u64
+    /// The ETag of each value, from 1 on.
+    etags: Vec<str>
+    step: u64
+    ann: (str, str)
+    /// When `ann` was shut out, for sure.
+    shut: Option<u64>
+    vaults: Vec<Vault>
+    pub history: proof.History
+    /// The history as text, for whoever has to find out what went wrong.
+    pub told: Vec<str>
+    /// Requests that may have changed something and have no answer.
+    marks: Map<u64, Vec<u64>>
+    /// No new jobs. At the end, each key is read once from each gateway.
+    pub stop: bool
+    pub last_reads: Vec<Want>
+    pub wrong: str
+    pub ok: u64, pub unknown: u64, pub retries: u64, pub refused: u64, pub locks: u64, pub lists: u64, pub reads: u64
+}
+
+pub fn Desk.new(plan: Plan) -> Desk {
+    Desk {
+        plan, jobs: [.None for _ in 0..plan.clients], conns: Map.new(), last: 0, val: 0, etags: [], step: 0, ann: ("", ""), shut: .None, vaults: [], history: proof.History.new(), told: [], marks: Map.new(), stop: false, last_reads: [], wrong: "",
+        ok: 0, unknown: 0, retries: 0, refused: 0, locks: 0, lists: 0, reads: 0,
+    }
+}
+priv const STEPS: u64 = 5
+pub fn Desk.ready(d: Desk) -> bool { d.step >= STEPS }
+pub fn Desk.idle(d: Desk) -> bool { for j in d.jobs { if j.is_some() { return false } }; d.last_reads.is_empty() }
+priv fn blame(mut d: Desk, why: str) { if d.wrong.is_empty() { d.wrong = why.clone() } }
+
+/// The body that stands for `val`: from 8 bytes to more than a stripe.
+pub fn body_of(val: u64, big: bool) -> Vec<u8> {
+    let n: u64 = match val % 8 { 0 | 1 | 2 => 0, 3 | 4 => 700, 5 => 17000, 6 => 100_000, _ => if big { 1_300_000 } else { 40_000 } }
+    let b: Vec<u8> = []
+    for i in 0u64..8 { b.push((val >> (i * 8)).to_u8()) }
+    b.push_bytes(std.rand.stream_bytes(val, n))
+    b
+}
+priv fn val_of(b: Vec<u8>, big: bool) -> u64 {
+    if b.len() < 8 { return 0 }
+    let v: u64 = 0
+    for i in 0u64..8 { v = v | b[i].to_u64() << (i * 8) }
+    if v < 1 << 40 && body_of(v, big) == b { v } else { 0 }
+}
+priv fn etag_of(val: u64, big: bool) -> str { std.enc.hex_str(std.crypto.md5(body_of(val, big))) }
+
+/// Client `i` does its next step at gateway `gate`. Returns mail for that gateway.
+pub fn Desk.next(mut d: Desk, i: u64, gate: u32, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
+    let j0 = std.mem.replace(mut d.jobs[i], .None)
+    let j = if j0 is .Some(x) { x } else {
+        let want: Want = if d.step < STEPS { if i > 0 { return [] } else { .Setup { n: d.step } } }
+            else if !d.last_reads.is_empty() { d.last_reads.pop() ?? .List }
+            else if d.stop { return [] } else { pick_job(mut d, now, mut t) }
+        d.last += 1
+        let j = Job { n: d.last, want, began: now, tries: 0, conn: 0, again: 0 }
+        begin(mut d, j)
+        j
+    }
+    if j.conn != 0 {
+        // Clients aren't patient for ever.
+        let .Some(c) = d.conns.get_cloned(j.conn) else { d.jobs[i] = .Some(j); return [] }
+        if now < c.until { d.jobs[i] = .Some(j); return [] }
+        let _ = d.conns.remove(j.conn)
+        let m = base.Mail { from: base.at(c.node, .Http), to: base.at(c.node, .S3), id: j.conn, class: .Read, msg: .HttpEv { e: .Gone } }
+        d.jobs[i] = .Some(j)
+        failed(mut d, i, now)
+        return if c.node == gate { [move m] } else { [] }
+    }
+    if now < j.again { d.jobs[i] = .Some(j); return [] }
+    d.jobs[i] = .Some(j)
+    connect(mut d, i, j, gate, now, mut t)
+}
+
+/// Sends a request on a new connection. The number of a connection never comes back.
+priv fn connect(mut d: Desk, i: u64, j0: Job, gate: u32, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
+    let j = j0
+    d.last += 1
+    j.conn = d.last
+    j.tries += 1
+    // Some clients give up soon. The gateways need up to 20 s to be sure that they can't answer.
+    let patience: u64 = if d.stop || d.step < STEPS || t.pick(2) == 0 { 25_000_000 } else { 500_000 + t.pick(3_000_000) }
+    let (head, body) = request(d, j, now)
+    d.conns.insert(j.conn, Conn { client: i, node: gate, until: now + patience, body: move body, sent: 0, granted: 0, ended: false, status: 0, headers: [], got: [] })
+    d.jobs[i] = .Some(j)
+    [base.Mail { from: base.at(gate, .Http), to: base.at(gate, .S3), id: j.conn, class: .Read, msg: .HttpEv { e: .Head { head: move head } } }]
+}
+
+/// Passers-by who read every key once at this gateway, and don't come back if they get no answer.
+pub fn Desk.visit(mut d: Desk, gate: u32, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
+    let out: Vec<base.Mail> = []
+    if d.step < STEPS || d.stop { return out }
+    for key in 0..d.plan.keys {
+        d.last += 1
+        let j = Job { n: d.last, want: .Get { key }, began: now, tries: 0, conn: 0, again: 0 }
+        d.jobs.push(.Some(j))
+        out.append_move(connect(mut d, d.jobs.len() - 1, j, gate, now, mut t))
+    }
+    out
+}
+
+priv fn new_val(mut d: Desk) -> u64 { d.val += 1; d.etags.push(etag_of(d.val, d.plan.big)); d.val }
+
+priv fn pick_job(mut d: Desk, now: u64, mut t: std.Tape) -> Want {
+    let key = t.pick(d.plan.keys)
+    // `ann` tries again at once, while some gateways may not have heard of it.
+    if d.shut is .Some(x) && now - x < 2_000_000 && t.pick(2) == 0 { return .Sneak { key, who: 0 } }
+    match t.pick(24) {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 => .Put { key, val: new_val(mut d), absent: false },
+        7 | 8 | 9 => .Put { key, val: new_val(mut d), absent: true },
+        10 | 11 => .Delete { key },
+        12 | 13 => .List,
+        14 => {
+            let val = new_val(mut d)
+            let until = (EPOCH + now / 1000) + 3000 + t.pick(60_000)
+            // Whole seconds, as clients write them.
+            until = until / 1000 * 1000
+            d.vaults.push(Vault { vid: "", until, val, gone: false })
+            .Lock { n: d.vaults.len() - 1, until }
+        }
+        15 | 16 => {
+            if d.vaults.is_empty() { return .Get { key } }
+            let n = t.pick(d.vaults.len())
+            if d.vaults[n].vid.is_empty() || d.vaults[n].gone { .Get { key } } else { .Break { n } }
+        }
+        17 => .Sneak { key, who: t.pick(3) },
+        18 => if t.pick(3) == 0 && d.shut.is_none() { .Shut } else { .Get { key } },
+        _ => .Get { key },
+    }
+}
+
+priv fn head(method: str, path: str, query: str, move headers: Vec<(str, str)>, len: u64) -> base.Head {
+    let h = move headers
+    h.push(("host", "s0"))
+    base.Head { method: method.clone(), path: path.clone(), query: query.clone(), headers: move h, length: .Some(len), peer: "127.0.0.1", tls: false }
+}
+
+priv fn request(d: Desk, j: Job, now: u64) -> (base.Head, Vec<u8>) {
+    let big = d.plan.big
+    let who = ROOT
+    let extra: Vec<(str, str)> = [("amz-sdk-invocation-id", "job-${j.n}")]
+    let form: (str, str) = ("content-type", "application/x-www-form-urlencoded")
+    let sign = true
+    let (h, body): (base.Head, Vec<u8>) = match j.want {
+        .Setup { n } => {
+            if n < 2 {
+                if n == 1 { extra.push(("x-amz-bucket-object-lock-enabled", "true")) }
+                (head("PUT", if n == 0 { "/box" } else { "/safe" }, "", move extra, 0), [])
+            } else {
+                extra.push(form)
+                let policy = ""
+                std.enc.push_percent(mut policy, "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\"],\"Resource\":\"*\"}]}", .Component)
+                let what: str = match n { 2 => "Action=CreateUser&UserName=ann", 3 => "Action=CreateAccessKey&UserName=ann", _ => "Action=PutUserPolicy&UserName=ann&PolicyName=p&PolicyDocument=$policy" }
+                let b = std.bytes.of_str("$what&Version=2010-05-08")
+                (head("POST", "/", "", move extra, b.len()), move b)
+            }
+        }
+        .Put { key, val, absent } => {
+            if absent { extra.push(("if-none-match", "*")) }
+            let b = body_of(val, big)
+            (head("PUT", "/box/k$key", "", move extra, b.len()), move b)
+        }
+        .Get { key } => (head("GET", "/box/k$key", "", move extra, 0), []),
+        .Sneak { key, who: w } => {
+            if w == 0 { who = d.ann.clone() } else if w == 1 { who = (ROOT.0, "not the secret, not the secret") } else { sign = false }
+            (head("GET", "/box/k$key", "", move extra, 0), [])
+        }
+        .Delete { key } => (head("DELETE", "/box/k$key", "", move extra, 0), []),
+        .List => (head("GET", "/box", "list-type=2", move extra, 0), []),
+        .Lock { n, until } => {
+            extra.push(("x-amz-object-lock-mode", "COMPLIANCE"))
+            extra.push(("x-amz-object-lock-retain-until-date", bucket.iso(until)))
+            let b = body_of(d.vaults[n].val, big)
+            (head("PUT", "/safe/v$n", "", move extra, b.len()), move b)
+        }
+        .Break { n } => {
+            // Root may bypass governance. This is compliance.
+            extra.push(("x-amz-bypass-governance-retention", "true"))
+            (head("DELETE", "/safe/v$n", "versionId=${d.vaults[n].vid}", move extra, 0), [])
+        }
+        .See { n } => (head("GET", "/safe/v$n", "versionId=${d.vaults[n].vid}", move extra, 0), []),
+        .Shut => {
+            extra.push(form)
+            let b = std.bytes.of_str("Action=DeleteAccessKey&UserName=ann&AccessKeyId=${d.ann.0}&Version=2010-05-08")
+            (head("POST", "/", "", move extra, b.len()), move b)
+        }
+    }
+    if sign { auth.sign(mut h, auth.Keys { access: who.0.clone(), secret: who.1.clone(), token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), base.Now { mono: now, wall: EPOCH + now / 1000 }) }
+    (move h, move body)
+}
+
+/// Something came for a client. Returns what it sends back.
+pub fn Desk.on_act(mut d: Desk, node: u32, id: u64, a: base.HttpAct, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
+    let .Some(c) = d.conns.remove(id) else { return [] }
+    let out: Vec<base.Mail> = []
+    let done = false
+    let taken: u64 = 0
+    match a {
+        .Take { bytes } => {
+            c.granted += bytes
+            while c.sent < c.body.len() && c.sent < c.granted {
+                let n = std.num.min(std.num.min(c.granted, c.body.len()) - c.sent, 1 + t.pick(200_000))
+                out.push(to_gate(node, id, .Body { data: c.body.slice(c.sent, c.sent + n) }))
+                c.sent += n
+            }
+            if c.sent == c.body.len() && !c.ended { c.ended = true; out.push(to_gate(node, id, .End)) }
+        }
+        .Answer { status, headers, body, last, .. } => {
+            if c.status != 0 { blame(mut d, "two answers to one request") }
+            c.status = status
+            c.headers = headers.clone()
+            c.got.push_bytes(body)
+            taken = body.len()
+            done = last
+        }
+        .Body { data, last } => { c.got.push_bytes(data); taken = data.len(); done = last }
+        .Abort => { failed(mut d, c.client, now); return [] }
+    }
+    if done { answered(mut d, c, now) } else {
+        if taken > 0 { out.push(to_gate(node, id, .Sent { bytes: taken })) }
+        d.conns.insert(id, move c)
+    }
+    out
+}
+priv fn to_gate(node: u32, id: u64, move e: base.HttpEv) -> base.Mail { base.Mail { from: base.at(node, .Http), to: base.at(node, .S3), id, class: .Read, msg: .HttpEv { e: move e } } }
+
+/// The connections to a machine that lost power. The clients notice a little later: call `broke` for each.
+pub fn Desk.lost_gate(d: Desk, node: u32) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    d.conns.for_each { id, c => if c.node == node { ids.push(id) } }
+    ids.sort()
+    ids
+}
+pub fn Desk.broke(mut d: Desk, id: u64, now: u64) { if d.conns.remove(id) is .Some(c) { failed(mut d, c.client, now) } }
+
+/// No answer that means anything. Asks again a few times, at the end until it works.
+priv fn failed(mut d: Desk, i: u64, now: u64) {
+    let .Some(j0) = std.mem.replace(mut d.jobs[i], .None) else { return }
+    let j = j0
+    j.conn = 0
+    if i >= d.plan.clients { return }
+    let stay = d.step < STEPS || d.stop
+    if j.tries < 4 || stay {
+        d.retries += 1
+        j.again = now + 100_000 * std.num.min(j.tries, 10)
+        d.jobs[i] = .Some(j)
+        return
+    }
+    // Reads without an answer say nothing. Writes stay open in the history.
+    d.unknown += 1
+}
+
+/// Writes to the history that a job begins. Reads are written down once they are answered.
+priv fn begin(mut d: Desk, j: Job) {
+    match j.want {
+        .Put { key, val, absent } => d.marks.insert(j.n, [d.history.begin(j.n.to_u16(), j.began, key, .Put { val, absent })]),
+        .Delete { key } => d.marks.insert(j.n, [d.history.begin(j.n.to_u16(), j.began, key, .Delete)]),
+        _ => {}
+    }
+}
+priv fn saw(mut d: Desk, j: Job, key: u64, val: u64, now: u64) {
+    d.reads += 1
+    let n = d.history.begin(j.n.to_u16(), j.began, key, .Get)
+    d.history.end(n, now, if val == 0 { .Missing } else { .Saw { val } })
+}
+
+/// What stands between two marks, or nothing.
+priv fn between(s: str, a: str, b: str) -> str {
+    let from = (std.text.find(s, a) ?? return "") + a.len()
+    let rest = s[from..]
+    let n = std.text.find(rest, b) ?? return ""
+    rest[..n].clone()
+}
+
+priv fn answered(mut d: Desk, c: Conn, now: u64) {
+    let i = c.client
+    if d.plan.talk && d.jobs[i] is .Some(j) { d.told.push("history: ${j.began / 1000} to ${now / 1000}, ${j.tries} tries, at ${c.node}: ${j.want} got ${c.status}, value ${val_of(c.got, d.plan.big)}") }
+    if c.status >= 500 { return failed(mut d, i, now) }
+    let .Some(j) = std.mem.replace(mut d.jobs[i], .None) else { return }
+    let s = c.status
+    let wall = EPOCH + now / 1000
+    d.ok += 1
+    match j.want {
+        .Setup { n } => {
+            let text = std.text.from_utf8_lossy(c.got)
+            // Sent again after a lost answer, a step may find itself done.
+            if s != 200 && s != 409 { blame(mut d, "step $n of the setup got $s: $text"); return }
+            if n == 3 { d.ann = (between(text, "<AccessKeyId>", "<"), between(text, "<SecretAccessKey>", "<")); if d.ann.0.is_empty() { blame(mut d, "no key for ann: $text") } }
+            d.step += 1
+        }
+        .Put { key, val, absent } => {
+            let _ = (key, val)
+            let got: proof.Got = if s == 200 { .Ok } else if s == 412 && absent { .Refused } else { return blame(mut d, "PUT got $s") }
+            if d.marks.get_cloned(j.n) is .Some(m) { d.history.end(m[0], now, got) }
+        }
+        .Delete { .. } => {
+            if s != 204 { return blame(mut d, "DELETE got $s") }
+            if d.marks.get_cloned(j.n) is .Some(m) { d.history.end(m[0], now, .Ok) }
+        }
+        .Get { key } => {
+            if s == 404 { return saw(mut d, j, key, 0, now) }
+            if s != 200 { return blame(mut d, "GET got $s") }
+            let v = val_of(c.got, d.plan.big)
+            if v == 0 || v > d.val { return blame(mut d, "GET returned ${c.got.len()} bytes that nobody wrote") }
+            saw(mut d, j, key, v, now)
+        }
+        .List => {
+            if s != 200 { return blame(mut d, "the listing got $s") }
+            d.lists += 1
+            let text = std.text.from_utf8_lossy(c.got)
+            for key in 0..d.plan.keys {
+                let at = between(text, "<Key>k$key</Key>", "</Contents>")
+                if at.is_empty() { saw(mut d, j, key, 0, now); continue }
+                let found: u64 = 0
+                for v in 1..=d.val { if at.contains(d.etags[v - 1]) { found = v; break } }
+                if found == 0 { return blame(mut d, "the listing shows an ETag that nobody wrote") }
+                saw(mut d, j, key, found, now)
+            }
+        }
+        .Lock { n, .. } => {
+            // A gateway whose clock is ahead may take the date for a past one.
+            if s == 400 && d.plan.faults { return }
+            if s != 200 { return blame(mut d, "PUT with a lock got $s") }
+            for h in c.headers { if h.0 == "x-amz-version-id" { d.vaults[n].vid = h.1.clone() } }
+            if d.vaults[n].vid.is_empty() { blame(mut d, "a locked object without a version") }
+            d.locks += 1
+        }
+        .Break { n } => {
+            if s != 204 && s != 403 { return blame(mut d, "DELETE of a locked version got $s") }
+            if s == 403 { return }
+            if wall < d.vaults[n].until { blame(mut d, "a locked version was deleted ${d.vaults[n].until - wall} ms early") }
+            d.vaults[n].gone = true
+        }
+        .See { n } => {
+            // Someone may have deleted it without hearing of it, once that was allowed.
+            if s == 404 && wall >= d.vaults[n].until { return }
+            if s != 200 || val_of(c.got, d.plan.big) != d.vaults[n].val { blame(mut d, "a locked version is gone or damaged: $s") }
+        }
+        .Shut => { if s != 200 && s != 404 { return blame(mut d, "DeleteAccessKey got $s") }; d.shut = .Some(now) }
+        .Sneak { who, .. } => {
+            let late = d.shut is .Some(x) && j.began > x
+            if s == 403 { d.refused += 1 }
+            if (who > 0 || late) && s != 403 { blame(mut d, "someone without the right got $s") }
+        }
+    }
+}
+
+/// The last word: reads every key and every locked object, `times` times.
+pub fn Desk.read_all(mut d: Desk, times: u64) {
+    for _ in 0..times {
+        for key in 0..d.plan.keys { d.last_reads.push(.Get { key }) }
+        d.last_reads.push(.List)
+    }
+    for n in 0..d.vaults.len() { if !d.vaults[n].vid.is_empty() && !d.vaults[n].gone { d.last_reads.push(.See { n }) } }
+}

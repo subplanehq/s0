@@ -49,9 +49,29 @@ pub fn History.end(mut h: History, n: u64, now: u64, got: Got) {
     h.items[n].to = .Some(now)
     h.items[n].done.got = .Some(got)
 }
-pub fn History.check(h: History, name: str) -> verify.Proof<verify.Call<Done>> {
+/// A read says nothing new if another read of the key with the same answer began no earlier and ended
+/// no later: wherever that one fits, this one fits too. Without this rule, many slow reads at once make
+/// the search give up.
+priv fn implied(h: History, n: u64) -> bool {
+    let a = h.items[n]
+    if !(a.done.what is .Get) { return false }
+    let .Some(end) = a.to else { return true }
+    for i in 0..h.items.len() {
+        let b = h.items[i]
+        if i == n || b.key != a.key || !(b.done.what is .Get) || b.done.got != a.done.got { continue }
+        let .Some(to) = b.to else { continue }
+        // Of two with the same times, the first one stays.
+        if b.from >= a.from && to <= end && (b.from > a.from || to < end || i < n) { return true }
+    }
+    false
+}
+pub fn History.check(h: History, name: str) -> verify.Proof<verify.Call<Done>> { judged(h, name, false) }
+/// `all` keeps the reads that say nothing new, for the test that they make no difference.
+priv fn judged(h: History, name: str, all: bool) -> verify.Proof<verify.Call<Done>> {
     let calls: Vec<verify.Call<Done>> = []
-    for i in h.items {
+    for n in 0..h.items.len() {
+        if !all && implied(h, n) { continue }
+        let i = h.items[n]
         if i.to is .Some(t) { calls.push(verify.Call.completed(i.client, i.from, t, i.key, i.done)) }
         else { calls.push(verify.Call.indeterminate(i.client, i.from, i.key, i.done)) }
     }

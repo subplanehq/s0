@@ -15,6 +15,7 @@ priv fn lead(mut a: Control, term: u64) {
     a.news = []
     a.gone = []
     a.rested = []
+    a.lost = []
     a.planned = .None
     a.plan_due = 0
     a.voters_due = 0
@@ -361,9 +362,10 @@ priv fn wanted_voters(c: base.Cluster) -> Option<Vec<base.Voter>> {
 }
 priv fn same(x: Vec<base.Voter>, y: Vec<base.Voter>) -> bool { x.len() == y.len() && !x.any({ v => !y.contains(v) }) }
 
-/// Which voters there should be. The present ones if no better set exists.
+/// Which voters there should be. The present ones if no better set exists. One that lost its log isn't present.
 priv fn choose(a: Control) -> Vec<base.Voter> {
-    let c = a.state
+    let c = a.state.clone()
+    c.voters.retain { v => !a.lost.contains(v.id) }
     let count = place.voters_of(std.num.max(a.last.promise, c.promise))
     let got = place.choose_voters(c, a.gone, count)
     if got.len() < count.to_u64() {
@@ -382,12 +384,14 @@ priv fn choose(a: Control) -> Vec<base.Voter> {
 priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
     // Raft names the first voter by itself, right after the start.
     if a.state.voters.is_empty() || a.planned.is_none() || a.state.jobs.any({ j => j.kind == restore.JOB }) { return [] }
+    let there = a.state.voters.clone()
+    a.lost.retain { i => there.any({ v => v.id == i }) }
     let want = choose(a)
     if want.is_empty() { return [] }
     let job: Option<base.Job> = .None
     for j in a.state.jobs { if j.kind == "voters" { job = .Some(j.clone()) } }
     let target = wanted_voters(a.state)
-    let good = if target is .Some(t) { t.len() == want.len() && !want.any({ w => !t.any({ v => v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk }) }) } else { false }
+    let good = if target is .Some(t) { !t.any({ v => a.lost.contains(v.id) }) && t.len() == want.len() && !want.any({ w => !t.any({ v => v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk }) }) } else { false }
     if !good {
         if same(want, a.state.voters) { return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
         // Numbers are never used twice, so a new voter gets its number in the log before anyone hears of it.
@@ -396,8 +400,8 @@ priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
         let note = ""
         for w in want {
             let n = w.id
-            for v in a.state.voters { if v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk { n = v.id } }
-            for v in target ?? [] { if v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk { n = v.id } }
+            for v in a.state.voters { if !a.lost.contains(v.id) && v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk { n = v.id } }
+            for v in target ?? [] { if !a.lost.contains(v.id) && v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk { n = v.id } }
             if n == 0 { n = id; id += 1 }
             if !note.is_empty() { note.push(" ") }
             note.push("$n:${w.node}:${w.log_disk}:${w.note_disk}")

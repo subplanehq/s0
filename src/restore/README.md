@@ -49,7 +49,8 @@ seal ─► scan ─► checkpoint ─► pieces ─► (again, if they name oth
 3. The log after the checkpoint is held in memory.
 4. A trial compares what it finds with what this machine's Raft had confirmed when it began. The real restore has no such number to compare with.
 5. Checkpoints that come faster than a trial can read make the trial fail, though nothing is wrong. It tries again after 6 hours.
-6. At most 4,095 restores in a cluster's life.
+6. With few disks per machine, some groups may lie on log disks only. A restore then can't be sure that no log piece was there, and asks the operator. On three machines with two disks each, that is so whenever all log disks are lost.
+7. At most 4,095 restores in a cluster's life.
 
 ## What was tested
 

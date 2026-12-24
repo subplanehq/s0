@@ -1,0 +1,90 @@
+/// The part of `Control` that a cluster can't start without: it creates the cluster, tells every role about
+/// the cluster state, and keeps machines up to date that aren't voters.
+///
+/// STAND-IN until `src/control` is there.
+namespace sim
+
+/// Numbers the first documents.
+const ROOT_SESSION: u64 = 1 << 39
+
+pub struct Keeper {
+    me: base.Addr
+    pub state: base.Cluster
+    /// Changes to it that the log has shown since its start. The log is never trimmed yet, so the first
+    /// `state.ver` of them are already in `state`.
+    seen: u64
+    /// `state` has to be saved.
+    pub fresh: bool
+    /// What makes the cluster, if there is none yet.
+    plan: Vec<base.ClusterOp>
+    /// The first documents: the users.
+    docs: Vec<base.Change>
+    told: bool
+    term: u64
+    due: u64
+}
+
+pub fn Keeper.new(node: u32, move state: base.Cluster, move plan: Vec<base.ClusterOp>, move docs: Vec<base.Change>) -> Keeper {
+    Keeper { me: base.at(node, .Control), state: move state, seen: 0, fresh: false, plan: move plan, docs: move docs, told: false, term: 0, due: 0 }
+}
+
+priv fn tell_all(mut k: Keeper, mut out: base.Out) {
+    k.told = true
+    let n = k.me.node
+    for t in [base.at(n, .Log), base.at(n, .Meta), base.at(n, .Blob), base.at(n, .S3), base.at(n, .Repair)] { out.send(t, 0, .Read, .State { s: k.state.clone() }) }
+    for d in k.state.disks { if d.node == n { out.send(base.at_lane(n, .Disk, d.id), 0, .Read, .DiskReq { r: .SetMap { ver: k.state.map_ver } }) } }
+}
+
+impl base.Actor for Keeper {
+    fn on_mail(mut a: Keeper, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        let _ = now.mono
+        match m.msg {
+            .LogEv { e: .Committed { entries } } => {
+                let news = false
+                for e in entries {
+                    if !(e.op is .Cluster { .. } | .Voters { .. }) { continue }
+                    a.seen += 1
+                    if a.seen <= a.state.ver { continue }
+                    news = true
+                    match e.op {
+                        .Cluster { op } => place.apply(mut a.state, op),
+                        .Voters { voters } => place.set_voters(mut a.state, voters),
+                        _ => {}
+                    }
+                }
+                if news { a.fresh = true; tell_all(mut a, mut out) }
+            }
+            .LogEv { e: .Led { term } } => {
+                a.term = term
+                if a.state.id.is_empty() {
+                    let ops: Vec<base.Op> = []
+                    for p in a.plan { ops.push(.Cluster { op: p.clone() }) }
+                    out.send(base.at(a.me.node, .Log), term, .Read, .LogReq { r: .Propose { ops: move ops } })
+                }
+                // Every leader tries. The requests are the same, so they take effect once.
+                for i in 0..a.docs.len() {
+                    let req = base.ReqId { session: ROOT_SESSION, seq: i + 1, client: (0, 0) }
+                    out.send(base.at(a.me.node, .Meta), i + 1, .Read, .MetaReq { r: .Commit { req, docs: 0, change: a.docs[i].clone() } })
+                }
+            }
+            .LogEv { e: .Start { .. } } => { a.seen = 0 }
+            .LogEv { e: .Lost { .. } } => { a.term = 0 }
+            .Control { m: .Report { have, .. } } => {
+                if a.state.ver > have { out.reply(m.from, 0, .Control { m: .Newer { s: a.state.clone() } }) }
+            }
+            .Control { m: .Newer { s } } => if s.ver > a.state.ver { a.state = s.clone(); a.fresh = true; tell_all(mut a, mut out) },
+            _ => {}
+        }
+    }
+    fn on_time(mut a: Keeper, now: base.Now, mut out: base.Out) {
+        if !a.told { tell_all(mut a, mut out) }
+        if now.mono < a.due { return }
+        a.due = now.mono + 1_000_000
+        // A machine that knows nothing yet asks the first ones.
+        let ask: Vec<u32> = if a.state.voters.is_empty() { [0, 1, 2] } else { [v.node for v in a.state.voters] }
+        for n in ask {
+            if n == a.me.node { continue }
+            out.send(base.at(n, .Control), 0, .Background, .Control { m: .Report { node: a.me.node, release: "sim", have: a.state.ver, disks: [] } })
+        }
+    }
+}
