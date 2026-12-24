@@ -17,17 +17,20 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         provide { std.tasks.PoolTasks, web.Peers.Live, disk.Volume } {
             let s = parse(args[1..], std.tasks.Tasks.width())?
             check_port(s.listen)?
+            let ring = open_keys(s)?
             if s.memory {
                 let c = fresh_memory()?
+                c.life.day_ms = s.day_ms
                 std.sys.Stdio.eprintln("s0 $RELEASE: everything is in memory and is lost when the server stops")
-                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { gates: s.gates, blobs_at_gates: false, disks: [] }, .Memory { c: move c }, .None)? }
+                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { gates: s.gates, blobs_at_gates: false, disks: [] }, .Memory { c: move c }, .None, ring)? }
             } else {
                 let locks = lock_all(s.data)?
                 defer unlock_all(move locks)
                 let (m, w, drives) = open_machine(s)?
+                m.store.life.day_ms = s.day_ms
                 let seats = Seats { gates: s.gates, blobs_at_gates: true, disks: m.disks.clone() }
                 let state = m.state.clone()
-                provide { disk.Drives.Live(move drives), wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move m.store, dirs: s.data.clone() }, .Some(state))? }
+                provide { disk.Drives.Live(move drives), wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move m.store, dirs: s.data.clone() }, .Some(state), ring)? }
             }
         }
     } catch {
@@ -43,6 +46,27 @@ priv fn check_port(a: std.sys.SocketAddr) needs { std.sys.Net } fails { BadSetti
         std.sys.IoError { .. } => fail BadSetting { why: "can't listen on ${a.text()}. Is another server using it?" }
     }
     std.sys.Net.close_quiet(move probe)
+}
+
+/// The server's encryption keys. All of them load, or s0 doesn't start.
+priv fn open_keys(s: Settings) -> crypt.Ring needs { std.sys.Host } fails { BadSetting, std.sys.IoError } {
+    let ring = crypt.Ring.none()
+    if !s.keys.is_empty() {
+        if std.sys.Fs.stat(s.keys)?.mode & 0o077 != 0 { fail BadSetting { why: "others can read ${s.keys}. Run: chmod 600 ${s.keys}" } }
+        let text = try { std.text.from_utf8(std.sys.Fs.read(s.keys)?)? } catch { std.Malformed { .. } => fail BadSetting { why: "${s.keys} isn't a text file" }, _ => ? }
+        let vault: Option<crypt.Vault> = .None
+        if std.sys.Env.var("VAULT_ADDR") is .Some(url) { vault = .Some(crypt.Vault { url: url.clone(), token: std.sys.Env.var("VAULT_TOKEN") ?? "" }) }
+        ring = try { provide { fake.Outbound.Down } { crypt.load(text, vault)? } } catch {
+            crypt.BadKeys { line, why } => fail BadSetting { why: "${s.keys}, line $line: $why" }
+            base.Unreachable { .. } => fail BadSetting { why: "keys from Vault don't work yet, because s0 can't call other servers yet" }
+        }
+        for p in ring.prints() { std.sys.Stdio.eprintln("s0: encryption key ${p.name}, version ${p.version}${if p.next { ", not used yet" } else { "" }}, print ${p.print}") }
+        std.sys.Stdio.eprintln("s0: the cryptography that s0 uses is unaudited. Don't rely on it for real secrets")
+    }
+    ring.always = s.encrypt_all
+    ring.plain_http = s.customer_keys_over_http
+    ring.customer_opt_in = s.block_customer_keys
+    ring
 }
 
 /// The changes that make the root user, and the lines that tell the operator a key that was made up here.
@@ -134,7 +158,7 @@ priv enum Seat {
 priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
 /// Runs until the operator stops the server. Answers the exit status.
-fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Cluster>) -> u8 needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore } fails { std.sys.IoError } {
+fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Cluster>, ring: crypt.Ring) -> u8 needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore } fails { std.sys.IoError } {
     // Before the threads, so that they inherit the blocked signals. The store's poller watches for them.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -148,7 +172,7 @@ fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Clus
             let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
             let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.sys.io(.Invalid, "random numbers") }
             web.Web.start(mut w, mut poll)?
-            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(0, i.to_u32(), s.domain, seed, state) })
+            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(0, i.to_u32(), s.domain, seed, ring.clone(), state) })
         }
         let poll = open_poll(mut wakers)?
         if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), SIGNALS, std.sys.Interest.of(.Readable).with(.Edge))? }
