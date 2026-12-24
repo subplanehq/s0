@@ -5,7 +5,7 @@ priv struct One { a: Raft, now: base.Now, sent: Vec<base.Mail>, keep: bool }
 priv const SELF: base.Voter = base.Voter { id: 1, node: 1, log_disk: 0, note_disk: 0 }
 
 priv fn one(found: base.Found, state: base.Cluster, flaw: Flaw) -> One {
-    let a = Raft.new(SELF, found, state, 1)
+    let a = Raft.new(SELF, found.clone(), state, 1)
     a.flaw = flaw
     One { a: move a, now: base.Now { mono: 1_000_000, wall: 5000 }, sent: [], keep: false }
 }
@@ -29,6 +29,7 @@ priv fn answer(mut o: One, mut queue: Vec<base.Mail>, move mail: Vec<base.Mail>,
                 seq += 1
                 .BlobRsp { r: .Stored { blob: base.BlobRef { id: base.BlobId { session: 1, seq }, group: 0, code: .C44, unit: 0, len: 0 }, crc: coding.crc32(0, data) } }
             } else { continue },
+            .LogReq { .. } => { queue.push(move y); continue }
             _ => { o.sent.push(move y); continue }
         }
         queue.push(base.Mail { from: y.to, to: y.from, id: y.id, class: .Read, msg: move back })
@@ -234,6 +235,8 @@ test "a log in memory does what a plain list does" {
             let max = t.pick(100)
             let fit = s.fit(from, max)
             fine = fine && s.last().index == end && base.encode(s.some(from, to)) == base.encode(all.slice(from - gone, to - gone))
+            let prev = if from == gone { s.start } else { all[from - gone - 1].pos }
+            fine = fine && s.piece(k, prev, to) == base.encode(base.Piece { tag: base.FIRST_TAG, term: k, prev, entries: all.slice(from - gone, to - gone) })
             fine = fine && (fit == end || s.bytes(from, fit + 1) > max) && (s.bytes(from, fit) <= max || fit == from + 1)
         }
         fine

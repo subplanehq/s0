@@ -23,7 +23,11 @@ find_store() { # the store of one part, or nothing for a part that runs in the m
 }
 optimized() { # GROUP PART...
     db=.blood/store-$1; shift
-    blood --db "$db" test $(printf 'src/%s ' "$@") --release
+    if [ ! -d "$db" ] && [ -d .blood/store-main/k2 ]; then
+        rm -rf "$db.new"; mkdir "$db.new"; cp -r .blood/store-main/k2* "$db.new"; rm -rf "$db.new/k2-objects" "$db.new/k2-tests"; mv "$db.new" "$db"
+    fi
+    # Only a check of everything saves its answers. Without it, every later test run works them out again.
+    blood --db "$db" check && blood --db "$db" test $(printf 'src/%s ' "$@") --release
 }
 if [ $# -gt 0 ]; then
     for part in "$@"; do
@@ -34,6 +38,7 @@ if [ $# -gt 0 ]; then
 fi
 
 blood pkg fetch
+blood check
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 rest() {
@@ -42,7 +47,7 @@ rest() {
         part=$(basename "$dir"); find_store "$part"
         [ -n "$store" ] || parts="$parts src/$part"
     done
-    blood check && blood test $parts && blood build server.main -o .blood/s0
+    blood test $parts && blood build server.main -o .blood/s0
 }
 start() { log=$logs/$1; shift; { "$@" > "$log" 2>&1 && touch "$log.ok"; } & }
 start rest rest
@@ -54,7 +59,7 @@ done
 wait
 status=0
 for name in $(seq $n) rest; do
-    if [ -e "$logs/$name.ok" ]; then grep '^ok' "$logs/$name"; else cat "$logs/$name"; status=1; fi
+    if [ -e "$logs/$name.ok" ]; then grep '^ok listed\|^ok: built' "$logs/$name"; else cat "$logs/$name"; status=1; fi
 done
 [ $status = 0 ] || echo "FAILED" >&2
 exit $status

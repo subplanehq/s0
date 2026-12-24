@@ -1,0 +1,74 @@
+/// Time that `Lifecycle` itself takes on the thread it shares with metadata, and how many rows it asks for.
+namespace lifecycle.speed
+
+priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv const N: u64 = 200_000
+
+priv fn page(b: base.Bucket, q: base.ListReq, mut rows: u64) -> base.MetaRsp {
+    let out: Vec<base.ListRow> = []
+    let i = if q.after.is_empty() { 0 } else { std.bytes.load_u64_be(q.after, q.after.len() - 8) + 1 }
+    let first = if q.prefix.is_empty() { 0 } else { N / 10 * 3 }
+    let end = if q.prefix.is_empty() { N } else { N / 10 * 4 }
+    if q.kind is .Uploads { return .Page { page: base.Page { rows: [], prefixes: [], more: false, next: [], next_id: "" } } }
+    i = std.num.max(i, first)
+    let next: Vec<u8> = []
+    while i < end && out.len() < q.max.to_u64() {
+        let key = std.bytes.of_str("${i * 10 / N}/some/longer/path/to/an/object/")
+        key.push_u64_be(i)
+        let o = base.Object.new(100000, "0123456789abcdef0123456789abcdef", [.Whole { blob: base.BlobRef { id: base.BlobId { session: 7, seq: i }, group: 1, code: b_code(), unit: 4096, len: 100000 } }])
+        o.modified_ms = 1_000_000_000_000 + if i % 20 == 0 { 0 } else { 1 << 40 }
+        next = key.clone()
+        out.push(base.ListRow { key: move key, id: "null", latest: true, obj: move o })
+        i += 1
+    }
+    rows += out.len()
+    .Page { page: base.Page { rows: move out, prefixes: [], more: i < end, next: move next, next_id: "null" } }
+}
+priv fn b_code() -> base.Code { .Copies { n: 3 } }
+
+priv fn run(name: str, prefix: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let a = lifecycle.Lifecycle.new(base.at(0, .Lifecycle))
+    let doc = std.bytes.of_str("<LifecycleConfiguration><Rule><ID>a</ID><Status>Enabled</Status><Filter><Prefix>$prefix</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>")
+    let b = base.Bucket { id: 1, name: "box", owner: "root", created_ms: 0, settings: [], versioning: .Never, locks: false }
+    b.settings.push(("lifecycle", move doc))
+    let now = base.Now { mono: 1_000_000, wall: 1_100_000_000_000 }
+    let (spent, worst, rows, gone, turns): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    while a.passes == 0 && turns < 1_000_000 {
+        turns += 1
+        now.mono += 10_000
+        let out = base.Out.new(a.me)
+        let t = clock()
+        base.Actor.on_time(mut a, now, mut out)
+        spent += clock() - t
+        let queue: std.VecDeque<base.Mail> = std.VecDeque.new()
+        for m in move out.mail { queue.push_back(move m) }
+        while queue.pop_front() is .Some(m) {
+            let (to, id) = (m.to, m.id)
+            let msg: base.Msg = match move m.msg {
+                .LogReq { .. } => .LogEv { e: .ReadOk { clock: now.wall } },
+                .MetaReq { r } => .MetaRsp { r: match move r {
+                    .ListBuckets { .. } => base.MetaRsp.Buckets { buckets: [b.clone()], more: false },
+                    .GetBucket { .. } => base.MetaRsp.Bucket { bucket: b.clone() },
+                    .List { q, .. } => page(b, q, mut rows),
+                    _ => { gone += 1; base.MetaRsp.Done { vid: "", pos: 1, obj: .None } }
+                } },
+                _ => continue,
+            }
+            let out = base.Out.new(a.me)
+            let t = clock()
+            base.Actor.on_mail(mut a, now, base.Mail { from: to, to: a.me, id, class: .Background, msg: move msg }, mut out)
+            let took = clock() - t
+            spent += took
+            worst = std.num.max(worst, took)
+            for x in move out.mail { queue.push_back(move x) }
+        }
+    }
+    let line = "$name: ${spent / N} ns per object of the bucket, longest ${worst / 1000} us, $rows rows listed, $gone deleted"
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    run("a rule for the whole bucket", "")
+    run("a rule for a tenth of it", "3/")
+}

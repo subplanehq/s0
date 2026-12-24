@@ -4,6 +4,7 @@ priv const EARLY: [str; 4] = ["migrate", "versioning", "object-lock", "encryptio
 priv const LATE: [str; 4] = ["lifecycle", "policy", "tagging", "cors"]
 priv const LEFT: [str; 2] = ["notification", "replication"]
 priv const FETCHES: u64 = 64
+priv const LARGE: u64 = 1048576
 
 priv fn token(s: Saved) -> Vec<u8> { std.bytes.of_str("${s.at_ms}") }
 
@@ -59,7 +60,7 @@ priv fn names(mut a: Migrate, now: base.Now, mut out: base.Out) {
         return next_bucket(mut a, now, mut out)
     }
     let known: Vec<str> = if !(a.pass.kind is .Check) && a.saved is .Some(s) { s.buckets.clone() } else { [] }
-    if known.is_empty() { let _ = ask_old(mut a, PASS, want("GET", "", [], []), now); return }
+    if known.is_empty() { let _ = ask_old(mut a, PASS, want("GET", "", [], []), .None, now); return }
     a.pass.names = move known
     next_bucket(mut a, now, mut out)
 }
@@ -82,7 +83,7 @@ priv fn next_bucket(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.pass.names.drop_front(1)
     if a.pass.kind is .Compare | .Check {
         a.stage = .Locks
-        let _ = ask_old(mut a, PASS, want("GET", a.pass.name, [], [("object-lock", "")]), now)
+        let _ = ask_old(mut a, PASS, want("GET", a.pass.name, [], [("object-lock", "")]), .None, now)
     } else { here(mut a, now, mut out) }
 }
 priv fn here(mut a: Migrate, now: base.Now, mut out: base.Out) {
@@ -102,7 +103,7 @@ priv fn strings(list: [str]) -> Vec<str> { let v: Vec<str> = []; for s in list {
 priv fn probe(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.stage = .Probe
     let w = try { list_want(a.pass.name, [], "", "", 1, a.pass.simple)? } catch { std.Malformed { .. } => return next_bucket(mut a, now, mut out) }
-    let _ = ask_old(mut a, PASS, w, now)
+    let _ = ask_old(mut a, PASS, w, .None, now)
 }
 priv fn only_plain(r: base.HttpReply) -> bool { r.status == 501 || r.status == 400 }
 
@@ -126,7 +127,7 @@ priv fn set_next(mut a: Migrate, now: base.Now, mut out: base.Out) {
         return
     }
     if name == "object-lock" { copy_setting(mut a, name, if a.pass.old_locks { a.pass.lock_doc.clone() } else { [] }, now, mut out); return }
-    let _ = ask_old(mut a, PASS, want("GET", a.pass.name, [], [(name, "")]), now)
+    let _ = ask_old(mut a, PASS, want("GET", a.pass.name, [], [(name, "")]), .None, now)
 }
 
 priv fn setting_on(mut a: Migrate) { a.stage = .Set; a.go = true }
@@ -160,8 +161,8 @@ priv fn copy_setting(mut a: Migrate, name: str, doc: Vec<u8>, now: base.Now, mut
 }
 priv fn told_by(f: base.Fault) -> str { if f is .S3 { code, detail } { if detail.is_empty() { code.clone() } else { "$code, $detail" } } else { f.code() } }
 
-priv fn on_pass(mut a: Migrate, got: Got, now: base.Now, mut out: base.Out) {
-    match got {
+priv fn on_pass(mut a: Migrate, move got: Got, now: base.Now, mut out: base.Out) {
+    match move got {
         .Lost { why } => halt(mut a, why, now, mut out),
         .Blob { .. } => {}
         .Meta { r } => match r {
@@ -203,7 +204,7 @@ priv fn on_pass(mut a: Migrate, got: Got, now: base.Now, mut out: base.Out) {
             }
             _ => {}
         },
-        .Old { r } => on_pass_old(mut a, r, now, mut out),
+        .Old { r, page, .. } => on_pass_old(mut a, r, move page, now, mut out),
     }
 }
 
@@ -227,7 +228,7 @@ priv fn found_bucket(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: bas
     }
 }
 
-priv fn on_pass_old(mut a: Migrate, r: base.HttpReply, now: base.Now, mut out: base.Out) {
+priv fn on_pass_old(mut a: Migrate, r: base.HttpReply, move page: Option<OldPage>, now: base.Now, mut out: base.Out) {
     let ok = r.status == 200
     match a.stage {
         .Hidden => {
@@ -265,13 +266,13 @@ priv fn on_pass_old(mut a: Migrate, r: base.HttpReply, now: base.Now, mut out: b
         .Probe => {
             if only_plain(r) && !a.pass.simple { a.pass.simple = true; return probe(mut a, now, mut out) }
             if !ok { return skip(mut a, "the old server doesn't list its objects: ${refusal(r)}", now, mut out) }
-            if (try read_page(r.body)) is .Err(_) { return skip(mut a, "its listing can't be read", now, mut out) }
+            if page.is_none() { return skip(mut a, "its listing can't be read", now, mut out) }
             next_bucket(mut a, now, mut out)
         }
         .Merge => {
             if only_plain(r) && !plain(a) { return halt(mut a, "the old server doesn't list ${a.pass.name} the way MinIO does: ${refusal(r)}. End this move with `s0 migrate back`, and start again with --s3-only", now, mut out) }
             if !ok { return halt(mut a, "the old server doesn't list ${a.pass.name}: ${refusal(r)}", now, mut out) }
-            let p = try { read_page(r.body)? } catch { std.Malformed { .. } => return halt(mut a, "a listing of ${a.pass.name} on the old server can't be read", now, mut out) }
+            let .Some(p) = move page else { return halt(mut a, "a listing of ${a.pass.name} on the old server can't be read", now, mut out) }
             a.pass.old.asked = false
             a.pass.old.done = !p.more
             a.pass.old.next = p.next
@@ -305,7 +306,7 @@ priv fn hidden(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.stage = .Hidden
     let l = a.pass.lists[0].clone()
     let at = l.find("/") ?? 0
-    let _ = ask_old(mut a, PASS, want("GET", l[..at].clone(), std.bytes.of_str(l[(at + 1)..].clone()), []), now)
+    let _ = ask_old(mut a, PASS, want("GET", l[..at].clone(), std.bytes.of_str(l[(at + 1)..].clone()), []), .None, now)
 }
 
 priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
@@ -317,7 +318,8 @@ priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
     if a.pass.kind is .Compare { a.pass.lists = s.hidden.clone(); hidden(mut a, now, mut out) } else { names(mut a, now, mut out) }
 }
 
-priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.wanted == 0 { n += 1 } }; n }
+/// Large objects count twice, because each holds a chunk in memory.
+priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.wanted == 0 { n += if t.copy is .Some(c) && c.row.size > LARGE { 2 } else { 1 } } }; n }
 
 priv fn drive(mut a: Migrate, now: base.Now, mut out: base.Out) {
     while a.go {
@@ -371,7 +373,7 @@ priv fn more_old(mut a: Migrate, now: base.Now, mut out: base.Out) {
     if a.pass.old.asked { return }
     let w = try { list_want(a.pass.name, [], a.pass.old.next, a.pass.old.next_id, PAGE.to_u64(), plain(a))? } catch { std.Malformed { .. } => return halt(mut a, "the old server's listing can't be followed", now, mut out) }
     a.pass.old.asked = true
-    let _ = ask_old(mut a, PASS, move w, now)
+    let _ = ask_old(mut a, PASS, move w, .None, now)
 }
 priv fn more_here(mut a: Migrate, now: base.Now, mut out: base.Out) {
     if a.pass.here.asked { return }

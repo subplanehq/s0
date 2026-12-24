@@ -5,6 +5,10 @@ priv const SPEED_ME: base.Addr = base.Addr { node: 0, role: base.Role.S3, lane: 
 
 priv fn speed_gateway() -> S3 {
     let docs: Vec<base.Doc> = []
+    let ann = auth.User.new("ann", "U1", 0)
+    ann.inline = [("p", std.bytes.of_str("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::box/*\"}]}"))]
+    docs.push(base.Doc { space: "user", name: "ann", ver: 1, body: ann.encode() })
+    docs.push(base.Doc { space: "key", name: "ANNKEY", ver: 1, body: auth.Key.encode(auth.Key { access: "ANNKEY", secret: "annsecretannsecret", user: "ann", user_id: "U1", active: true, created_ms: 0 }) })
     if auth.first_docs("ROOTACCESSKEY0000000", "rootsecretrootsecret", std.bytes.of_str("0123456789abcdef0123456789abcdef")) is .Ok(all) {
         for c in all { if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) } }
     }
@@ -26,12 +30,27 @@ priv fn speed_send(mut a: S3, id: u64, from: base.Role, move msg: base.Msg, mut 
     base.Actor.on_mail(mut a, SPEED_NOW, base.Mail { from: base.at(0, from), to: SPEED_ME, id, class: .Read, msg: move msg }, mut out)
 }
 
-/// A whole request for a small object, without `web` and `meta`: the cost of `s3` and `auth`.
-pub fn bench_get_4k(mut b: std.perf.Bencher) -> u64 {
+/// Whole requests for a small object, without `web` and `meta`: the cost of `s3` and `auth`.
+pub fn bench_get_4k(mut b: std.perf.Bencher) -> u64 { speed_get(mut b, speed_head("GET", [])) }
+
+pub fn bench_get_by_user(mut b: std.perf.Bencher) -> u64 {
+    let h = speed_head("GET", [])
+    h.headers.retain { x => x.0 != "authorization" && !x.0.starts_with("x-amz-") }
+    auth.sign(mut h, auth.Keys { access: "ANNKEY", secret: "annsecretannsecret", token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256([])), SPEED_NOW)
+    speed_get(mut b, h)
+}
+
+pub fn bench_get_by_link(mut b: std.perf.Bencher) -> u64 {
+    let h = speed_head("GET", [])
+    h.headers.retain { x => x.0 != "authorization" && !x.0.starts_with("x-amz-") }
+    h.query = auth.presign(h, auth.Keys { access: "ROOTACCESSKEY0000000", secret: "rootsecretrootsecret", token: "", aws_region: "us-east-1" }, 600, SPEED_NOW)
+    speed_get(mut b, h)
+}
+
+priv fn speed_get(mut b: std.perf.Bencher, h: base.Head) -> u64 {
     let a = speed_gateway()
     let body: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(4096))
     let obj = base.Object { headers: [("content-type", "application/octet-stream")], owner: "root", modified_ms: 1_797_000_000_000, vid: "null", ..base.Object.new(4096, "0123456789abcdef0123456789abcdef", [base.Extent.Inline { data: move body }]) }
-    let h = speed_head("GET", [])
     let id: u64 = 0
     let n: u64 = 0
     let out = base.Out.new(SPEED_ME)

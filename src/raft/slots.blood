@@ -25,9 +25,12 @@ pub fn Slots.push(mut s: Slots, move e: base.Entry) {
         .Cluster { op } => { if op is .SetGroups { .. } { s.groups.push(e.pos.index) } }
         _ => {}
     }
-    s.sums.push(s.total(s.last().index) + base.encode(e).len())
+    s.sums.push(s.total(s.last().index) + size_of(e))
     s.items.push(move e)
 }
+
+/// Close to its encoded size, and cheap for the entries that a busy log is full of.
+priv fn size_of(e: base.Entry) -> u64 { if e.op is .Apply { answer, effects, .. } { answer.len() + effects.len() + 64 } else { base.encode(e).len() } }
 
 priv fn Slots.total(s: Slots, index: u64) -> u64 { if index <= s.start.index { s.gone } else { s.sums[index - s.start.index - 1] } }
 
@@ -36,6 +39,20 @@ pub fn Slots.bytes(s: Slots, from: u64, to: u64) -> u64 { if to <= from { 0 } el
 pub fn Slots.some(s: Slots, from: u64, to: u64) -> Vec<base.Entry> {
     if to <= from { return [] }
     s.items.slice(from - s.start.index, to - s.start.index)
+}
+
+/// The same bytes as an encoded `base.Piece` with these entries, without copying them first.
+pub fn Slots.piece(s: Slots, term: u64, prev: base.LogPos, to: u64) -> Vec<u8>
+    requires prev.index >= s.start.index && to >= prev.index
+{
+    let b: buf<u8> = std.buf.new<u8>()
+    b.reserve(s.bytes(prev.index, to) + 64)
+    bind.Pack.pack(base.FIRST_TAG, mut b)
+    bind.Pack.pack(term, mut b)
+    bind.Pack.pack(prev, mut b)
+    bind.Pack.pack(to - prev.index, mut b)
+    for i in prev.index - s.start.index..to - s.start.index { bind.Pack.pack(s.items[i], mut b) }
+    bind.derive.vec_from_buf(move b)
 }
 
 pub fn Slots.fit(s: Slots, from: u64, max: u64) -> u64 {
