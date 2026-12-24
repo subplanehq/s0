@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds every target of src/fuzz into one libFuzzer program: OUT/fuzz. Needs clang-18 and libclang-rt-18-dev.
-# Then: S0_FUZZ=client OUT/fuzz -max_total_time=600 CORPUS tests/fuzz/client
+# Then, with one file per input in CORPUS: S0_FUZZ=client OUT/fuzz -max_total_time=600 -dict=tests/fuzz/http.dict CORPUS
 set -e
 cd "$(dirname "$0")/../.."
 out=${1:?where to}
