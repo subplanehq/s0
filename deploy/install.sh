@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() { cat <<'U'
 usage: sudo ./install.sh --data DIR [--data DIR ...] [--address NAME] [--tls HOW] [--port N]
-                         [--internal IP] [--join TOKEN] [--name NAME] [--zone ZONE]
+                         [--internal IP] [--join TOKEN --keys FILE] [--name NAME] [--zone ZONE]
        sudo ./install.sh              upgrade: new programs, same settings
        sudo ./install.sh --remove     take the programs away. Data, keys and settings stay
 
@@ -16,6 +16,9 @@ usage: sudo ./install.sh --data DIR [--data DIR ...] [--address NAME] [--tls HOW
   --internal   this machine's address on a private network, where the other machines of the cluster reach it, on port 9001.
                Without it, this machine stays alone
   --join       a token from `s0 token create` on a machine of the cluster. Without it, this machine starts a new cluster
+  --keys       a copy of an encryption key file. A new cluster gets a new one by itself, in /etc/s0/keys. A machine that joins
+               needs the file of the first machine, and data folders from an earlier install need the file from then
+  --no-keys    store users' secret keys as plain text. Only for a cluster that has no key file
   --name       what to call this machine (default: its host name)
   --zone       machines in one zone may fail together, such as those in one rack
   --port       the HTTPS port (default 9443, or 443 with Let's Encrypt)
@@ -30,13 +33,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 etc=/etc/s0
 units=/etc/systemd/system
 data=() address='' tls=internal port='' lax='' remove=''
-internal='' join='' name='' zone=''
+internal='' join='' name='' zone='' keys='' nokeys=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --allow-system-disk) lax=1; shift; continue ;;
         --remove) remove=1; shift; continue ;;
+        --no-keys) nokeys=1; shift; continue ;;
         -h | --help) usage; exit 0 ;;
-        --data | --address | --tls | --port | --internal | --join | --name | --zone) [ $# -ge 2 ] || die "$1 needs a value" ;;
+        --data | --address | --tls | --port | --internal | --join | --name | --zone | --keys) [ $# -ge 2 ] || die "$1 needs a value" ;;
         *) usage >&2; die "unknown option $1" ;;
     esac
     case "$1" in
@@ -48,6 +52,7 @@ while [ $# -gt 0 ]; do
         --join) join="$2" ;;
         --name) name="$2" ;;
         --zone) zone="$2" ;;
+        --keys) keys="$2" ;;
     esac
     shift 2
 done
@@ -62,6 +67,7 @@ if [ -n "$remove" ]; then
     rm -rf "$units/s0.service" "$units/s0-proxy.service" "$units/s0.service.d" /usr/local/lib/s0 /usr/local/bin/s0
     systemctl daemon-reload
     echo "s0 is removed. Your data folders, and the keys and settings in $etc, are still there."
+    [ ! -f "$etc/keys" ] || echo "Keep $etc/keys as long as the data: users' secret keys can't be read without it."
     exit 0
 fi
 
@@ -77,7 +83,7 @@ if [ -f "$etc/s0.env" ]; then
     fresh=
     # A machine that isn't in its cluster yet may get another token.
     [ -z "$join" ] || [ -f "$etc/join.env" ] || die "this machine is in a cluster already"
-    [ ${#data[@]} -eq 0 ] && [ -z "$address$port$internal$name$zone" ] && [ "$tls" = internal ] ||
+    [ ${#data[@]} -eq 0 ] && [ -z "$address$port$internal$name$zone$keys$nokeys" ] && [ "$tls" = internal ] ||
         die "s0 is installed already. Run this without options to upgrade it, or change $etc/s0.env and restart s0"
 else
     [ ${#data[@]} -gt 0 ] || { usage >&2; die "name at least one --data folder"; }
@@ -132,6 +138,19 @@ else
     port="$(. "$etc/s0.env" && echo "$S0_HTTPS_PORT")"
 fi
 
+if [ -n "$fresh" ]; then
+    [ -z "$keys" ] || [ -z "$nokeys" ] || die "give either --keys or --no-keys"
+    used=
+    for d in "${data[@]}"; do [ ! -f "$d/s0.label" ] || used="$d"; done
+    if [ -n "$keys" ]; then
+        { [ -f "$keys" ] && [ "$(head -1 "$keys" | tr -d '\r')" = "s0-keys 1" ]; } || die "$keys isn't an s0 key file"
+        [ ! -f "$etc/keys" ] || cmp -s "$keys" "$etc/keys" || die "$etc/keys is another key file, and is never replaced. Move it away yourself if it isn't needed"
+    elif [ -z "$nokeys" ] && [ ! -f "$etc/keys" ]; then
+        # With a wrong key, or none, s0 would start and not be able to read what is there.
+        [ -z "$join" ] || die "every machine of a cluster needs the same key file. Copy $etc/keys from a machine that is in it, and add --keys FILE. If the cluster has none, add --no-keys"
+        [ -z "$used" ] || die "$used holds data from an earlier install, and its key file is missing. Add --keys FILE. If it never had one, add --no-keys"
+    fi
+fi
 [[ "$join" =~ ^[A-Za-z0-9/+=_.:,-]*$ ]] || die "the join token is damaged. Copy all of it"
 
 # ---- programs
@@ -164,6 +183,18 @@ if [ -n "$fresh" ]; then
         for d in "${data[@]}"; do echo "ExecStartPre=+$(command -v install) -d -o s0 -g s0 -m 700 $d"; echo "ReadWritePaths=$d"; done
     } > "$units/s0.service.d/data.conf"
 
+    # Never replaces a file: without its key, what was sealed with it is lost.
+    madekeys=
+    if [ -z "$nokeys" ]; then
+        if [ ! -f "$etc/keys" ]; then
+            if [ -n "$keys" ]; then (umask 077; cat "$keys" > "$etc/keys.new")
+            else madekeys=1; (umask 077; printf 's0-keys 1\ns0 1 raw %s\n' "$(head -c 32 /dev/urandom | base64)" > "$etc/keys.new"); fi
+            sync "$etc/keys.new"
+            mv -n "$etc/keys.new" "$etc/keys"
+        fi
+        chown s0:s0 "$etc/keys"; chmod 600 "$etc/keys"
+    fi
+
     made=
     if [ -n "$join" ]; then user='' # The cluster has its root key already.
     elif [ -n "${MINIO_ROOT_USER:-}" ]; then user="$MINIO_ROOT_USER" secret="$MINIO_ROOT_PASSWORD"
@@ -179,6 +210,8 @@ if [ -n "$fresh" ]; then
 # Settings of s0 and its proxy. After a change: systemctl restart s0-proxy s0
 # The data folders are also named in $units/s0.service.d.
 S0_DATA="$(printf -- '--data %s ' "${data[@]}" | sed 's/ $//')"
+# The encryption keys. Users' secret keys are sealed with them, so s0 has to have the same file at every start.
+S0_KEYS="$([ -n "$nokeys" ] || echo "--keys $etc/keys")"
 # This machine in its cluster. After a change, s0 tells the cluster when it starts.
 S0_CLUSTER="$cluster"
 S0_JOIN=
@@ -231,7 +264,11 @@ if [ -n "$made" ]; then
 fi
 [ "$tls" != internal ] || echo "  Clients have to trust $etc/ca.crt, for example with AWS_CA_BUNDLE=$etc/ca.crt"
 [ -n "$address" ] || echo "  Only this machine can connect."
+if [ -n "$madekeys" ]; then
+    echo "  BACK UP $etc/keys, away from this machine and its cluster. Without it, all users' secret keys are lost."
+fi
 if [ -n "$join" ]; then echo "  This machine is in the cluster. See: s0 status"
 elif [ -n "$internal" ]; then echo "  To add machines, run here: sudo sh -c 'set -a; . $etc/root.env; s0 token create --count 2'"
+    [ -n "$nokeys" ] || echo "  Each of them needs a copy of $etc/keys"
 else echo "  This machine stays alone. For a cluster, every machine needs --internal."; fi
 [ ${#data[@]} -gt 1 ] || echo "  With one disk, this machine can't protect the metadata log well. Two or more are better."
