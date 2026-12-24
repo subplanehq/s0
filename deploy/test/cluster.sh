@@ -14,7 +14,7 @@ say() { echo "== $*"; }
 healthy() { for m in "$@"; do for _ in $(seq 300); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q "$m")" 2>/dev/null)" = healthy ] && continue 2; sleep 0.2; done; echo "$m isn't healthy" >&2; return 1; done; }
 client() { python3 test/client.py "https://localhost:1945$1" "$work/ca.crt" "$2" "$work/notes"; }
 safe() { # until data has spread
-    for _ in $(seq 120); do dc exec -T "$1" s0-entrypoint status > "$work/status" || true; grep -q '^OK' "$work/status" && break; sleep 0.5; done
+    for _ in $(seq 120); do dc exec -T "$1" s0-entrypoint status > "$work/status" || true; grep -q '^OK' "$work/status" && grep -q 'any one machine may be lost' "$work/status" && break; sleep 0.5; done
     head -1 "$work/status"; grep -E '^(machines|protection)' "$work/status"
 }
 

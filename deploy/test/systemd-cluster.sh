@@ -23,6 +23,8 @@ trap finish EXIT
 say() { echo "== $*"; }
 root() { on "$1" sh -c "set -a; . /etc/s0/root.env; exec s0 ${*:2}"; }
 client() { AWS_ACCESS_KEY_ID="$key" AWS_SECRET_ACCESS_KEY="$secret" python3 test/client.py "https://10.88.79.1$1:9443" "$work/ca.crt" "$2" "$work/notes"; }
+# "OK" alone also comes while two machines wait for a third.
+safe() { grep -q '^OK' "$work/status" && grep -q 'any one machine may be lost' "$work/status" && ! grep -q '^moving' "$work/status"; }
 ready() { for i in "$@"; do for _ in $(seq 150); do on "$i" s0 health ready >/dev/null 2>&1 && on "$i" bash -c '(exec 3<>/dev/tcp/127.0.0.1/9443)' 2>/dev/null && continue 2; sleep 0.2; done; echo "machine $i isn't ready" >&2; return 1; done; }
 disks() { on "$1" sh -c 'for i in 1 2; do mount -o loop /disks/$i.img /mnt/disk$i; done'; }
 
@@ -58,9 +60,9 @@ for i in 2 3; do
     if on $i ls /etc/s0/join.env 2>/dev/null; then echo "the token is still there" >&2; exit 1; fi
     if on $i journalctl -u s0 --no-pager | grep -E 'secret key|s0j_'; then echo "a secret is in the journal" >&2; exit 1; fi
 done
-for _ in $(seq 180); do root 1 status > "$work/status" || true; grep -q '^OK' "$work/status" && break; sleep 0.5; done
+for _ in $(seq 180); do root 1 status > "$work/status" || true; safe && break; sleep 0.5; done
 cat "$work/status"
-grep -q 'any one machine may be lost' "$work/status"
+safe
 echo "all of that took $(($(date +%s) - t)) s"
 client 2 verify
 client 3 verify
@@ -89,5 +91,22 @@ LOAD_SECONDS=20 client 3 load & load=$!
 for i in 1 2; do install $i; ready $i; done
 wait "$load"
 install 3; ready 3
+client 2 verify
+
+say "machine 2 gets a blank disk for each of its two, one after the other"
+for d in 2 1; do
+    on 2 systemctl stop s0
+    on 2 sh -c "umount /mnt/disk$d; rm /disks/$d.img; truncate -s 2G /disks/$d.img; mkfs.ext4 -q /disks/$d.img; mount -o loop /disks/$d.img /mnt/disk$d"
+    on 2 systemctl start s0
+    # Until it has a new vote, the machine only takes commands. The others hear of the new disk by then.
+    t=$SECONDS
+    ready 2; sleep 3
+    for _ in $(seq 360); do root 1 status > "$work/status" || true; safe && break; sleep 0.5; done
+    echo "disk $d, after $((SECONDS - t)) s: $(head -1 "$work/status"), $(on 2 du -sh "/mnt/disk$d" | cut -f1) on it"
+    safe || { cat "$work/status" >&2; exit 1; }
+    client 2 verify
+done
+# Now the new disks have to carry their part.
+on 3 systemctl stop s0
 client 2 verify
 echo "all passed"

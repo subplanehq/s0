@@ -157,11 +157,12 @@ if [ -n "$fresh" ]; then
     install -d -m 755 "$units/s0.service.d"
     {
         echo "[Unit]"
-        for d in "${data[@]}"; do echo "RequiresMountsFor=$d"; done
+        # If a disk isn't mounted, s0 must not start: it would take the empty folder below for a new disk.
+        for d in "${data[@]}"; do echo "RequiresMountsFor=$d"; echo "AssertPathIsMountPoint=$(stat -c %m "$d")"; done
         echo "[Service]"
-        for d in "${data[@]}"; do echo "ReadWritePaths=$d"; done
+        # The first one prepares the blank disk that replaces a dead one, so that s0 can use it.
+        for d in "${data[@]}"; do echo "ExecStartPre=+$(command -v install) -d -o s0 -g s0 -m 700 $d"; echo "ReadWritePaths=$d"; done
     } > "$units/s0.service.d/data.conf"
-    for d in "${data[@]}"; do chown s0:s0 "$d"; chmod 700 "$d"; done
 
     made=
     if [ -n "$join" ]; then user='' # The cluster has its root key already.
@@ -214,12 +215,6 @@ if [ -z "$up" ]; then
     die "s0 didn't come up within a minute. Its last lines are above"
 fi
 
-if [ -n "$fresh" ] || [ ! -f "$units/s0.service.d/mounted.conf" ]; then
-    # From now on the folders are never blank. If a disk isn't mounted, s0 must not start: it would take the
-    # empty folder below for a new disk, and begin an empty store on the system disk.
-    { echo "[Unit]"; sed -n 's,^ReadWritePaths=\(.*\),AssertPathExists=\1/s0.label,p' "$units/s0.service.d/data.conf"; } > "$units/s0.service.d/mounted.conf"
-    systemctl daemon-reload
-fi
 # The token has done its work.
 rm -f "$etc/join.env"
 

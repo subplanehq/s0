@@ -51,6 +51,7 @@ sudo ./install.sh --data /mnt/disk1 --data /mnt/disk2 --address s3.example.lan
 - **Upgrade:** run the new package's `install.sh` without options. There is a pause while s0 restarts.
 - **Remove:** `install.sh --remove`. Data, keys and settings stay.
 - **If a disk isn't mounted, s0 doesn't start.** Otherwise it would begin an empty store on the system disk. Mount it, then `systemctl start s0`.
+- **To replace a dead disk,** mount a blank one with a file system at the same path and restart s0. It fills the disk again by itself. Until that is done, `s0 status` still asks for a swap.
 
 ## A cluster
 
@@ -102,7 +103,7 @@ kubectl exec s0-0 -- cat /var/lib/s0/caddy/pki/authorities/local/root.crt > ca.c
 
 - **s0 believes its proxy about who the client is.** On a machine with systemd, any program there can claim to be the proxy. It still needs a key.
 - **The certificate has one name,** so bucket names in the host name (`--domain`) don't work through the proxy yet.
-- **Adding or replacing a data folder** doesn't work in the server yet.
+- **Adding a data folder** to a machine doesn't work in the server yet.
 
 ## Tests
 
@@ -110,7 +111,7 @@ kubectl exec s0-0 -- cat /var/lib/s0/caddy/pki/authorities/local/root.crt > ca.c
 deploy/test/container.sh     # about 40 seconds
 deploy/test/systemd.sh       # about 40 seconds
 deploy/test/cluster.sh       # about two minutes, three containers
-deploy/test/systemd-cluster.sh   # about two minutes, three machines with systemd
+deploy/test/systemd-cluster.sh   # about six minutes, three machines with systemd
 deploy/test/kubernetes.sh    # about a minute, on k3s in a container
 ```
 
@@ -121,8 +122,9 @@ They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and
 | Container: stop, kill, new container, either program dying | All 1,860 confirmed writes there |
 | systemd on Ubuntu 22.04: kill, upgrade, missing disks, remove and install again. Before the cluster options also on 24.04 | All 1,551 confirmed writes there |
 | Kubernetes, on k3s 1.33 with one node: pod deleted, pod killed, deleted and applied again | All 1,364 confirmed writes there |
-| Three containers: the leader killed, then all three at once | All 5,278 confirmed writes there. No client error on another machine, longest pause 2.1 s |
-| Three machines with systemd on Ubuntu 24.04: installed in 7 s by script, one cut off from the network, all restarted, upgraded one by one | All 9,348 confirmed writes there. No client error on another machine, longest pause 2.6 s |
+| Three containers: the leader killed, then all three at once | All 5,506 confirmed writes there. No client error on another machine, longest pause 2.2 s |
+| Three machines with systemd on Ubuntu 24.04: installed in 8 s by script, one cut off from the network, all restarted, upgraded one by one | All 7,758 confirmed writes there. No client error on another machine, longest pause 2.1 s |
+| The same three: both disks of one machine swapped for blank ones, one after the other | Refilled in 135 s and 86 s. With another machine stopped, all 7,758 writes there |
 | The binary starts on Debian 12 and Rocky Linux 9 | Yes, with an earlier build. The installer wasn't run there |
 
 **Not tested:** separate computers and real networks (all machines were containers on one), power cuts, a machine lost for good, Let's Encrypt, your own certificates, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
