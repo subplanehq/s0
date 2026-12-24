@@ -26,22 +26,27 @@ priv const HEADERS: [(str, str); 7] = [
     ("cache-control", "no-cache"),
 ]
 
-pub fn file(path: str) -> Option<(str, Vec<u8>)> {
-    for f in FILES { if f.0 == path { return .Some((f.1.clone(), std.bytes.of_str(f.2))) } }
+priv fn file(path: str) -> Option<u64> {
+    for i in 0..FILES.len() { if FILES[i].0 == path { return .Some(i) } }
     .None
 }
 
-pub fn answer(path: str) -> base.Answer {
-    let headers: Vec<(str, str)> = []
+/// `had` is the request's `If-None-Match`.
+pub fn answer(path: str, had: str) -> base.Answer {
+    let headers = Vec.with_capacity<(str, str)>(HEADERS.len() + 2)
     for h in HEADERS { headers.push((h.0.clone(), h.1.clone())) }
     if path.is_empty() {
         headers.push(("location", "/s0/console/"))
         return base.Answer { status: 308, headers: move headers, body: [] }
     }
-    let (status, kind, body): (u32, str, Vec<u8>) = match file(path) {
-        .Some(f) => (200, f.0.clone(), f.1.clone()),
-        .None => (404, "text/plain; charset=utf-8", std.bytes.of_str("There is no such page in the console.\n")),
+    let found = file(path)
+    if found is .Some(i) {
+        headers.push(("etag", "\"$VERSION\""))
+        // A proxy that compresses adds to the tag.
+        if had.contains(VERSION) { return base.Answer { status: 304, headers: move headers, body: [] } }
+        headers.push(("content-type", FILES[i].1.clone()))
+        return base.Answer { status: 200, headers: move headers, body: std.bytes.of_str(FILES[i].2) }
     }
-    headers.push(("content-type", kind))
-    base.Answer { status, headers: move headers, body: move body }
+    headers.push(("content-type", "text/plain; charset=utf-8"))
+    base.Answer { status: 404, headers: move headers, body: std.bytes.of_str("There is no such page in the console.\n") }
 }
