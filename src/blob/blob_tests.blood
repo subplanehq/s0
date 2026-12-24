@@ -122,6 +122,51 @@ test "many slow uploads hold little together, and every one arrives whole" {
     }
 }
 
+priv struct Slow { id: u64, size: u64, room: u64, sent: u64, closed: bool, stored: bool }
+
+/// What each may hold changes whenever another one begins or ends. Without a timer: whoever gets no room waits forever.
+priv fn slow_crowd(mut t: std.Tape, data: Vec<u8>) -> bool {
+    let (machines, per) = [(1u32, 1u32), (3, 1), (3, 2), (6, 2), (6, 4)][t.pick(5)]
+    let b = fake.Bench.new()
+    let a = Blob.new(ME, place.example(machines, per), 1)
+    a.hold = [16777216u64, 8388608, 2000000, 300000 + t.pick(3_000_000)][t.pick(4)]
+    let all: Vec<Slow> = []
+    let steps = t.pick(200)
+    for n in 0..20_000 {
+        if n >= steps && all.all({ x => x.stored }) { return a.busy() == 0 && a.asks.is_empty() }
+        if n < steps && all.len() < 40 && t.pick(3) == 0 {
+            let size = if t.bool() { t.pick(300_000) } else { t.pick(data.len()) }
+            let id = all.len() + 1
+            all.push(Slow { id, size, room: 0, sent: 0, closed: false, stored: false })
+            b.send(mut a, ME, ASKER, id, .BlobReq { r: .Open { session: 7, kind: .Data, owner: [], size: if t.bool() { size } else { 0 } } })
+        }
+        for m in std.mem.take(mut b.out) {
+            let .BlobRsp { r } = m.msg else { continue }
+            match r {
+                .Room { bytes } => { all[m.id - 1].room += bytes }
+                .Stored { blob, crc } => { if blob.len != all[m.id - 1].size || crc != coding.crc32(0, data[0..blob.len]) { return false }; all[m.id - 1].stored = true }
+                _ => return false,
+            }
+        }
+        if all.is_empty() { continue }
+        let i = if n < steps { t.pick(all.len()) } else { n % all.len() }
+        let k = std.num.min(std.num.min(all[i].room, all[i].size - all[i].sent), if n < steps { 1 + t.pick(1_000_000) } else { data.len() })
+        if k > 0 {
+            b.send(mut a, ME, ASKER, all[i].id, .BlobReq { r: .Chunk { data: data.slice(all[i].sent, all[i].sent + k) } })
+            all[i].room -= k
+            all[i].sent += k
+        } else if all[i].sent == all[i].size && !all[i].closed {
+            all[i].closed = true
+            b.send(mut a, ME, ASKER, all[i].id, .BlobReq { r: .Close })
+        }
+    }
+    false
+}
+test "slow uploads share what they may hold, and none waits forever" {
+    let data = noise(3_000_000, 5)
+    verify.property(seed: 51, trials: 150) { mut t => slow_crowd(mut t, data) }
+}
+
 test "more than was granted is refused, and a cancelled write leaves nothing" {
     let b = fake.Bench.new()
     let a = Blob.new(ME, place.example(3, 4), 1)
