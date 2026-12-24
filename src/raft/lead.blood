@@ -45,13 +45,19 @@ priv fn next_round(mut r: Raft, mut out: base.Out) {
 
 priv fn send_all(mut r: Raft, mut out: base.Out) { for i in 0..r.peers.len() { send_log(mut r, i, false, mut out) } }
 
+priv fn install(r: Raft, to: base.Voter, mut out: base.Out) -> bool {
+    let .Some(checkpoint) = r.checkpoint else { return false }
+    // A freed one helps nobody.
+    if gone(r) { return false }
+    to_voter(r, to, .Install { term: r.hard.term, checkpoint, at: r.log.start, voters: r.first_voters.clone() ?? [], round: r.round }, mut out)
+    true
+}
+
 /// Sends voter `i` what it lacks, as far as the window allows. With `beat`, sends something in any case.
 priv fn send_log(mut r: Raft, i: u64, beat: bool, mut out: base.Out) {
     let to = r.peers[i].voter
     if r.peers[i].next <= r.log.start.index {
-        let .Some(checkpoint) = r.checkpoint else { return }
-        let m: base.RaftMsg = .Install { term: r.hard.term, checkpoint, at: r.log.start, voters: r.first_voters.clone() ?? [], round: r.round }
-        to_voter(r, to, move m, mut out)
+        if !install(r, to, mut out) { return }
         r.peers[i].next = r.log.start.index + 1
         r.peers[i].probing = true
         return
@@ -85,10 +91,14 @@ priv fn on_append_rsp(mut r: Raft, from: base.Voter, term: u64, ok: bool, told: 
     r.peers[i].heard = r.now.mono
     r.peers[i].doubt = doubt
     if round >= r.peers[i].round && round <= r.round { r.peers[i].round = round; r.peers[i].wall = wall }
+    if !ok && told == 0 && r.log.start.index > 0 { r.peers[i].gone_until = r.now.mono + 4 * PATIENCE }
     if ok {
         r.peers[i].have = if doubt { upto } else { std.num.max(r.peers[i].have, upto) }
         if upto + 1 >= r.peers[i].next { r.peers[i].probing = false; r.peers[i].next = upto + 1 }
         send_log(mut r, i, false, mut out)
+    } else if told == 0 && r.log.start.index > 0 && (gone(r) || r.peers[i].have > 0) {
+        // It has the log, but its checkpoint was freed.
+        let _ = install(r, r.peers[i].voter, mut out)
     } else {
         // It may have lost what it once confirmed, so this can go below `have`.
         let next = upto + 1
@@ -155,11 +165,18 @@ priv fn hand_over(mut r: Raft, mut out: base.Out) {
     let best: Option<u64> = .None
     for i in 0..r.peers.len() {
         let p = r.peers[i]
-        if !has(all, p.voter.id) || p.doubt || r.now.mono > p.heard + 3 * BEAT { continue }
+        if !has(all, p.voter.id) || p.doubt || r.now.mono < p.gone_until || r.now.mono > p.heard + 3 * BEAT { continue }
         if best is .Some(b) && r.peers[b].have >= p.have { continue }
         best = .Some(i)
     }
     if best is .Some(b) { to_voter(r, r.peers[b].voter, .LeadNow { term: r.hard.term }, mut out) }
+}
+
+/// Without a checkpoint `Meta` can't work here. The lead goes to a voter that has everything confirmed.
+priv fn hand_over_gone(mut r: Raft, mut out: base.Out) {
+    if r.part != .Leader || !r.led || !gone(r) { return }
+    let all = voters(r) ?? []
+    if r.peers.any({ p => has(all, p.voter.id) && r.now.mono >= p.gone_until && !p.doubt && p.have >= r.commit }) { hand_over(mut r, mut out) }
 }
 
 priv fn lead_time(mut r: Raft, mut out: base.Out) {
@@ -170,7 +187,7 @@ priv fn lead_time(mut r: Raft, mut out: base.Out) {
         r.beat_due = now + BEAT
         next_round(mut r, mut out)
         read(mut r, mut out)
-        if r.handing { hand_over(mut r, mut out) }
+        if r.handing { hand_over(mut r, mut out) } else { hand_over_gone(mut r, mut out) }
         step_voters(mut r, mut out)
         try_trim(mut r, mut out)
     }

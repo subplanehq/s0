@@ -171,3 +171,24 @@ test "fenced sessions take no room, and stay fenced" {
     send(mut w, 0, 20, .Fence { session: 0 })
     assert w.open.is_empty() && told(mut w, 20) is .Some(.Failed { .. })
 }
+
+/// What `Meta` tells the log when it can't read the checkpoint that the log begins with.
+priv fn says_gone(move fault: base.Fault) -> Vec<base.BlobRef> {
+    let a = Meta.new(ME, 1)
+    let blob = base.BlobRef { id: base.BlobId { session: 1, seq: 39 }, group: 0, code: .C44, unit: 0, len: 10 }
+    let now = base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }
+    let out = base.Out.new(ME)
+    base.Actor.on_mail(mut a, now, base.Mail { from: base.at(0, .Log), to: ME, id: 0, class: .Read, msg: .LogEv { e: .Start { checkpoint: .Some(blob), at: base.LogPos { term: 1, index: 70 } } } }, mut out)
+    let read: u64 = 0
+    for m in out.mail { if m.msg is .BlobReq { r: .Read { .. } } { read = m.id } }
+    out = base.Out.new(ME)
+    base.Actor.on_mail(mut a, now, base.Mail { from: base.at(0, .Blob), to: ME, id: read, class: .Read, msg: .BlobRsp { r: .Failed { fault: move fault } } }, mut out)
+    let got: Vec<base.BlobRef> = []
+    for m in out.mail { if m.msg is .LogReq { r: .Gone { checkpoint } } { got.push(checkpoint) } }
+    if !got.is_empty() { assert got == [blob] }
+    got
+}
+test "the log hears that its checkpoint is gone, but not that it can't be read for now" {
+    assert says_gone(.Gone).len() == 1
+    for f in [base.Fault.Busy, .Damaged, .Unprotected, .Unknown] { assert says_gone(f.clone()).is_empty() }
+}

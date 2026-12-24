@@ -40,6 +40,7 @@ Each machine reports for itself. Worth an alert:
 |---|---|
 | `s0_ready` | 0 |
 | `s0_raft_broken`, `s0_raft_doubt` | 1 |
+| `s0_raft_checkpoint_gone` | 1 for over a minute: this machine has no metadata to work with. If all voters say so, nobody can lead, and the cluster needs a [restore](operations.md) |
 | `s0_cluster_machines{state="down"}`, `s0_cluster_disks{state="out"}` | above 0 |
 | `s0_cluster_groups_moving` | above 0 for hours |
 | `s0_repair_unreadable_blobs_total` | goes up: objects can't be read until disks come back |

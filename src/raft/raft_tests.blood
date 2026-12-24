@@ -291,3 +291,73 @@ test "a machine that is joining doesn't raise the term of the only voter" {
     assert o.a.hard.term == 1
     assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .Vote { pre: true, .. } })
 }
+
+priv fn blob(seq: u64) -> base.BlobRef { base.BlobRef { id: base.BlobId { session: 2, seq }, group: 0, code: .C44, unit: 0, len: 1 } }
+
+/// Voter 1, whose log begins at entry 1 with checkpoint 39 and goes on to entry 5.
+priv fn behind() -> One {
+    let f = first(trio())
+    f.start = base.LogPos { term: 1, index: 1 }
+    f.checkpoint = .Some(blob(39))
+    f.entries = [base.Entry { pos: base.LogPos { term: 1, index: 2 }, tag: base.FIRST_TAG, op: .Voters { voters: trio() } }]
+    for i in 3..=5 { f.entries.push(fence(1, i)) }
+    f.noted = base.LogPos { term: 1, index: 5 }
+    one(f, state(trio()), .None)
+}
+/// How often it told someone that it has nothing, which asks for a checkpoint.
+priv fn asked(o: One) -> u64 {
+    let n: u64 = 0
+    for m in o.sent { if m.msg is .Raft { m: x } && x is .AppendRsp { ok: false, upto: 0, .. } { n += 1 } }
+    n
+}
+
+test "a voter whose checkpoint is gone gets the leader's, and keeps its log" {
+    let o = behind()
+    hear(mut o, 2, .Append { term: 2, prev: base.LogPos { term: 1, index: 5 }, entries: [fence(2, 6)], commit: 5, round: 1 })
+    assert o.a.commit == 5 && asked(o) == 0
+    // Late mail about another checkpoint.
+    req(mut o, 0, .Gone { checkpoint: blob(38) })
+    assert asked(o) == 0
+    req(mut o, 0, .Gone { checkpoint: blob(39) })
+    assert asked(o) == 1 && o.a.commit == 5 && o.a.log.last().index == 6
+    // It still votes.
+    wait(mut o, 1100)
+    hear(mut o, 3, .Vote { term: 3, last: base.LogPos { term: 2, index: 6 }, pre: false })
+    assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .VoteRsp { yes: true, .. } })
+    o.sent.clear()
+    // The same one again is of no use.
+    let at = base.LogPos { term: 1, index: 4 }
+    hear(mut o, 3, .Install { term: 3, checkpoint: blob(39), at, voters: trio(), round: 1 })
+    assert o.a.log.start.index == 1
+    hear(mut o, 3, .Install { term: 3, checkpoint: blob(43), at, voters: trio(), round: 1 })
+    assert o.a.log.start == at && o.a.checkpoint == .Some(blob(43)) && o.a.log.last().index == 6 && o.a.commit == 5
+    let ev = events(o)
+    let n = ev.len()
+    assert ev[n - 2] is .Start { checkpoint: .Some(b), at: from } && b == blob(43) && from == at
+    assert ev[n - 1] is .Committed { entries } && entries.len() == 1 && entries[0].pos.index == 5
+    o.sent.clear()
+    req(mut o, 0, .Gone { checkpoint: blob(39) })
+    assert asked(o) == 0
+}
+
+/// Whether a leader without a checkpoint asks someone else to lead. `both`: the others have none either.
+priv fn hands_over(both: bool) -> bool {
+    let o = behind()
+    elect(mut o)
+    for v in [2u32, 3] {
+        if both { hear(mut o, v, .AppendRsp { term: o.a.hard.term, ok: false, upto: 0, round: 1, doubt: false, wall: 4000 }) }
+        yes(mut o, v, 6, 1)
+    }
+    assert o.a.led
+    o.sent.clear()
+    for _ in 0..5 {
+        req(mut o, 0, .Gone { checkpoint: blob(39) })
+        for v in [2u32, 3] { yes(mut o, v, 6, o.a.round) }
+        wait(mut o, 100)
+    }
+    // Its freed checkpoint would only do harm elsewhere.
+    assert !o.sent.any({ m => m.msg is .Raft { m: x } && x is .Install { .. } })
+    o.sent.any({ m => m.msg is .Raft { m: x } && x is .LeadNow { .. } })
+}
+test "a leader without a checkpoint hands over, but not in circles" { assert hands_over(false)
+    assert !hands_over(true) }

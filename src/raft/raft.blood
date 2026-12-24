@@ -9,6 +9,8 @@ pub const BEAT: u64 = 100_000
 /// An election starts after a silence of one to two times this. A leader that hears no majority for as long gives up.
 pub const PATIENCE: u64 = 1_000_000
 /// Encoded bytes in one `Append`, and on the way to one voter.
+/// `Meta` says more often than this that the checkpoint is gone, as long as it is.
+const GONE_FOR: u64 = 10_000_000
 const APPEND_MAX: u64 = 1_048_576
 const WINDOW: u64 = 8_388_608
 
@@ -47,6 +49,8 @@ pub enum Flaw {
     NoAhead
     /// A newer checkpoint for the same place in the log is ignored.
     OldCheckpoint
+    /// A voter whose checkpoint was freed says nothing about it.
+    KeepsGone
 }
 
 /// A `Save` or `Trim` that the write-ahead log hasn't answered yet.
@@ -59,6 +63,8 @@ pub struct Peer {
     pub voter: base.Voter
     /// Where the next `Append` begins.
     pub next: u64
+    /// It said that it has nothing, and until then it counts as unable to lead. If its checkpoint is gone, it says so again.
+    pub gone_until: u64
     /// Synced there, up to here.
     pub have: u64
     /// It is being asked where its log ends. One message at a time until it answers well.
@@ -108,6 +114,10 @@ pub struct Raft {
     gates: Vec<Gate>
     /// The newest wish to trim that couldn't be done yet.
     trim: Option<(base.LogPos, base.BlobRef)>
+    /// Until when `checkpoint` counts as freed. When to ask the leader again for a newer one, and who was asked last.
+    gone_until: u64
+    gone_ask: u64
+    gone_term: u64
 
     // Elections
     pub part: Part
@@ -157,7 +167,7 @@ pub fn Raft.new(me: base.Voter, found: base.Found, state: base.Cluster, seed: u6
         me, seed, flaw: .None, batch: APPEND_MAX, piece: PIECE_MAX, started: false, broken: false, now: base.Now { mono: 0, wall: 0 }, seq: 0, stats_due: 0,
         log, checkpoint: found.checkpoint, first_voters: if alone { .Some([me]) } else { .None },
         hard: found.hard, commit: found.start.index, agreed: found.start.index, durable: last.index,
-        doubt: found.doubt, noted: found.noted, saves: [], hard_done: found.hard, doubt_done: found.doubt, gates: [], trim: .None,
+        doubt: found.doubt, noted: found.noted, saves: [], hard_done: found.hard, doubt_done: found.doubt, gates: [], trim: .None, gone_until: 0, gone_ask: 0, gone_term: 0,
         part: .Follower, leader: .None, heard: 0, deadline: 0, votes: [], told: 0, told_round: 0, told_doubt: false, round: 0,
         peers: [], own: 0, led: false, beat_due: 0, waits: [], read_round: 0, target: .None, handing: false,
         generation: state.generation, store: found.checkpoint.is_some() || !state.groups.is_empty(), ships: [], ship_next: found.start, shipped: 0,
@@ -297,6 +307,11 @@ priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, q: base.LogReq, mut ou
             if moves_start(r, at, checkpoint) { r.trim = .Some((at, checkpoint)) }
             try_trim(mut r, mut out)
         }
+        .Gone { checkpoint } => if r.checkpoint == .Some(checkpoint) && r.flaw != .KeepsGone {
+            r.gone_until = r.now.mono + GONE_FOR
+            confirm(mut r, true, mut out)
+            hand_over_gone(mut r, mut out)
+        },
         .Handoff => if r.part == .Leader { hand_over(mut r, mut out) },
         .SetVoters { voters } => if r.part == .Leader {
             r.target = if voters.is_empty() { .None } else { .Some(voters.clone()) }
@@ -345,7 +360,7 @@ impl base.Actor for Raft {
         if now.mono >= a.stats_due {
             a.stats_due = now.mono + 1_000_000
             let stats: Vec<(str, u64)> = [("raft_term", a.hard.term), ("raft_leads", if a.led { 1 } else { 0 }), ("raft_confirmed", a.commit),
-                ("raft_doubt", if a.doubt { 1 } else { 0 }), ("raft_broken", if a.broken { 1 } else { 0 })]
+                ("raft_doubt", if a.doubt { 1 } else { 0 }), ("raft_broken", if a.broken { 1 } else { 0 }), ("raft_checkpoint_gone", if gone(a) { 1 } else { 0 })]
             out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: move stats })
         }
         if a.broken { return }
