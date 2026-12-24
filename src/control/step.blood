@@ -21,7 +21,7 @@ priv fn lead(mut a: Control, term: u64) {
     a.welcome = []
     a.seen = Map.new()
     // Nobody is silent yet.
-    for n in a.state.nodes { a.seen.insert(n.id, Seen { at: a.now.mono, disks: [], disks_at: Map.new() }) }
+    for n in a.state.nodes { a.seen.insert(n.id, Seen { at: a.now.mono, have: 0, disks: [], disks_at: Map.new() }) }
 }
 
 /// What was proposed may or may not happen. Whoever waits is told that nobody knows.
@@ -37,9 +37,10 @@ priv fn yield_lead(mut a: Control, hint: u32, mut out: base.Out) {
     a.open = 0
 }
 
-priv fn heard(mut a: Control, node: u32, release: str, disks: Vec<(u32, base.DiskStat)>) {
-    let s = a.seen.remove(node) ?? Seen { at: 0, disks: [], disks_at: Map.new() }
+priv fn heard(mut a: Control, node: u32, have: u64, release: str, disks: Vec<(u32, base.DiskStat)>) {
+    let s = a.seen.remove(node) ?? Seen { at: 0, have: 0, disks: [], disks_at: Map.new() }
     s.at = a.now.mono
+    s.have = have
     for d in disks {
         if a.state.node_of(d.0) != node { continue }
         s.disks.retain { x => x.0 != d.0 }
@@ -145,7 +146,8 @@ priv fn guests(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
         for n in a.state.nodes { if n.key == g.node.key && !n.key.is_empty() { known = .Some(n.clone()) } }
         if known is .Some(n) {
             if g.from.node != n.id { out.reply(g.from, g.id, .Control { m: .Joined { node: n.id, s: a.state.clone() } }); continue }
-            let ops = new_disks(a.state, n.id, g.disks)
+            let ops = moved(a.state, n, g.node)
+            if ops.is_empty() { ops = new_disks(a.state, n.id, g.disks) }
             if !ops.is_empty() { return ops }
             continue
         }
@@ -158,7 +160,7 @@ priv fn guests(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
             ops.push(if t.left <= 1 { .DropToken { hash: hash.clone() } } else { .SetToken { token: base.Token { left: t.left - 1, ..t.clone() } } })
         }
         a.welcome.push((g.from, g.id, id))
-        a.seen.insert(id, Seen { at: a.now.mono, disks: [], disks_at: Map.new() })
+        a.seen.insert(id, Seen { at: a.now.mono, have: 0, disks: [], disks_at: Map.new() })
         return ops
     }
     []
@@ -176,6 +178,16 @@ priv fn refuse_guest(a: Control, g: Guest, hash: Vec<u8>) -> Option<str> {
     if a.state.nodes.len() >= 1000 { return .Some("the cluster is full") }
     for n in a.state.nodes { if !near(n.release, g.node.release) { return .Some("release ${g.node.release} is more than one step away from ${n.release} on ${n.name}") } }
     .None
+}
+
+/// A member that started with another address, zone or name. Its number and key stay.
+priv fn moved(c: base.Cluster, n: base.Node, x: base.Node) -> Vec<base.ClusterOp> {
+    let y = base.Node { addr: x.addr.clone(), zone: x.zone.clone(), name: x.name.clone(), ..n.clone() }
+    // A name that another machine has, or that looks like a number, would make commands unclear.
+    if y.name.is_empty() || y.name.len() > 64 || number(y.name) != base.NO_NODE || c.nodes.any({ o => o.id != n.id && o.name == y.name }) { y.name = n.name.clone() }
+    if y.addr.len() > 256 || y.addr.is_empty() { y.addr = n.addr.clone() }
+    if y.zone.len() > 64 { y.zone = n.zone.clone() }
+    if y == n { [] } else { [.SetNode { node: move y }] }
 }
 
 /// Blank disks of a member. One at the path of a known disk replaces it.
@@ -305,6 +317,8 @@ priv fn finish(a: Control) -> Vec<base.ClusterOp> {
                 ops.push(.DropJob { id: j.id })
             }
             "disk" => if !used.contains(number(j.target)) { ops.push(.DropDisk { id: number(j.target) }); ops.push(.DropJob { id: j.id }) },
+            // Nobody goes on with the old cluster. Until then `Gc` frees nothing, and there is one voter.
+            "restore" => if !c.nodes.any({ n => if a.seen.get_view(n.id) is .Some(s) { s.have < c.generation << 40 } else { true } }) { ops.push(.DropJob { id: j.id }) },
             // It has stopped, or it isn't going to.
             "stop" => {
                 let id = number(j.target)
@@ -362,7 +376,7 @@ priv fn choose(a: Control) -> Vec<base.Voter> {
 
 priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
     // Raft names the first voter by itself, right after the start.
-    if a.state.voters.is_empty() || a.planned.is_none() { return [] }
+    if a.state.voters.is_empty() || a.planned.is_none() || a.state.jobs.any({ j => j.kind == restore.JOB }) { return [] }
     let want = choose(a)
     if want.is_empty() { return [] }
     let job: Option<base.Job> = .None

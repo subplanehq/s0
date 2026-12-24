@@ -56,6 +56,7 @@ priv fn title(c: base.Cluster, j: base.Job) -> str {
         "stop" => "stopping ${name_of(c, number(j.target))}",
         "voters" => "changing who holds the metadata log",
         "scrub" => "scrubbing",
+        "restore" => "waiting until every machine has joined the restored cluster",
         _ => j.kind.clone(),
     }
 }
@@ -64,10 +65,15 @@ priv fn status(a: Control) -> Status {
     let c = a.state
     let todo: Vec<str> = []
     let bad = false
+    let wait = false
     let up: u64 = 0
     for n in c.nodes {
         match n.state {
-            .Up => { up += 1 }
+            .Up => {
+                up += 1
+                let quiet = silent(a, n.id) / SECOND
+                if quiet >= 3 { wait = true; todo.push("${n.name} hasn't answered for $quiet seconds. After 10 it counts as down") }
+            }
             .Down => {
                 bad = true
                 let quiet = silent(a, n.id) / SECOND
@@ -96,9 +102,9 @@ priv fn status(a: Control) -> Status {
     for n in c.nodes { let s: u64 = 0; for d in c.disks { if d.node == n.id { s += d.size } }; if s > big.0 { big = (s, n.id) } }
     if c.nodes.len() > 3 { let p = place.plan_with(c, place.Options { gone: [big.1], per_disk: a.per_disk, even: false, ..place.OPTIONS }); heals = !p.short && p.stuck == 0 && used / p.code.total() * p.code.data() <= p.usable / 10 * 8 }
     let busy = moving > 0 || !c.jobs.is_empty()
-    let line = if bad { "Something needs you, see below" } else if moving > 0 { "$moving of ${c.groups.len()} groups are on their way" } else if busy { title(c, c.jobs[0]) } else { "All is well" }
+    let line = if bad { "Something needs you, see below" } else if moving > 0 { "$moving of ${c.groups.len()} groups are on their way" } else if busy { title(c, c.jobs[0]) } else if wait { "A machine doesn't answer, see below" } else { "All is well" }
     let last = if c.groups.is_empty() { base.Code.Copies { n: 1 } } else { c.groups[c.groups.len() - 1].code }
-    Status { health: if bad { "trouble" } else if busy { "working" } else { "ok" }, line: move line, todo: move todo, machines: c.nodes.len(), up, voters: c.voters.len(), promise: c.promise, code: code_name(last),
+    Status { health: if bad { "trouble" } else if busy || wait { "working" } else { "ok" }, line: move line, todo: move todo, machines: c.nodes.len(), up, voters: c.voters.len(), promise: c.promise, code: code_name(last),
         used_bytes: used, size_bytes: size, usable_bytes: a.last.usable, groups: c.groups.len(), groups_moving: moving, can_heal: heals, version: c.ver, leader: name_of(c, a.me.node) }
 }
 
