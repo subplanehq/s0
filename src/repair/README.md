@@ -24,6 +24,7 @@
 - **`Control`** passes on `LogEv.Led` and `LogEv.Lost`, and gets `Settled` and `JobAt` every 3 seconds until the state shows them.
 - **Dead machines and disks** must be marked in the state. Repair only acts on what the state says.
 - **A scrub** is a `Job` of kind `scrub`. Its `note` is where to go on after a change of leader, so store it with `done`. `total` is 0 until the end, when it equals `done`. Nobody starts scrubs by themselves: that is for `control`.
+- **A job `promise`** (`place.RAISE`) asks whether everything is whole. It comes with a new map version, so the usual sweep follows. If that finds or builds every shard, and no disk is away, `JobAt` says that the job is over, with the map version as `done`.
 - **`Build` and `Scrub`** can be sent by any actor and repeated. The same work isn't done twice at once.
 - **A blob freed while it is repaired** can leave one shard behind. `Gc` finds it like any other blob that nobody names.
 

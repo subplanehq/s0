@@ -27,6 +27,8 @@ priv struct Lead {
     /// Groups that have everything under map `done_ver`. Repeated until the state shows it.
     done: Vec<u32>
     done_ver: u64
+    /// The map under which every shard of every blob was found or built, on disks that all work.
+    whole: Option<u64>
     /// The scrub in hand: its job, blobs done, and where to go on.
     job: u64
     checked: u64
@@ -66,7 +68,7 @@ priv struct List { disk: u32, after: base.BlobId, page: Vec<base.Held>, at: u64,
 priv struct Task { blob: base.BlobRef, shard: u8, disk: u32, node: u32, from: Option<u32>, class: base.Class, tries: u32, sent: u64, not_before: u64 }
 
 priv fn lead_new(now: base.Now) -> Lead {
-    Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, job: 0, checked: 0, at: START, over: false, said_at: 0 }
+    Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, whole: .None, job: 0, checked: 0, at: START, over: false, said_at: 0 }
 }
 
 // ---- news ----
@@ -88,7 +90,7 @@ priv fn lead_state(mut a: Repair, before: Looks, now: base.Now) {
     } else { return }
     if before != after {
         drop_sweep(mut a)
-        if a.lead.take() is .Some(l) { l.due = now.mono; l.rest = REST_MIN; l.done = []; a.lead = .Some(move l) }
+        if a.lead.take() is .Some(l) { l.due = now.mono; l.rest = REST_MIN; l.done = []; l.whole = .None; a.lead = .Some(move l) }
     } else if settled {
         if a.lead.take() is .Some(l) {
             let left: Vec<u32> = []
@@ -143,6 +145,10 @@ priv fn say_done(a: Repair, mut l: Lead, now: base.Now, mut out: base.Out) {
     l.said_at = now.mono
     let to = base.at(a.me.node, .Control)
     if !l.done.is_empty() && l.done_ver == a.state.map_ver { out.send(to, 0, .Background, .Control { m: .Settled { map_ver: l.done_ver, groups: l.done.clone() } }) }
+    // A sweep under a map that is as new as the job began after every write that didn't know it was refused.
+    if l.whole == .Some(a.state.map_ver) {
+        for j in a.state.jobs { if j.kind == place.RAISE { out.send(to, 0, .Background, .Control { m: .JobAt { id: j.id, done: a.state.map_ver, total: a.state.map_ver, note: "", over: true } }) } }
+    }
     if l.job != 0 {
         out.send(to, 0, .Background, .Control { m: .JobAt { id: l.job, done: l.checked, total: if l.over { l.checked } else { 0 }, note: "${l.at.session}.${l.at.seq}", over: l.over } })
     }
@@ -303,6 +309,8 @@ priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
     let undone = !s.left.is_empty() || !s.silent.is_empty()
     for g in a.state.groups { if !place.settled(g) && complete(a, s, g) { l.done.push(g.id) } }
     l.said_at = 0
+    // A machine that is away may hold a blob that no list shows.
+    if !undone && !a.state.disks.any({ d => may_return(a, d.id) }) { l.whole = .Some(s.ver) }
     if undone { l.due = std.num.min(l.due, now.mono + l.rest); l.rest = std.num.min(l.rest * 2, REST_MAX) } else { l.rest = REST_MIN }
 }
 
