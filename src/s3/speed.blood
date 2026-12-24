@@ -1,0 +1,82 @@
+namespace s3
+
+priv const SPEED_NOW: base.Now = base.Now { mono: 0, wall: 1_798_000_000_000 }
+priv const SPEED_ME: base.Addr = base.Addr { node: 0, role: base.Role.S3, lane: 0 }
+
+priv fn speed_gateway() -> S3 {
+    let docs: Vec<base.Doc> = []
+    if auth.first_docs("ROOTACCESSKEY0000000", "rootsecretrootsecret", std.bytes.of_str("0123456789abcdef0123456789abcdef")) is .Ok(all) {
+        for c in all { if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) } }
+    }
+    let a = S3.new(SPEED_ME, auth.Directory.load(move docs, 1), crypt.Ring.none(), 7)
+    a.session = 1
+    a
+}
+
+priv fn speed_head(method: str, body: [u8]) -> base.Head {
+    let h = base.Head { method: method.clone(), path: "/box/some/key/of/usual/length.bin", query: "", headers: [("host", "s0.example.com:9000"), ("user-agent", "aws-sdk-go-v2/1.30 os/linux lang/go"), ("accept-encoding", "identity"),
+        ("content-length", "${body.len()}")], length: .Some(body.len()), peer: "192.0.2.1", tls: false }
+    auth.sign(mut h, auth.Keys { access: "ROOTACCESSKEY0000000", secret: "rootsecretrootsecret", token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), SPEED_NOW)
+    h
+}
+
+priv fn speed_bucket() -> base.Bucket { base.Bucket { id: 1, name: "box", owner: "root", created_ms: 0, settings: [], versioning: .Never, locks: false } }
+
+priv fn speed_send(mut a: S3, id: u64, from: base.Role, move msg: base.Msg, mut out: base.Out) {
+    base.Actor.on_mail(mut a, SPEED_NOW, base.Mail { from: base.at(0, from), to: SPEED_ME, id, class: .Read, msg: move msg }, mut out)
+}
+
+/// A whole request for a small object, without `web` and `meta`: the cost of `s3` and `auth`.
+pub fn bench_get_4k(mut b: std.perf.Bencher) -> u64 {
+    let a = speed_gateway()
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(4096))
+    let obj = base.Object { headers: [("content-type", "application/octet-stream")], owner: "root", modified_ms: 1_797_000_000_000, vid: "null", ..base.Object.new(4096, "0123456789abcdef0123456789abcdef", [base.Extent.Inline { data: move body }]) }
+    let h = speed_head("GET", [])
+    let id: u64 = 0
+    let n: u64 = 0
+    let out = base.Out.new(SPEED_ME)
+    while b.step() {
+        id += 1
+        speed_send(mut a, id, .Http, .HttpEv { e: .Head { head: h.clone() } }, mut out)
+        let asked = out.mail[0].id
+        out.mail.clear()
+        speed_send(mut a, asked, .Meta, .MetaRsp { r: .Found { obj: obj.clone(), latest: true, bucket: speed_bucket() } }, mut out)
+        if out.mail[0].msg is .HttpAct { a: act } && act is .Answer { status, body: got, .. } && status == 200 { n += got.len() }
+        out.mail.clear()
+    }
+    assert n > 0
+    n
+}
+
+pub fn bench_put_4k(mut b: std.perf.Bencher) -> u64 {
+    let a = speed_gateway()
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(4096))
+    let h = speed_head("PUT", body)
+    let id: u64 = 0
+    let n: u64 = 0
+    let out = base.Out.new(SPEED_ME)
+    while b.step() {
+        id += 1
+        speed_send(mut a, id, .Http, .HttpEv { e: .Head { head: h.clone() } }, mut out)
+        let first = out.mail[0].id
+        out.mail.clear()
+        speed_send(mut a, first, .Meta, .MetaRsp { r: .Bucket { bucket: speed_bucket() } }, mut out)
+        out.mail.clear()
+        speed_send(mut a, id, .Http, .HttpEv { e: .Body { data: body.clone() } }, mut out)
+        speed_send(mut a, id, .Http, .HttpEv { e: .End }, mut out)
+        let last = out.mail[out.mail.len() - 1].id
+        out.mail.clear()
+        speed_send(mut a, last, .Meta, .MetaRsp { r: .Done { vid: "null", pos: id, obj: .None } }, mut out)
+        if out.mail[0].msg is .HttpAct { a: act } && act is .Answer { status, .. } && status == 200 { n += 1 }
+        out.mail.clear()
+    }
+    assert n > 0
+    n
+}
+
+pub fn bench_route(mut b: std.perf.Bencher) -> u64 {
+    let h = speed_head("GET", [])
+    let n: u64 = 0
+    while b.step() { if route(h, "") is .Ok(_) { n += 1 } }
+    n
+}

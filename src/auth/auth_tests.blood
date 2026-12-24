@@ -116,7 +116,7 @@ priv fn chunked_example(trailer: bool) -> (base.Head, Vec<u8>) {
 
 priv fn run_body(d: Directory, h: base.Head, body: [u8], step: u64) -> Result<(Vec<u8>, u64), base.Fault> {
     try {
-        let who = judge_head(d, h, "", at_time(THEN))?
+        let who = authenticate(d, h, at_time(THEN))?
         let b = open_body(d, h, who)?
         let out: Vec<u8> = []
         let at: u64 = 0
@@ -151,24 +151,25 @@ test "published chunked uploads, with and without a trailer, in any pieces" {
 test "keys, sessions and tokens" {
     let d = example_directory()
     let now = at_time(THEN)
+    let known = Memo.new()
     let h = request("GET", "/b/k", "", [("host", "s0")], 0)
     let ann = h.clone()
     sign(mut ann, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "x" }, EMPTY_SHA, now)
-    assert (if authenticate(d, ann, now) is .Ok(w) { w.user == "ann" && !w.root } else { false })
+    assert (if known.authenticate(d, ann, now) is .Ok(w) { w.user == "ann" && !w.root } else { false })
     let wrong = h.clone()
     sign(mut wrong, Keys { access: "ANNKEY", secret: "guess", token: "", aws_region: "x" }, EMPTY_SHA, now)
-    assert code_of(authenticate(d, wrong, now)) == "SignatureDoesNotMatch"
+    assert code_of(known.authenticate(d, wrong, now)) == "SignatureDoesNotMatch"
     let old = h.clone()
     sign(mut old, Keys { access: "OLDKEY", secret: "annsecret", token: "", aws_region: "x" }, EMPTY_SHA, now)
-    assert code_of(authenticate(d, old, now)) == "InvalidAccessKeyId"
+    assert code_of(known.authenticate(d, old, now)) == "InvalidAccessKeyId"
     for (token, wall, want) in [("tok/en+1=", THEN, ""), ("", THEN, "InvalidToken"), ("other", THEN, "InvalidToken"), ("tok/en+1=", THEN + 60_000, "ExpiredToken")] {
         let t = h.clone()
         let k = Keys { access: "TEMP", secret: "tempsecret", token: token.clone(), aws_region: "x" }
         sign(mut t, k, EMPTY_SHA, now)
-        assert code_of(authenticate(d, t, at_time(wall))) == want
+        assert code_of(known.authenticate(d, t, at_time(wall))) == want
         let u = h.clone()
         u.query = presign(h, k, 600, now)
-        assert code_of(authenticate(d, u, at_time(wall))) == want
+        assert code_of(known.authenticate(d, u, at_time(wall))) == want
     }
 }
 

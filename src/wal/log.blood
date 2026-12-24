@@ -13,6 +13,8 @@ pub struct Log {
     pub at: Place
     pub segs: Vec<Seg>
     pub slip: Slip
+    /// Kept from batch to batch, so that it doesn't grow anew each time.
+    pub room: buf<u8>
 }
 
 pub fn Log.term_at(l: Log, index: u64) -> Option<u64> {
@@ -52,7 +54,8 @@ priv fn Log.cut(mut l: Log, to: base.LogPos) {
 }
 
 pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { Misuse } {
-    let out: buf<u8> = std.buf.new<u8>()
+    let out = std.mem.replace(mut l.room, std.buf.new<u8>())
+    std.buf.clear(mut out)
     let fresh = l.at.bytes >= limit
     let from = l.at.bytes
     if fresh {
@@ -139,12 +142,13 @@ pub struct Replay {
     want: Place
     pub reached: bool
     pub damaged: bool
+    pub old: bool
 }
 
 pub fn Replay.new(want: Place) -> Replay {
     Replay {
         hard: base.Hard { term: 0, vote: base.NO_NODE }, start: Start { at: NIL, checkpoint: .None }, base: NIL, entries: [],
-        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false,
+        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false, old: false,
     }
 }
 
@@ -157,7 +161,7 @@ priv fn Replay.wipe(mut r: Replay, at: base.LogPos) {
     r.base = at
 }
 
-priv fn Replay.apply(mut r: Replay, rec: Rec) -> bool {
+priv fn Replay.apply(mut r: Replay, move rec: Rec) -> bool {
     if rec.cut is .Some(c) {
         if c > r.end().index { return false }
         // Older segments are gone, so the start has passed `c` by the end of this replay.
@@ -168,15 +172,20 @@ priv fn Replay.apply(mut r: Replay, rec: Rec) -> bool {
         r.start = s
         if rec.wipe { r.wipe(s.at) }
     }
-    for e in rec.entries {
-        if e.pos.index != r.end().index + 1 { return false }
-        r.entries.push(e.clone())
+    let hard = rec.hard
+    let last = r.end().index
+    for e in move rec.entries {
+        if e.pos.index != last + 1 { return false }
+        last += 1
+        r.entries.push(move e)
     }
-    r.hard = rec.hard
+    r.hard = hard
     true
 }
 
-pub fn Replay.segment(mut r: Replay, bytes: [u8], h: Head, body: u64, mark: u32, next: Option<Head>) -> bool {
+pub fn Replay.segment(mut r: Replay, bytes: [u8], t: Top, next: Option<Top>) -> bool {
+    let h = t.head
+    r.old = t.ver != MAGIC[7]
     if r.segs.is_empty() {
         r.hard = h.hard
         r.start = h.start
@@ -185,13 +194,13 @@ pub fn Replay.segment(mut r: Replay, bytes: [u8], h: Head, body: u64, mark: u32,
         if r.want.seg < h.no { r.reached = true }
     }
     r.segs.push(Seg { no: h.no, prev: h.prev.index })
-    let at = Place { seg: h.no, bytes: body, mark }
+    let at = Place { seg: h.no, bytes: t.body, mark: t.mark }
     loop {
         r.at = at
         if at == r.want { r.reached = true }
-        if next is .Some(n) && n.before == at { return true }
-        let .Some((rec, end, crc)) = get_rec(bytes, at.bytes, at.mark) else { break }
-        if !r.apply(rec) { break }
+        if next is .Some(n) && n.head.before == at { return true }
+        let .Some((rec, end, crc)) = get_rec(bytes, at.bytes, at.mark, t.ver) else { break }
+        if !r.apply(move rec) { break }
         at = Place { seg: h.no, bytes: end, mark: crc }
     }
     if next.is_some() {
@@ -239,7 +248,7 @@ pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
     let end = if entries.is_empty() { r.start.at } else { entries[entries.len() - 1].pos }
     let hard = r.hard
     let noted = end
-    let rewrite = moved || r.segs.is_empty()
+    let rewrite = moved || r.old || r.segs.is_empty()
     if slip is .Some(s) {
         noted = s.note.last
         let i = noted.index

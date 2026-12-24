@@ -4,17 +4,23 @@ namespace auth
 pub const POLICY_MAX: u64 = 20480
 pub const ACCOUNT: str = "000000000000"
 
-priv struct Rules { statements: Vec<Statement>, variables: bool }
+/// `asks` when some answer depends on the request's context.
+priv struct Rules { statements: Vec<Statement>, variables: bool, asks: bool }
 priv struct Statement {
     deny: bool
     who: Vec<str>
     not_who: bool
-    actions: Vec<str>
+    actions: Vec<Shape>
     not_actions: bool
-    resources: Vec<str>
+    resources: Vec<Reach>
     not_resources: bool
     tests: Vec<Test>
 }
+/// A pattern made ready once, unless it has a variable.
+priv struct Shape { text: str, ready: Option<Vec<u32>> }
+/// `*` alone covers everything. An S3 ARN covers S3 only, so that `"Action": "*"` on a bucket never reaches users or
+/// machines.
+priv enum Reach { All, S3 { shape: Shape }, Iam { shape: Shape }, Nothing }
 priv struct Test { op: Op, negated: bool, if_exists: bool, set: SetRule, key: str, values: Vec<str> }
 @derive(Copy, Eq) priv enum Op { Equals, Fold, Like, NumEq, NumLess, NumLessEq, NumMore, NumMoreEq, DateEq, DateLess, DateLessEq, DateMore, DateMoreEq, Bool, Ip, Null }
 @derive(Copy, Eq) priv enum SetRule { Any, ForAll, ForAny }
@@ -28,7 +34,7 @@ priv fn malformed(why: str) -> base.Fault { bad("MalformedPolicy", why) }
 priv fn read_rules(doc: [u8], for_bucket: bool) -> Rules fails { base.Fault } {
     if doc.len() > POLICY_MAX { fail malformed("The policy is longer than 20 KB") }
     let v = std.json.decode_value_bytes(doc, 16) ?? (fail malformed("This policy contains invalid Json"))
-    let out = Rules { statements: [], variables: false }
+    let out = Rules { statements: [], variables: false, asks: false }
     let found = false
     let .Object { keys, values } = v else { fail malformed("The policy must be an object") }
     no_repeats(keys)?
@@ -52,6 +58,12 @@ priv fn read_rules(doc: [u8], for_bucket: bool) -> Rules fails { base.Fault } {
         }
     }
     if !found || out.statements.is_empty() { fail malformed("Missing required field Statement") }
+    for s in out.statements {
+        if !s.tests.is_empty() { out.asks = true }
+        for x in s.resources {
+            match x { .S3 { shape } | .Iam { shape } => { if shape.ready.is_none() { out.asks = true } }, _ => {} }
+        }
+    }
     out
 }
 
@@ -84,15 +96,15 @@ priv fn read_statement(v: std.json.Value, for_bucket: bool) -> Statement fails {
                 for a in texts(x)? {
                     let low = std.text.ascii_lower_str(a)
                     if low != "*" && !low.starts_with("s3:") && (for_bucket || !(low.starts_with("s0:") || low.starts_with("iam:") || low.starts_with("sts:"))) { fail malformed("Policy has invalid action") }
-                    s.actions.push(move low)
+                    s.actions.push(Shape { ready: pattern(low, true, false, []), text: move low })
                 }
             }
             "Resource" | "NotResource" => {
                 if !s.resources.is_empty() { fail malformed("Resource and NotResource exclude each other") }
                 s.not_resources = keys.get(i) == "NotResource"
-                s.resources = texts(x)?
-                for r in s.resources {
+                for r in texts(x)? {
                     if r != "*" && !r.starts_with(S3_ARN) && (for_bucket || !r.starts_with(IAM_ARN)) { fail malformed("Policy has invalid resource") }
+                    s.resources.push(reach_of(r))
                 }
             }
             "Condition" => { s.tests = read_condition(x)? }
@@ -109,6 +121,18 @@ priv fn read_statement(v: std.json.Value, for_bucket: bool) -> Statement fails {
 
 priv const S3_ARN: str = "arn:aws:s3:::"
 priv const IAM_ARN: str = "arn:aws:iam::"
+
+priv fn shape_of(text: str) -> Shape { Shape { text: text.clone(), ready: if text.contains("$${") { .None } else { pattern(text, true, false, []) } } }
+
+priv fn reach_of(r: str) -> Reach {
+    if r == "*" { return .All }
+    if r.starts_with(S3_ARN) { return .S3 { shape: shape_of(r[S3_ARN.len()..].clone()) } }
+    let tail = r[IAM_ARN.len()..].clone()
+    let colon = tail.find(":") ?? 0
+    let account = tail[..colon].clone()
+    if !(account.is_empty() || account == ACCOUNT || account == "*") { return .Nothing }
+    .Iam { shape: shape_of(tail[colon + 1..].clone()) }
+}
 
 priv fn texts(v: std.json.Value) -> Vec<str> fails { base.Fault } {
     let out: Vec<str> = []
@@ -388,6 +412,7 @@ priv fn same_key(a: str, b: str) -> bool {
 }
 
 priv fn compare_value(op: Op, have: str, want: str, variables: bool, ctx: Vec<(str, str)>) -> Truth {
+    if op == Op.Equals && !want.contains("$${") { return if have == want { .Yes } else { .No } }
     let yes: Option<bool> = match op {
         .Equals | .Like => if pattern(want, op == Op.Like, variables, ctx) is .Some(p) { .Some(glob(p, have)) } else { .None },
         .Fold => if pattern(std.text.ascii_lower_str(want), false, variables, ctx) is .Some(p) { .Some(glob(p, std.text.ascii_lower_str(have))) } else { .None },
@@ -462,33 +487,34 @@ priv fn named(names: Vec<str>, who: base.Identity, wide: bool) -> bool {
     false
 }
 
-priv fn resource_of(ask: Ask) -> Vec<u8> {
-    let out = std.bytes.of_str(ask.bucket)
-    if !ask.key.is_empty() {
-        if !ask.bucket.is_empty() { out.push('/') }
-        out.push_bytes(ask.key)
+priv fn resource_of(bucket: str, key: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(bucket)
+    if !key.is_empty() {
+        if !bucket.is_empty() { out.push('/') }
+        out.push_bytes(key)
     }
     out
 }
 
-/// `*` alone covers everything. An S3 ARN covers S3 only, so that `"Action": "*"` on a bucket never reaches users or
-/// machines.
-priv fn covers(resources: Vec<str>, action: str, what: [u8], variables: bool, ctx: Vec<(str, str)>) -> Truth {
+priv fn covers(resources: Vec<Reach>, action: str, what: [u8], variables: bool, ctx: Vec<(str, str)>) -> Truth {
     let unclear = false
     for r in resources {
-        if r == "*" { return .Yes }
-        let rest = ""
-        if action.starts_with("s3:") && r.starts_with(S3_ARN) { rest = r[S3_ARN.len()..].clone() }
-        else if action.starts_with("iam:") && r.starts_with(IAM_ARN) {
-            let tail = r[IAM_ARN.len()..].clone()
-            let colon = tail.find(":") ?? 0
-            let account = tail[..colon].clone()
-            if !(account.is_empty() || account == ACCOUNT || account == "*") { continue }
-            rest = tail[colon + 1..].clone()
-        } else { continue }
-        if pattern(rest, true, variables, ctx) is .Some(p) { if glob(p, what) { return .Yes } } else { unclear = true }
+        let got = match r {
+            .All => return .Yes,
+            .S3 { shape } => if action.starts_with("s3:") { reaches(shape, what, variables, ctx) } else { Truth.No },
+            .Iam { shape } => if action.starts_with("iam:") { reaches(shape, what, variables, ctx) } else { Truth.No },
+            .Nothing => Truth.No,
+        }
+        if got == Truth.Yes { return .Yes }
+        if got == Truth.Unclear { unclear = true }
     }
     if unclear { .Unclear } else { .No }
+}
+
+priv fn reaches(x: Shape, what: [u8], variables: bool, ctx: Vec<(str, str)>) -> Truth {
+    if x.ready is .Some(p) { return if glob(p, what) { .Yes } else { .No } }
+    let .Some(p) = pattern(x.text, true, variables, ctx) else { return .Unclear }
+    if glob(p, what) { .Yes } else { .No }
 }
 
 priv fn judge(rules: Rules, who: base.Identity, action: str, what: [u8], ctx: Vec<(str, str)>) -> Verdict {
@@ -496,7 +522,7 @@ priv fn judge(rules: Rules, who: base.Identity, action: str, what: [u8], ctx: Ve
     for s in rules.statements {
         if !s.who.is_empty() && named(s.who, who, s.deny && !s.not_who) == s.not_who { continue }
         let act = false
-        for a in s.actions { if pattern(a, true, false, []) is .Some(p) { if glob(p, action) { act = true; break } } }
+        for a in s.actions { if a.ready is .Some(p) { if glob(p, action) { act = true; break } } }
         if act == s.not_actions { continue }
         let all = covers(s.resources, action, what, rules.variables, ctx)
         if s.not_resources && all != Truth.Unclear { all = if all == Truth.Yes { .No } else { .Yes } }
@@ -511,42 +537,70 @@ priv fn judge(rules: Rules, who: base.Identity, action: str, what: [u8], ctx: Ve
     got
 }
 
-priv fn judge_doc(doc: [u8], for_bucket: bool, who: base.Identity, action: str, what: [u8], ctx: Vec<(str, str)>) -> Verdict {
-    let r = try { read_rules(doc, for_bucket)? }
-    if r is .Ok(rules) { judge(rules, who, action, what, ctx) } else { .Denied }
+priv const RULES_MAX: u64 = 256
+
+priv fn learn(mut known: Map<Vec<u8>, Option<Rules>>, doc: Vec<u8>, for_bucket: bool) {
+    if known.contains(doc) { return }
+    if known.len() >= RULES_MAX { known = Map.new() }
+    known.insert(doc.clone(), (try { read_rules(doc, for_bucket)? }).ok())
 }
 
-pub fn allow(dir: Directory, who: base.Identity, ask: Ask) -> bool {
-    let _ = dir.ver
-    let action = std.text.ascii_lower_str(ask.action)
+priv fn judge_doc(mut known: Map<Vec<u8>, Option<Rules>>, doc: Vec<u8>, for_bucket: bool, who: base.Identity, action: str, what: [u8], ctx: Vec<(str, str)>) -> Verdict {
+    learn(mut known, doc, for_bucket)
+    if known.get_view(doc) is .Some(.Some(rules)) { judge(rules, who, action, what, ctx) } else { .Denied }
+}
+
+priv fn asks(mut known: Map<Vec<u8>, Option<Rules>>, doc: Vec<u8>, for_bucket: bool) -> bool {
+    learn(mut known, doc, for_bucket)
+    if known.get_view(doc) is .Some(.Some(rules)) { rules.asks } else { false }
+}
+
+priv fn wants_context(mut m: Memo, who: base.Identity, settings: Option<base.Bucket>) -> bool {
+    if settings is .Some(b) { if policy_of(b) is .Some(doc) { if asks(mut m.bucket_rules, doc, true) { return true } } }
+    for doc in who.policies { if asks(mut m.user_rules, doc, false) { return true } }
+    !who.session_policy.is_empty() && asks(mut m.user_rules, who.session_policy, false)
+}
+
+/// Root without a policy in its way may do everything.
+pub fn all_allowed(who: base.Identity, settings: Option<base.Bucket>) -> bool {
+    if !who.root || !who.policies.is_empty() || !who.session_policy.is_empty() { return false }
+    if settings is .Some(b) { policy_of(b).is_none() } else { true }
+}
+
+pub fn allow(mut m: Memo, who: base.Identity, ask: Ask) -> bool {
+    let ctx = if wants_context(mut m, who, ask.settings) { trusted_context(who, ask.settings, ask.context.clone()) } else { [] }
+    decide(mut m, who, ask.action, resource_of(ask.bucket, ask.key), ask.settings, ctx)
+}
+
+priv fn decide(mut m: Memo, who: base.Identity, name: str, what: [u8], settings: Option<base.Bucket>, ctx: Vec<(str, str)>) -> bool {
+    let action = std.text.ascii_lower_str(name)
     if action.is_empty() { return false }
-    let what = resource_of(ask)
-    let ctx = trusted_context(who, ask)
     let from_bucket = Verdict.Silent
-    if ask.settings is .Some(b) {
-        if setting_of(b, "policy") is .Some(doc) {
-            from_bucket = judge_doc(doc, true, who, action, what, ctx)
+    if settings is .Some(b) {
+        if policy_of(b) is .Some(doc) {
+            from_bucket = judge_doc(mut m.bucket_rules, doc, true, who, action, what, ctx)
             if from_bucket == Verdict.Denied {
                 // Otherwise a mistake in the policy would lock everyone out for ever.
                 let repair = who.root && who.session_policy.is_empty() && (action == "s3:getbucketpolicy" || action == "s3:putbucketpolicy" || action == "s3:deletebucketpolicy")
                 if !repair { return false }
             }
-            if from_bucket == Verdict.Allowed && who.user.is_empty() && restricts_public(b) && is_public(doc) { from_bucket = .Silent }
+            if from_bucket == Verdict.Allowed && who.user.is_empty() && restricts_public(b) && is_public(doc.view_of()) { from_bucket = .Silent }
         }
     }
     let ok = who.root || from_bucket == Verdict.Allowed
     for doc in who.policies {
-        match judge_doc(doc, false, who, action, what, ctx) { .Denied => return false, .Allowed => { ok = true }, .Silent => {} }
+        match judge_doc(mut m.user_rules, doc, false, who, action, what, ctx) { .Denied => return false, .Allowed => { ok = true }, .Silent => {} }
     }
     if action.starts_with("sts:") && !who.user.is_empty() { ok = true }
-    if ok && !who.session_policy.is_empty() { ok = judge_doc(who.session_policy, false, who, action, what, ctx) == Verdict.Allowed }
+    if ok && !who.session_policy.is_empty() { ok = judge_doc(mut m.user_rules, who.session_policy, false, who, action, what, ctx) == Verdict.Allowed }
     ok
 }
 
-priv fn trusted_context(who: base.Identity, ask: Ask) -> Vec<(str, str)> {
-    let own: Vec<str> = ["aws:username", "aws:userid", "aws:principaltype", "aws:principalarn", "aws:principalaccount", "s0:bucketowner"]
-    let out: Vec<(str, str)> = []
-    for x in ask.context { if !own.contains(std.text.ascii_lower_str(x.0)) { out.push(x.clone()) } }
+priv const OWN: [str; 6] = ["aws:username", "aws:userid", "aws:principaltype", "aws:principalarn", "aws:principalaccount", "s0:bucketowner"]
+
+priv fn trusted_context(who: base.Identity, settings: Option<base.Bucket>, move asked: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = move asked
+    out.retain { x => !OWN.any({ o => std.text.eq_ignore_ascii_case(x.0, o) }) }
     if who.user.is_empty() { out.push(("aws:PrincipalType", "Anonymous")) }
     else {
         out.push(("aws:username", who.user.clone()))
@@ -555,14 +609,15 @@ priv fn trusted_context(who: base.Identity, ask: Ask) -> Vec<(str, str)> {
         out.push(("aws:PrincipalType", if who.root { "Account" } else { "User" }))
         out.push(("aws:PrincipalArn", if who.root { "arn:aws:iam::$ACCOUNT:root" } else { "arn:aws:iam::$ACCOUNT:user/${who.user}" }))
     }
-    if ask.settings is .Some(b) { out.push(("s0:BucketOwner", b.owner.clone())) }
+    if settings is .Some(b) { out.push(("s0:BucketOwner", b.owner.clone())) }
     out
 }
 
-priv fn setting_of(b: base.Bucket, name: str) -> Option<Vec<u8>> {
-    for s in b.settings { if s.0 == name && !s.1.is_empty() { return .Some(s.1.clone()) } }
+priv fn setting_of(b: base.Bucket, name: str) -> Option<view Vec<u8>> from { b } {
+    for i in 0..b.settings.len() { if b.settings[i].0 == name && !b.settings[i].1.is_empty() { return .Some(b.settings[i].1) } }
     .None
 }
+priv fn policy_of(b: base.Bucket) -> Option<view Vec<u8>> from { b } { setting_of(b, "policy") }
 
 pub fn check_policy(doc: [u8], bucket: str) -> Option<base.Fault> {
     let r = try { read_rules(doc, true)? }
@@ -571,8 +626,8 @@ pub fn check_policy(doc: [u8], bucket: str) -> Option<base.Fault> {
         .Ok(rules) => {
             for s in rules.statements {
                 for x in s.resources {
-                    if x == "*" { continue }
-                    let rest = x[S3_ARN.len()..].clone()
+                    let .S3 { shape } = x else { continue }
+                    let rest = shape.text.clone()
                     let slash = rest.find("/") ?? rest.len()
                     let fits = if pattern(rest[..slash].clone(), true, false, []) is .Some(p) { glob(p, bucket) } else { false }
                     if !fits { return .Some(malformed("Policy has invalid resource")) }
@@ -619,7 +674,7 @@ pub fn blocks_public_policy(b: base.Bucket) -> bool { public_access(b, "BlockPub
 priv fn public_access(b: base.Bucket, name: str) -> bool {
     let .Some(doc) = setting_of(b, "public-access") else { return false }
     let s = xml.Scanner.new()
-    s.push(doc)
+    s.push(doc.view_of())
     s.finish()
     let inside = false
     let root = false
