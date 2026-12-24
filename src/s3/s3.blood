@@ -320,7 +320,9 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
     match f {
         .NotLeader { hint } => {
             if from == a.leader {
-                if hint != base.NO_NODE && hint != from {
+                // Hints may be old. Those of two former leaders can point at each other for ever, so a question
+                // that has been round for a while asks every voter in turn.
+                if hint != base.NO_NODE && hint != from && now.mono - k.first < RESEND {
                     a.leader = hint
                     wait = 0
                 } else { a.leader = next_voter(a) }
@@ -419,7 +421,10 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, h: base.Head, now: base.Now,
             // Strangers don't learn what is supported. Users that this machine hasn't heard of yet get the wrong reason once.
             o.sure = true
             let known: Result<base.Identity, base.Fault> = if ready(a) { auth.authenticate(a.dir, h, now) } else { .Ok(base.Identity.nobody()) }
-            refuse_op(mut a, mut o, if known is .Err(g) { g.clone() } else { f.clone() }, now, mut out)
+            let why = f.clone()
+            if known is .Err(g) { why = g.clone() }
+            else if ready(a) && known is .Ok(who) && who.user.is_empty() && !who.root && f.code() == "NotImplemented" { why = refuse("AccessDenied", "Access Denied") }
+            refuse_op(mut a, mut o, why, now, mut out)
         }
         .Ok(r) => {
             o.r = r.clone()
@@ -596,20 +601,20 @@ priv fn claimed_md5(h: base.Head) -> Option<Vec<u8>> fails { base.Fault } {
     .Some(v)
 }
 
-priv fn on_body(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base.Out) fails { base.Fault } {
+priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out: base.Out) fails { base.Fault } {
     o.got += data.len()
     a.bytes_in += data.len()
     if o.ended || o.got > o.granted { fail base.s3("InternalError") }
     if (o.r.op is .PostObject) && !o.judged { o.body.push_bytes(data) }
     match o.stage {
         .Body => {
-            if is_api(o.r.op) { o.body.push_bytes(data) } else { feed(mut o, data)? }
+            if is_api(o.r.op) { o.body.push_bytes(data) } else { feed(mut o, move data)? }
             if o.body.len() > body_max(o.r.op) { fail too_big(o.r.op) }
             take_more(mut o, 0, mut out)
         }
         .Form => open_file(mut a, mut o, data, now, mut out)?,
         .Upload => {
-            feed(mut o, data)?
+            feed(mut o, move data)?
             let clean = std.mem.take(mut o.body)
             write(mut o, clean)?
             pump(mut a, mut o, now, mut out)?
@@ -620,7 +625,7 @@ priv fn on_body(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base.O
 }
 
 /// Adds the clean bytes to `o.body`.
-priv fn feed(mut o: Op, data: [u8]) fails { base.Fault } {
+priv fn feed(mut o: Op, move data: Vec<u8>) fails { base.Fault } {
     if o.form.is_some() {
         let .Some(f0) = std.mem.replace(mut o.form, .None) else { return }
         let f = move f0
@@ -631,7 +636,7 @@ priv fn feed(mut o: Op, data: [u8]) fails { base.Fault } {
     }
     let .Some(c0) = std.mem.replace(mut o.check, .None) else { fail base.s3("InternalError") }
     let c = move c0
-    let bad = c.feed(data, mut o.body)
+    let bad = c.take(move data, mut o.body)
     o.check = .Some(move c)
     if bad is .Some(f) { fail f.clone() }
 }
@@ -667,6 +672,7 @@ priv fn finish_check(mut o: Op) -> Vec<base.Sum> fails { base.Fault } {
 priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
     // A command waits until the leader says that the operator's permissions are the newest.
     if o.r.op is .Admin { return ask(mut a, mut o, .Confirm, [base.MetaReq.GetDoc { space: "key", name: "" }], now, mut out) }
+    if blocked_by_default(a, o) is .Some(d) { return reply(mut a, mut o, base.Answer { status: 200, headers: [("content-type", "application/xml")], body: d.clone() }, mut out) }
     let s = match o.r.op {
         .ListBuckets | .CreateBucket | .DeleteBucket | .HeadBucket | .GetBucketLocation | .GetBucketSetting | .PutBucketSetting | .DeleteBucketSetting
             => bucket.answer(now, o.r, o.body, o.seen),
@@ -697,6 +703,51 @@ priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
             ask(mut a, mut o, .Step, move qs, now, mut out)
         }
     }
+}
+
+/// Completing an upload with a customer's key needs the key only if the upload has checksums, as in S3.
+/// Nothing is read or written with it, but a wrong one is refused.
+priv fn check_key(mut a: S3, o: Op, upload: base.Object) fails { base.Fault } {
+    customer_key_allowed(a, o, upload.crypt)?
+    let given = o.r.head.header("x-amz-server-side-encryption-customer-key").is_some()
+    if !given && uses_customer_key(upload.crypt) {
+        if upload.sums.is_empty() { return }
+        fail refuse("InvalidArgument", "The upload has a checksum algorithm, so completing it needs the customer's key.")
+    }
+    let _ = crypt.begin_part(a.ring, upload.crypt, o.r.head, 1, draw(mut a))?
+}
+
+/// Blocking customers' keys on a bucket also stops the uploads that were started with one before.
+priv fn customer_key_allowed(a: S3, o: Op, envelope: Vec<u8>) fails { base.Fault } {
+    if !uses_customer_key(envelope) { return }
+    let .Some(b) = o.settings else { fail base.s3("InternalError") }
+    if !crypt.customer_allowed(a.ring, b)? { fail refuse("AccessDenied", "This bucket doesn't allow encryption with customer keys.") }
+}
+
+/// What a bucket without an encryption setting says about it, if the operator blocks customers' keys. `None` if that is nothing.
+priv fn blocked_by_default(a: S3, o: Op) -> Option<Vec<u8>> {
+    if !(o.r.op is .GetBucketSetting) || !a.ring.customer_opt_in || bucket.setting_of(o.r) != .Some("encryption") { return .None }
+    let .Some(b) = o.settings else { return .None }
+    for s in b.settings { if s.0 == "encryption" { return .None } }
+    let x = base.Xml.new()
+    x.open("ServerSideEncryptionConfiguration ${bucket.XMLNS}")
+    x.open("Rule")
+    if a.ring.always {
+        x.open("ApplyServerSideEncryptionByDefault")
+        x.leaf("SSEAlgorithm", "AES256")
+        x.close("ApplyServerSideEncryptionByDefault")
+    }
+    x.open("BlockedEncryptionTypes")
+    x.leaf("EncryptionType", "SSE-C")
+    x.close("BlockedEncryptionTypes")
+    x.close("Rule")
+    x.close("ServerSideEncryptionConfiguration")
+    .Some(x.finish())
+}
+
+priv fn uses_customer_key(envelope: Vec<u8>) -> bool {
+    for h in crypt.headers(envelope) { if h.0 == "x-amz-server-side-encryption-customer-algorithm" { return true } }
+    false
 }
 
 /// A round of answers from the leader is complete.
@@ -751,8 +802,7 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
         }
         .Step => {
             if (o.r.op is .CompleteMultipartUpload) && all[0] is .Upload { obj, .. } {
-                // Whoever completes an upload with a customer's key must have that key.
-                let _ = crypt.begin_part(a.ring, obj.crypt, o.r.head, 1, draw(mut a))?
+                check_key(mut a, o, obj)?
             }
             o.seen.append_move(move all)
             step(mut a, mut o, now, mut out)?
@@ -851,12 +901,12 @@ priv fn refuse_op(mut a: S3, mut o: Op, f: base.Fault, now: base.Now, mut out: b
     reply(mut a, mut o, if is_api(o.r.op) { iam.error_answer(f, o.r.token) } else { base.error_answer(f, o.raw.path, o.r.token) }, mut out)
 }
 
-priv fn on_http(mut a: S3, id: u64, e: base.HttpEv, now: base.Now, mut out: base.Out) {
+priv fn on_http(mut a: S3, id: u64, move e: base.HttpEv, now: base.Now, mut out: base.Out) {
     let .Some(o) = a.ops.remove(id) else { return }
     let r: Result<(), base.Fault> = try {
         match e {
             .Head { .. } => {}
-            .Body { data } => on_body(mut a, mut o, data, now, mut out)?,
+            .Body { data } => on_body(mut a, mut o, move data, now, mut out)?,
             .End => on_end(mut a, mut o, now, mut out)?,
             .Sent { bytes } => on_sent(mut a, mut o, bytes, now, mut out)?,
             .Gone => { o.done = true }
@@ -953,11 +1003,12 @@ priv fn waits_for_blob(o: Op) -> bool {
 
 impl base.Actor for S3 {
     fn on_mail(mut a: S3, now: base.Now, move m: base.Mail, mut out: base.Out) {
-        match m.msg {
-            .HttpEv { e } => { if e is .Head { head } { accept(mut a, m.id, m.from, head, now, mut out) } else { on_http(mut a, m.id, e, now, mut out) } }
-            .MetaRsp { r } => on_answer(mut a, m.id, m.from.node, r, now, mut out),
-            .BlobRsp { r } => on_blob(mut a, m.id, r, now, mut out),
-            .AdminRsp { .. } | .Fetched { .. } => on_call(mut a, m.id, m.msg, now, mut out),
+        let base.Mail { from, id, msg, .. } = move m
+        if msg is .AdminRsp { .. } | .Fetched { .. } { return on_call(mut a, id, msg, now, mut out) }
+        match move msg {
+            .HttpEv { e } => { if e is .Head { head } { accept(mut a, id, from, head, now, mut out) } else { on_http(mut a, id, move e, now, mut out) } }
+            .MetaRsp { r } => on_answer(mut a, id, from.node, r, now, mut out),
+            .BlobRsp { r } => on_blob(mut a, id, r, now, mut out),
             .State { s } => {
                 a.voters = []
                 for v in s.voters { a.voters.push(v.node) }
