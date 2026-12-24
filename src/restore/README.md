@@ -51,6 +51,7 @@ seal ─► scan ─► checkpoint ─► pieces ─► (again, if they name oth
 5. Checkpoints that come faster than a trial can read make the trial fail, though nothing is wrong. It tries again after 6 hours.
 6. With few disks per machine, some groups may lie on log disks only. A restore then can't be sure that no log piece was there, and asks the operator. On three machines with two disks each, that is so whenever all log disks are lost.
 7. At most 4,095 restores in a cluster's life.
+8. A restored cluster begins with one voter. Until others join, only that machine's clock decides when a lock ends. If it is ahead, a lock can end early by as much. Check the clock before a restore.
 
 ## What was tested
 
