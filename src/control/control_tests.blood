@@ -195,6 +195,54 @@ test "a new leader tells Blob what its log leads to, and nobody else" {
     }
 }
 
+test "status says ok only once new machines hold data and the promise is there" {
+    let t = Town.new(24, 3, [], .None)
+    t.wait(3000)
+    assert t.run("status", []).json.contains("\"health\":\"ok\"")
+    let secret = t.token(2)
+    let _ = t.arrive("m2", 3, 1 << 40, secret)
+    t.wait(5000)
+    let two = t.run("status", []).json
+    assert two.contains("\"health\":\"working\"") && two.contains("m2 waits for a third machine")
+    t.pace = 5
+    let _ = t.arrive("m3", 3, 1 << 40, secret)
+    // Asked at every moment, before it does anything else.
+    let seen: u64 = 0
+    for _ in 0..200 {
+        if t.leader is .Some(l) {
+            let c = t.boxes[l].ctl.state.clone()
+            let s = status(t.boxes[l].ctl)
+            assert (s.health == "ok", s.line.clone()) == (c.promise == 1, s.line.clone()) || (c.promise == 1 && s.health == "working")
+            if c.promise == 0 { seen += 1 } else if s.health == "ok" { break }
+        }
+        t.wait(500)
+    }
+    assert seen > 3 && t.state().promise == 1 && t.run("status", []).json.contains("\"health\":\"ok\"")
+}
+
+test "status doesn't ask for a disk that was swapped already" {
+    let t = Town.new(25, 4, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 4)
+    write_some(mut t, 30)
+    let d: u32 = 0
+    for x in t.state().disks { if x.node == t.boxes[1].node { d = x.id } }
+    t.pace = 0
+    t.dead.push(d)
+    t.lose_disk(d)
+    t.wait(20_000)
+    let s = t.run("status", []).json
+    assert s.contains("Disk $d on m2 failed") && s.contains("trouble")
+    t.swap(1, d)
+    t.wait(5000)
+    let s = t.run("status", []).json
+    assert s.contains("Disk $d on m2 was replaced by disk 13") && !s.contains("Swap it") && s.contains("\"health\":\"working\"")
+    t.pace = 1000
+    calm(mut t)
+    let s = t.run("status", []).json
+    assert !s.contains("replaced") && s.contains("\"health\":\"ok\"")
+}
+
 test "a token works for its count, for an hour, and only as it was made" {
     let t = Town.new(3, 2, [], .None)
     t.wait(3000)
