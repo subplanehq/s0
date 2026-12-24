@@ -79,6 +79,44 @@ priv fn rising(a: Control) -> bool {
     a.last.could.is_none() && std.num.min(place.promise_of(there), place.allowed(c)) > c.promise
 }
 
+priv const NAMES: u64 = 5
+/// Bytes of a key that are shown.
+priv const LONGEST: u64 = 300
+/// `Repair` repeats its news every 3 seconds. After this long without, it is over.
+priv const STALE: u64 = 10 * SECOND
+
+/// An object by the owner in its blobs' headers, short enough for a line.
+priv fn object_name(owner: Vec<u8>) -> str {
+    for i in 0..owner.len() {
+        if owner[i] != 0 { continue }
+        let end = std.num.min(owner.len(), i + 1 + LONGEST)
+        return "${std.text.from_utf8_lossy(owner.slice(0, i))}/${std.text.from_utf8_lossy(owner.slice(i + 1, end))}${if end < owner.len() { "..." } else { "" }}"
+    }
+    "an object without a name"
+}
+
+/// Damaged objects that hold up a move: which, and what to do. Nobody but the operator can end that.
+priv fn tell_beyond(a: Control, mut todo: Vec<str>) -> bool {
+    let .Some(b) = a.beyond else { return false }
+    if a.now.mono - b.at > STALE || b.total + b.own == 0 { return false }
+    let what = "some data from reaching its new disk"
+    let stop = ""
+    for j in a.state.jobs {
+        // Once a machine or disk is out for good, a cancel brings nothing back.
+        if j.kind == "remove" && machine(a.state, j.target) is .Some(n) && (n.state is .Leaving) { what = "${n.name} from leaving" }
+        else if j.kind == "disk" && disk(a.state, j.target) is .Some(d) && (d.state is .Leaving) { what = "disk ${j.target} from being emptied" }
+        else { if j.kind == place.RAISE { what = "the cluster from surviving ${j.target} lost machines" }; continue }
+        stop = " To keep it instead, run `s0 job cancel ${j.id}`"
+        break
+    }
+    let n: u64 = 0
+    for o in b.owners { if n < NAMES { todo.push("Damaged beyond repair: ${object_name(o)}"); n += 1 } }
+    if b.total > n { todo.push("Damaged beyond repair: ${b.total - n} more objects") }
+    if b.total > 0 { todo.push("${if b.total == 1 { "That object keeps" } else { "Those objects keep" }} $what. Save what can still be read, then write ${if b.total == 1 { "it" } else { "them" }} again from a copy or delete ${if b.total == 1 { "it" } else { "them" }}. In a versioned bucket, delete the damaged version. The move goes on by itself about a day after that.$stop") }
+    if b.own > 0 { todo.push("${b.own} pieces of s0's own metadata are damaged beyond repair, and keep $what. Old pieces go by themselves in about a day. Until then, take no disk out.$stop") }
+    true
+}
+
 priv fn status(a: Control) -> Status {
     let c = a.state
     let todo: Vec<str> = []
@@ -128,6 +166,7 @@ priv fn status(a: Control) -> Status {
     if size > 0 && used >= size / 4 * 3 { bad = true; todo.push("Disks are more than 75% full. At 80% new data is refused. Add a machine or delete something") }
     if a.last.could is .Some(m) { todo.push("With these machines, objects could survive $m lost ones, but less would fit. If you want that, run `s0 config set promise $m`") }
     if a.last.stuck > 0 { bad = true; todo.push("${a.last.stuck} shards have no disk to go to. Add a machine or disks") }
+    if tell_beyond(a, mut todo) { bad = true }
     for v in c.voters { if v.log_disk == v.note_disk { todo.push("${name_of(c, v.node)} has one disk. It can't notice when that comes back with old data") } }
     if place.log_outlives(c) == .Some(false) {
         let missing = c.nodes.any({ n => n.state is .Down })

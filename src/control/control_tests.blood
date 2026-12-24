@@ -416,6 +416,38 @@ test "a dead machine at 3 needs a new one, and comes back otherwise" {
     assert t.run("status", []).json.contains("\"health\":\"ok\"")
 }
 
+test "status names objects that are damaged beyond repair and hold up a move, and says what to do" {
+    let t = Town.new(24, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 5, 3)
+    let l = t.leader ?? 0
+    let me = t.boxes[l].node
+    let owners: Vec<Vec<u8>> = []
+    for i in 0..7 { owners.push(base.owner_of("photos", std.bytes.of_str("cat $i"))) }
+    let news = base.Mail { from: base.at(me, .Repair), to: base.at(me, .Control), id: 0, class: .Background, msg: .Control { m: .Beyond { owners: owners.clone(), total: 30, own: 0 } } }
+    // Only the leader's own `Repair` may say so.
+    t.hand(l, base.Mail { from: base.at((me + 1) % 5, .Repair), ..news.clone() })
+    assert t.run("status", []).json.contains("\"health\":\"ok\"")
+    let target = t.boxes[(l + 1) % 5].name.clone()
+    // One lost machine is all that four can promise.
+    assert ok(t.run("config.set", [("name", "promise"), ("value", "1")]))
+    t.wait(3000)
+    assert ok(t.run("machine.remove", [("machine", target.clone())]))
+    t.hand(l, news.clone())
+    let s = t.run("status", []).json
+    let id = t.state().jobs[0].id
+    for want in ["trouble", "repair: photos/cat 4", "25 more objects", "keep $target from leaving", "`s0 job cancel $id`"] { if !s.contains(want) { let _ = dbg(s); assert false } }
+    assert !s.contains("cat 5")
+    // It is over once nobody repeats it.
+    t.wait(12_000)
+    assert !t.run("status", []).json.contains("beyond repair")
+    calm(mut t)
+    // With nothing to cancel, no cancel is named. A long name is cut.
+    t.hand(l, base.Mail { msg: .Control { m: .Beyond { owners: [base.owner_of("b", std.bytes.of_str("x".repeat(1000)))], total: 1, own: 2 } }, ..news.clone() })
+    let e = t.run("status", []).json
+    assert e.contains("That object keeps some data") && e.contains("xxx...") && e.contains("2 pieces of s0's own metadata") && !e.contains("job cancel")
+}
+
 test "a blank disk is taken without a command, also when it held the log" {
     let t = Town.new(7, 4, [], .None)
     t.wait(3000)
