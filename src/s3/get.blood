@@ -243,12 +243,14 @@ priv fn on_data(mut a: S3, mut o: Op, id: u64, move data: Vec<u8>, last: bool, n
     if (o.stage != Stage.Send && o.stage != Stage.Copy) || o.down.cur != id { return }
     if data.len() > o.down.coming || (last && (data.len() != o.down.coming || o.down.later != 0)) { fail .Damaged }
     o.down.coming -= data.len()
-    o.down.crc = coding.crc32(o.down.crc, data)
+    let want: Option<u32> = if o.down.fetch[o.down.next] is .Blob { crc, .. } { crc } else { .None }
+    // A blob of its own has no sum here to compare with. `blob` has checked each of its blocks.
+    if want.is_some() { o.down.crc = coding.crc32(o.down.crc, data) }
     if last {
         let _ = a.blobs.remove(id)
         o.blobs.retain { b => b != id }
         o.down.cur = 0
-        if o.down.fetch[o.down.next] is .Blob { crc, .. } && crc is .Some(want) && want != o.down.crc { fail .Damaged }
+        if want is .Some(sum) && sum != o.down.crc { fail .Damaged }
         o.down.next += 1
     }
     opened(mut a, mut o, move data, now, mut out)?
