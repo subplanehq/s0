@@ -1,10 +1,7 @@
-/// The log of a voter that follows.
 namespace raft
 
-/// Whether to listen to `from`, which leads in `term`. Afterwards it is this voter's leader.
 priv fn follow(mut r: Raft, from: base.Voter, term: u64, mut out: base.Out) -> bool {
     if term < r.hard.term {
-        // Tells an old leader that it is one.
         to_voter(r, from, .AppendRsp { term: r.hard.term, ok: false, upto: 0, round: 0, doubt: r.doubt, wall: r.now.wall }, mut out)
         return false
     }
@@ -18,7 +15,6 @@ priv fn follow(mut r: Raft, from: base.Voter, term: u64, mut out: base.Out) -> b
     true
 }
 
-/// Tells the leader how far this voter's disks agree with it, if that is news.
 priv fn confirm(mut r: Raft, always: bool, mut out: base.Out) {
     let .Some(to) = r.leader else { return }
     let early = r.flaw == .AckEarly
@@ -34,11 +30,9 @@ priv fn confirm(mut r: Raft, always: bool, mut out: base.Out) {
 }
 
 priv fn refuse(mut r: Raft, from: base.Voter, upto: u64, mut out: base.Out) {
-    // Otherwise the next heartbeat asks again.
     if hard_synced(r) { to_voter(r, from, .AppendRsp { term: r.hard.term, ok: false, upto, round: r.round, doubt: r.doubt_done, wall: r.now.wall }, mut out) }
 }
 
-/// Whether this voter's checkpoint was freed. Then its `Meta` knows nothing, and a restart wouldn't help.
 priv fn gone(r: Raft) -> bool { r.now.mono < r.gone_until }
 
 /// To say that it has nothing at all makes the leader send its checkpoint. All else goes on as usual meanwhile.
@@ -71,7 +65,6 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
     r.round = std.num.max(r.round, round)
     if prev.index > r.log.last().index { refuse(mut r, from, r.log.last().index, mut out); return }
     let end = prev.index + entries.len()
-    // What the checkpoint covers is confirmed, so it is the same everywhere.
     if end <= r.log.start.index { confirm(mut r, true, mut out); return }
     if prev.index >= r.log.start.index && r.log.term_at(prev.index) != .Some(prev.term) {
         refuse(mut r, from, r.commit, mut out)
@@ -99,16 +92,13 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
     if new { save(mut r, cut, move fresh, mut out) }
     commit_to(mut r, std.num.min(commit, r.agreed), mut out)
     try_trim(mut r, mut out)
-    // The answer to new entries leaves when they are synced.
     confirm(mut r, !new, mut out)
 }
 
-/// The leader's log begins after the end of this one. Its checkpoint takes the place of what is missing.
 priv fn on_install(mut r: Raft, from: base.Voter, term: u64, checkpoint: base.BlobRef, at: base.LogPos, set: Vec<base.Voter>, round: u64, mut out: base.Out) {
     if at.term > term || !follow(mut r, from, term, mut out) { return }
     r.round = std.num.max(r.round, round)
     if gone(r) && r.checkpoint != .Some(checkpoint) && at.index >= r.log.start.index && r.log.term_at(at.index) == .Some(at.term) {
-        // The log itself is fine. Its own parts begin again from the leader's checkpoint.
         let upto = std.num.max(r.commit, at.index)
         r.trim = .None
         trim_to(mut r, at, checkpoint, mut out)

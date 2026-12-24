@@ -1,92 +1,62 @@
-/// The leader's background work: one job at a time, in small steps, so that requests never wait long.
-///
-/// ```text
-/// flush:  Freeze (entry) ─► Resolve (entries) ─► packs ─► tables ─► checkpoint ─► Edit (entry)
-/// merge:                                         tables of two levels ─► tables ─► checkpoint ─► Edit (entry)
-/// repack: a pack that is mostly dead ─► its live bodies back into the log, one key at a time
-/// ```
-/// - `Freeze` is an entry, so every voter sets the same rows aside, and any of them can finish the flush.
-/// - A job that loses its leader leaves only blobs that no table list names. Cleanup finds them.
-/// - Nothing is dropped from memory or from the log before the `Edit` that names the new tables is confirmed.
+/// `Freeze` is an entry, so every voter sets the same rows aside, and any of them can finish the flush.
+/// A job that loses its leader leaves only blobs that no table list names. Cleanup finds them.
+/// Nothing is dropped from memory or from the log before the `Edit` that names the new tables is confirmed.
 namespace meta
 
 pub struct Tune {
-    /// Recent writes are flushed at this size,
     pub flush_bytes: u64 = 268435456
-    /// or this long after the first one, in microseconds.
     pub flush_after: u64 = 60_000_000
-    /// How long an old checkpoint is kept, in milliseconds.
     pub keep_ms: u64 = 86_400_000
-    /// A table or pack is closed from this size on. The last row may make it a little larger.
     pub table_bytes: u64 = 16777216
     pub pack_bytes: u64 = 16777216
-    /// This many flushes are merged into level 1.
     pub fresh_runs: u64 = 4
-    /// What level 1 may hold. Each further level holds ten times more.
     pub level_bytes: u64 = 268435456
-    /// Rows and bytes that one step looks at, and steps in a turn.
     pub rows: u64 = 4096
     pub bytes: u64 = 1048576
     pub steps: u64 = 4
 }
 
-/// Keys that go through the log at a time while a pack is emptied.
 const AT_ONCE: u64 = 32
-/// A pack that couldn't be emptied is left alone this long.
 const LEAVE: u64 = 600_000_000
 
-/// How often to look for something to merge, expire or empty.
 const LOOK_AGAIN: u64 = 50_000
 
-/// Smaller bodies stay in their row. Naming a place in a pack takes about as much.
 const SMALL: u64 = 128
 const LEVELS: u32 = 7
-/// Rows that are looked up in tables at a time, and the most extents one entry names.
 const LOOK: u64 = 512
 const EXTENTS: u64 = 4096
-/// How long a write may take before it is tried again, and the pause after a failure.
 const WRITING: u64 = 60_000_000
 const PAUSE: u64 = 1_000_000
-/// The body of a row that stays where it is.
 const STAYS: u64 = std.u64.MAX
 
-/// The number that marks the actor's own entries. Nobody waits for them, and they don't make a flush necessary.
 pub const OWN: base.ReqId = base.ReqId { session: 0, seq: std.u64.MAX, client: (0, 0) }
 
 @derive(Copy, Eq)
 priv enum Step { Resolve, Pack, Rows, Merge, Sum, Publish, Fetch, Repack, Done }
 
-/// A blob on its way to the store. `sum` is the checksum of its first `summed` bytes: a piece per step, because all
-/// of it at once would hold up requests. `stored` is the store's answer, which waits for the sum.
 priv struct Put { summed: u64, sum: u32, stored: Option<(base.BlobRef, u32)>, id: u64, kind: base.BlobKind, data: Vec<u8>, at: u64, idle: bool, lo: Vec<u8>, hi: Vec<u8>, rows: u64, live: u64 }
 
-/// Tables that follow each other, read a stretch at a time.
 priv struct Source { tables: Vec<base.TableRef>, at: u64, block: u64 }
 priv struct Span { id: u64, src: u64, blob: base.BlobRef, first: u64, end: u64, off: u64, len: u64, data: Vec<u8>, at: u64 }
 
 pub struct Job {
     step: Step
     put: Option<Put> = .None
-    /// The level of the new tables.
     level: u32
     edit: base.Edit
     b: table.Builder
-    /// Frozen rows up to here are looked up, are in a pack, and are in a table.
     looked: Vec<u8> = []
     packed: Vec<u8> = []
     built: Vec<u8> = []
     pb: table.PackBuilder
-    /// Whose bodies are in the pack: bucket and key. It goes behind the bodies, for `repack`.
     owners: Vec<(u64, Vec<u8>)> = []
     owner_bytes: u64 = 0
-    /// Where each body between `built` and `packed` went.
     spots: Vec<(u64, u32)> = []
     spot: u64 = 0
     pack: Option<base.BlobRef> = .None
     m: table.Merge
     src: Vec<Source> = []
     span: Option<Span> = .None
-    /// The pack that is emptied, its bytes, and the next owner. How many keys are on their way is in `Meta.moving`.
     old: base.BlobRef = NO_BLOB
     bytes: Vec<u8> = []
     owner: u64 = 0
@@ -101,9 +71,6 @@ priv fn Job.new(s: State, step: Step, level: u32, flushed: base.LogPos) -> Job {
     }
 }
 
-// ---- Choosing
-
-/// Tables to merge: the sources, newest first, and the level of the result.
 pub struct Plan { pub src: Vec<Vec<base.TableRef>>, pub level: u32, pub forget: bool }
 
 priv fn overlaps(t: base.TableRef, lo: Vec<u8>, hi: Vec<u8>) -> bool { !(std.bytes.cmp(t.hi, lo) is .Less) && !(std.bytes.cmp(t.lo, hi) is .Greater) }
@@ -125,7 +92,6 @@ pub fn choose(tables: Vec<base.TableRef>, tune: Tune) -> Option<Plan> {
             let size: u64 = 0
             for t in here { size += t.blob.len }
             if size > room {
-                // The one that drags the fewest bytes along, for its size.
                 let below = of_level(tables, n + 1)
                 let best: u64 = 0
                 let cost = std.u64.MAX
@@ -151,7 +117,6 @@ pub fn choose(tables: Vec<base.TableRef>, tune: Tune) -> Option<Plan> {
     } }
     let below: Vec<base.TableRef> = []
     for t in tables { if t.level == into && overlaps(t, lo, hi) { below.push(t.clone()) } }
-    // The tables below reach further, and they may have delete marks there too.
     for t in below {
         if std.bytes.cmp(t.lo, lo) is .Less { lo = t.lo.clone() }
         if std.bytes.cmp(t.hi, hi) is .Greater { hi = t.hi.clone() }
@@ -163,7 +128,6 @@ pub fn choose(tables: Vec<base.TableRef>, tune: Tune) -> Option<Plan> {
     .Some(Plan { src: move src, level: into, forget })
 }
 
-/// Picks the next job, if there is one.
 priv fn begin(mut a: Meta, now: base.Now) fails { Wait, Broken } {
     if a.own != 0 || a.job.is_some() { return }
     let frozen: Option<(base.LogPos, Vec<u8>)> = if a.s.frozen is .Some(f) { .Some((f.at, f.settled.clone())) } else { .None }
@@ -175,9 +139,7 @@ priv fn begin(mut a: Meta, now: base.Now) fails { Wait, Broken } {
     }
     let due = if a.dirty is .Some(t) { now.mono - t >= a.tune.flush_after } else { false }
     if due || a.s.mem.bytes >= a.tune.flush_bytes { return log_own(mut a, now, [.Freeze]) }
-    // The rest looks at whole lists, so not in every turn.
     if now.mono < a.look_again { return }
-    // One is kept until the next one is old enough, so there is always one from that long ago.
     if a.s.kept.len() > 1 && a.s.kept[1].at_ms + a.tune.keep_ms < now.wall { return log_own(mut a, now, [.Expire { ver: a.s.kept[1].ver }]) }
     if choose(a.s.tables, a.tune) is .Some(p) {
         let j = Job.new(a.s, Step.Merge, p.level, a.s.flushed)
@@ -208,7 +170,6 @@ priv fn begin(mut a: Meta, now: base.Now) fails { Wait, Broken } {
     a.look_again = now.mono + LOOK_AGAIN
 }
 
-/// Logs an entry of the actor's own. The next job waits until it is confirmed.
 priv fn log_own(mut a: Meta, now: base.Now, effects: Vec<Effect>) {
     a.own = new_id(mut a)
     let pos = a.next_pos
@@ -217,11 +178,9 @@ priv fn log_own(mut a: Meta, now: base.Now, effects: Vec<Effect>) {
     propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: [], effects: base.encode(effects) })
 }
 
-/// Removes what a dropped bucket left behind: uploads and their parts. Nobody can reach them any more.
 priv fn sweep(mut a: Meta, now: base.Now) fails { Wait, Broken } {
     let id = a.s.dropped[0].0
     let start = space(UPLOAD, id)
-    // `UPLOAD` and `PART` of one bucket aren't next to each other.
     if std.bytes.starts_with(a.swept, start) || std.bytes.starts_with(a.swept, space(PART, id)) { start = a.swept.clone() }
     let effects: Vec<Effect> = []
     for kind in [UPLOAD, PART] {
@@ -245,9 +204,6 @@ priv fn sweep(mut a: Meta, now: base.Now) fails { Wait, Broken } {
     log_own(mut a, now, effects)
 }
 
-// ---- Steps
-
-/// Goes on with the background work, as far as one turn may go.
 priv fn work(mut a: Meta, now: base.Now, mut out: base.Out) {
     if a.term.is_none() || now.mono < a.rest_until { return }
     for _ in 0..a.tune.steps {
@@ -267,7 +223,6 @@ priv fn work(mut a: Meta, now: base.Now, mut out: base.Out) {
     }
 }
 
-/// One step of the job, or the start of one. The job stays if it only waits.
 priv fn turn(mut a: Meta, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
     if a.job.is_none() { begin(mut a, now)? }
     let .Some(j0) = std.mem.replace(mut a.job, .None) else { return false }
@@ -280,13 +235,11 @@ priv fn turn(mut a: Meta, now: base.Now, mut out: base.Out) -> bool fails { Wait
     went
 }
 
-/// A table can't be read. Everything stays as it is, and the job starts over later.
 priv fn pause(mut a: Meta, now: base.Now) {
     a.job = .None
     a.rest_until = now.mono + PAUSE * 5
 }
 
-/// True if the next step can follow at once.
 priv fn step(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
     if j.put is .Some(p) {
         if p.summed < p.data.len() { sum_on(mut j, a.tune.bytes); return true }
@@ -336,13 +289,9 @@ priv fn step(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool 
     }
 }
 
-// ---- Emptying a pack
-
-/// Queues the rewrite of one key's rows. It waits at the gates like any other change to that key.
 priv fn move_out(mut a: Meta, bucket: u64, key: Vec<u8>) {
     let name: Option<str> = .None
     a.s.buckets.for_each { k, b => if b.id == bucket { name = .Some(k.clone()) } }
-    // What a dropped bucket left behind goes anyway.
     let .Some(n) = name else { return }
     let t = Task { id: new_id(mut a), who: [], q: .Lookup { bucket: n.clone(), key: key.clone(), vid: .None, docs: 0 }, moves: true }
     t.passes = one_key(n, key)
@@ -352,7 +301,6 @@ priv fn move_out(mut a: Meta, bucket: u64, key: Vec<u8>) {
     advance(mut a, id)
 }
 
-/// The rows of a key that have bodies in the pack, with the bodies in the row again. The next flush packs them anew.
 priv fn moved(s: State, mut c: Cache, bucket: str, key: Vec<u8>, blob: base.BlobId, bytes: Vec<u8>) -> Vec<Effect> fails { Wait, Broken } {
     let out: Vec<Effect> = []
     let .Some(b) = s.buckets.get_view(bucket) else { return out }
@@ -379,7 +327,6 @@ priv fn moved(s: State, mut c: Cache, bucket: str, key: Vec<u8>, blob: base.Blob
     out
 }
 
-/// Finds what frozen rows replaced in tables, and logs it.
 priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Broken } {
     let look: Vec<(Vec<u8>, Fate)> = []
     if a.s.frozen is .Some(f) && !a.s.tables.is_empty() {
@@ -405,7 +352,6 @@ priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Br
             continue
         }
         let r = in_tables(a.s, mut a.c, x.0) catch { Wait { .. } => { waits = true; continue }, _ => ? }
-        // The rows before the first one that has to wait are done now. The others only say what to fetch.
         if waits { continue }
         last = x.0.clone()
         let .Some(old) = r else { continue }
@@ -435,7 +381,6 @@ priv fn body_of(key: [u8], val: Vec<u8>) -> Vec<base.Extent> {
     []
 }
 
-/// Puts the small bodies of the next rows into a pack.
 priv fn pack(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool {
     let bytes: u64 = 0
     let rows: u64 = 0
@@ -486,7 +431,6 @@ priv fn pack(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool 
     false
 }
 
-/// Behind the bodies: the owners, their length and checksum.
 priv fn close_pack(mut data: Vec<u8>, owners: Vec<(u64, Vec<u8>)>) {
     let list = base.encode(owners)
     data.push_bytes(list)
@@ -503,7 +447,6 @@ priv fn owners_of(data: Vec<u8>) -> Vec<(u64, Vec<u8>)> fails { std.Malformed } 
     base.decode<Vec<(u64, Vec<u8>)>>(list)?
 }
 
-/// A row's value with its small bodies in the pack.
 priv fn in_pack(mut j: Job, key: [u8], val: Vec<u8>) -> Vec<u8> {
     let blob = j.pack ?? NO_BLOB
     let body = body_of(key, val)
@@ -529,7 +472,6 @@ priv fn with_body(key: [u8], val: Vec<u8>, body: Vec<base.Extent>) -> Vec<u8> {
     base.encode(o)
 }
 
-/// Puts the rows whose bodies are packed into tables.
 priv fn build(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool {
     let bytes: u64 = 0
     let rows: u64 = 0
@@ -581,8 +523,6 @@ priv fn close_table(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
     }
 }
 
-// ---- Merging
-
 priv fn merge(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
     for _ in 0..a.tune.rows {
         match j.m.pull() {
@@ -608,7 +548,6 @@ priv fn merge(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool
     true
 }
 
-/// Reads on in a source, or ends it. The blocks don't go through the cache, which is for requests.
 priv fn feed(mut a: Meta, mut j: Job, src: u64, now: base.Now, mut out: base.Out) -> bool fails { Wait } {
     if j.src[src].at >= j.src[src].tables.len() { j.m.end(src); return true }
     let id = j.src[src].tables[j.src[src].at].blob.id
@@ -655,7 +594,6 @@ priv fn blob_of(tables: Vec<base.TableRef>, id: base.BlobId) -> base.BlobRef {
     NO_BLOB
 }
 
-/// The rows of a stretch of blocks.
 priv fn span_rows(c: Cache, x: Span) -> Vec<table.Row> fails { std.Malformed } {
     let out: Vec<table.Row> = []
     let .Some(i) = c.indexes.get_view(x.blob.id) else { fail std.Malformed { at: 0 } }
@@ -665,8 +603,6 @@ priv fn span_rows(c: Cache, x: Span) -> Vec<table.Row> fails { std.Malformed } {
     }
     out
 }
-
-// ---- Blobs
 
 priv fn save(mut a: Meta, mut j: Job, kind: base.BlobKind, move data: Vec<u8>, live: u64, now: base.Now, mut out: base.Out) {
     j.put = .Some(Put { summed: 0, sum: 0, stored: .None, id: 0, kind, data: move data, at: 0, idle: false, lo: [], hi: [], rows: 0, live })
@@ -686,7 +622,6 @@ priv fn send_put(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
     j.put = .Some(move p)
 }
 
-/// An answer of the blob store to the background work. False if it isn't about that.
 priv fn on_work(mut a: Meta, id: u64, r: base.BlobRsp, now: base.Now) -> bool {
     let .Some(j0) = std.mem.replace(mut a.job, .None) else { return false }
     let j = move j0
@@ -718,7 +653,6 @@ priv fn on_put(mut j: Job, r: base.BlobRsp, now: base.Now) {
     j.put = .Some(move p)
 }
 
-/// The store has it. True if it is what was sent.
 priv fn on_stored(mut j: Job, blob: base.BlobRef, crc: u32, now: base.Now) -> bool {
     let .Some(p0) = std.mem.replace(mut j.put, .None) else { return true }
     let p = move p0
@@ -745,7 +679,6 @@ priv fn on_span(mut a: Meta, mut j: Job, r: base.BlobRsp, now: base.Now) -> bool
     let x = move x0
     x.at = now.mono
     let .Data { data, last } = r else {
-        // Tried again when it is `SILENT` old.
         j.span = .Some(move x)
         return !(r is .Failed { .. })
     }

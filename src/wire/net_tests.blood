@@ -1,17 +1,14 @@
-/// Whole machines on Blood's simulated network: real driver code, virtual time, faults from a seed.
 namespace wire
 
 priv const PORT: u16 = 7000
 
 priv struct Box { wire: Wire, poll: std.sys.Poller, got: Vec<base.Mail>, notes: Vec<str> }
-/// `boxes[i]` may be a restart or a copy of another one. A stopped one is only skipped, as if it hung.
 priv struct Net { boxes: Vec<Box>, now: u64, hung: Vec<u64> }
 
 priv fn key_of(n: u8) -> Vec<u8> { std.crypto.ed25519_public([n; 32]).to_vec() }
 priv fn node(id: u32, seed: u8, port: u16) -> base.Node {
     base.Node { id, name: "m$id", addr: "127.0.0.1:$port", key: key_of(seed), zone: "", release: "0.1.0", state: .Up }
 }
-/// Machines 1 to `n`, whose seeds are their numbers.
 priv fn cluster(n: u32, ver: u64) -> base.Cluster {
     let s = base.Cluster.empty()
     s.id = std.bytes.of_str("0123456789abcdef")
@@ -60,7 +57,6 @@ priv fn Net.kill(mut n: Net, i: u64) needs { std.sys.Net, std.sys.Poll } {
     n.boxes[i].wire.stop(mut n.boxes[i].poll)
     n.hung.push(i)
 }
-/// Whether every pair of machines that isn't hung has a connection for each class, as both see it.
 priv fn Net.full(n: Net, count: u32) -> bool {
     for i in 1..=count { for j in 1..=count { if i != j { for k in 0..3u64 { if !n.boxes[i.to_u64() - 1].wire.linked(j, class_at(k)) { return false } } } } }
     true
@@ -90,7 +86,6 @@ test "three machines find each other, and mail carries its real sender" {
         n.run(200)?
         assert n.boxes[1].has(1, 1) && n.boxes[2].has(2, 1) && n.boxes[0].has(3, 3)
         assert n.boxes[0].got.len() + n.boxes[1].got.len() + n.boxes[2].got.len() == 3
-        // Nothing is said for a minute, and nothing breaks.
         n.run(60_000)?
         assert n.full(3)
         for b in n.boxes { for x in b.wire.stats() { if x.0 == "wire_links" { assert x.1 == 6 }; if x.0 == "wire_links_lost" { assert x.1 == 0 } } }
@@ -101,7 +96,6 @@ test "three machines find each other, and mail carries its real sender" {
 test "a machine that isn't a member, or is one no longer, gets nowhere" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         let n = Net.start(2)?
-        // It has a copy of the cluster state, with itself added.
         let forged = cluster(2, 5)
         forged.nodes.push(node(3, 33, PORT + 3))
         n.add(config(33, PORT + 3, Door.none()), forged)?
@@ -110,7 +104,6 @@ test "a machine that isn't a member, or is one no longer, gets nowhere" {
         n.run(100)?
         assert n.full(2) && !n.boxes[2].wire.linked(1, .Read) && n.boxes[0].got.is_empty()
         assert n.boxes[2].told("isn't a member") && n.boxes[0].told("isn't a member")
-        // Machine 2 is removed.
         let less = cluster(2, 6)
         let _ = try less.nodes.remove(1)
         n.boxes[0].wire.set_state(mut n.boxes[0].poll, less)
@@ -119,7 +112,6 @@ test "a machine that isn't a member, or is one no longer, gets nowhere" {
         n.send(1, letter(1, 2, .Read, 1))
         n.run(100)?
         assert !n.boxes[1].wire.linked(1, .Read) && n.boxes[0].got.is_empty()
-        // Older news doesn't bring it back.
         n.boxes[0].wire.set_state(mut n.boxes[0].poll, cluster(2, 1))
         n.run(3_000)?
         assert !n.boxes[0].wire.linked(2, .Read)
@@ -153,7 +145,6 @@ test "a machine that restarts, or replaces one that hangs, is let in" {
         n.add(config(2, PORT + 2, Door.none()), cluster(2, 1))?
         n.run(3_000)?
         assert n.boxes[0].wire.linked(2, .Read) && n.boxes[2].wire.linked(1, .Read)
-        // Now it hangs with its connections open, and comes back at another address.
         n.hung.push(2)
         n.add(config(2, PORT + 60, Door.none()), cluster(2, 1))?
         n.run(4_000)?
@@ -187,7 +178,6 @@ test "a machine joins with a token, and can say nothing else before that" {
         assert n.boxes[0].got.len() == 1
         let guest = n.boxes[0].got[0].from
         assert guest.node >= GUEST && guest.role is .Control
-        // The answer brings the state that makes it a member.
         s.ver = 3
         s.nodes.push(node(2, 5, PORT + 5))
         n.send(0, base.Mail { from: base.at(1, .Control), to: guest, id: 4, class: .Read, msg: .Control { m: .Joined { node: 2, s: s.clone() } } })
@@ -223,7 +213,6 @@ test "machines on a list start a cluster with a shared secret" {
         n.add(config(4, PORT + 4, Door { hosts: ["127.0.0.1:7001"], keys: [], secret: std.bytes.of_str("a guess at the secret") }), base.Cluster.empty())?
         n.run(1_000)?
         assert n.boxes[1].wire.door.live != NONE && n.boxes[2].wire.door.live != NONE && n.boxes[3].wire.door.live == NONE
-        // Once the cluster exists, the secret opens nothing any more.
         for i in 0..3u64 { n.boxes[i].wire.set_state(mut n.boxes[i].poll, cluster(3, 1)) }
         n.run(3_000)?
         assert n.full(3)
@@ -238,7 +227,6 @@ test "a silent machine is given up after five seconds, but not for our own pause
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         let n = Net.start(2)?
         n.run(300)?
-        // Both stand still for a while, as when the whole computer sleeps.
         n.now += 20 * SECOND
         n.run(500)?
         assert n.full(2)
@@ -299,7 +287,6 @@ test "public addresses are refused, for listening and for dialing" {
         let out = base.Out.new(base.at(1, .Client))
         w.on_time(mut poll, base.Now { mono: 5 * SECOND, wall: 0 }, mut out)
         assert w.take_notes()[0].contains("not a private address")
-        // A name is looked up elsewhere, and its answer has to be private too.
         s.ver = 2
         s.nodes[1].addr = "s0-2:7002"
         w.set_state(mut poll, s)
@@ -313,8 +300,6 @@ test "public addresses are refused, for listening and for dialing" {
     }
 }
 
-/// Machines talk through a network that delays, cuts and resets. Mail may be lost, but what arrives is real,
-/// and once the network is well again everyone is connected.
 test "after any faults the connections come back, and no mail is ever wrong" (seed: u64) {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         std.sim.Env.seed(seed)

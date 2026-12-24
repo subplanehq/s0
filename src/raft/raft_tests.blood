@@ -1,7 +1,5 @@
-/// One actor and hand-written mail, for orders of events that random runs hardly ever find.
 namespace raft
 
-/// `keep` also notes what went to the blob store.
 priv struct One { a: Raft, now: base.Now, sent: Vec<base.Mail>, keep: bool }
 
 priv const SELF: base.Voter = base.Voter { id: 1, node: 1, log_disk: 0, note_disk: 0 }
@@ -12,7 +10,6 @@ priv fn one(found: base.Found, state: base.Cluster, flaw: Flaw) -> One {
     One { a: move a, now: base.Now { mono: 1_000_000, wall: 5000 }, sent: [], keep: false }
 }
 
-/// Delivers mail and everything its disks and the blob store answer at once.
 priv fn give(mut o: One, move m: base.Mail) {
     let queue: Vec<base.Mail> = [move m]
     let seq: u64 = 0
@@ -64,14 +61,12 @@ priv fn events(o: One) -> Vec<base.LogEv> {
 }
 priv fn trio() -> Vec<base.Voter> { [voter(1, 1), voter(2, 2), voter(3, 3)] }
 
-/// Makes it a candidate, and gives it voter 2's vote.
 priv fn elect(mut o: One) {
     for _ in 0..300 { if o.a.part != .Asking { wait(mut o, 10) } }
     hear(mut o, 2, .VoteRsp { term: o.a.hard.term + 1, pre: true, yes: true })
     hear(mut o, 2, .VoteRsp { term: o.a.hard.term, pre: false, yes: true })
 }
 
-/// Returns the clock of a read that was asked while an older round was on its way.
 priv fn late_round(flaw: Flaw) -> (bool, u64) {
     let o = one(first(trio()), state([]), flaw)
     elect(mut o)
@@ -93,7 +88,6 @@ test "an answer to an older round doesn't confirm a read" {
     assert late_round(.OldRound).0
 }
 
-/// Whether an older leader's entry is confirmed by copies alone. A later leader could still replace it.
 priv fn old_term(flaw: Flaw) -> bool {
     let f = first(trio())
     f.entries.push(base.Entry { pos: base.LogPos { term: 2, index: 2 }, tag: base.FIRST_TAG, op: .Noop })
@@ -109,7 +103,6 @@ test "older entries are confirmed only below one of the leader's own" { assert !
 
 priv fn fence(term: u64, index: u64) -> base.Entry { base.Entry { pos: base.LogPos { term, index }, tag: base.FIRST_TAG, op: .Fence { n: index } } }
 
-/// A voter that lost entry 3, which it had confirmed to this leader. Is it still in doubt with 2, and then with 3?
 priv fn doubts(flaw: Flaw) -> (bool, bool) {
     let f = first(trio())
     f.hard.term = 3
@@ -151,7 +144,6 @@ test "a new cluster of one starts at once, and confirms up to its first groups w
     let all = base.Cluster { groups: [move g], ..base.Cluster.empty() }
     give(mut o, base.Mail { from: base.at(1, .Control), to: base.at(1, .Log), id: 0, class: .Read, msg: .State { s: move all } })
     assert o.a.commit == 4 && o.a.shipped == 4
-    // Judged under an older leader: refused.
     req(mut o, 77, .Propose { ops: [.Fence { n: 2 }] })
     assert o.a.log.last().index == 4
 }
@@ -162,7 +154,6 @@ test "a machine that joins with an empty log waits to be asked" {
     assert o.a.hard.term == 0
 }
 
-/// Which disks Control was told to be at fault.
 priv fn blamed(o: One) -> Vec<Option<u32>> {
     let told: Vec<Option<u32>> = []
     for m in o.sent { if m.msg is .LogEv { e: .Broken { voter, disk, .. } } { assert m.to == base.at(1, .Control) && voter == SELF.id; told.push(disk) } }
@@ -184,9 +175,7 @@ test "a broken log disk silences the voter" {
     give(mut o, base.Mail { from: base.at(1, .Wal), to: base.at(1, .Log), id: 99, class: .Read, msg: .WalRsp { r: .Broken { why: "sync" } } })
     let ev = events(o)
     assert o.a.broken && ev[ev.len() - 1] is .Lost { .. }
-    // Only this tells Control, because the disk may still answer in other ways.
     assert blamed(o) == [.Some(SELF.log_disk)]
-    // It asked voter 2 to take over.
     assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .LeadNow { .. } })
     o.sent.clear()
     wait(mut o, 3000)
@@ -199,7 +188,6 @@ test "nonsense from another machine never traps" {
         if t.pick(2) == 0 { elect(mut o) }
         for _ in 0..12 {
             let m = t.draw<base.RaftMsg>()
-            // Half of the time, small numbers that nearly fit.
             if t.pick(2) == 0 { m = near(mut t) }
             hear(mut o, t.pick(4).to_u32(), move m)
             if t.pick(3) == 0 { wait(mut o, 100) }
@@ -252,8 +240,6 @@ test "a log in memory does what a plain list does" {
     }
 }
 
-/// The indexes `Control` is told of when a restarted voter is elected with a new group map that nobody confirmed
-/// to it, and whether that came before the first log piece.
 priv fn foretold(move found: base.Found, map_at: u64) -> (Vec<u64>, bool) {
     let f = move found
     let end = f.entries[f.entries.len() - 1].pos.index
@@ -282,7 +268,6 @@ test "a new leader tells Control what its log holds before its first piece" {
     assert foretold(first(trio()), 4) == ([1, 4], true)
 }
 
-/// Who votes after a second machine has caught up, and whether the leader still sends to it.
 priv fn joined(taken_back: bool) -> (u64, bool) {
     let o = one(nothing(), base.Cluster { voters: [SELF], ..base.Cluster.empty() }, .None)
     wait(mut o, 500)
@@ -310,7 +295,6 @@ test "a machine that is joining doesn't raise the term of the only voter" {
 
 priv fn blob(seq: u64) -> base.BlobRef { base.BlobRef { id: base.BlobId { session: 2, seq }, group: 0, code: .C44, unit: 0, len: 1 } }
 
-/// Voter 1, whose log begins at entry 1 with checkpoint 39 and goes on to entry 5.
 priv fn behind() -> One {
     let f = first(trio())
     f.start = base.LogPos { term: 1, index: 1 }
@@ -320,7 +304,6 @@ priv fn behind() -> One {
     f.noted = base.LogPos { term: 1, index: 5 }
     one(f, state(trio()), .None)
 }
-/// How often it told someone that it has nothing, which asks for a checkpoint.
 priv fn asked(o: One) -> u64 {
     let n: u64 = 0
     for m in o.sent { if m.msg is .Raft { m: x } && x is .AppendRsp { ok: false, upto: 0, .. } { n += 1 } }
@@ -331,17 +314,14 @@ test "a voter whose checkpoint is gone gets the leader's, and keeps its log" {
     let o = behind()
     hear(mut o, 2, .Append { term: 2, prev: base.LogPos { term: 1, index: 5 }, entries: [fence(2, 6)], commit: 5, round: 1 })
     assert o.a.commit == 5 && asked(o) == 0
-    // Late mail about another checkpoint.
     req(mut o, 0, .Gone { checkpoint: blob(38) })
     assert asked(o) == 0
     req(mut o, 0, .Gone { checkpoint: blob(39) })
     assert asked(o) == 1 && o.a.commit == 5 && o.a.log.last().index == 6
-    // It still votes.
     wait(mut o, 1100)
     hear(mut o, 3, .Vote { term: 3, last: base.LogPos { term: 2, index: 6 }, pre: false })
     assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .VoteRsp { yes: true, .. } })
     o.sent.clear()
-    // The same one again is of no use.
     let at = base.LogPos { term: 1, index: 4 }
     hear(mut o, 3, .Install { term: 3, checkpoint: blob(39), at, voters: trio(), round: 1 })
     assert o.a.log.start.index == 1
@@ -356,7 +336,6 @@ test "a voter whose checkpoint is gone gets the leader's, and keeps its log" {
     assert asked(o) == 0
 }
 
-/// What `Control` hears after it asks for a checkpoint that the log has left behind. Nobody else may hear anything.
 priv fn restarts(mut o: One) -> Vec<base.LogEv> {
     o.sent.clear()
     give(mut o, base.Mail { from: base.at(1, .Control), to: base.at(1, .Log), id: 0, class: .Read, msg: .LogReq { r: .Gone { checkpoint: blob(38) } } })
@@ -370,7 +349,6 @@ test "Control alone begins again if it asks for a checkpoint that the log has le
     let ev = restarts(mut o)
     assert ev.len() == 2 && ev[0] is .Start { checkpoint: .Some(b), at } && b == blob(39) && at.index == 1
     assert ev[1] is .Committed { entries } && entries.len() == 1 && entries[0].op is .Voters { .. }
-    // A new leader that can't confirm anything yet says again what its log leads to.
     let o = behind()
     elect(mut o)
     assert o.a.part == .Leader && !o.a.led && o.a.commit < 2
@@ -378,8 +356,6 @@ test "Control alone begins again if it asks for a checkpoint that the log has le
     assert ev.len() == 2 && ev[0] is .Start { .. } && ev[1] is .Ahead { term, entries } && term == o.a.hard.term && entries.len() == 1
 }
 
-/// Whether a leader without a checkpoint asks someone else to lead. `both`: the others have none either. `who` says
-/// that it is gone.
 priv fn hands_over(both: bool, who: base.Role) -> bool {
     let o = behind()
     elect(mut o)
@@ -394,7 +370,6 @@ priv fn hands_over(both: bool, who: base.Role) -> bool {
         for v in [2u32, 3] { yes(mut o, v, 6, o.a.round) }
         wait(mut o, 100)
     }
-    // Its freed checkpoint would only do harm elsewhere.
     assert !o.sent.any({ m => m.msg is .Raft { m: x } && x is .Install { .. } })
     o.sent.any({ m => m.msg is .Raft { m: x } && x is .LeadNow { .. } })
 }

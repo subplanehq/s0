@@ -1,67 +1,40 @@
-/// Joining, leaving, voters, jobs and operator commands. An `Actor` for `Role.Control` on every machine.
-/// The rules are in README.md.
-///
-/// This file: what every machine does, which is keeping cluster state, reporting and joining. `step.blood`: what the
-/// leader decides. `admin.blood`: operator commands. `status.blood`: what they show. `ticket.blood`: join tokens.
 namespace control
 
 const SECOND: u64 = 1_000_000
 const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
-/// If a voter's log stops this soon after a start, replacing the voter waits until then.
 priv const AGAIN: u64 = 60 * SECOND
-/// A machine that is silent for this long is down.
 pub const SILENT: u64 = 10 * SECOND
-/// And after this long, its data is rebuilt elsewhere.
 pub const GONE: u64 = 900 * SECOND
-/// A disk that hasn't answered for this long, on a machine that does, is out.
 pub const HUNG: u64 = 60 * SECOND
-/// New formats are switched on this long after the last machine was upgraded, in milliseconds.
 pub const SETTLE_IN: u64 = 86_400_000
-/// Every shard is read again this many days after the last time, unless the setting `scrub-days` says otherwise.
 pub const SCRUB_DAYS: u64 = 30
-/// The highest cluster `level` that this build can read and write.
 pub const LEVEL: u32 = 1
 
-/// Planted mistakes, for tests only.
 @derive(Copy, Eq, Show)
 pub enum Flaw {
     None
-    /// The promise rises before the data and the voters are there.
     RaiseEarly
-    /// Commands are checked before the last one is confirmed.
     StaleCheck
-    /// A machine is dropped while its data is still leaving.
     DropEarly
-    /// Voter numbers are used again.
     SameVoter
 }
 
-/// What the leader last heard from a machine.
 priv struct Seen { at: u64, have: u64, disks: Vec<(u32, base.DiskStat)>, disks_at: Map<u32, u64> }
-/// A question passed on to someone else, whose answer goes back.
 priv struct Relay { id: u64, to: base.Addr, to_id: u64, until: u64 }
-/// An answer that waits until the changes behind it are confirmed.
 priv struct Answer { to: base.Addr, id: u64, msg: base.Msg }
 priv struct Asked { from: base.Addr, id: u64, r: base.AdminReq }
 priv struct Guest { from: base.Addr, id: u64, secret: Vec<u8>, node: base.Node, disks: Vec<base.Disk> }
-/// Reading cluster state from a checkpoint.
 priv struct Load { blob: base.BlobRef, at: base.LogPos, id: u64, bytes: Vec<u8>, since: u64, later: Vec<base.Entry> }
 
-/// What this machine asks for when it isn't a member yet. `disks` are blank, with state `Empty`.
 pub struct Wish { pub secret: Vec<u8>, pub node: base.Node, pub disks: Vec<base.Disk> }
 
 pub struct Control {
     pub me: base.Addr
     seed: u64
-    /// Random bytes for join tokens. Empty until `mix`, and then no token is made.
     key: Vec<u8>
-    /// Lanes of `S3` and `Blob` on this machine.
     pub lanes: u32
-    /// The highest level that this build supports. Only tests change it.
     pub level: u32
-    /// The release of this build. It goes into every report. Set by the server.
     pub release: str
-    /// Shards per disk to aim for. Tests take fewer.
     pub per_disk: u64
     pub flaw: Flaw
     now: base.Now
@@ -72,39 +45,28 @@ pub struct Control {
     /// The newest state known here, from the log or from the leader. Everyone on this machine works with it.
     pub state: base.Cluster
     load: Option<Load>
-    /// This machine was elected in that term, and its log holds these changes, which aren't confirmed yet.
     ahead: Option<(u64, Vec<base.Entry>)>
     fresh: bool
-    /// What this machine promised to restores. Kept on disk apart from the log. Set by the server at the start.
     pub seal: restore.Seal
-    /// Answers to restores, which leave only once `seal` is on disk: new ones, and those behind `take_seal`.
     sworn: Vec<(base.Addr, u64, base.ControlMsg)>
     saving: Vec<(base.Addr, u64, base.ControlMsg)>
     safe: Vec<(base.Addr, u64, base.ControlMsg)>
-    /// How often `seal` has changed, and which change `take_seal` handed out and the server has on disk.
     vows: u64
     vow_out: u64
     vow_kept: u64
-    /// The cluster was restored, and this process still belongs to the old one.
     anew: bool
-    /// The voter here that lost its log.
     unlogged: Option<u32>
-    /// This machine as the server knows it, if that may have changed.
     mine: Option<base.Node>
     told: bool
     say: Vec<str>
     stop: bool
 
-    // Every machine
     beat: u64
     beats: u64
     stats: Map<u32, (u64, base.DiskStat)>
     broken: Vec<(u32, str)>
-    /// The disk that made this machine's voter silent. It counts as broken even if it answers.
     failed: Option<(u32, str)>
-    /// This machine's voter went silent, but no disk is at fault.
     stopped: Option<u32>
-    /// When this process started.
     began: u64
     offers: Vec<base.Disk>
     wish: Option<Wish>
@@ -112,16 +74,13 @@ pub struct Control {
     relays: Vec<Relay>
     seq: u64
 
-    // Only while leading
     pub term: Option<u64>
     led_at: u64
-    /// Changes proposed and not confirmed yet. Nothing is decided until they are.
     open: u64
     queue: Vec<Vec<base.ClusterOp>>
     answers: Vec<Answer>
     asked: Vec<Asked>
     guests: Vec<Guest>
-    /// Who was let in, and is told once that is confirmed: address, mail number, machine.
     welcome: Vec<(base.Addr, u64, u32)>
     releases: Map<u32, str>
     seen: Map<u32, Seen>
@@ -130,37 +89,27 @@ pub struct Control {
     settled_ver: u64
     settle_due: u64
     news: Vec<(u64, u64, u64, str, bool)>
-    /// Objects that are damaged beyond repair and hold up a move, as `Repair` last said, and when.
     beyond: Option<Beyond>
-    /// When this machine last stood still for a while. What it knows of the others is older than that.
     woke: u64
-    /// Machines that have been silent for so long that their data is rebuilt.
     gone: Vec<u32>
     plan_due: u64
     planned: Option<(u64, Vec<u32>)>
-    /// `Repair` found everything whole for this job, under this map.
     whole: Option<(u64, u64)>
     last: Look
     voters_due: u64
-    /// Voters whose log is gone.
     lost: Vec<u32>
-    /// Jobs whose machine has stopped.
     rested: Vec<u64>
-    /// This machine is about to stop, so another one should lead.
     hand_over: bool
 
-    /// What makes this machine a cluster, and the names of the others that must be there first.
     founding: Vec<base.ClusterOp>
     expect: Vec<str>
 }
 
 priv struct Beyond { at: u64, owners: Vec<Vec<u8>>, total: u64, own: u64 }
 
-/// What the last plan said, for `status`.
 @derive(Copy)
 priv struct Look { short: bool, stuck: u64, usable: u64, could: Option<u32>, promise: u32 }
 
-/// `state` is the newest cluster state that this machine has saved. If it came from the log, use `resume`.
 pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Control {
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
@@ -172,24 +121,17 @@ pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Contro
     }
 }
 
-/// `state` holds the log up to entry `at`. Both come from `take_saved`.
 pub fn Control.resume(me: base.Addr, move state: base.Cluster, at: base.LogPos, seed: u64) -> Control {
     let a = Control.new(me, state.clone(), seed)
     if at.index > 0 { a.log = move state; a.at = at }
     a
 }
 
-/// Creates a cluster out of this machine once it leads its own log. `ops` are from `found`. With `expect`, it
-/// first waits until machines with these names have asked to join, and takes them all in at once.
 pub fn Control.create(mut a: Control, move ops: Vec<base.ClusterOp>, move expect: Vec<str>) { a.founding = move ops; a.expect = move expect }
-/// Asks a cluster to take this machine in, again and again. The server connects to it. Then see `take_joined`.
 pub fn Control.join(mut a: Control, move w: Wish) { a.wish = .Some(move w) }
-/// The number that this machine has been given. The server then starts everything with it, and `state`.
 pub fn Control.take_joined(mut a: Control) -> Option<u32> { std.mem.replace(mut a.joined, .None) }
-/// Reports a blank disk that the server found, at a known path or a new one. It becomes a new disk, without a command.
 /// `serial` has to be different after each formatting, or a disk that was wiped twice looks like a repeated question.
 pub fn Control.offer(mut a: Control, move d: base.Disk) { a.offers.retain { x => x.path != d.path }; a.offers.push(move d) }
-/// 32 fresh random bytes from the system. Join tokens are made from them.
 pub fn Control.mix(mut a: Control, random: [u8]) { a.key = std.crypto.sha256(random).to_vec() }
 
 /// The state to write to every data folder, if there is a new one, and the last log entry in it. Index 0 if it came
@@ -208,21 +150,16 @@ pub fn Control.take_seal(mut a: Control) -> Option<restore.Seal> {
     .Some(a.seal.clone())
 }
 pub fn Control.seal_saved(mut a: Control) { a.vow_kept = a.vow_out; a.safe.append_move(std.mem.take(mut a.saving)) }
-/// A restore has ended the cluster that this machine knows. Raft and the S3 lanes stay off until it hears of the new one.
 pub fn Control.sealed(a: Control) -> bool { a.anew || !a.seal.allows(a.state.generation) }
 /// The cluster was restored. Start everything again from `take_saved`, or a gateway would go on with an old session.
 /// Not before `seal` is on disk.
 pub fn Control.restored(a: Control) -> bool { a.anew && a.vow_kept == a.vows }
-/// The server's address, zone or name may have changed since the last start. The cluster is told until it knows.
 pub fn Control.here(mut a: Control, move n: base.Node) { a.mine = .Some(move n) }
 /// The log of this voter, on this machine, is gone, and the cluster goes on without it. The leader drops it and
 /// adds one with a new number. Then `voter_on` names that one, and it starts with an empty log.
 pub fn Control.log_lost(mut a: Control, v: base.Voter) { a.unlogged = .Some(v.id) }
-/// Lines for the operator.
 pub fn Control.take_notices(mut a: Control) -> Vec<str> { std.mem.take(mut a.say) }
-/// The operator wants this machine to stop now, and that is safe.
 pub fn Control.should_stop(a: Control) -> bool { a.stop }
-/// Disks of this machine that the operator allowed to be erased. Afterwards `offer` them as blank.
 pub fn Control.wipes(a: Control) -> Vec<u32> {
     let out: Vec<u32> = []
     for j in a.state.jobs { if j.kind == "wipe" { let d = number(j.target); if a.state.node_of(d) == a.me.node { out.push(d) } } }
@@ -236,14 +173,13 @@ pub fn voter_on(c: base.Cluster, node: u32) -> Option<base.Voter> {
     if found.is_none() { for v in wanted_voters(c) ?? [] { if v.node == node { found = .Some(v) } } }
     found
 }
-/// Why a build may not run in this cluster. Ask before touching the disks.
+/// Ask before touching the disks.
 pub fn may_run(c: base.Cluster, release: str, level: u32) -> Option<str> {
     if level < c.level { return .Some("release $release can't read this cluster's data any more, because newer formats are in use") }
     for n in c.nodes { if !near(n.release, release) { return .Some("release $release is more than one step away from ${n.release} on ${n.name}") } }
     .None
 }
 
-/// The changes that make a cluster of one machine. `node.id` is 0, and disks and voters count from 1.
 pub fn found(id: [u8], node: base.Node, disks: Vec<base.Disk>) -> (Vec<base.ClusterOp>, base.Voter)
     requires id.len() == 16 && disks.len() > 0
 {
@@ -258,14 +194,10 @@ pub fn found(id: [u8], node: base.Node, disks: Vec<base.Disk>) -> (Vec<base.Clus
     (move ops, base.Voter { id: 1, ..v })
 }
 
-// ---- cluster state ----
-
 priv fn number(s: str) -> u32 { std.num.parse_u64(s).to_u32() catch { std.Malformed { .. } => base.NO_NODE, std.Overflow { .. } => base.NO_NODE } }
 
-/// Whether `x` is newer than `y`. A restored cluster is newer than all before it.
 priv fn newer(x: base.Cluster, y: base.Cluster) -> bool { x.generation > y.generation || (x.generation == y.generation && x.ver > y.ver) }
 
-/// The version as machines report it, so that a restored cluster is ahead of the old one.
 priv fn mark(c: base.Cluster) -> u64 { (c.generation << 40) + c.ver }
 
 /// Nothing of an older cluster may go on here from now on, also not after a restart.
@@ -275,7 +207,6 @@ priv fn heed(mut a: Control, generation: u64) {
     if a.seal.over != before { a.vows += 1 }
 }
 
-/// Takes over a newer state and tells everyone on this machine.
 priv fn learn(mut a: Control, s: base.Cluster, mut out: base.Out) {
     if !newer(s, a.state) || !a.seal.allows(s.generation) { return }
     if s.generation > a.state.generation {
@@ -334,7 +265,6 @@ priv fn take_entries(mut a: Control, entries: Vec<base.Entry>, mut out: base.Out
     if a.open == 0 { for w in move std.mem.take(mut a.answers) { out.reply(w.to, w.id, w.msg.clone()) } }
 }
 
-/// This machine's log begins after what it knows, so the state comes from the checkpoint.
 priv fn start_load(mut a: Control, blob: base.BlobRef, at: base.LogPos, mut out: base.Out) {
     a.seq += 1
     a.load = .Some(Load { blob, at, id: a.seq, bytes: [], since: a.now.mono, later: if a.load is .Some(l) { l.later.clone() } else { [] } })
@@ -345,7 +275,6 @@ priv fn on_blob(mut a: Control, id: u64, r: base.BlobRsp, mut out: base.Out) {
     if l.id != id { a.load = .Some(move l); return }
     let last = false
     if r is .Data { data, last: end } { l.bytes.append_copy(data); last = end }
-    // Freed while this machine was away. The log knows a newer one, or gets it from the leader, and says `Start` again.
     if r is .Failed { fault: .Gone } { out.send(base.at(a.me.node, .Log), 0, .Read, .LogReq { r: .Gone { checkpoint: l.blob } }) }
     if !last { a.load = .Some(move l); return }
     let k: Option<base.Checkpoint> = (try base.decode<base.Checkpoint>(l.bytes)).ok()
@@ -375,7 +304,6 @@ priv fn look_ahead(mut a: Control, mut out: base.Out) {
         }
     }
     if !newer(c, a.state) { return }
-    // The generation that Raft uses: the one it has been told.
     out.send(base.at(a.me.node, .Blob), 0, .Read, .BlobReq { r: .Ahead { session: base.leader_session(a.state.generation, term), s: move c } })
 }
 
@@ -409,9 +337,6 @@ priv fn on_log(mut a: Control, e: base.LogEv, mut out: base.Out) {
     }
 }
 
-// ---- every machine ----
-
-/// The machines that may be leading.
 priv fn voter_nodes(c: base.Cluster) -> Vec<u32> {
     let out: Vec<u32> = []
     for v in c.voters { if !out.contains(v.node) { out.push(v.node) } }
@@ -434,7 +359,6 @@ priv fn report(mut a: Control, mut out: base.Out) {
     let m = base.ControlMsg.Report { node: a.me.node, release: move release, have: mark(a.state), disks: move disks }
     let to = voter_nodes(a.state)
     for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: m.clone() }) }
-    // All the voters this machine knows may have been replaced while it was away, so now and then it asks another.
     if a.beats % 10 == 0 && a.state.nodes.len() > 1 {
         let n = a.state.nodes[a.beats / 10 % a.state.nodes.len()].id
         if n != a.me.node { out.send(base.at(n, .Control), 1, .Read, .Control { m: move m }) }
@@ -468,7 +392,6 @@ priv fn on_control(mut a: Control, m: base.Mail, c: base.ControlMsg, mut out: ba
         .Newer { s } => if a.me.node != base.NO_NODE && (s.id == a.state.id || a.state.id.is_empty()) { learn(mut a, s, mut out) },
         .Join { token, node, disks } => {
             if leads { a.guests.retain { g => g.from != m.from }; if a.guests.len() < 64 { a.guests.push(Guest { from: m.from, id: m.id, secret: token.clone(), node: node.clone(), disks: disks.clone() }) }; return }
-            // A guest reached a machine that doesn't lead. It only knows this one, so its question is passed on.
             if a.state.nodes.any({ n => n.id == m.from.node }) || a.state.id.is_empty() { return }
             pass_on(mut a, m, voter_nodes(a.state), .Control, mut out)
         }
@@ -495,7 +418,6 @@ priv fn on_control(mut a: Control, m: base.Mail, c: base.ControlMsg, mut out: ba
             let answer = a.seal.ask(a.me.node, m.from, m.id, generation)
             a.vows += 1
             if a.sworn.len() < 64 { a.sworn.push((m.from, m.id, move answer)) }
-            // Whatever this machine was deciding is over.
             if leads && a.sealed() { yield_lead(mut a, base.NO_NODE, mut out) }
         }
         .Sealed { .. } => {}
@@ -509,7 +431,6 @@ priv fn pass_on(mut a: Control, m: base.Mail, to: Vec<u32>, role: base.Role, mut
     a.relays.push(Relay { id: a.seq, to: m.from, to_id: m.id, until: a.now.mono + 30 * SECOND })
     for n in to { if n != a.me.node || !(role is .Control) { out.send(base.at(n, role), a.seq, .Read, m.msg.clone()) } }
 }
-/// Whether `m` answered something that was passed on.
 priv fn pass_back(mut a: Control, m: base.Mail, mut out: base.Out) -> bool {
     for i in 0..a.relays.len() {
         if a.relays[i].id != m.id { continue }
@@ -543,7 +464,6 @@ impl base.Actor for Control {
     fn on_mail(mut a: Control, now: base.Now, move m: base.Mail, mut out: base.Out) {
         wake(mut a, now)
         match m.msg {
-            // A voter that is about to stop has nothing more to say.
             .LogEv { e } => if m.from.node == a.me.node && !a.sealed() { on_log(mut a, e, mut out) },
             .Control { m: c } => on_control(mut a, m, c, mut out),
             .BlobRsp { r } => on_blob(mut a, m.id, r, mut out),
@@ -569,7 +489,6 @@ impl base.Actor for Control {
         if a.began == 0 { a.began = now.mono }
         wake(mut a, now)
         for x in std.mem.take(mut a.safe) { out.reply(x.0, x.1, .Control { m: x.2.clone() }) }
-        // It isn't part of the new cluster before it has started again, so it doesn't say so either.
         if a.anew { return }
         if !a.told && a.me.node != base.NO_NODE { tell(mut a, mut out) }
         let late: Option<(base.BlobRef, base.LogPos)> = if a.load is .Some(l) && now.mono > l.since + 5 * SECOND { .Some((l.blob, l.at)) } else { .None }

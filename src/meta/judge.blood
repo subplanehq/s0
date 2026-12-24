@@ -1,13 +1,10 @@
-/// The leader's judgement of a change: the answer, and the effects that every voter then applies.
-///
-/// It runs only when no earlier change to the same thing is still on its way (see `gate.blood`), so what it
-/// reads is what the change will meet. The rules are those of `fake.Meta`, and the tests compare the two.
+/// A change is judged only when no earlier one to the same thing is on its way (see `gate.blood`), so what is
+/// read here is what the change will meet.
 namespace meta
 
 /// The answer depends on whether a lock has ended, and only a clock from `ReadOk` may say so.
 pub struct NoClock {}
 
-/// What a judgement may use. `pos` is the number the change gets.
 pub struct Case { pub pos: u64, pub wall: u64, pub clock: Option<u64> }
 
 pub struct Verdict { pub answer: base.MetaRsp, pub effects: Vec<Effect> }
@@ -22,8 +19,6 @@ pub fn has_setting(b: base.Bucket, name: str) -> bool {
     false
 }
 
-// ---- Rows as objects
-
 priv fn object(val: Option<Vec<u8>>) -> Option<base.Object> fails { Broken } {
     let .Some(v) = val else { return .None }
     .Some(base.decode<base.Object>(v) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
@@ -31,10 +26,8 @@ priv fn object(val: Option<Vec<u8>>) -> Option<base.Object> fails { Broken } {
 
 pub fn newest(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> Option<base.Object> fails { Wait, Broken } { object(get(s, mut c, current(bucket, key))?)? }
 
-/// A version and whether it is the newest one.
 pub struct At { pub obj: base.Object, pub latest: bool }
 
-/// The version `vid` of a key, or the newest. `top` is the newest, if the caller has it already.
 pub fn version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, top: Option<base.Object>, vid: Option<str>) -> Option<At> fails { Wait, Broken } {
     let .Some(t) = top else { return .None }
     let .Some(v) = vid else { return .Some(At { obj: t.clone(), latest: true }) }
@@ -52,18 +45,15 @@ pub fn version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, top: Option<ba
 priv fn put(mut v: Verdict, key: Vec<u8>, o: base.Object, born: bool, old: Fate) { v.effects.push(.Row { key: key.clone(), val: base.encode(o), dead: false, born, old: old.clone() }) }
 priv fn drop(mut v: Verdict, key: Vec<u8>, old: Fate) { v.effects.push(.Row { key: key.clone(), val: [], dead: true, born: false, old: old.clone() }) }
 
-/// The body goes on in another row, written by the same entry.
 priv fn lives(body: Vec<base.Extent>) -> Fate {
     let copied: Vec<u32> = []
     for i in 0..body.len() { if body[i] is .Inline { .. } { copied.push(i.to_u32()) } }
     Fate.Lives { copied: move copied }
 }
 
-/// Whether an old version needs an `ALIAS` row to be found.
 priv fn aliased(o: base.Object) -> bool { o.vid != vid_at(o.pos) }
 priv fn pos_bytes(pos: u64) -> Vec<u8> { let v: Vec<u8> = []; v.push_u64_be(pos); v }
 
-/// Makes `o` the newest version of its key. A version with the same ID goes, wherever it is.
 priv fn place_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, top: Option<base.Object>, o: base.Object) fails { Wait, Broken } {
     let here = current(b.id, key)
     let .Some(t) = top else { put(mut v, here, o, true, .Dies); return }
@@ -74,13 +64,11 @@ priv fn place_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key
     put(mut v, here, o, true, lives(t.body))
 }
 
-/// Takes a version out of the history.
 priv fn drop_old(mut v: Verdict, bucket: u64, key: Vec<u8>, o: base.Object, old: Fate) {
     drop(mut v, history(bucket, key, o.pos), old)
     if aliased(o) { drop(mut v, alias(bucket, key, o.vid), .Dies) }
 }
 
-/// Takes the newest version away. The one before it becomes the newest.
 priv fn drop_newest(mut v: Verdict, s: State, mut c: Cache, bucket: u64, key: Vec<u8>) fails { Wait, Broken } {
     let all = of_key(HISTORY, bucket, key)
     let sc = Scan.new(s, all, past(all), std.u64.MAX)
@@ -90,8 +78,6 @@ priv fn drop_newest(mut v: Verdict, s: State, mut c: Cache, bucket: u64, key: Ve
     drop_old(mut v, bucket, key, o, lives(o.body))
 }
 
-// ---- Rules
-
 priv fn refused(top: Option<base.Object>, cond: base.Cond) -> Option<Verdict> {
     let live: Option<base.Object> = if top is .Some(o) && !o.deleted { .Some(o.clone()) } else { .None }
     let ok = if live is .Some(o) { cond.holds(.Some(o.etag.clone()), o.size, o.modified_ms) } else { cond.holds(.None, 0, 0) }
@@ -99,7 +85,6 @@ priv fn refused(top: Option<base.Object>, cond: base.Cond) -> Option<Verdict> {
     .Some(no(if live.is_none() && !cond.if_match.is_empty() { "NoSuchKey" } else { "PreconditionFailed" }))
 }
 
-/// Whether a retention still runs. Only a majority's clock can end it.
 priv fn runs_on(l: base.Lock, k: Case) -> bool fails { NoClock } {
     if (l.mode is .None) || l.until_ms == 0 { return false }
     let .Some(now) = k.clock else { fail NoClock {} }
@@ -128,7 +113,6 @@ priv fn change_setting(mut b: base.Bucket, name: str, doc: Vec<u8>) {
     }
 }
 
-/// The bucket a change is about. Empty if it is about none, or makes one.
 pub fn bucket_of(c: base.Change) -> str {
     match c {
         .DropBucket { name } | .SetBucket { name, .. } => name.clone(),
@@ -214,7 +198,6 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
                 v.answer = done(k, mark.vid, .Some(mark.clone()))
                 return v
             }
-            // Deleting what isn't there succeeds.
             let .Some(old) = version(s, mut c, b.id, key, top, vid)? else { v.answer = done(k, vid.clone() ?? "", .None); return v }
             if locked(old.obj, bypass, k)? { return no("AccessDenied") }
             if old.latest { drop_newest(mut v, s, mut c, b.id, key)? } else { drop_old(mut v, b.id, key, old.obj, .Dies) }
@@ -248,7 +231,6 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
         .Complete { key, upload: id, parts: list, etag, sums, cond, .. } => {
             let top = newest(s, mut c, b.id, key)?
             let .Some(o) = object(get(s, mut c, upload(b.id, key, id))?)? else {
-                // Repeating it is fine while that object is still current.
                 if top is .Some(t) && t.etag == etag { v.answer = done(k, t.vid, .Some(bare(t))); return v }
                 return no("NoSuchUpload")
             }
@@ -291,7 +273,6 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
     v
 }
 
-/// The parts of an upload, by number.
 pub fn parts_of(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, id: str) -> Vec<base.Part> fails { Wait, Broken } {
     let all = parts(bucket, key, id)
     let sc = Scan.new(s, all, past(all), std.u64.MAX)
@@ -302,13 +283,11 @@ pub fn parts_of(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, id: str) -> V
     out
 }
 
-/// Removes an upload. The bodies of the parts in `used` go on in the object, the others go.
 priv fn close_upload(mut v: Verdict, bucket: u64, key: Vec<u8>, id: str, have: Vec<base.Part>, used: Set<u32>) {
     for p in have { drop(mut v, part(bucket, key, id, p.n), if used.contains(p.n) { lives(p.body) } else { .Dies }) }
     drop(mut v, upload(bucket, key, id), .Dies)
 }
 
-/// The version that a change to an existing one is about, or the code of the refusal.
 priv fn target(s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, vid: Option<str>) -> Result<At, str> fails { Wait, Broken } {
     let top = newest(s, mut c, b.id, key)?
     if top.is_none() { return .Err("NoSuchKey") }
@@ -317,7 +296,6 @@ priv fn target(s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, vid: Option
     .Ok(move at)
 }
 
-/// Changes a version where it is. Its body stays.
 priv fn rewrite(mut v: Verdict, b: base.Bucket, key: Vec<u8>, at: At, o: base.Object) {
     put(mut v, if at.latest { current(b.id, key) } else { history(b.id, key, o.pos) }, o, false, lives(at.obj.body))
 }
@@ -328,7 +306,6 @@ priv fn lock_version(s: State, mut c: Cache, k: Case, b: base.Bucket, key: Vec<u
     let o = at.obj.clone()
     if retain is .Some(r) {
         let weaker = r.1 < o.lock.until_ms || r.0 != o.lock.mode
-        // Compliance may only get longer. Governance may be weakened with the bypass permission.
         let firm = (o.lock.mode is .Compliance) || ((o.lock.mode is .Governance) && !bypass)
         if weaker && firm && runs_on(o.lock, k)? { return no("AccessDenied") }
         o.lock.mode = r.0

@@ -1,11 +1,8 @@
-/// Reading a whole blob straight from the disks that say they hold it. The group map may be older than the
-/// blob, so nobody asks it. What comes back was checked against the blob's own checksums.
+/// The group map may be older than the blob, so nobody asks it, only the disks that say they hold it.
 namespace restore
 
-/// Bytes asked of one disk at a time.
 priv const CHUNK: u64 = 1_048_576
 
-/// A shard that some disk holds.
 @derive(Copy, Eq)
 pub struct Place { pub disk: u32, pub shard: u8 }
 
@@ -19,12 +16,10 @@ priv struct Fetch { blob: base.BlobRef, srcs: Vec<Source>, result: Vec<u8>, how:
 priv fn fetch(b: base.BlobRef, places: Vec<Place>) -> Fetch {
     let srcs: Vec<Source> = []
     for p in places { srcs.push(Source { at: p, used: false, bad: false, head: .None, data: [], whole: false, ask: 0, first: 0, sent: 0 }) }
-    // Data shards first: they need no arithmetic.
     srcs.sort_by { a, b => a.at.shard.cmp(b.at.shard) }
     Fetch { blob: b, srcs: move srcs, result: [], how: if repair.sane(b) && b.len > 0 { .Busy } else { .Broken } }
 }
 
-/// Mail numbers and time for whoever sends questions.
 priv struct Desk { last: u64, now: u64, nodes: Map<u32, u32> }
 
 priv fn ask_source(mut f: Fetch, i: u64, fresh: bool, mut d: Desk, mut out: base.Out) {
@@ -38,7 +33,6 @@ priv fn ask_source(mut f: Fetch, i: u64, fresh: bool, mut d: Desk, mut out: base
     out.send(base.at_lane(d.nodes.lookup(s.disk) ?? base.NO_NODE, .Disk, s.disk), f.srcs[i].ask, .Read, .DiskReq { r: move r })
 }
 
-/// Keeps as many different shards on their way as the code needs.
 priv fn go(mut f: Fetch, mut d: Desk, mut out: base.Out) {
     while f.how == .Busy {
         let have: Set<u8> = Set.new()
@@ -58,7 +52,6 @@ priv fn go(mut f: Fetch, mut d: Desk, mut out: base.Out) {
         }
         if !ready { return }
         if put_together(mut f) { f.how = .Done; return }
-        // Some shard is wrong though its disk says it is right. One more, until none are left.
         let more: Option<u64> = .None
         for i in 0..f.srcs.len() { if !f.srcs[i].used { more = .Some(i); break } }
         let .Some(i) = more else { f.how = .Broken; return }
@@ -68,7 +61,6 @@ priv fn go(mut f: Fetch, mut d: Desk, mut out: base.Out) {
     }
 }
 
-/// Tries the checksums of each shard's head in turn, because one of the heads may be wrong as well.
 priv fn put_together(mut f: Fetch) -> bool {
     let have: Vec<(u8, Vec<u8>)> = []
     let tried: Vec<Vec<u32>> = []
@@ -90,7 +82,6 @@ priv fn put_together(mut f: Fetch) -> bool {
     false
 }
 
-/// An answer from a disk. False if it isn't for this blob.
 priv fn hear(mut f: Fetch, id: u64, disk: u32, r: base.DiskRsp, mut d: Desk, mut out: base.Out) -> bool {
     let .Some(i) = f.srcs.find_index({ s => s.used && s.ask == id && s.at.disk == disk && !s.bad && !s.whole }) else { return false }
     let size = coding.shard_size(f.blob)

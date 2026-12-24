@@ -13,18 +13,14 @@ test "a machine's promise: a number belongs to one restore, and a higher one end
     let one: u32 = 7
     let s = Seal.new()
     assert s.allows(0)
-    // Round 1 and round 2 of the same restore are the same restore.
     assert agreed(s.ask(one, a, mail(9, 1), 0)) == .Some(0)
     assert agreed(s.ask(one, a, mail(9, 2), 0)) == .Some(0)
     assert !s.allows(0) && s.allows(1)
-    // The same number for another machine, or for a later restore on the same one.
     assert agreed(s.ask(one, b, mail(9, 1), 0)) == .None
     assert agreed(s.ask(one, a, mail(10, 1), 0)) == .None
     assert agreed(s.ask(one, b, mail(5, 1), 3)) == .Some(3)
-    // The first one is over now, and hears so.
     assert agreed(s.ask(one, a, mail(9, 3), 0)) == .Some(3)
     assert s.allows(4) && !s.allows(3)
-    // A number that can't be is refused, and changes nothing.
     assert agreed(s.ask(one, a, 1, 0xffffffffffffffff)) == .None
     assert s.over == 4
 }
@@ -41,7 +37,6 @@ test "terms, map versions and voter numbers of generations never meet" {
 test "a majority of the machines, not of the log disks" {
     let all: Vec<u32> = [0, 1, 2, 3, 4]
     assert judges([0, 1, 2], all, []) == [0, 1, 2] && judges([0, 1, 2], all, [0]) == [1, 2]
-    // No voter is left, so all other machines decide.
     assert judges([0, 1, 2], all, [2, 0, 1]) == [3, 4]
     assert !is_most([0, 1, 2], [0]) && is_most([0, 1, 2], [0, 1]) && !is_most([0, 1, 2], [3, 4])
     assert !is_most([1, 2], [1]) && !is_most([], [1])
@@ -55,7 +50,6 @@ priv fn two_agree(broken: bool) -> verify.Proof<()> {
     verify.check(.{ name: "judges", seed: 33, trials: 5000 }) { mut t =>
         let (voters, gone) = (some(mut t), some(mut t))
         let who = judges(voters, [0, 1, 2, 3, 4, 5], if broken { [] } else { gone })
-        // What two restores have, of the machines that are still there.
         let (a, b) = (some(mut t), some(mut t))
         if broken { a.append_copy(gone); b.append_copy(gone) }
         if !is_most(who, a) || !is_most(who, b) { return true }
@@ -70,7 +64,6 @@ test "two restores with a majority have a machine in common that is still there"
 test "which missing disks may hide a part of the log" {
     let c = four()
     assert !hidden(c, c.voters, [], false)
-    // Any one machine, but not two.
     for n in 0..4u32 { assert !hidden(c, c.voters, [n * 100, n * 100 + 1, n * 100 + 2, n * 100 + 3], false) }
     let two: Vec<u32> = []
     for d in c.disks { if d.node < 2 { two.push(d.id) } }
@@ -80,7 +73,6 @@ test "which missing disks may hide a part of the log" {
 test "only the log disks are gone, on three machines with two disks each" {
     let c = place.example(3, 2)
     let vs: Vec<base.Voter> = [voter(1, 0), voter(2, 1), voter(3, 2)]
-    // Here some groups have both copies on log disks. `Blob` takes them last, but it may, so nobody can be sure.
     assert hidden(c, vs, [0, 100, 200], false)
     c.groups.retain { g => !place.avoids(vs, g).is_empty() }
     assert !hidden(c, vs, [0, 100, 200], false)
@@ -89,33 +81,27 @@ test "only the log disks are gone, on three machines with two disks each" {
 test "the voters' disks are gone, and shards of a piece turn up that can't be read" {
     let c = four()
     let all: Vec<u32> = [0, 1, 100, 101, 200, 201]
-    // Only the groups that keep pieces off all of these.
     c.groups.retain { g => all.all({ d => place.avoids(c.voters, g).contains(d) }) }
     assert !c.groups.is_empty()
     assert !hidden(c, c.voters, all, false)
     assert hidden(c, c.voters, all, true)
 }
 
-/// `hidden` against every way to lose the disks: if it says no, the shards that a confirmed piece must have
-/// left on the others can be read, whichever they are.
 priv fn never_hidden(broken: bool) -> verify.Proof<()> {
     verify.check(.{ name: "hidden", seed: 31, trials: 3000 }) { mut t =>
         let c = place.example(3 + t.pick(4).to_u32(), 1 + t.pick(4).to_u32())
         let vs: Vec<base.Voter> = []
         for i in 0..3u32 { vs.push(voter(i + 1, i)) }
         let unread: Vec<u32> = []
-        // Often just the voters' disks, or just those with a log.
         let kind = t.pick(4)
         for d in c.disks {
             let gone = match kind { 0 => vs.any({ v => v.log_disk == d.id }), 1 => vs.any({ v => v.log_disk == d.id || v.note_disk == d.id }), _ => t.pick(4) == 0 }
             if gone { unread.push(d.id) }
         }
         if !broken && hidden(c, vs, unread, false) { return true }
-        // What a piece has when it counts: synced shards that are safe without any `promise` machines.
         for g in c.groups {
             let synced: Vec<bool> = []
             for _ in g.disks { synced.push(t.pick(5) != 0) }
-            // `Blob` also keeps enough of it off some of the voters' disks.
             let shun = place.avoids(vs, g)
             let apart: u64 = 0
             for i in 0..g.disks.len() { if synced[i] && !shun.contains(g.disks[i]) { apart += 1 } }
@@ -135,7 +121,6 @@ test "nothing confirmed is hidden when it says so" {
 test "the log is cut into pieces that join to the same log" {
     verify.check(.{ name: "chain", seed: 32, trials: 500 }) { mut t =>
         let at = base.LogPos { term: 3, index: 10 }
-        // The last one is the leader's own. Without it, its pieces count for nothing.
         let es: Vec<base.Entry> = []
         for i in 0..t.pick(40) { es.push(base.Entry { pos: base.LogPos { term: 4, index: 11 + i }, tag: base.FIRST_TAG, op: if t.pick(3) == 0 { .Voters { voters: [voter(1, 0), voter(2, 1)] } } else { .Fence { n: i } } }) }
         es.push(base.Entry { pos: base.LogPos { term: 5, index: 11 + es.len() }, tag: base.FIRST_TAG, op: .Noop })

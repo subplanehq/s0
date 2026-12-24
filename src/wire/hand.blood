@@ -1,7 +1,4 @@
-/// The handshake: two machines prove who they are and agree on keys. Pure: the caller brings the
-/// random bytes and moves the messages.
-///
-/// It is SIGMA-I, the pattern behind TLS 1.3 and IKEv2, from Blood's primitives:
+/// SIGMA-I, the pattern behind TLS 1.3 and IKEv2. The caller brings the random bytes and moves the messages.
 ///
 ///   dialer    Hello  versions, class, mode, a fresh X25519 key
 ///   listener  Reply  version, a fresh X25519 key, sealed(who it is, signature)
@@ -10,43 +7,31 @@
 ///
 /// Each side signs everything sent so far with its Ed25519 key. So nobody can replay, redirect or
 /// weaken a handshake, and stolen identity keys don't open old recordings. The dialer tells who it is
-/// only to a listener that has already proved itself. For a cluster that starts from a list, both sides
-/// mix a shared secret into the keys, and a side without it can't read or say anything.
-///
-/// Every message is `MAGIC`, its length (u16), then a packed body.
+/// only to a listener that has already proved itself. In `Bootstrap`, both also mix a shared secret into the keys.
 namespace wire
 
 pub const MAGIC: u32 = 0x31573053 // "S0W1"
-/// Versions of this protocol that this build speaks.
 pub const VERSION_MIN: u16 = 1
 pub const VERSION_MAX: u16 = 1
 pub const HAND_MAX: u64 = 4096
 
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub enum Mode {
-    /// Both sides are members of the cluster.
     Member
-    /// The dialer isn't one yet. It knows the listener by the key in its token.
     Join
-    /// Nobody is one yet. Both know the shared secret.
     Bootstrap
 }
 
-/// What a machine says about itself, under its signature.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Card {
-    /// Empty before the machine belongs to a cluster.
     pub cluster: Vec<u8>
-    /// Random at every start of the process, which tells a restart or a copy from a second connection.
     pub boot: u64
     pub release: str
-    /// The highest cluster `level` this build can read.
     pub level: u32
 }
 
 @derive(std.Draw, bind.Pack)
 priv struct Hello { min: u16, max: u16, class: base.Class, mode: Mode, eph: Vec<u8> }
-/// `version` 0: none in common.
 @derive(std.Draw, bind.Pack)
 priv struct Reply { version: u16, min: u16, max: u16, eph: Vec<u8>, sealed: Vec<u8> }
 @derive(std.Draw, bind.Pack)
@@ -56,29 +41,22 @@ priv struct Offer { version: u16, min: u16, max: u16, eph: Vec<u8> }
 @derive(bind.Pack)
 priv struct Signed { label: str, seen: Vec<u8>, key: Vec<u8>, card: Card }
 
-/// This machine, as far as the handshake cares.
 pub struct Me { pub seed: [u8; 32], pub key: [u8; 32], pub card: Card, pub secret: Vec<u8> }
 
-/// Why a handshake ended early. The text is for people.
 pub struct Bad { pub why: str }
 
-/// The proven other side.
 pub struct Who { pub key: Vec<u8>, pub card: Card }
 
 pub enum Step {
-    /// More bytes are needed.
     Wait
-    /// The other side proved that it holds this key. Judge it, then call `yes` or drop the link.
     Proved { who: Who }
 }
 
-/// One side of one handshake.
 pub struct Hand {
     pub dialer: bool
     pub class: base.Class
     pub mode: Mode
     eph: [u8; 32]
-    /// Hash of all bytes so far.
     seen: [u8; 32]
     prk: [u8; 32]
     ours: Hello
@@ -96,7 +74,6 @@ priv fn hash2(a: [u8], b: [u8]) -> [u8; 32] {
     h.update(b)
     h.finish()
 }
-/// One key per purpose and conversation.
 priv fn expand(prk: [u8; 32], label: str, seen: [u8]) -> [u8; 32] {
     let info: Vec<u8> = std.bytes.of_str("s0 wire 1 $label ")
     info.push_bytes(seen)
@@ -110,7 +87,6 @@ priv fn push_message(mut out: std.bytes.Bytes, body: [u8]) requires body.len <= 
     out.push_u16_le(body.len.to_u16())
     out.push_bytes(body)
 }
-/// Length of the first whole message in `rx`, with its head. Strangers are cut off at the first wrong byte.
 priv fn message_len(rx: [u8]) -> Option<u64> fails { Bad } {
     for i in 0..std.num.min(rx.len, 4) {
         if rx[i] != ((MAGIC >> (8 * i.to_u32())) & 255).to_u8() { fail Bad { why: "not an s0 machine" } }
@@ -122,7 +98,7 @@ priv fn message_len(rx: [u8]) -> Option<u64> fails { Bad } {
     .Some(6 + n)
 }
 
-/// Starts a handshake as the dialer. `eph` is 32 fresh random bytes.
+/// `eph` is 32 fresh random bytes, never used again.
 pub fn Hand.dial(eph: [u8; 32], class: base.Class, mode: Mode, mut tx: std.bytes.Bytes) -> Hand {
     let ours = Hello { min: VERSION_MIN, max: VERSION_MAX, class, mode, eph: std.crypto.x25519_public(eph).to_vec() }
     let body = base.encode(ours)
@@ -134,7 +110,6 @@ pub fn Hand.listen(eph: [u8; 32]) -> Hand {
     Hand { dialer: false, class: .Read, mode: .Member, eph, seen: [0; 32], prk: [0; 32], ours: Hello { min: VERSION_MIN, max: VERSION_MAX, class: .Read, mode: .Member, eph: [] }, done: false }
 }
 
-/// Mixes the two fresh keys, and the shared secret in `Bootstrap`.
 priv fn Hand.mix(mut h: Hand, me: Me, theirs: [u8]) fails { Bad } {
     if theirs.len != 32 { fail Bad { why: "bad key length" } }
     let shared: [u8; 32] = try { std.crypto.x25519_shared(h.eph, bytes32(theirs))? } catch { _ => fail Bad { why: "bad fresh key" } }
@@ -147,7 +122,7 @@ priv fn Hand.mix(mut h: Hand, me: Me, theirs: [u8]) fails { Bad } {
 
 priv fn role_label(dialer: bool) -> str { if dialer { "dialer" } else { "listener" } }
 
-/// Seals who we are. The key is used once, so its nonce is zero.
+/// The key is used once, so its nonce is zero.
 priv fn Hand.prove(h: Hand, me: Me) -> Vec<u8> {
     let label = role_label(h.dialer)
     let msg = base.encode(Signed { label: label.clone(), seen: h.seen.to_vec(), key: me.key.to_vec(), card: me.card.clone() })
@@ -174,7 +149,6 @@ priv fn Hand.check(h: Hand, sealed: [u8]) -> Who fails { Bad } {
     Who { key: p.key.clone(), card: p.card.clone() }
 }
 
-/// Takes the next message out of `rx` and answers into `tx`.
 pub fn Hand.feed(mut h: Hand, me: Me, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Step fails { Bad } {
     let .Some(n) = message_len(rx)? else { return .Wait }
     let body = rx.view_range(6, n).to_vec()
@@ -216,11 +190,8 @@ pub fn Hand.feed(mut h: Hand, me: Me, mut rx: std.bytes.Bytes, mut tx: std.bytes
     h.done = true
     .Proved { who: move who }
 }
-/// The part of a reply that isn't sealed, for the hash.
 priv fn reply_open(r: Reply) -> Vec<u8> { base.encode(Offer { version: r.version, min: r.min, max: r.max, eph: r.eph.clone() }) }
 
-/// The other side is welcome: makes the keys for both directions, and as the dialer says who we are.
-/// Returns what we seal with and what we open with.
 pub fn Hand.finish(mut h: Hand, me: Me, mut tx: std.bytes.Bytes) -> (Sealer, Opener) {
     assert h.done
     if h.dialer {

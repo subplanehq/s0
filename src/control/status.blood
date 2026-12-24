@@ -1,12 +1,9 @@
-/// What commands show. Only reads.
 namespace control
 
 @derive(std.Json)
 priv struct Status {
-    /// `ok`, `working` or `trouble`, and then one line on what it means.
     health: str
     line: str
-    /// What to do about it, or what to know.
     todo: Vec<str>
     machines: u64
     up: u64
@@ -18,7 +15,6 @@ priv struct Status {
     usable_bytes: u64
     groups: u64
     groups_moving: u64
-    /// Whether the rest could make up for a machine that is lost for good.
     can_heal: bool
     version: u64
     leader: str
@@ -36,7 +32,6 @@ priv struct SettingRow { name: str, value: str }
 @derive(std.Json)
 priv struct Upgrade { level: u32, releases: Vec<SettingRow>, held: bool, new_formats_at_ms: u64, note: str }
 
-/// Bytes on all disks, as last reported.
 priv fn held(a: Control) -> u64 {
     let n: u64 = 0
     for s in a.seen.values_view() { for d in s.disks { if active(a.state, d.0) { n += d.1.used } } }
@@ -62,7 +57,6 @@ priv fn title(c: base.Cluster, j: base.Job) -> str {
     }
 }
 
-/// Could the others make up for this machine, beside those that are gone already?
 priv fn room_without(a: Control, node: u32) -> bool {
     let gone = a.gone.clone()
     if !gone.contains(node) { gone.push(node) }
@@ -70,7 +64,6 @@ priv fn room_without(a: Control, node: u32) -> bool {
     !p.short && p.stuck == 0
 }
 
-/// The promise will soon be higher, or the next plan has yet to say so.
 priv fn rising(a: Control) -> bool {
     let c = a.state
     if a.planned is .Some(p) && p.0 == c.ver { return !a.last.short && a.last.stuck == 0 && a.last.promise > c.promise }
@@ -80,12 +73,9 @@ priv fn rising(a: Control) -> bool {
 }
 
 priv const NAMES: u64 = 5
-/// Bytes of a key that are shown.
 priv const LONGEST: u64 = 300
-/// `Repair` repeats its news every 3 seconds. After this long without, it is over.
 priv const STALE: u64 = 10 * SECOND
 
-/// An object by the owner in its blobs' headers, short enough for a line.
 priv fn object_name(owner: Vec<u8>) -> str {
     for i in 0..owner.len() {
         if owner[i] != 0 { continue }
@@ -95,14 +85,12 @@ priv fn object_name(owner: Vec<u8>) -> str {
     "an object without a name"
 }
 
-/// Damaged objects that hold up a move: which, and what to do. Nobody but the operator can end that.
 priv fn tell_beyond(a: Control, mut todo: Vec<str>) -> bool {
     let .Some(b) = a.beyond else { return false }
     if a.now.mono - b.at > STALE || b.total + b.own == 0 { return false }
     let what = "some data from reaching its new disk"
     let stop = ""
     for j in a.state.jobs {
-        // Once a machine or disk is out for good, a cancel brings nothing back.
         if j.kind == "remove" && machine(a.state, j.target) is .Some(n) && (n.state is .Leaving) { what = "${n.name} from leaving" }
         else if j.kind == "disk" && disk(a.state, j.target) is .Some(d) && (d.state is .Leaving) { what = "disk ${j.target} from being emptied" }
         else { if j.kind == place.RAISE { what = "the cluster from surviving ${j.target} lost machines" }; continue }
@@ -121,7 +109,6 @@ priv fn status(a: Control) -> Status {
     let c = a.state
     let todo: Vec<str> = []
     let bad = false
-    // What isn't finished, though nobody has to do anything.
     let wait = ""
     let up: u64 = 0
     for n in c.nodes {
@@ -147,7 +134,6 @@ priv fn status(a: Control) -> Status {
     }
     for d in c.disks {
         if !(d.state is .Out) { continue }
-        // The newest disk at a path is the one that is really there.
         let new: u32 = 0
         for x in c.disks { if x.node == d.node && x.path == d.path && x.id > d.id { new = std.num.max(new, x.id) } }
         if new > 0 {
@@ -175,7 +161,6 @@ priv fn status(a: Control) -> Status {
     }
     if c.promise == 0 && c.groups.len() > 0 { todo.push(if c.nodes.len() < 3 { "Objects survive a lost disk at most, and no lost machine. That takes three machines" } else { "Until data has spread, a lost machine can still cost objects" }) }
     if wait == "" && rising(a) { wait = "Data is spreading. Then more machines may be lost than now" }
-    // The largest machine is the hardest to do without.
     let heals = false
     let big: (u64, u32) = (0, 0)
     for n in c.nodes { let s: u64 = 0; for d in c.disks { if d.node == n.id { s += d.size } }; if s > big.0 { big = (s, n.id) } }
@@ -196,7 +181,6 @@ priv fn machines(a: Control) -> Vec<MachineRow> {
         out.push(MachineRow { id: n.id, name: n.name.clone(), address: n.addr.clone(), zone: n.zone.clone(), state: state.clone(), release: n.release.clone(), disks,
             voter: a.state.voters.any({ v => v.node == n.id }), leader: n.id == a.me.node, silent_seconds: silent(a, n.id) / SECOND })
     }
-    // A change puts a machine at the end of the list.
     out.sort_by { x, y => x.id.cmp(y.id) }
     out
 }
@@ -221,7 +205,6 @@ priv fn jobs(a: Control) -> Vec<JobRow> {
     for j in c.jobs {
         let done = j.done
         let total = j.total
-        // Progress of a machine or disk that is leaving: groups that no longer need it.
         if j.kind is "remove" | "disk" {
             let left: u64 = 0
             for g in c.groups { if g.from.any({ d => if j.kind == "disk" { "$d" == j.target } else { "${c.node_of(d)}" == j.target } }) { left += 1 } }

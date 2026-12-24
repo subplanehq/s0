@@ -1,42 +1,25 @@
-/// The actor for `Role.Meta`. Every voter runs one and applies the log. The leader's also answers.
-///
-/// ```text
-/// change:   gates ─► judge ─► Propose ─► Committed ─► apply ─► answer
-/// question: query ─► Confirm (shared) ─► answer
-/// ```
-/// `judge` and `query` are plain functions. If they need a block of a table that isn't in memory, it is
-/// fetched and they run again.
 namespace meta
 
-/// How often a block is asked for again after a failure, and how many times.
 const RETRY: u64 = 100_000
 const TRIES: u64 = 30
-/// How long the blob store may be silent.
 const SILENT: u64 = 5_000_000
 
-/// A request on its way to an answer.
 priv struct Task {
     id: u64
     who: Vec<(base.Addr, u64)>
     q: base.MetaReq
     passes: Vec<Pass> = []
-    /// How many of them it is through.
     inside: u64 = 0
-    /// Blocks it waits for.
     missing: u64 = 0
-    /// The lowest clock of a majority, and with it the confirmation that this machine leads.
     clock: Option<u64> = .None
     asked: bool = false
     answer: Option<base.MetaRsp> = .None
     logged: bool = false
-    /// Background work: moves the bodies of the key in `q` out of the pack that is emptied.
     moves: bool = false
 }
 
-/// Bytes on their way from the blob store.
 priv struct Fetch { what: Want, off: u64, len: u64, data: Vec<u8>, at: u64, tries: u64, idle: bool }
 
-/// The state is being read from a checkpoint. What the log says meanwhile waits.
 priv struct Loading { blob: base.BlobRef, id: u64, data: Vec<u8>, at: u64, idle: bool, later: Vec<base.LogEv> }
 
 pub struct Meta {
@@ -44,21 +27,17 @@ pub struct Meta {
     pub s: State
     c: Cache
     loading: Option<Loading>
-    /// The term this machine leads, once it may serve.
     term: Option<u64>
     hint: u32
     last_id: u64
 
-    // Only the leader has any of these. They go when it stops leading.
     tasks: Map<u64, Task>
     open: Map<(base.Addr, u64), u64>
     ready: std.VecDeque<u64>
     gates: Gates
     next_pos: u64
     next_session: u64
-    /// Entries to propose at the end of this turn.
     ops: Vec<base.Op>
-    /// The task of each entry that was proposed and isn't confirmed yet, in order. 0 is the actor's own work.
     sent: std.VecDeque<u64>
     repeats: Map<Asked, u64>
     fencing: Set<u64>
@@ -67,29 +46,20 @@ pub struct Meta {
     fetches: Map<u64, Fetch>
     fetching: Map<Want, u64>
     waiting: Map<Want, Vec<u64>>
-    /// Rows that one listing may look at.
     pub list_work: u64
 
-    // Background work, see `flush.blood`.
     pub tune: Tune
     job: Option<Job>
-    /// The task number of its entry that isn't confirmed yet, or 0.
     own: u64
-    /// Blocks it waits for.
     missing: u64
     rest_until: u64
     look_again: u64
-    /// Keys on their way out of a pack.
     moving: u64
-    /// Packs that were emptied, or couldn't be, and when.
     left: Map<base.BlobId, u64>
-    /// Nothing of a dropped bucket is left before this key.
     swept: Vec<u8>
-    /// Since when something waits for a flush.
     dirty: Option<u64>
 }
 
-/// `seed` is unused so far: nothing here is random.
 pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
     let _ = seed
     Meta {
@@ -146,8 +116,6 @@ impl base.Actor for Meta {
     }
 }
 
-// ---- Following the log
-
 priv fn wait_for_state(mut a: Meta, e: base.LogEv) {
     let .Some(l0) = std.mem.replace(mut a.loading, .None) else { return }
     let l = move l0
@@ -181,7 +149,6 @@ priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base
             a.hint = hint
             on_round(mut a, id, .None, mut out)
         }
-        // For `Control`.
         .Ahead { .. } | .Broken { .. } => {}
     }
 }
@@ -200,7 +167,6 @@ priv fn on_entry(mut a: Meta, e: base.Entry, now: base.Now, mut out: base.Out) {
     if !quiet && a.dirty.is_none() { a.dirty = .Some(now.mono) }
     if a.s.ver != ver {
         a.c.only(a.s.tables)
-        // Every voter shortens its own log, now that the table list is confirmed.
         out.send(log_at(a), 0, .Read, .LogReq { r: .Trim { at: a.s.flushed, checkpoint: a.s.kept[a.s.kept.len() - 1].blob } })
     }
     if a.term is .Some(t) && t == e.pos.term {
@@ -217,7 +183,6 @@ priv fn on_entry(mut a: Meta, e: base.Entry, now: base.Now, mut out: base.Out) {
     }
 }
 
-/// Everybody who still waits hears that nothing is known, or where to ask.
 priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.term = .None
     a.hint = if hint == a.me.node { base.NO_NODE } else { hint }
@@ -247,11 +212,8 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.c.empty_to = Map.new()
 }
 
-// ---- Requests
-
 priv fn request(mut a: Meta, from: base.Addr, id: u64, r: base.MetaReq, mut out: base.Out) {
     if a.term.is_none() { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
-    // The same question again, because the answer takes long.
     if a.open.contains((from, id)) { return }
     let t = Task { id: new_id(mut a), who: [(from, id)], q: r.clone() }
     let go = true
@@ -294,7 +256,6 @@ priv fn request(mut a: Meta, from: base.Addr, id: u64, r: base.MetaReq, mut out:
 
 priv fn fail_to(to: base.Addr, id: u64, f: base.Fault, mut out: base.Out) { out.reply(to, id, .MetaRsp { r: .Failed { fault: f.clone() } }) }
 
-/// Takes the next gates. Through all of them, the task may be judged.
 priv fn advance(mut a: Meta, id: u64) {
     let .Some(t) = a.tasks.remove(id) else { return }
     while t.inside < t.passes.len() {
@@ -310,15 +271,12 @@ priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
     a.sent.push_back(task)
 }
 
-/// Answers and forgets a task, and lets the next ones through its gates.
 priv fn finish(mut a: Meta, id: u64, move rsp: base.MetaRsp, mut out: base.Out) {
     let .Some(t) = a.tasks.remove(id) else { return }
     if t.moves { a.moving -= std.num.min(a.moving, 1) }
     for i in 1..t.who.len() { out.reply(t.who[i].0, t.who[i].1, .MetaRsp { r: rsp.clone() }) }
-    // Nearly always there is just one, which needs no copy.
     if !t.who.is_empty() { out.reply(t.who[0].0, t.who[0].1, .MetaRsp { r: move rsp }) }
     for w in t.who { let _ = a.open.remove(w) }
-    // Others may write to that bucket again.
     if t.q is .Commit { change, .. } && change is .DropBucket { .. } { a.c.empty_to = Map.new() }
     if t.q is .Commit { req, .. } && req.session != 0 { let _ = a.repeats.remove(asked(req)) }
     for i in 0..t.inside {
@@ -329,12 +287,10 @@ priv fn finish(mut a: Meta, id: u64, move rsp: base.MetaRsp, mut out: base.Out) 
     }
 }
 
-/// Runs a task as far as it gets.
 priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
     let .Some(t) = a.tasks.remove(id) else { return }
     a.c.wants = []
     if t.q is .Commit { req, docs, change } {
-        // Both may have changed while it waited.
         let stop: Option<base.Fault> = if a.s.fenced(req.session) || a.fencing.contains(req.session) { .Some(.Fenced) }
             else if docs != 0 && docs < a.s.docs_ver { .Some(.StaleDocs { ver: a.s.docs_ver }) } else { .None }
         if stop is .Some(f) { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: f.clone() }, mut out) }
@@ -358,11 +314,9 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
     }
     if t.moves {
         let effects: Vec<Effect> = []
-        // Without the job there are no bytes to move.
         if a.job is .Some(j) && t.q is .Lookup { bucket, key, .. } {
             let r = try { moved(a.s, mut a.c, bucket, key, j.old.id, j.bytes)? } catch {
                 Wait { .. } => return hold(mut a, move t, now, mut out)
-                // It stays where it is.
                 Broken { .. } => []
             }
             effects = move r
@@ -390,7 +344,6 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         Broken { .. } => .Failed { fault: .Damaged }
     }
     if t.clock.is_some() { a.tasks.insert(id, move t); return finish(mut a, id, move rsp, mut out) }
-    // The gateway may start fetching the data while the log confirms that we lead.
     if rsp is .Found { obj, .. } && !(obj.body.is_empty() || (obj.body[0] is .Inline { .. })) {
         for w in t.who { out.reply(w.0, w.1, .MetaRsp { r: .Early { obj: obj.clone() } }) }
     }
@@ -398,7 +351,6 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
     a.tasks.insert(id, move t)
 }
 
-/// The log's answer to `Confirm`: with a clock if we lead.
 priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
     let .Some(r) = a.round else { return }
     if r.0 != id { return }
@@ -420,12 +372,10 @@ priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
     }
 }
 
-/// The end of every turn: runs what can run, then sends what that asks for.
 priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
     let .Some(term) = a.term else { return }
     while a.ready.pop_front() is .Some(id) { run(mut a, id, now, mut out) }
     if !a.ops.is_empty() { out.send(log_at(a), term, .Read, .LogReq { r: .Propose { ops: std.mem.take(mut a.ops) } }) }
-    // One round at a time, for everybody who asked before it began.
     if a.round.is_none() && !a.asking.is_empty() {
         let id = new_id(mut a)
         a.round = .Some((id, std.mem.take(mut a.asking)))
@@ -433,9 +383,6 @@ priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
     }
 }
 
-// ---- Fetching
-
-/// Puts a task aside until the blocks it wants are here.
 priv fn hold(mut a: Meta, move t: Task, now: base.Now, mut out: base.Out) {
     let id = t.id
     let wants = std.mem.take(mut a.c.wants)
@@ -444,18 +391,15 @@ priv fn hold(mut a: Meta, move t: Task, now: base.Now, mut out: base.Out) {
     a.tasks.insert(id, move t)
     for w in wants { ask_block(mut a, w, id, now, mut out) }
 }
-/// `who` is a task, or 0 for the background work.
 priv fn ask_block(mut a: Meta, w: Want, who: u64, now: base.Now, mut out: base.Out) {
     a.waiting.push_entry(w, who)
     if !a.fetching.contains(w) { start(mut a, w, 0, now, mut out) }
 }
 
-/// Asks for a block, or for the index: its footer first, then the rest.
 priv fn start(mut a: Meta, w: Want, tries: u64, now: base.Now, mut out: base.Out) {
     let blob: Option<base.BlobRef> = .None
     for t in a.s.tables { if t.blob.id == w.blob { blob = .Some(t.blob) } }
     let at: Option<(u64, u64)> = if blob is .Some(b) && w.block == INDEX { .Some((b.len - std.num.min(b.len, table.FOOTER), std.num.min(b.len, table.FOOTER))) } else { a.c.place(w) }
-    // A table that was merged away: whoever wanted it asks the new list.
     let .Some(b) = blob else { return arrived(mut a, w) }
     let .Some(x) = at else { return arrived(mut a, w) }
     read(mut a, b, Fetch { what: w, off: x.0, len: x.1, data: [], at: now.mono, tries, idle: false }, mut out)
@@ -470,14 +414,12 @@ priv fn read(mut a: Meta, blob: base.BlobRef, move f: Fetch, mut out: base.Out) 
 priv fn retry(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
     if f.tries < TRIES { return start(mut a, f.what, f.tries + 1, now, mut out) }
     let _ = a.fetching.remove(f.what)
-    // Nothing was judged or logged, so asking again is safe.
     for id in a.waiting.remove(f.what) ?? [] {
         if id == 0 { a.missing -= std.num.min(a.missing, 1); continue }
         finish(mut a, id, .Failed { fault: .Busy }, mut out)
     }
 }
 
-/// Wakes everybody who waited for a block.
 priv fn arrived(mut a: Meta, w: Want) {
     let _ = a.fetching.remove(w)
     for id in a.waiting.remove(w) ?? [] {
@@ -533,11 +475,8 @@ priv fn fetched(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
         }
         true
     } catch { std.Malformed { .. } => false }
-    // Checked by the blob store and still wrong. Another try may read other shards.
     if !good { retry(mut a, move f, now, mut out) }
 }
-
-// ---- Loading a checkpoint
 
 priv fn read_state(mut a: Meta, now: base.Now, mut out: base.Out) {
     let id = new_id(mut a)
@@ -568,9 +507,7 @@ priv fn on_state(mut a: Meta, r: base.BlobRsp, now: base.Now, mut out: base.Out)
             .Err(_) => {}
         }
     }
-    // Freed while this machine was away. Only the leader's log names a newer one.
     if r is .Failed { fault: .Gone } { out.send(log_at(a), 0, .Read, .LogReq { r: .Gone { checkpoint: l.blob } }) }
-    // Without the state there is nothing to do but to try again.
     l.idle = true
     a.loading = .Some(move l)
 }

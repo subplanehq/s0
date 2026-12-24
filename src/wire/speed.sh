@@ -1,6 +1,4 @@
 #!/bin/sh
-# Speed of the links between machines, on this computer's own network. Usage: src/wire/speed.sh
-# Runs on core 2. Set BLOOD_CPU=native to build for this CPU.
 set -eu
 cd "$(dirname "$0")/../.."
 PATH="$HOME/.blood/bin:$PATH"

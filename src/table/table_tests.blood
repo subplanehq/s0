@@ -19,14 +19,11 @@ test "a table without rows" {
     assert x.blocks() == 0 && x.rows() == 0 && x.seek([]).is_none() && !x.may_have([1])
 }
 
-// ---- against a sorted list ----
-
 priv fn open(t: Vec<u8>) -> Index fails { std.Malformed } {
     let (off, n) = index_at(t.view_of()[t.len() - FOOTER..], t.len())?
     Index.open(t.view_of()[off..off + n])?
 }
 
-/// A row from a number, so that failing inputs shrink. Few keys, some of them long, and a few large values.
 priv fn row_of(x: u64) -> Row {
     let key: Vec<u8> = []
     let same: u64 = if x % 3 == 0 { 300 } else { 5 }
@@ -39,7 +36,6 @@ priv fn row_of(x: u64) -> Row {
     Row { key: move key, pos: x / 7 % 1000, dead: x % 5 == 0, val: move val }
 }
 
-/// The simple version: what the stand-in was, a list.
 priv fn sorted(xs: Vec<u64>) -> Vec<Row> {
     let all: Vec<Row> = []
     for x in xs { all.push(row_of(x)) }
@@ -55,7 +51,6 @@ priv fn built(xs: Vec<u64>) -> Vec<u8> {
 }
 priv fn say(r: Row) -> str { "${std.hash.xxh64(r.key, 0)} ${r.pos} ${r.dead} ${std.hash.xxh64(r.val, 0)}" }
 
-/// Everything a reader can ask, answered from the list.
 priv fn from_list(xs: Vec<u64>) -> Vec<str> {
     let all = sorted(xs)
     let out: Vec<str> = []
@@ -79,7 +74,6 @@ priv fn from_list(xs: Vec<u64>) -> Vec<str> {
 @derive(Copy, Eq)
 priv enum Slip { None, NextBlock, Filter }
 
-/// The same answers, from the bytes of a table.
 priv fn from_table(xs: Vec<u64>, slip: Slip) -> Vec<str> {
     try {
         let t = built(xs)
@@ -125,8 +119,6 @@ test "random tables agree with a sorted list, and the test notices a wrong block
     verify.breaks("filter asked about another key", agrees(.Filter), .{}).assert_caught()
 }
 
-/// Small rows over few letters: long runs of shared beginnings, keys that begin other keys, and many rows of one key.
-/// `cut_off` plants marks that say no row follows.
 priv fn searches(cut_off: bool) -> verify.Proof<()> {
     verify.check(.{ name: "block", seed: 13, trials: 400 }) { mut t =>
         let all: Vec<Row> = []
@@ -156,8 +148,6 @@ test "searching a block agrees with walking it, and the test notices a wrong mar
     searches(false).assert_ok()
     verify.breaks("nothing behind a mark", searches(true), .{}).assert_caught()
 }
-
-// ---- layout ----
 
 test "blocks stay inside a cell, and the size is known before finishing" {
     verify.property(seed: 21, trials: 60) { mut t =>
@@ -217,9 +207,6 @@ test "asking the index allocates nothing" {
 @budget(max_heap_allocs: 0)
 priv fn ask(x: Index, key: Vec<u8>) -> bool { x.may_have(key) && x.seek(key).is_some() }
 
-// ---- damage ----
-
-/// Reads a table the way `meta` does, from the footer on.
 priv fn read_all(t: Vec<u8>) -> u64 fails { std.Malformed } {
     let x = open(t)?
     let seen: u64 = 0
@@ -240,7 +227,6 @@ priv fn small() -> Vec<u8> {
     b.finish()
 }
 
-/// How many changes of one byte go unnoticed. Tries every byte.
 priv fn missed(whole: bool) -> u64 {
     let t = small()
     let n: u64 = 0
@@ -259,7 +245,6 @@ test "every changed byte is noticed" {
     check(t)?
     assert open(t)?.blocks() == 2 && read_all(t)? == 16
     assert missed(true) == 0
-    // A reader never fetches the magic number at the front. Everything else it does.
     assert missed(false) == HEAD * 3
 }
 
@@ -275,7 +260,6 @@ test "a table cut short or grown is refused" {
 
 test "hostile bytes with right checksums never trap" {
     verify.property(seed: 31, trials: 3000) { mut t =>
-        // A real block or index with some bytes changed, or random ones, signed again.
         let whole = small()
         let x = open(whole) ?? { return false }
         let (at, n) = x.block(0)
@@ -293,7 +277,6 @@ test "hostile bytes with right checksums never trap" {
             for i in 0..y.blocks() { let _ = (y.block(i), y.last(i).len()) }
         }
         let a = try rows(d)
-        // `Block` refuses all that `rows` refuses, and rows out of order. What it takes, it finds.
         let Ok(b) = try Block.open(d.clone()) else { return true }
         let Ok(all) = a else { return false }
         for i in 0..all.len() {
@@ -304,9 +287,6 @@ test "hostile bytes with right checksums never trap" {
     }
 }
 
-// ---- merging ----
-
-/// Tables from newest to oldest writes, over few keys. Table 0 is the oldest.
 priv fn history(mut t: std.Tape, tables: u64) -> Vec<Vec<Row>> {
     let out: Vec<Vec<Row>> = []
     let pos: u64 = 1
@@ -322,7 +302,6 @@ priv fn history(mut t: std.Tape, tables: u64) -> Vec<Vec<Row>> {
     move out
 }
 
-/// Runs a merge, handing out `chunk` rows at a time. Gives what it kept and what it dropped.
 priv fn merged(from: Vec<Vec<Row>>, forget: bool, chunk: u64) -> (Vec<Row>, Vec<Row>) {
     let m = Merge.new(from.len(), forget)
     let at: Vec<u64> = Vec.filled(from.len(), 0)
@@ -346,7 +325,6 @@ priv fn merged(from: Vec<Vec<Row>>, forget: bool, chunk: u64) -> (Vec<Row>, Vec<
     (move kept, move dropped)
 }
 
-/// What a reader sees: the newest value of each key, if it isn't a delete mark.
 priv fn seen(tables: Vec<Vec<Row>>) -> Vec<Option<Vec<u8>>> {
     let out: Vec<Option<Vec<u8>>> = []
     for k in 0..6 {
@@ -357,7 +335,6 @@ priv fn seen(tables: Vec<Vec<Row>>) -> Vec<Option<Vec<u8>>> {
     move out
 }
 
-/// Merging any neighbours changes nothing for a reader. `always` forgets delete marks although an older table stays out.
 priv fn merge_holds(always: bool) -> verify.Proof<()> {
     verify.check(.{ name: "merge", seed: 41, trials: 1500 }) { mut t =>
         let all = history(mut t, 5)
@@ -388,8 +365,6 @@ test "one write in two sources is kept once and never given up" {
     let (kept, dropped) = merged([a.clone(), a.clone()], true, 1)
     assert kept.len() == 1 && kept[0].pos == 5 && dropped.len() == 1 && dropped[0].pos == 3
 }
-
-// ---- packs ----
 
 test "bodies in a pack stay in one shard, never overlap, and read back" {
     verify.property(seed: 51, trials: 40) { mut t =>

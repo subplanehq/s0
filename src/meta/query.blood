@@ -1,14 +1,10 @@
-/// Answers to questions. The actor sends them only once the log has confirmed that this machine still leads.
 namespace meta
 
-/// Rows one listing may look at. It then returns what it has, and where to go on. So a stretch of a
-/// million deleted keys costs many short requests, never a long one.
 pub const LIST_WORK: u64 = 5000
 const ROWS_MAX: u64 = 10000
 
 priv fn sorry(code: str) -> base.MetaRsp { .Failed { fault: base.s3(code) } }
 
-/// The owner in the blob header of everything that `Meta` writes itself.
 pub const OWN_BLOB: str = "\0meta"
 
 pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp fails { Wait, Broken } {
@@ -33,7 +29,6 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
         .ListBuckets { after, max } => {
             let out: Vec<base.Bucket> = []
             let more = false
-            // Only a refused loop ends early.
             let r: Result<(), Wait> = try {
                 s.buckets.for_each_range(.Excluded(after.clone()), .Unbounded) { _, b =>
                     if out.len() >= max.to_u64() { more = true; fail Wait {} }
@@ -62,7 +57,6 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
         .Named { blobs } => {
             let keep: Vec<base.BlobId> = []
             let waits = false
-            // Look at all of them, so that everything missing is fetched at once.
             for b in blobs {
                 let yes = try { needed(s, mut c, b.0, b.1)? } catch {
                     Wait { .. } => { waits = true; true }
@@ -79,7 +73,6 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
             let u = s.usage.get_cloned(b.id) ?? Usage { bucket: b.id, objects: 0, bytes: 0 }
             .Usage { objects: u.objects, bytes: u.bytes }
         }
-        // Changes go through the log.
         .Commit { .. } | .OpenSession { .. } | .Fence { .. } | .Freed { .. } => sorry("InternalError"),
     }
 }
@@ -97,9 +90,6 @@ priv fn events(s: State, mut c: Cache, q: base.Queue, after: u64, max: u32, work
     .Events { events: move out }
 }
 
-// ---- Blobs whose bytes may go
-
-/// Those that no kept checkpoint can name, oldest first.
 pub fn garbage(s: State, mut c: Cache, max: u64) -> Vec<base.BlobRef> fails { Wait, Broken } {
     let out: Vec<base.BlobRef> = []
     if s.kept.is_empty() { return out }
@@ -127,7 +117,6 @@ pub fn garbage(s: State, mut c: Cache, max: u64) -> Vec<base.BlobRef> fails { Wa
     out
 }
 
-/// Crosses blobs off the lists once their bytes are gone. Those that were never on one are fine too.
 pub fn freed(s: State, mut c: Cache, blobs: Vec<base.BlobId>) -> Vec<Effect> fails { Wait, Broken } {
     let out: Vec<Effect> = []
     let listed: Vec<base.BlobId> = []
@@ -144,8 +133,6 @@ pub fn freed(s: State, mut c: Cache, blobs: Vec<base.BlobId>) -> Vec<Effect> fai
     out
 }
 
-// ---- Which blobs are needed
-
 priv fn names(val: Vec<u8>, kind: u8, blob: base.BlobId) -> bool {
     for e in lost([kind, 0, 0, 0, 0, 0, 0, 0, 0], val, false, .Dies).extents {
         if e is .Whole { blob: b } && b.id == blob { return true }
@@ -156,11 +143,9 @@ priv fn names(val: Vec<u8>, kind: u8, blob: base.BlobId) -> bool {
 /// Errs on the side of yes. Rows that newer ones have replaced count too: the flush hasn't counted their
 /// bodies out yet, and then they go through `Garbage`.
 pub fn needed(s: State, mut c: Cache, blob: base.BlobId, owner: Vec<u8>) -> bool fails { Wait, Broken } {
-    // Listed, so it goes that way.
     if s.spent.contains(blob) || get(s, mut c, gone_at(blob))?.is_some() { return true }
     if blob.session >= base.LEADER_SESSION {
         if !std.bytes.eq(owner, std.bytes.of_str(OWN_BLOB)) {
-            // A piece of the log. It is needed until every kept checkpoint reaches past it.
             let span = base.decode<raft.Span>(owner) catch { std.Malformed { .. } => return true }
             return s.kept.is_empty() || s.kept[0].index < span.last.index
         }
@@ -197,14 +182,11 @@ priv fn both(kind: u8, id: u64, key: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
     (all, end)
 }
 
-// ---- Listing
-
 priv fn key_of(r: table.Row) -> Name fails { Broken } { name(r.key) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } } }
 priv fn row_object(r: table.Row) -> base.Object fails { Broken } {
     base.decode<base.Object>(r.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
 }
 
-/// The common prefix that `key` falls under. Empty for none.
 priv fn group_of(q: base.ListReq, key: [u8]) -> Vec<u8> {
     let d = q.delimiter.len()
     if d == 0 { return [] }
@@ -221,7 +203,6 @@ priv fn later(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if std.bytes.cmp(a, b) is .Le
 pub fn list(s: State, mut c: Cache, bucket: u64, q: base.ListReq, work: u64) -> base.Page fails { Wait, Broken } {
     let p = base.Page { rows: [], prefixes: [], more: false, next: q.after.clone(), next_id: q.after_id.clone() }
     let max = std.num.min(q.max.to_u64(), ROWS_MAX)
-    // A common prefix that was already listed is passed over as a whole.
     let from = q.after.clone()
     let skip = !from.is_empty() && q.after_id.is_empty() && group_of(q, from) == from && std.bytes.starts_with(from, q.prefix)
     match q.kind {
@@ -245,7 +226,6 @@ pub fn list(s: State, mut c: Cache, bucket: u64, q: base.ListReq, work: u64) -> 
     p
 }
 
-/// Puts a common prefix on the page. False if the page is full.
 priv fn add_group(mut p: base.Page, max: u64, group: Vec<u8>) -> bool {
     if p.rows.len() + p.prefixes.len() >= max { p.more = true; return false }
     p.next = group.clone()
@@ -277,11 +257,9 @@ priv fn keys(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec<u8>
     stop(sc, mut p)?
 }
 
-/// After a scan that ran out of work, the next page goes on behind the last row it looked at.
 priv fn stop(sc: Scan, mut p: base.Page) fails { Broken } {
     if !sc.tired { return }
     p.more = true
-    // Out of work right behind a common prefix, which is where the page already ends.
     if sc.at.is_empty() { return }
     let n = name(sc.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
     p.next = n.key.clone()
@@ -313,14 +291,12 @@ priv fn uploads(s: State, mut c: Cache, bucket: u64, q: base.ListReq, start: Vec
 
 /// Newest and older versions are kept apart, so two scans run side by side. Every key with old versions has
 /// a newest one, which comes first.
-///
 /// `Page.next_id` is `ID@POS`. The position finds the place again even if that version is gone by then.
 priv fn versions(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec<u8>, max: u64, work: u64, mut p: base.Page) fails { Wait, Broken } {
     let news = within(CURRENT, bucket, q.prefix)
     let olds = within(HISTORY, bucket, q.prefix)
     let (news_to, olds_to) = (past(news), past(olds))
     let start = later(q.prefix, from)
-    // Going on inside a key: `below` is the position of the last version listed.
     let below: Option<u64> = .None
     if !q.after_id.is_empty() && !from.is_empty() {
         let at = std.bytes.rfind_byte(std.bytes.of_str(q.after_id), 64)
@@ -328,7 +304,6 @@ priv fn versions(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec
         if below.is_none() {
             let top = newest(s, mut c, bucket, from)?
             let v = version(s, mut c, bucket, from, top, .Some(q.after_id.clone()))?
-            // An ID that isn't there any more, and doesn't say where it was. Go on with the next key.
             below = if v is .Some(x) { .Some(x.obj.pos) } else { .Some(0) }
         }
     }
@@ -358,7 +333,6 @@ priv fn versions(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec
             continue
         }
         if old.is_none() && os.tired {
-            // Out of work among what is left of keys that are gone. Those can be jumped over.
             let behind = if os.at.is_empty() { true } else {
                 let t = name(os.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
                 std.bytes.cmp(t.key, n.key) is .Less

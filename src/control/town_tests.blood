@@ -1,10 +1,5 @@
-/// For tests: a cluster of real `Control` actors around a stand-in for Raft, disks, repair and blobs.
-///
-/// The log is one list that every voter gets. Mail between machines is lost and repeated. Blobs remember which disk
-/// holds which shard, so the promise is checked on data and not on what `Control` believes.
 namespace control
 
-/// A machine as the operator sees it. It keeps `ctl` in memory and `saved` on its disks.
 pub struct Box {
     pub name: str
     pub key: Vec<u8>
@@ -12,17 +7,14 @@ pub struct Box {
     pub up: bool
     pub ctl: Control
     saved: (base.Cluster, base.LogPos)
-    /// Entries of the log it has been given since its last start.
     fed: u64
     pub release: str
     level: u32
     pub says: Vec<str>
     pub seal: restore.Seal
-    /// Where others reach it from its next start on.
     pub addr: str
 }
 
-/// `at[i]` are the disks with a good copy of shard `i`.
 pub struct Stored { group: u32, code: base.Code, at: Vec<Vec<u32>> }
 
 pub struct Town {
@@ -31,33 +23,23 @@ pub struct Town {
     log: Vec<base.Entry>
     pub voters: Vec<base.Voter>
     pub term: u64
-    /// Index in `boxes`.
     pub leader: Option<u64>
     queue: Vec<base.Mail>
     dice: u64
-    /// One message in this many between machines is lost, and one is repeated. 0 is never.
     pub lose: u64
     pub blobs: Vec<Stored>
-    /// Disks that are physically gone.
     pub dead: Vec<u32>
     pub flaw: Flaw
     pub answer: Option<base.AdminRsp>
-    /// Shards that repair copies per round.
     pub pace: u64
     asked: u64
-    /// Bytes used on each disk of 1 TiB.
     pub used: u64
     used_voters: Vec<u32>
     pub voters_reused: bool
-    /// What `SetVoters` asked for last, until it is reached or taken back, or the leader changes.
     target: Vec<base.Voter>
-    /// A new voter takes about this many looks to catch up. 0 is at once.
     pub slow: u64
-    /// `Repair` is still looking through what was written before.
     pub looking: bool
-    /// The jobs as the whole log has them, also what nobody has heard yet.
     book: base.Cluster
-    /// A voter was let in that the log no longer wanted. Its machine may have stopped being one.
     pub voter_late: bool
 }
 
@@ -78,7 +60,6 @@ priv fn dress(mut c: Control, t: Town, release: str, level: u32) {
     c.flaw = t.flaw
 }
 
-/// One machine that has just created a cluster. `expect` makes it wait for others with these names.
 pub fn Town.new(seed: u64, disks: u32, expect: Vec<str>, flaw: Flaw) -> Town {
     let key: Vec<u8> = Vec.filled(32, 1u8)
     let (ops, v) = found([7u8; 16], person("m1", key, "1.0.0"), blanks("m1", disks, 1 << 40))
@@ -91,7 +72,6 @@ pub fn Town.new(seed: u64, disks: u32, expect: Vec<str>, flaw: Flaw) -> Town {
     t
 }
 
-/// The newest state the leader has, or anyone.
 pub fn Town.state(t: Town) -> base.Cluster {
     let best = base.Cluster.empty()
     for b in t.boxes { if newer(b.ctl.state, best) { best = b.ctl.state.clone() } }
@@ -105,7 +85,6 @@ pub fn Town.append(mut t: Town, move op: base.Op) {
 
 priv fn local(node: u32, role: base.Role, move msg: base.Msg) -> base.Mail { base.Mail { from: base.at(node, role), to: base.at(node, .Control), id: 0, class: .Read, msg: move msg } }
 
-/// Makes machine `i` the leader. What the last one proposed and didn't get confirmed is lost.
 pub fn Town.elect(mut t: Town, i: u64) {
     if t.leader is .Some(o) && t.boxes[o].up { t.hand(o, local(t.boxes[o].node, .Log, .LogEv { e: .Lost { term: t.term, hint: base.NO_NODE } })) }
     t.term += 1
@@ -119,7 +98,6 @@ pub fn Town.elect(mut t: Town, i: u64) {
 
 pub fn Town.votes(t: Town, i: u64) -> bool { !t.boxes[i].ctl.sealed() && t.boxes[i].node != base.NO_NODE && t.voters.any({ v => v.node == t.boxes[i].node }) }
 
-/// What a restore does on machine `i` once a majority is sealed: a new generation with one voter, at the end of the log.
 pub fn Town.restored(mut t: Town, i: u64, generation: u64) {
     let c = t.state()
     let v = restore.seat(c, t.boxes[i].node, (generation.to_u32() << 20) | 1, []) ?? c.voters[0]
@@ -138,7 +116,6 @@ pub fn Town.restored(mut t: Town, i: u64, generation: u64) {
     t.elect(i)
 }
 
-/// Gives every voter that is up what it hasn't seen of the log.
 priv fn Town.feed(mut t: Town) {
     for i in 0..t.boxes.len() {
         if !t.boxes[i].up || !t.votes(i) || t.boxes[i].fed >= t.log.len() { continue }
@@ -156,7 +133,6 @@ pub fn Town.hand(mut t: Town, i: u64, move m: base.Mail) {
     t.take(i, move out)
 }
 
-/// Raft's part of `SetVoters`: one voter at a time, new ones first.
 priv fn Town.step_voters(mut t: Town) {
     if t.target.is_empty() || t.leader.is_none() { return }
     let want = t.target.clone()
@@ -164,7 +140,6 @@ priv fn Town.step_voters(mut t: Town) {
     for v in want { if !now.contains(v) {
         let there = false
         for b in t.boxes { if b.up && b.node == v.node && voter_on(b.ctl.state, b.node) == .Some(v) { there = true } }
-        // It joins once its machine knows about it.
         if !there || (t.slow > 0 && t.roll(t.slow) > 0) { return }
         if t.used_voters.contains(v.id) { t.voters_reused = true }
         if !(wanted_voters(t.book) ?? []).contains(v) { t.voter_late = true }
@@ -187,7 +162,6 @@ priv fn Town.step_voters(mut t: Town) {
 }
 priv fn Town.leader_node(t: Town) -> u32 { if t.leader is .Some(l) { t.boxes[l].node } else { base.NO_NODE } }
 
-/// Elects someone if a majority of the voters is up.
 pub fn Town.any_leader(mut t: Town) {
     let can: Vec<u64> = []
     for i in 0..t.boxes.len() { if t.boxes[i].up && t.votes(i) { can.push(i) } }
@@ -195,14 +169,12 @@ pub fn Town.any_leader(mut t: Town) {
     t.elect(can[t.roll(can.len())])
 }
 
-/// Mail that machine `i` sent.
 priv fn Town.take(mut t: Town, i: u64, move out: base.Out) {
     for m in move out.mail {
         let near = m.to.node == t.boxes[i].node && t.boxes[i].node != base.NO_NODE
         match m.to.role {
             .Control => {
                 if near { t.queue.push(move m); continue }
-                // A machine that isn't a member is known by a guest number, to the one it reached.
                 let from = if t.boxes[i].node == base.NO_NODE { 0xffff0000 + i.to_u32() } else { t.boxes[i].node }
                 let x = base.Mail { from: base.Addr { node: from, ..m.from }, ..m.clone() }
                 if x.to.node == base.NO_NODE { x.to.node = t.boxes[t.roll(t.boxes.len())].node }
@@ -231,7 +203,6 @@ priv fn Town.take(mut t: Town, i: u64, move out: base.Out) {
     }
 }
 
-/// The machine that mail to `node` reaches.
 priv fn Town.who(t: Town, node: u32) -> Option<u64> {
     if node >= 0xffff0000 && node != base.NO_NODE {
         let i = (node - 0xffff0000).to_u64()
@@ -241,7 +212,6 @@ priv fn Town.who(t: Town, node: u32) -> Option<u64> {
     .None
 }
 
-/// Lets `ms` pass, half a second at a time.
 pub fn Town.wait(mut t: Town, ms: u64) {
     for _ in 0..ms / 500 {
         t.now.mono += 500_000
@@ -267,7 +237,6 @@ pub fn Town.wait(mut t: Town, ms: u64) {
     }
 }
 
-/// What the server does around `Control`: saves its state, starts a new member, stops, and erases disks.
 priv fn Town.house(mut t: Town, i: u64) {
     if t.boxes[i].ctl.take_seal() is .Some(x) { t.boxes[i].seal = move x; t.boxes[i].ctl.seal_saved() }
     if t.boxes[i].ctl.take_saved() is .Some(s) { t.boxes[i].saved = s.clone() }
@@ -282,7 +251,6 @@ priv fn Town.house(mut t: Town, i: u64) {
     if t.boxes[i].ctl.should_stop() { t.boxes[i].up = false }
 }
 
-/// Starts machine `i` from what its disks remember.
 pub fn Town.restart(mut t: Town, i: u64) {
     let seed = t.roll(1 << 40)
     let node = t.boxes[i].node
@@ -297,11 +265,9 @@ pub fn Town.restart(mut t: Town, i: u64) {
     t.boxes[i].ctl = move c
     t.boxes[i].up = true
     t.boxes[i].fed = 0
-    // Whoever starts again leads nobody, however short the break.
     if t.leader == .Some(i) { t.leader = .None }
 }
 
-/// What disk `d` held is gone.
 pub fn Town.lose_disk(mut t: Town, d: u32) {
     for k in 0..t.blobs.len() {
         for i in 0..t.blobs[k].at.len() {
@@ -312,7 +278,6 @@ pub fn Town.lose_disk(mut t: Town, d: u32) {
     }
 }
 
-/// A blank disk at the place of disk `d` of machine `i`.
 pub fn Town.swap(mut t: Town, i: u64, d: u32) {
     for x in t.state().disks {
         if x.id != d { continue }
@@ -323,7 +288,6 @@ pub fn Town.swap(mut t: Town, i: u64, d: u32) {
     }
 }
 
-/// A new machine that asks to join with this secret.
 pub fn Town.arrive(mut t: Town, name: str, disks: u32, size: u64, secret: Vec<u8>) -> u64 {
     let i = t.boxes.len()
     let key: Vec<u8> = Vec.filled(32, (i + 1).to_u8())
@@ -334,7 +298,6 @@ pub fn Town.arrive(mut t: Town, name: str, disks: u32, size: u64, secret: Vec<u8
     i
 }
 
-/// Runs a command on the leader and waits for its answer.
 pub fn Town.run(mut t: Town, name: str, args: Vec<(str, str)>) -> base.AdminRsp {
     t.answer = .None
     for _ in 0..40 {
@@ -347,7 +310,6 @@ pub fn Town.run(mut t: Town, name: str, args: Vec<(str, str)>) -> base.AdminRsp 
     }
     t.answer.clone() ?? base.AdminRsp { status: 503, json: "" }
 }
-/// The secret of a fresh token.
 pub fn Town.token(mut t: Town, count: u64) -> Vec<u8> {
     let r = t.run("token.create", [("count", "$count")])
     let text = (try std.json.decode<Made>(r.json)).ok()
@@ -356,16 +318,12 @@ pub fn Town.token(mut t: Town, count: u64) -> Vec<u8> {
     if k is .Some(x) { x.secret.clone() } else { [] }
 }
 
-// ---- data ----
-
 priv fn Town.works(t: Town, c: base.Cluster, d: u32) -> bool {
     if t.dead.contains(d) { return false }
-    // A machine that was dropped has lost its key, so nobody can reach it any more.
     let node = c.node_of(d)
     t.boxes.any({ b => b.up && b.node == node }) && c.nodes.any({ n => n.id == node })
 }
 
-/// Writes a blob to a group that works, as the blob store does under the promise in force.
 pub fn Town.write(mut t: Town) {
     let c = t.state()
     if c.groups.is_empty() { return }
@@ -378,7 +336,6 @@ pub fn Town.write(mut t: Town) {
     t.blobs.push(Stored { group: g.id, code: g.code, at: move at })
 }
 
-/// With no more machines out than promised, is there nowhere to write to? Then the log would stop too.
 pub fn Town.closed(t: Town) -> bool {
     let c = t.state()
     let out: u32 = 0
@@ -386,7 +343,6 @@ pub fn Town.closed(t: Town) -> bool {
     if out > c.promise || c.groups.is_empty() { return false }
     t.shut()
 }
-/// Whether nothing can be written now.
 pub fn Town.shut(t: Town) -> bool {
     let c = t.state()
     !c.groups.any({ g => {
@@ -396,7 +352,6 @@ pub fn Town.shut(t: Town) -> bool {
     } })
 }
 
-/// Copies and rebuilds shards, tells the leader about groups that are complete, and frees what they left behind.
 priv fn Town.repair(mut t: Town) {
     let .Some(l) = t.leader else { return }
     if !t.boxes[l].up { return }
@@ -429,8 +384,6 @@ priv fn Town.repair(mut t: Town) {
     t.hand(l, local(node, .Repair, .Control { m: .Settled { map_ver: c.map_ver, groups: move done } }))
 }
 
-/// The promise, on data: with the machines that are out now, any others up to `m` in all may go, and every blob can
-/// still be read. `gap` says that something else is lost already. Returns what is wrong.
 pub fn Town.broken(t: Town, m: u32, gap: bool) -> Option<str> {
     let c = t.state()
     let out: u32 = 0
@@ -441,7 +394,6 @@ pub fn Town.broken(t: Town, m: u32, gap: bool) -> Option<str> {
         let on: Map<u32, u64> = Map.new()
         let alive: u64 = 0
         let need = t.blobs[k].code.data()
-        // Copies of one shard on several machines: only shards count, so count each at the place that is easiest to lose.
         let places: Vec<Vec<u32>> = []
         for s in t.blobs[k].at {
             let nodes: Vec<u32> = []
