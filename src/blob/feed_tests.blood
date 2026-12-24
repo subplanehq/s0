@@ -1,0 +1,50 @@
+namespace blob
+
+test "whatever comes and is taken in whatever pieces, the bytes are the same" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let keep = t.bool()
+        let f = new_feed(keep)
+        let came: Vec<u8> = []
+        let took: Vec<u8> = []
+        let last: Vec<Vec<u8>> = []
+        for i in 0..t.pick(30) {
+            match t.pick(5) {
+                0 | 1 => { let d = noise(if t.bool() { t.pick(40) } else { t.pick(40000) }, i); came.append_copy(d); add(mut f, move d) }
+                2 | 3 => {
+                    let whole = next_whole(f)
+                    let n = if whole > 0 && t.bool() { whole } else { t.pick(f.left + 1) }
+                    let pad = t.pick(3) * 100
+                    let d = take(mut f, n, n + pad)
+                    for k in n..n + pad { if d[k] != 0 { return false } }
+                    d.truncate(n)
+                    took.append_copy(d)
+                    last.push(move d)
+                }
+                _ => {
+                    // From the beginning, or only the last few again.
+                    if keep { rewind(mut f); took = []; last = [] } else {
+                        let back: Vec<Vec<u8>> = []
+                        let from = last.len() - t.pick(last.len() + 1)
+                        for k in from..last.len() { back.push(last[k].clone()); took.truncate(took.len() - last[k].len()) }
+                        last.truncate(from)
+                        put_back(mut f, move back)
+                    }
+                }
+            }
+            if f.left != came.len() - took.len() { return false }
+        }
+        let rest = f.left
+        took.append_move(take(mut f, rest, rest))
+        took == came && f.left == 0 && (keep || f.parts.is_empty())
+    }
+}
+
+test "single bytes are joined, and a piece of the right length isn't copied" {
+    let f = new_feed(false)
+    for _ in 0..50000 { add(mut f, [7]) }
+    assert f.parts.len() < 10 && f.left == 50000
+    let g = new_feed(false)
+    add(mut g, noise(262144, 1))
+    assert next_whole(g) == 262144
+    assert take(mut g, 262144, 262144) == noise(262144, 1) && g.parts.is_empty()
+}
