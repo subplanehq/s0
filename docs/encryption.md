@@ -23,7 +23,7 @@ What we did check: published test vectors pass, and [a separate reader](encrypti
 | Write access to disks | They can destroy data, or put back an older version of an object with its metadata. Changed contents are noticed and refused |
 | A running s0 machine | Everything it can read. Keys are in its memory |
 
-**Not encrypted:** bucket and object names, sizes, tags, user metadata, checksums, and the ETag of objects that use the server key. A checksum or MD5 lets someone with the disk confirm a guess about a small object's contents. With named or customer keys the ETag isn't an MD5 of the contents, but client-requested checksums are still stored.
+**Not encrypted:** bucket and object names, sizes, tags, user metadata, checksums, and the ETag of objects that use the server key. A checksum or MD5 lets someone with the disk confirm a guess about a small object's contents. With named or customer keys the ETag is not an MD5 of the contents (it is random, or for a part with a customer key an HMAC under that key, so that a part sent again keeps its ETag), but client-requested checksums are still stored.
 
 ## Three kinds of keys
 
