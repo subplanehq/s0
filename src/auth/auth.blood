@@ -1,11 +1,24 @@
 namespace auth
 
+/// What one gateway remembers between requests, to save repeated work: which credentials have signed correctly, and the
+/// rules of the policies it has read. Forgetting any of it changes no answer, but a new directory needs a new one.
+pub struct Memo { known: Map<str, Known>, user_rules: Map<Vec<u8>, Option<Rules>>, bucket_rules: Map<Vec<u8>, Option<Rules>> }
+pub fn Memo.new() -> Memo { Memo { known: Map.new(), user_rules: Map.new(), bucket_rules: Map.new() } }
+
+priv struct Known { key: std.crypto.HmacSha256, holder: Holder, who: base.Identity }
+
 /// Clients of the user API sign their body's hash without sending it. For those, use `authenticate_body`.
-pub fn authenticate(dir: Directory, h: base.Head, now: base.Now) -> Result<base.Identity, base.Fault> { try judge_head(dir, h, "", now) }
+pub fn authenticate(dir: Directory, h: base.Head, now: base.Now) -> Result<base.Identity, base.Fault> {
+    let m = Memo.new()
+    m.authenticate(dir, h, now)
+}
+
+pub fn Memo.authenticate(mut m: Memo, dir: Directory, h: base.Head, now: base.Now) -> Result<base.Identity, base.Fault> { try judge_head(mut m, dir, h, "", now) }
 
 pub fn authenticate_body(dir: Directory, h: base.Head, body: [u8], now: base.Now) -> Result<base.Identity, base.Fault> {
     try {
-        let who = judge_head(dir, h, std.enc.hex_str(std.crypto.sha256(body)), now)?
+        let m = Memo.new()
+        let who = judge_head(mut m, dir, h, std.enc.hex_str(std.crypto.sha256(body)), now)?
         let out: Vec<u8> = []
         let b = open_body(dir, h, who)?
         feed_body(mut b, body, mut out)?
@@ -14,16 +27,23 @@ pub fn authenticate_body(dir: Directory, h: base.Head, body: [u8], now: base.Now
     }
 }
 
-priv fn judge_head(dir: Directory, h: base.Head, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
+/// The first header of this name, where it lies.
+pub fn seen(h: base.Head, name: str) -> Option<view str> from { h } {
+    for x in h.headers { if x.0 == name { return .Some(x.1) } }
+    .None
+}
+
+priv fn judge_head(mut m: Memo, dir: Directory, h: base.Head, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
     if dir.testing {
-        let .Some(a) = h.header("authorization") else { return base.Identity.nobody() }
+        let .Some(a) = seen(h, "authorization") else { return base.Identity.nobody() }
         if !a.contains("Credential=root/") { fail base.s3("InvalidAccessKeyId") }
         return base.Identity { user: ROOT, access: ROOT, root: true, policies: [], session_policy: [] }
     }
-    let .Some(c) = read_claim(h)? else { return base.Identity.nobody() }
+    let args = query_args(h.query)?
+    let .Some(c) = read_claim(h, args)? else { return base.Identity.nobody() }
     if c.service != "s3" && (h.method != "POST" || h.path != "/") { fail bad("AuthorizationHeaderMalformed", "The service in the Credential must be s3") }
     if c.payload.is_empty() && payload.is_empty() { fail bad("InvalidRequest", "Missing required header for this request: x-amz-content-sha256") }
-    verify_claim(dir, h, c, payload, now)?
+    verify_claim(mut m, dir, h, c, payload, now)?
 }
 
 pub struct Ask {
@@ -49,7 +69,7 @@ pub fn sign(mut h: base.Head, k: Keys, payload_sha256: str, now: base.Now) {
     signed.sort()
     let names = std.text.join(signed, ";")
     let scope = "${stamp[..8]}/${k.aws_region}/s3/aws4_request"
-    let canon = canonical(h, signed, names, payload_sha256) ?? std.bytes.Bytes.new()
+    let canon = canonical(h, names, payload_sha256) ?? std.bytes.Bytes.new()
     let sig = signature(signing_key(k.secret, stamp[..8], k.aws_region, "s3"), stamp, scope, canon)
     h.headers.push(("authorization", "$ALGORITHM Credential=${k.access}/$scope,SignedHeaders=$names,Signature=$sig"))
 }
@@ -69,7 +89,7 @@ pub fn presign(h: base.Head, k: Keys, seconds: u64, now: base.Now) -> str {
     }
     q.push("&X-Amz-SignedHeaders=host")
     let asked = base.Head { query: q.clone(), ..h.clone() }
-    let canon = canonical(asked, ["host"], "host", UNSIGNED) ?? std.bytes.Bytes.new()
+    let canon = canonical(asked, "host", UNSIGNED) ?? std.bytes.Bytes.new()
     let sig = signature(signing_key(k.secret, stamp[..8], k.aws_region, "s3"), stamp, scope, canon)
     q.push("&X-Amz-Signature=$sig")
     q

@@ -35,13 +35,12 @@ priv const NOBODY: str = "s0:Unknown"
 /// Empty only for `Options` and `Console`, which touch no data, and `DeleteObjects`, where each key is judged alone.
 pub fn actions(r: base.S3Req) -> Vec<str> {
     let old = r.vid.is_some()
-    let bypass = std.text.ascii_lower_str(r.head.header("x-amz-bypass-governance-retention") ?? "") == "true"
     let out: Vec<str> = []
     match r.op {
         .ListBuckets => out.push("s3:ListAllMyBuckets"),
         .CreateBucket => {
             out.push("s3:CreateBucket")
-            if r.head.header("x-amz-bucket-object-lock-enabled").is_some() { out.push("s3:PutBucketObjectLockConfiguration"); out.push("s3:PutBucketVersioning") }
+            if seen(r.head, "x-amz-bucket-object-lock-enabled").is_some() { out.push("s3:PutBucketObjectLockConfiguration"); out.push("s3:PutBucketVersioning") }
         }
         .DeleteBucket => out.push("s3:DeleteBucket"),
         .HeadBucket | .ListObjects | .ListObjectsV2 => out.push("s3:ListBucket"),
@@ -58,13 +57,13 @@ pub fn actions(r: base.S3Req) -> Vec<str> {
         .PutObject | .CopyObject | .PostObject | .CreateMultipartUpload | .UploadPart | .UploadPartCopy | .CompleteMultipartUpload => {
             out.push("s3:PutObject")
             if old { out.push("s3:DeleteObjectVersion") }
-            if r.head.header("x-amz-tagging").is_some() { out.push("s3:PutObjectTagging") }
-            if r.head.header("x-amz-object-lock-mode").is_some() || r.head.header("x-amz-object-lock-retain-until-date").is_some() { out.push("s3:PutObjectRetention") }
-            if r.head.header("x-amz-object-lock-legal-hold").is_some() { out.push("s3:PutObjectLegalHold") }
+            if seen(r.head, "x-amz-tagging").is_some() { out.push("s3:PutObjectTagging") }
+            if seen(r.head, "x-amz-object-lock-mode").is_some() || seen(r.head, "x-amz-object-lock-retain-until-date").is_some() { out.push("s3:PutObjectRetention") }
+            if seen(r.head, "x-amz-object-lock-legal-hold").is_some() { out.push("s3:PutObjectLegalHold") }
         }
         .DeleteObject => {
             out.push(if old { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" })
-            if bypass { out.push("s3:BypassGovernanceRetention") }
+            if bypasses(r.head) { out.push("s3:BypassGovernanceRetention") }
         }
         .DeleteObjects | .Options | .Console => {}
         .AbortMultipartUpload => out.push("s3:AbortMultipartUpload"),
@@ -74,7 +73,7 @@ pub fn actions(r: base.S3Req) -> Vec<str> {
         .GetObjectRetention => out.push("s3:GetObjectRetention"),
         .PutObjectRetention => {
             out.push("s3:PutObjectRetention")
-            if bypass { out.push("s3:BypassGovernanceRetention") }
+            if bypasses(r.head) { out.push("s3:BypassGovernanceRetention") }
         }
         .GetObjectLegalHold => out.push("s3:GetObjectLegalHold"),
         .PutObjectLegalHold => out.push("s3:PutObjectLegalHold"),
@@ -84,6 +83,8 @@ pub fn actions(r: base.S3Req) -> Vec<str> {
     }
     out
 }
+
+priv fn bypasses(h: base.Head) -> bool { if seen(h, "x-amz-bypass-governance-retention") is .Some(v) { std.text.eq_ignore_ascii_case(v, "true") } else { false } }
 
 priv fn iam_target(r: base.S3Req) -> str {
     let action = r.arg("Action") ?? ""
@@ -144,25 +145,37 @@ priv fn copy_source_text(s: str) -> str {
 
 pub fn iso_text(ms: u64) -> str {
     let s = stamp_text(ms)
-    "${s[..4]}-${s[4..6]}-${s[6..8]}T${s[9..11]}:${s[11..13]}:${s[13..15]}Z"
+    let out = std.bytes.Bytes.with_capacity(20)
+    let pieces: [(u64, u64, u8); 6] = [(0, 4, '-'), (4, 2, '-'), (6, 2, 'T'), (9, 2, ':'), (11, 2, ':'), (13, 2, 'Z')]
+    for (from, n, then) in pieces {
+        out.push_str_range(s, from, n)
+        out.push_byte(then)
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn permit(dir: Directory, r: base.S3Req, settings: Option<base.Bucket>, extra: Vec<(str, str)>, now: base.Now) -> bool {
-    let ctx = context(r, now)
-    for x in extra { ctx.push(x.clone()) }
-    let api = r.op is .Iam | .Sts | .Admin
-    let key: Vec<u8> = if r.op == base.S3Op.Iam { std.bytes.of_str(iam_target(r)) } else if api { [] } else { r.key.clone() }
-    for a in actions(r) {
-        if !allow(dir, r.who, Ask { action: a.clone(), bucket: if api { "" } else { r.bucket.clone() }, key: key.clone(), settings: settings.clone(), context: ctx.clone() }) { return false }
+pub fn permit(mut m: Memo, r: base.S3Req, settings: Option<base.Bucket>, extra: Vec<(str, str)>, now: base.Now) -> bool {
+    if all_allowed(r.who, settings) { return true }
+    let ctx: Vec<(str, str)> = []
+    if wants_context(mut m, r.who, settings) {
+        let all = context(r, now)
+        for x in extra { all.push(x.clone()) }
+        ctx = trusted_context(r.who, settings, move all)
     }
+    let what = if r.op == base.S3Op.Iam { std.bytes.of_str(iam_target(r)) } else if r.op is .Sts | .Admin { [] } else { resource_of(r.bucket, r.key) }
+    for a in actions(r) { if !decide(mut m, r.who, a, what, settings, ctx) { return false } }
     true
 }
 
-pub fn permit_source(dir: Directory, r: base.S3Req, bucket: str, key: Vec<u8>, vid: Option<str>, settings: Option<base.Bucket>, extra: Vec<(str, str)>, now: base.Now) -> bool {
+pub fn permit_source(mut m: Memo, r: base.S3Req, bucket: str, key: Vec<u8>, vid: Option<str>, settings: Option<base.Bucket>, extra: Vec<(str, str)>, now: base.Now) -> bool {
+    if all_allowed(r.who, settings) { return true }
     let ctx: Vec<(str, str)> = []
-    for x in context(r, now) { if !std.text.eq_ignore_ascii_case(x.0, "s3:VersionId") { ctx.push(x.clone()) } }
-    for x in extra { ctx.push(x.clone()) }
-    if vid is .Some(v) { ctx.push(("s3:VersionId", v.clone())) }
-    let action: str = if vid.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }
-    allow(dir, r.who, Ask { action, bucket: bucket.clone(), key: key.clone(), settings: settings.clone(), context: move ctx })
+    if wants_context(mut m, r.who, settings) {
+        let all: Vec<(str, str)> = []
+        for x in context(r, now) { if !std.text.eq_ignore_ascii_case(x.0, "s3:VersionId") { all.push(x.clone()) } }
+        for x in extra { all.push(x.clone()) }
+        if vid is .Some(v) { all.push(("s3:VersionId", v.clone())) }
+        ctx = trusted_context(r.who, settings, move all)
+    }
+    decide(mut m, r.who, if vid.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, resource_of(bucket, key), settings, ctx)
 }
