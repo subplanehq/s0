@@ -93,7 +93,7 @@ pub struct Restore {
     fetches: Vec<Fetch>
     todo: Vec<base.BlobId>
     /// Blobs of the log that enough disks hold, and that still can't be read.
-    damaged: u64
+    damaged: Vec<base.BlobId>
 
     // What it means
     checkpoint: Option<base.BlobRef>
@@ -123,7 +123,7 @@ pub fn Restore.new(me: base.Addr, state: base.Cluster, dry: bool) -> Restore {
     Restore {
         me, dry, gone: [], accept: false, flaw: .None, phase: .Seal, why: "", known: state.clone(), state: state.clone(), generation: state.generation + 1,
         now: base.Now { mono: 0, wall: 0 }, begun: 0, name: 0, round: 0, looks: 0, sealed: [], sent: 0, won: false, desk: Desk { last: 0, now: 0, nodes: Map.new() },
-        scans: [], blobs: Map.new(), fetches: [], todo: [], damaged: 0, checkpoint: .None, at: NIL, was: base.Cluster.empty(), passed: .None, pieces: [], entries: [], doubts: [],
+        scans: [], blobs: Map.new(), fetches: [], todo: [], damaged: [], checkpoint: .None, at: NIL, was: base.Cluster.empty(), passed: .None, pieces: [], entries: [], doubts: [],
         after: base.Cluster.empty(), puts: [], saves: [], moved: 0, voter: .None, told: 0,
     }
 }
@@ -239,6 +239,11 @@ priv fn conclude(mut r: Restore, mut out: base.Out) {
     open(mut r, mut out)
 }
 
+/// Whether a piece goes on after the end of the log that was found, as far as one can tell.
+priv fn beyond(s: Seen, end: base.LogPos) -> bool {
+    try { let p = base.decode<raft.Span>(s.owner)?.last; (p.term, p.index) > (end.term, end.index) } catch { std.Malformed { .. } => true }
+}
+
 /// Why something confirmed might be missing. Empty if that can't be.
 priv fn doubts_of(r: Restore) -> Vec<str> {
     let out: Vec<str> = []
@@ -249,13 +254,13 @@ priv fn doubts_of(r: Restore) -> Vec<str> {
     let voters = r.after.voters.clone()
     voters.append_copy(r.known.voters)
     let partly = false
-    for s in r.blobs.values_view() {
-        if !(s.kind is .Piece) || there(r.blobs, s.blob.id) { continue }
-        partly = partly || try { let p = base.decode<raft.Span>(s.owner)?.last; (p.term, p.index) > (end.term, end.index) } catch { std.Malformed { .. } => true }
-    }
+    for s in r.blobs.values_view() { if (s.kind is .Piece) && !there(r.blobs, s.blob.id) && beyond(s, end) { partly = true } }
     if hidden(r.after, voters, unread, partly) || hidden(r.known, voters, unread, partly) { out.push("too many disks didn't answer to be sure that no part of the log is only there") }
     if (r.after.generation, r.after.ver) < (r.known.generation, r.known.ver) { out.push("this machine knows newer cluster state than what was found") }
-    if r.damaged > 0 { out.push("${r.damaged} blobs of the log are damaged beyond repair") }
+    // What other pieces hold as well isn't missing.
+    let broken: u64 = 0
+    for id in r.damaged { if r.blobs.get_view(id) is .Some(s) && (!(s.kind is .Piece) || beyond(s, end)) { broken += 1 } }
+    if broken > 0 { out.push("$broken blobs of the log can't be read") }
     if r.passed is .Some(p) {
         // Older checkpoints do as well, but only if the log reaches from there without a gap.
         if end.index < p.index || r.pieces.any({ x => x.prev.index > end.index }) { out.push("the newest checkpoint names tables that are gone") }

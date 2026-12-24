@@ -1,0 +1,165 @@
+/// The actor for `Role.Restore` on every machine. It tries a restore out every week, and it does the real one
+/// when an operator asks. `Restore` does the work, and this file decides when.
+///
+/// - **The cluster runs:** the machine of the first voter that is up does a dry run every week. `restore.check`
+///   does one at once, on whichever machine is asked.
+/// - **The log is lost** (`lost`): nothing happens by itself. `restore.check` looks, `restore.start` restores.
+namespace restore
+
+priv const HOUR: u64 = 3_600_000_000
+priv const WEEK: u64 = 168 * HOUR
+/// After a trial that found something wrong, or that couldn't end.
+priv const SOONER: u64 = 6 * HOUR
+/// An operator's question waits this long for the end, and then gets what is known so far.
+priv const PATIENCE: u64 = 20_000_000
+
+priv struct Asked { by: base.Addr, id: u64, until: u64 }
+
+pub struct Rescue {
+    pub me: base.Addr
+    /// This machine's Raft log is gone, or was never there, and the cluster doesn't answer.
+    pub lost: bool
+    state: base.Cluster
+    run: Option<Restore>
+    /// When the next trial is due.
+    due: u64
+    /// The newest entry that is known to be confirmed: now, and when the run began.
+    sure: base.LogPos
+    then: base.LogPos
+    asked: Vec<Asked>
+    last: str
+    pub good: u64
+    pub bad: u64
+    flaw: Flaw
+}
+
+/// `state` is the newest cluster state on this machine. The first trial comes between one and two hours after the start.
+pub fn Rescue.new(me: base.Addr, state: base.Cluster, lost: bool, seed: u64) -> Rescue {
+    Rescue { me, lost, state: state.clone(), run: .None, due: HOUR + std.hash.mix64(seed) % HOUR, sure: NIL, then: NIL, asked: [], last: "", good: 0, bad: 0, flaw: .None }
+}
+
+/// The server calls this with what its Raft has confirmed, as often as it likes. A trial that finds less has failed.
+pub fn Rescue.confirmed(mut a: Rescue, at: base.LogPos) { if at.index > a.sure.index { a.sure = at } }
+
+/// The cluster state to go on with, once a real restore is done. Save it, and restart this machine as `Restore.voter`.
+pub fn Rescue.finished(a: Rescue) -> Option<(base.Cluster, base.Voter)> {
+    let .Some(r) = a.run else { return .None }
+    let .Some(s) = r.finished() else { return .None }
+    let .Some(v) = r.voter else { return .None }
+    .Some((move s, v))
+}
+
+/// A machine that does the weekly trial: the first voter's, among those that are up.
+priv fn chosen(a: Rescue) -> bool {
+    let best: Option<base.Voter> = .None
+    for v in a.state.voters {
+        if !a.state.nodes.any({ n => n.id == v.node && (n.state is .Up) }) { continue }
+        if best is .Some(b) && b.id < v.id { continue }
+        best = .Some(v)
+    }
+    if best is .Some(b) { b.node == a.me.node } else { false }
+}
+
+priv fn launch(mut a: Rescue, dry: bool, gone: Vec<u32>, accept: bool) {
+    let r = Restore.new(a.me, a.state, dry)
+    r.gone = gone.clone()
+    r.accept = accept
+    r.flaw = a.flaw
+    a.then = a.sure
+    a.run = .Some(move r)
+}
+
+/// `m2,m3`: names or numbers of machines.
+priv fn machines(c: base.Cluster, names: str) -> Result<Vec<u32>, str> {
+    let out: Vec<u32> = []
+    for x in names.split(",") {
+        let name = x.trim()
+        if name.is_empty() { continue }
+        let .Some(i) = c.nodes.find_index({ n => n.name == name || "${n.id}" == name }) else { return .Err("there is no machine $name") }
+        out.push(c.nodes[i].id)
+    }
+    .Ok(out)
+}
+
+@derive(std.Json)
+priv struct No { error: str }
+
+priv fn on_admin(mut a: Rescue, now: base.Now, from: base.Addr, id: u64, q: base.AdminReq, mut out: base.Out) {
+    let arg = ""
+    let accept = false
+    for x in q.args { if x.0 == "gone" { arg = x.1.clone() }; if x.0 == "accept-loss" { accept = x.1 == "true" } }
+    let busy = a.run is .Some(r) && !r.over()
+    let real = a.run is .Some(r) && !r.dry
+    let why: str = match q.name {
+        // Whoever asks during a run gets that one's result.
+        "restore.check" => { if !busy && !(real && a.finished().is_some()) { launch(mut a, true, [], false) }; "" }
+        "restore.start" => if !a.lost { "this cluster is running, so there is nothing to restore" } else if real && (busy || a.finished().is_some()) { "" } else {
+            match machines(a.state, arg) {
+                .Err(e) => e.clone(),
+                .Ok(gone) => if gone.contains(a.me.node) { "this machine can't be gone" } else { launch(mut a, false, gone, accept); "" }
+            }
+        },
+        _ => "there is no command ${q.name}",
+    }
+    if !why.is_empty() { out.reply(from, id, .AdminRsp { r: base.AdminRsp { status: 409, json: std.json.encode(No { error: why }) } }); return }
+    a.asked.push(Asked { by: from, id, until: now.mono + PATIENCE })
+}
+
+/// 200: done, and nothing is missing. 202: still at it. 409: it can't go on, or something may be missing.
+priv fn tell_askers(mut a: Rescue, now: base.Now, mut out: base.Out) {
+    let (over, status, json): (bool, u32, str) = match a.run {
+        .Some(r) => (r.over(), if !r.over() { 202 } else if (r.phase is .Done) && (r.doubts.is_empty() || !r.dry) { 200 } else { 409 }, r.report()),
+        .None => (true, 200, a.last.clone()),
+    }
+    for x in a.asked { if over || now.mono > x.until { out.reply(x.by, x.id, .AdminRsp { r: base.AdminRsp { status, json: json.clone() } }) } }
+    a.asked.retain { x => !over && now.mono <= x.until }
+}
+
+/// Looks after a run that has ended.
+priv fn wind_up(mut a: Rescue, now: base.Now, mut out: base.Out) {
+    if !(a.run is .Some(x) && x.over()) { return }
+    let .Some(r) = a.run.clone() else { return }
+    // The restored cluster hears of it until this machine restarts.
+    if !r.dry && (r.phase is .Done) { tell_askers(mut a, now, mut out); return }
+    // Without a log nobody can say what was confirmed.
+    if r.dry && !a.lost && r.end().index < a.then.index {
+        r.doubts.push("the log goes up to ${a.then.index}, and only ${r.end().index} was found")
+        a.run = .Some(r.clone())
+    }
+    tell_askers(mut a, now, mut out)
+    a.last = r.report()
+    a.run = .None
+    if a.lost { return }
+    let good = (r.phase is .Done) && r.doubts.is_empty()
+    if good { a.good += 1 } else { a.bad += 1 }
+    a.due = now.mono + if good { WEEK } else { SOONER }
+    out.send(base.at(a.me.node, .Observe), 0, .Read, .Stats { stats: [("restore_trials_good", a.good), ("restore_trials_bad", a.bad), ("restore_trial_ok", if good { 1 } else { 0 })] })
+}
+
+impl base.Actor for Rescue {
+    fn on_mail(mut a: Rescue, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        match m.msg {
+            .State { s } => { if (s.generation, s.ver) > (a.state.generation, a.state.ver) { a.state = s.clone() } }
+            .AdminReq { r } => on_admin(mut a, now, m.from, m.id, r, mut out),
+            _ => {
+                let .Some(r) = std.mem.take(mut a.run) else { return }
+                r.on_mail(now, move m, mut out)
+                a.run = .Some(move r)
+            }
+        }
+        wind_up(mut a, now, mut out)
+    }
+
+    fn on_time(mut a: Rescue, now: base.Now, mut out: base.Out) {
+        if a.run.is_none() && !a.lost && now.mono >= a.due && !a.state.groups.is_empty() {
+            if chosen(a) { launch(mut a, true, [], false) } else { a.due = now.mono + HOUR }
+        }
+        if std.mem.take(mut a.run) is .Some(r) {
+            let r = r
+            r.on_time(now, mut out)
+            a.run = .Some(move r)
+        }
+        wind_up(mut a, now, mut out)
+        if !a.asked.is_empty() { tell_askers(mut a, now, mut out) }
+    }
+}
