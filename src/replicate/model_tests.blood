@@ -1,0 +1,222 @@
+/// A model of copying one key, searched to the end: changes at the source, requests that arrive late or never, answers
+/// that get lost, new leaders, and somebody else who writes at the destination.
+/// It is apart from the code: `replicate_tests.blood` runs the real actor.
+namespace replicate
+
+@derive(Copy, Eq, Show)
+priv enum Slip {
+    None
+    /// Writes without a condition.
+    NoCondition
+    /// Goes on while a request without an answer may still arrive.
+    NoWait
+    /// Doesn't compare positions.
+    NoMark
+    AnyOrder
+    /// Counts a change as done when its request is sent.
+    EarlyDone
+    /// Sends the lock after the data.
+    LockLater
+    /// Not mistakes: the search must be able to reach these.
+    LateArrival, TakenOver
+}
+
+/// Changes at the source have the numbers 1 to `LAST`. The copy is one of them, `NOTHING` or `THEIRS`.
+priv const LAST: u8 = 4
+priv const NOTHING: u8 = 0
+/// Lost requests, lost answers and new leaders in one run.
+priv const TROUBLES: u8 = 3
+priv const THEIRS: u8 = 7
+priv const ANY: u8 = 9
+/// The change with a lock.
+priv const LOCKED: u8 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv enum At {
+    Rest
+    /// The copy was looked at. Next is the write.
+    Looked
+    Sent
+    /// No answer came.
+    Unsure
+}
+/// On its way. `to` 0 is a free place.
+@derive(Copy, Eq, Hash, Show)
+priv struct Request { to: u8, cond: u8, mine: bool }
+priv const FREE: Request = Request { to: 0, cond: 0, mine: false }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Pair {
+    /// The changes made, and which of them are deletes. Sets are bits.
+    made: u8
+    deletes: u8
+    /// What the leader has finished, and what `Meta` was told of.
+    done: u8
+    told: u8
+    at: At
+    pos: u8
+    saw: u8
+    copy: u8
+    locked: bool
+    way: [Request; 2]
+    trouble: u8
+    foreign: bool
+    /// What went wrong.
+    back: bool
+    trampled: bool
+    late: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Step { Change { delete: bool }, Look { pos: u8 }, Send, Arrive { i: u8, heard: bool }, Lose { i: u8 }, GiveUp, Settle, Tell, NewLeader, Foreign, Lock }
+
+@derive(Copy)
+priv struct Copying { slip: Slip }
+
+priv fn bit(n: u8) -> u8 { 1u8 << n }
+priv fn is_delete(s: Pair, n: u8) -> bool { s.deletes & bit(n) != 0 }
+/// The ETag comes from the content, and changes 1 and 3 have the same.
+priv fn tag(copy: u8) -> u8 { if copy == 3 { 1 } else { copy } }
+priv fn quiet(s: Pair) -> bool { s.way[0].to == 0 && s.way[1].to == 0 }
+/// What the copy should be in the end.
+priv fn goal(s: Pair) -> u8 { if s.made == 0 || is_delete(s, s.made) { NOTHING } else { s.made } }
+priv fn finish(s: Pair) -> Pair { Pair { at: .Rest, done: s.done | bit(s.pos), pos: 0, saw: 0, ..s } }
+priv fn all_told(s: Pair) -> bool { for n in 1u8..s.made + 1 { if s.told & bit(n) == 0 { return false } }; true }
+priv fn agreed(s: Pair) -> bool { all_told(s) && s.locked == (s.copy == LOCKED) && (s.copy == goal(s) || s.copy == THEIRS) }
+
+impl verify.Model<Pair, Step> for Copying {
+    fn init(m: Self, mut out: Vec<Pair>) {
+        let _ = m.slip
+        out.push(Pair { made: 0, deletes: 0, done: 0, told: 0, at: .Rest, pos: 0, saw: 0, copy: NOTHING, locked: false, way: [FREE, FREE], trouble: 0, foreign: false, back: false, trampled: false, late: false })
+    }
+    fn actions(_m: Self, _s: Pair, mut out: Vec<Step>) {
+        for x in [Step.Change { delete: false }, .Change { delete: true }, .Send, .GiveUp, .Settle, .Tell, .NewLeader, .Foreign, .Lock] { out.push(x) }
+        for i in 0u8..2 { out.push(.Arrive { i, heard: true }); out.push(.Arrive { i, heard: false }); out.push(.Lose { i }) }
+        for pos in 1u8..LAST + 1 { out.push(.Look { pos }) }
+    }
+    fn step(m: Self, s: Pair, a: Step) -> Option<Pair> {
+        match a {
+            .Change { delete } => {
+                let n = s.made + 1
+                if n > LAST || (delete && (n == LOCKED || s.made == 0 || is_delete(s, s.made))) { return .None }
+                .Some(Pair { made: n, deletes: if delete { s.deletes | bit(n) } else { s.deletes }, ..s })
+            }
+            .Look { pos } => {
+                if s.at != At.Rest || pos > s.made || s.done & bit(pos) != 0 { return .None }
+                for n in 1u8..pos { if s.done & bit(n) == 0 && m.slip != .AnyOrder { return .None } }
+                let k = Pair { pos, saw: tag(s.copy), at: At.Looked, ..s }
+                let there: There = if s.copy == NOTHING { .Absent } else if s.copy == THEIRS || m.slip == .NoMark { .Foreign } else { .Ours { pos: s.copy.to_u64() } }
+                // The code's own rule.
+                .Some(if decide(there, pos.to_u64(), is_delete(s, pos)) == Act.Nothing { finish(k) } else { k })
+            }
+            .Send => {
+                if s.at != At.Looked { return .None }
+                let i: u64 = if s.way[0].to == 0 { 0 } else { 1 }
+                if s.way[i].to != 0 { return .None }
+                let n = Pair { at: At.Sent, ..s }
+                n.way[i] = Request { to: s.pos, cond: if m.slip == .NoCondition { ANY } else { s.saw }, mine: true }
+                if m.slip == .EarlyDone { n.done = s.done | bit(s.pos) }
+                .Some(n)
+            }
+            .Arrive { i, heard } => {
+                let r = s.way[i.to_u64()]
+                if r.to == 0 || (!heard && (!r.mine || s.trouble == TROUBLES)) { return .None }
+                let n = s
+                n.way[i.to_u64()] = FREE
+                let ok = r.cond == ANY || r.cond == tag(s.copy)
+                if ok {
+                    n.copy = if is_delete(s, r.to) { NOTHING } else { r.to }
+                    n.locked = n.copy == LOCKED && m.slip != .LockLater
+                    if s.copy == THEIRS && r.cond != THEIRS { n.trampled = true }
+                    if s.copy != THEIRS && n.copy != NOTHING && n.copy < s.copy { n.back = true }
+                    if !r.mine { n.late = true }
+                }
+                if r.mine {
+                    if !heard { n.at = At.Unsure; n.trouble += 1 }
+                    else if ok { n = finish(n) }
+                    else { n.at = At.Rest; n.pos = 0; n.saw = 0 }
+                }
+                .Some(n)
+            }
+            .Lose { i } => {
+                let r = s.way[i.to_u64()]
+                if r.to == 0 || (r.mine && s.trouble == TROUBLES) { return .None }
+                let n = s
+                n.way[i.to_u64()] = FREE
+                if r.mine { n.at = At.Unsure; n.trouble += 1 }
+                .Some(n)
+            }
+            .GiveUp => {
+                if s.at != At.Sent || s.trouble == TROUBLES { return .None }
+                let n = Pair { at: At.Unsure, trouble: s.trouble + 1, ..s }
+                for i in 0..2 { n.way[i].mine = false }
+                .Some(n)
+            }
+            // The time after which nothing can arrive any more.
+            .Settle => if s.at != At.Unsure || !(quiet(s) || m.slip == .NoWait) { .None } else { .Some(Pair { at: At.Rest, pos: 0, saw: 0, ..s }) },
+            .Tell => {
+                let told = s.told
+                for n in 1u8..s.made + 1 { if s.done & bit(n) == 0 { break }; told |= bit(n) }
+                if told == s.told { .None } else { .Some(Pair { told, ..s }) }
+            }
+            .NewLeader => {
+                if s.trouble == TROUBLES { return .None }
+                let n = Pair { done: s.told, at: At.Unsure, pos: 0, saw: 0, trouble: s.trouble + 1, ..s }
+                for i in 0..2 { n.way[i].mine = false }
+                .Some(n)
+            }
+            .Foreign => if s.foreign { .None } else { .Some(Pair { foreign: true, copy: THEIRS, locked: false, ..s }) },
+            .Lock => if s.copy == LOCKED && !s.locked { .Some(Pair { locked: true, ..s }) } else { .None },
+        }
+    }
+    fn check(m: Self, s: Pair, mut broken: Vec<verify.FailureId>) {
+        if s.back { broken.push(fault("back")) }
+        if s.trampled { broken.push(fault("trampled")) }
+        if s.copy == LOCKED && !s.locked { broken.push(fault("weak")) }
+        // Everything is reported as done, and nothing is on its way that could still help.
+        if all_told(s) && quiet(s) && s.at == At.Rest && s.copy != goal(s) && s.copy != THEIRS { broken.push(fault("lost")) }
+        if m.slip == .LateArrival && s.late && s.copy != THEIRS { broken.push(fault("reached")) }
+        if m.slip == .TakenOver && s.foreign && all_told(s) && s.made == LAST && s.copy == LAST { broken.push(fault("reached")) }
+    }
+}
+priv fn fault(move why: str) -> verify.FailureId { verify.FailureId.invariant("copying", .Custom(why)) }
+impl verify.Named<Step> for Copying { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+
+@derive(Copy, Eq, Hash)
+priv enum Wish { Agreed }
+/// The source and the network go on. Requests that nobody waits for are lost in the end.
+@derive(Copy, Eq, Hash)
+priv struct Law { bit: u8 }
+impl verify.Temporal<Pair, Step, Wish, Law> for Copying {
+    fn holds(_m: Self, _p: Wish, s: Pair) -> bool { agreed(s) }
+    fn law(_m: Self, a: Step) -> Option<Law> {
+        match a {
+            .Look { pos } => .Some(Law { bit: pos }),
+            .Send => .Some(Law { bit: 5 }),
+            .Arrive { i, heard: true } => .Some(Law { bit: 6 + i }),
+            .Settle => .Some(Law { bit: 8 }),
+            .Tell => .Some(Law { bit: 9 }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, l: Law) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.EventuallyAlways { pred: .Agreed })
+        for b in 1u8..10 { fair.push(.Weak { law: Law { bit: b } }) }
+    }
+}
+
+priv fn searched(slip: Slip) -> verify.Explored<Pair, Step, verify.Exact<Copying, Pair>> { verify.spec<Copying, Pair, Step>(Copying { slip }).try_explore(.{ name: "copying", max_states: .Some(8_000_000) }) }
+priv fn slips(slip: Slip, move why: str) -> verify.BreakVerdict { verify.breaks("$slip", searched(slip).verdict, op: .Some("copying"), kind: .Some(.Custom(why))) }
+
+test "model: one key, late requests, new leaders and a stranger who writes; and both sides agree in the end" {
+    let found = searched(.None)
+    found.verdict.assert_proved()
+    verify.spec<Copying, Pair, Step>(Copying { slip: .None }).liveness(found.space, .{ name: "copying ends" })
+}
+test "model: every planted mistake of copying is caught" {
+    verify.assert_all_break([slips(.NoCondition, "trampled"), slips(.NoWait, "back"), slips(.NoMark, "back"), slips(.AnyOrder, "lost"), slips(.EarlyDone, "lost"), slips(.LockLater, "weak")])
+}
+test "model: the search gets to the hard cases of copying" {
+    verify.assert_all_break([slips(.LateArrival, "reached"), slips(.TakenOver, "reached")])
+}
