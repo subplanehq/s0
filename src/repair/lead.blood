@@ -16,6 +16,8 @@ priv const GULP: u64 = 5000
 priv const TRIES: u32 = 3
 /// Blobs in one question to metadata.
 priv const DOUBTS: u64 = 500
+/// Lost objects that `Control` hears of by name.
+priv const SHOWN: u64 = 20
 priv const REST_MIN: u64 = 10_000_000
 priv const REST_MAX: u64 = 3_600_000_000
 priv const NEVER: u64 = 0xffffffffffffffff
@@ -31,6 +33,8 @@ priv struct Lead {
     done_ver: u64
     /// The map under which every shard of every blob was found or built, on disks that all work.
     whole: Option<u64>
+    /// Lost blobs that metadata still names, as the last sweep found them: number and owner.
+    beyond: Vec<(base.BlobId, Vec<u8>)>
     /// The scrub in hand: its job, blobs done, and where to go on.
     job: u64
     checked: u64
@@ -60,6 +64,8 @@ priv struct Sweep {
     left: Set<u32>
     /// Blobs with a shard that can't be built any more, and the question whether anything still names them.
     lost: Map<base.BlobId, Lost>
+    /// Those that something names. `None` if nobody could say.
+    named: Option<Vec<(base.BlobId, Vec<u8>)>>
     asked: u64
     asked_at: u64
     todo: Vec<Task>
@@ -77,7 +83,7 @@ priv struct Task { blob: base.BlobRef, owner: Vec<u8>, shard: u8, disk: u32, nod
 priv struct Lost { group: u32, owner: Vec<u8> }
 
 priv fn lead_new(now: base.Now) -> Lead {
-    Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, whole: .None, job: 0, checked: 0, at: START, over: false, said_at: 0 }
+    Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, whole: .None, beyond: [], job: 0, checked: 0, at: START, over: false, said_at: 0 }
 }
 
 // ---- news ----
@@ -158,9 +164,24 @@ priv fn say_done(a: Repair, mut l: Lead, now: base.Now, mut out: base.Out) {
     if l.whole == .Some(a.state.map_ver) {
         for j in a.state.jobs { if j.kind == place.RAISE { out.send(to, 0, .Background, .Control { m: .JobAt { id: j.id, done: a.state.map_ver, total: a.state.map_ver, note: "", over: true } }) } }
     }
+    if !l.beyond.is_empty() { out.send(to, 0, .Background, .Control { m: beyond(l.beyond) }) }
     if l.job != 0 {
         out.send(to, 0, .Background, .Control { m: .JobAt { id: l.job, done: l.checked, total: if l.over { l.checked } else { 0 }, note: "${l.at.session}.${l.at.seq}", over: l.over } })
     }
+}
+
+/// An object can have many blobs, so it is counted once.
+priv fn beyond(blobs: Vec<(base.BlobId, Vec<u8>)>) -> base.ControlMsg {
+    let seen: Set<Vec<u8>> = Set.new()
+    let owners: Vec<Vec<u8>> = []
+    let own: u64 = 0
+    for b in blobs {
+        if b.0.session >= base.LEADER_SESSION { own += 1; continue }
+        if seen.contains(b.1) { continue }
+        let _ = seen.insert(b.1.clone())
+        if owners.len() < SHOWN { owners.push(b.1.clone()) }
+    }
+    .Beyond { owners: move owners, total: seen.len(), own }
 }
 
 /// The scrub to work on. A new leader goes on where the job's note says.
@@ -182,7 +203,7 @@ priv fn place_in(note: str) -> base.BlobId {
 // ---- a sweep ----
 
 priv fn sweep_new(mut a: Repair, aim: Aim, after: base.BlobId, now: base.Now, mut out: base.Out) -> Sweep {
-    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], walked: false, level: 0, next: .None, left: Set.new(), lost: Map.new(), asked: 0, asked_at: 0, todo: [], open: Map.new(), load: Map.new(),
+    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], walked: false, level: 0, next: .None, left: Set.new(), lost: Map.new(), named: .Some([]), asked: 0, asked_at: 0, todo: [], open: Map.new(), load: Map.new(),
         stray: Map.new(), tossing: 0 }
     let disks: Vec<u32> = []
     for d in a.state.disks { if readable(a, d.id) { disks.push(d.id) } }
@@ -336,10 +357,12 @@ priv fn ask_named(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out)
 }
 /// Lost blobs keep the old places of their groups: those in `keep`, or all if nobody could say.
 priv fn hold(mut s: Sweep, keep: Option<Vec<base.BlobId>>) {
+    let named: Vec<(base.BlobId, Vec<u8>)> = []
     for id in s.lost.keys() {
         if keep is .Some(k) && !k.contains(id) { continue }
-        if s.lost.get_view(id) is .Some(x) { let _ = s.left.insert(x.group) }
+        if s.lost.get_view(id) is .Some(x) { let _ = s.left.insert(x.group); named.push((id, x.owner.clone())) }
     }
+    s.named = if keep.is_some() { .Some(move named) } else { .None }
     s.lost = Map.new()
 }
 priv fn on_named(mut a: Repair, id: u64, r: base.MetaRsp, now: base.Now, mut out: base.Out) {
@@ -363,6 +386,7 @@ priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
     let undone = !s.left.is_empty() || !s.silent.is_empty()
     for g in a.state.groups { if !place.settled(g) && complete(a, s, g) { l.done.push(g.id) } }
     l.said_at = 0
+    if s.named is .Some(n) { l.beyond = n.clone() }
     // A machine that is away may hold a blob that no list shows.
     l.whole = if undone || s.deaf || a.state.disks.any({ d => may_return(a, d.id) }) { .None } else { .Some(s.ver) }
     if s.deaf && a.state.jobs.any({ j => j.kind == place.RAISE }) { undone = true }
