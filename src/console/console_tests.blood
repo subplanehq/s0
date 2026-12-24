@@ -1,0 +1,91 @@
+namespace console
+
+priv fn text(path: str) -> str { std.text.from_utf8_lossy((file(path) ?? ("", [])).1) }
+priv fn header(a: base.Answer, name: str) -> str {
+    for h in a.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+/// Paths in quotes after `mark`, such as `from "./api.js"`.
+priv fn named(all: str, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = std.text.find(all, mark) ?? all.len()
+    while at < all.len() {
+        let from = at + mark.len()
+        let to = std.text.find_from(all, "\"", from) ?? all.len()
+        out.push(all[from..to].clone())
+        at = std.text.find_from(all, mark, to) ?? all.len()
+    }
+    out
+}
+
+/// What a file must not do, or nothing.
+priv fn flaw(name: str, all: str) -> Option<str> {
+    // Stored objects share the console's address, so everything in storage would be theirs to read.
+    for word in ["localStorage", "sessionStorage", "indexedDB", "document.cookie", "serviceWorker"] { if all.contains(word) { return .Some("$name uses $word") } }
+    // The security policy would stop these in a browser. Here they are found before.
+    for word in ["innerHTML =", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] { if all.contains(word) { return .Some("$name uses $word") } }
+    for word in ["src=\"http", "href=\"http", "src=\"//", "href=\"//", "url(", "@import", "from \"http", "import(", "fetch(\"http"] { if all.contains(word) { return .Some("$name loads from elsewhere: $word") } }
+    .None
+}
+
+test "every file that a page names is there" {
+    let wanted: Vec<str> = []
+    for m in ["href=\"", "src=\""] { for x in named(text("/"), m) { wanted.push("/$x") } }
+    for f in FILES { if f.1 == SCRIPT { for x in named(f.2, "from \"") { wanted.push(x[1..].clone()) } } }
+    assert wanted.len() > 10
+    std.test.assert_eq("missing", std.text.join(wanted.filter({ x => file(x).is_none() }), " "), "")
+}
+
+test "no file reaches outside or keeps keys" {
+    let found: Vec<str> = []
+    for f in FILES { if flaw(f.0, f.2) is .Some(why) { found.push(why.clone()) } }
+    std.test.assert_eq("flaws", std.text.join(found, ", "), "")
+}
+
+test "the check for flaws catches planted ones" {
+    for bad in ["localStorage.setItem(\"k\", secret)", "<script src=\"https://cdn.example/x.js\">", "@import \"x.css\"", "e.innerHTML = name", "import { a } from \"https://x.example/a.js\""] {
+        assert flaw("x", "${text("/ui.js")}\n$bad").is_some()
+    }
+}
+
+test "answers carry the protection" {
+    for path in ["/", "/main.js", "", "/nothing"] {
+        let a = answer(path)
+        assert header(a, "content-security-policy").contains("default-src 'none'")
+        assert header(a, "content-security-policy").contains("frame-ancestors 'none'")
+        assert !header(a, "content-security-policy").contains("unsafe")
+        assert header(a, "cross-origin-opener-policy") == "same-origin"
+        assert header(a, "x-content-type-options") == "nosniff"
+    }
+    assert answer("/").status == 200
+    assert answer("/nothing").status == 404
+    let a = answer("")
+    assert a.status == 308
+    assert header(a, "location") == "/s0/console/"
+}
+
+test "only listed paths give a file" {
+    let bits = ["/", "main.js", ".", "..", "%2e", "%2F", "index.html", "?", "\\", "icon.svg", "api.js", " ", "MAIN.JS"]
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let path = ""
+        for _ in 0..t.pick(5) { path.push(bits[t.pick(bits.len())]) }
+        let known = false
+        for f in FILES { if f.0 == path { known = true } }
+        file(path).is_some() == known && answer(path).status == (if path.is_empty() { 308 } else if known { 200 } else { 404 })
+    }
+}
+
+/// `embed.sh` was run after the last change.
+// If this fails, run src/console/embed.sh.
+test "the binary holds the files of the folder" {
+    provide { std.sys.Host } {
+        let old: Vec<str> = []
+        for f in FILES {
+            let name = if f.0 == "/" { "index.html" } else { f.0[1..].clone() }
+            if (std.sys.Fs.read_text("src/console/site/$name") ?? "") != f.2 { old.push(move name) }
+        }
+        std.test.assert_eq("not embedded", std.text.join(old, " "), "")
+        assert (std.sys.Fs.list("src/console/site") ?? []).len() == FILES.len()
+    }
+}

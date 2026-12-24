@@ -162,7 +162,7 @@ Numbers for AI jobs are in [AI workloads](ai-performance.md).
 
 - **Order:** `(bucket ID, key)` holds the current version, and `(bucket ID, key, version)` holds history. They are separate, so old versions don't slow a listing. Bucket IDs are never reused.
 - **Keys are plain bytes.** `a` and `a/b` can both exist, and `/a` is not `a`.
-- **Flush:** when recent writes reach 512 MB, or 60 seconds after the first one (*unproven*), the leader writes sorted tables and packs of small bodies as blobs. One log entry then publishes them.
+- **Flush:** when recent writes reach 256 MB, or 60 seconds after the first one (both *unproven*; 512 MB took too much memory, because the log holds the same bytes), the leader writes sorted tables and packs of small bodies as blobs. One log entry then publishes them.
 - **Compaction** merges tables and rewrites packs with many dead bodies. It is the only thing that cleans packs.
 - **Listing** stops after a fixed amount of work and returns a short page with a token. So a prefix with millions of fresh deletes can't stall it (*unproven*).
 - **Leader cache:** tables are cached on its SSD. After a failover the cache is cold. With 100 million objects per machine on 16 machines, refilling it takes about 13 minutes (*derived*). A follower may keep a warm copy. It is only a cache, so it can't cause wrong answers.
