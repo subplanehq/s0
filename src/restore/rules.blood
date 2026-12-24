@@ -1,0 +1,161 @@
+/// Pure rules: what the restored log is, whether something may be missing from it, and what follows it.
+namespace restore
+
+/// Each generation has its own terms, so no two restores and no old leader ever share one.
+/// Blob IDs hold terms of 40 bits, which leaves 12 for the generation.
+pub const TERM_BITS: u32 = 28
+pub const GENERATIONS: u64 = 1 << 12
+/// The restore's own term. The leaders after it count on from there.
+pub fn first_term(generation: u64) -> u64
+    requires generation < GENERATIONS
+    ensures { r => r < 1 << 40 }
+{ generation << TERM_BITS }
+
+/// No disk takes a write under an older map than this, once a restore has begun to read. See `Restored` in `place.apply`.
+pub fn first_map(generation: u64) -> u64
+    requires generation < GENERATIONS
+{ generation << 32 }
+
+/// The first voter of a new generation. Its number is higher than any before.
+pub fn first_voter(generation: u64, old: Vec<base.Voter>) -> u32
+    requires generation < GENERATIONS
+{
+    let n = (generation.to_u32() << 20) | 1
+    for v in old { if v.id >= n { n = v.id + 1 } }
+    n
+}
+
+/// Applies the entries that change cluster state, as `Control` does.
+pub fn replay(mut c: base.Cluster, entries: Vec<base.Entry>) {
+    for e in entries {
+        match e.op {
+            .Cluster { op } => {
+                place.apply(mut c, op)
+                if op is .Restored { generation } && generation < GENERATIONS { c.map_ver = std.num.max(c.map_ver, first_map(generation)) }
+            }
+            .Voters { voters } => place.set_voters(mut c, voters),
+            _ => {}
+        }
+    }
+}
+
+/// Whether every table and pack that the checkpoint names is there.
+pub fn whole(c: base.Checkpoint, there: base.BlobId -> bool from {}) -> bool {
+    for t in c.tables { if !there(t.blob.id) { return false } }
+    for p in c.packs { if !there(p.blob.id) { return false } }
+    true
+}
+
+/// More than half of these voters sit on machines that are sealed, or that are gone for good.
+/// A new voter on the same machine counts like the old one: machines are sealed, not log disks.
+pub fn is_most(voters: Vec<base.Voter>, sealed: Vec<u32>, gone: Vec<u32>) -> bool {
+    let n: u64 = 0
+    for v in voters { if sealed.contains(v.node) || gone.contains(v.node) { n += 1 } }
+    n * 2 > voters.len()
+}
+
+/// Could a confirmed log piece be on the disks that weren't read, and nowhere else in full?
+///
+/// A piece is confirmed once its synced shards survive the loss of any `promise` machines. If the group
+/// has enough disks that no voter uses, enough of its shards are also on those. So nothing is hidden if
+/// what is missing in each group is on that few machines, or on voters' disks only.
+///
+/// `partly`: there are shards of a newer piece, but too few to read it. The voters may have been others when
+/// it was written, so their disks don't get this benefit of the doubt then.
+pub fn hidden(c: base.Cluster, voters: Vec<base.Voter>, unread: Vec<u32>, partly: bool) -> bool {
+    if unread.is_empty() { return false }
+    let logs: Set<u32> = Set.new()
+    for v in voters { let _ = logs.insert(v.log_disk); let _ = logs.insert(v.note_disk) }
+    let lost: Set<u32> = Set.new()
+    for d in unread { let _ = lost.insert(d) }
+    let homes: Map<u32, u32> = Map.new()
+    for d in c.disks { homes.insert(d.id, d.node) }
+    for g in c.groups {
+        if g.from.len() != g.disks.len() { return true }
+        let nodes: Set<u32> = Set.new()
+        let shards: u64 = 0
+        let only_logs = true
+        let apart: u64 = 0
+        for i in 0..g.disks.len() {
+            if !logs.contains(g.disks[i]) && !logs.contains(g.from[i]) { apart += 1 }
+            // A shard that moves is in either place.
+            let hole = false
+            for d in [g.disks[i], g.from[i]] {
+                if d != place.NOWHERE && !lost.contains(d) && homes.contains(d) { continue }
+                hole = true
+                let _ = nodes.insert(homes.lookup(d) ?? base.NO_NODE)
+                if !logs.contains(d) { only_logs = false }
+            }
+            if hole { shards += 1 }
+        }
+        if shards == 0 { continue }
+        let few = if c.promise == 0 { shards <= 1 && g.code.total() > g.code.data() } else { nodes.len() <= c.promise.to_u64() }
+        if !few && !(!partly && only_logs && apart >= g.code.data()) { return true }
+    }
+    false
+}
+
+/// The disks of this machine that the new voter uses. Those of an old voter here, if they were read.
+/// Otherwise the first ones that were, an SSD for the log if there is one.
+pub fn seat(c: base.Cluster, node: u32, id: u32, unread: Vec<u32>) -> Option<base.Voter> {
+    let mine: Vec<base.Disk> = []
+    for d in c.disks { if d.node == node && (d.state is .Up) && !unread.contains(d.id) { mine.push(d.clone()) } }
+    if mine.is_empty() { return .None }
+    for v in c.voters {
+        if v.node == node && mine.any({ d => d.id == v.log_disk }) && mine.any({ d => d.id == v.note_disk }) { return .Some(base.Voter { id, ..v }) }
+    }
+    let log = mine[0].id
+    for d in mine { if d.ssd { log = d.id; break } }
+    let note = log
+    for d in mine { if d.id != log { note = d.id; break } }
+    .Some(base.Voter { id, node, log_disk: log, note_disk: note })
+}
+
+/// While a job of this kind is in the cluster state, `Gc` frees nothing. `Control` drops it when every machine is back.
+pub const JOB: str = "restore"
+
+/// What follows the old log: the new generation, a job that keeps `Gc` still, and the only voter. The voter comes last. Until that entry is
+/// safe, neither a new voter nor another restore counts any of this.
+pub fn opening(last: base.LogPos, generation: u64, jobs: Vec<base.Job>, me: base.Voter) -> Vec<base.Entry>
+    requires generation < GENERATIONS && last.term < first_term(generation)
+    ensures { r => r.len() == 3 }
+{
+    let id: u64 = 1
+    for j in jobs { id = std.num.max(id, j.id.saturating_add(1)) }
+    // One that an earlier restore left behind goes on as this one's.
+    for j in jobs { if j.kind == JOB { id = j.id } }
+    let ops: Vec<base.Op> = [
+        .Cluster { op: .Restored { generation } },
+        .Cluster { op: .SetJob { job: base.Job { id, kind: JOB, target: "", done: 0, total: 1, paused: false, note: "" } } },
+        .Voters { voters: [me] },
+    ]
+    let out: Vec<base.Entry> = []
+    for op in move ops { out.push(base.Entry { pos: base.LogPos { term: first_term(generation), index: last.index + 1 + out.len() }, tag: base.FIRST_TAG, op: op.clone() }) }
+    out
+}
+
+/// The whole log as one leader's chain of pieces, each of about `max` bytes. It starts where the checkpoint
+/// ends, as a new leader's does. Half a chain counts for nothing.
+pub fn chain(at: base.LogPos, term: u64, entries: Vec<base.Entry>, max: u64) -> Vec<base.Piece>
+    requires max > 0
+{
+    let out: Vec<base.Piece> = []
+    let prev = at
+    let some: Vec<base.Entry> = []
+    let bytes: u64 = 0
+    for e in entries {
+        let n = base.encode(e).len()
+        if !some.is_empty() && bytes + n > max {
+            let last = some[some.len() - 1].pos
+            out.push(base.Piece { tag: base.FIRST_TAG, term, prev, entries: std.mem.take(mut some) })
+            prev = last
+            bytes = 0
+        }
+        some.push(e.clone())
+        bytes += n
+    }
+    if !some.is_empty() { out.push(base.Piece { tag: base.FIRST_TAG, term, prev, entries: move some }) }
+    out
+}
+
+priv fn end_of(at: base.LogPos, entries: Vec<base.Entry>) -> base.LogPos { if entries.is_empty() { at } else { entries[entries.len() - 1].pos } }

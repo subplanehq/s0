@@ -1,0 +1,508 @@
+/// Whole clusters that lose their logs, on a network that loses, repeats and reorders mail. The Raft log, the
+/// blob store and the restore are the real actors. Disks, the write-ahead log and `Control` are small models.
+///
+/// `judge` keeps one list of confirmed entries, over all generations. Whoever confirms something else at the
+/// same place, or leads without all of it, has lost a confirmed change or brought a deleted one back.
+namespace restore
+
+priv struct Wal { hard: base.Hard, start: base.LogPos, checkpoint: Option<base.BlobRef>, entries: Vec<base.Entry> }
+priv fn no_wal() -> Wal { Wal { hard: base.Hard { term: 0, vote: base.NO_NODE }, start: NIL, checkpoint: .None, entries: [] } }
+
+priv fn wal_do(mut w: Wal, q: base.WalReq) {
+    match q {
+        .Save { hard, cut, entries, .. } => {
+            w.hard = hard
+            if cut is .Some(c) { w.entries.retain { e => e.pos.index <= c } }
+            for e in entries { w.entries.push(e.clone()) }
+        }
+        .Trim { at, checkpoint } => {
+            if at.index <= w.start.index { return }
+            if w.entries.any({ e => e.pos == at }) { w.entries.retain { e => e.pos.index > at.index } } else { w.entries = [] }
+            w.start = at
+            w.checkpoint = .Some(checkpoint)
+        }
+    }
+}
+
+priv struct Machine {
+    node: u32
+    on: bool
+    voter: base.Voter
+    /// None or one of each.
+    rafts: Vec<raft.Raft>
+    restores: Vec<Restore>
+    blob: blob.Blob
+    wal: Wal
+    seal: Seal
+    /// What its `Control` knows, and up to which entry.
+    state: base.Cluster
+    told: u64
+    led: u64
+}
+
+@derive(Copy)
+priv struct Plan { flaw: Flaw, steps: u64, moves: bool, two: bool, again: bool, wipe: bool, rounds: u64, early: bool, dead: u64 }
+priv const PLAN: Plan = Plan { flaw: Flaw.None, steps: 900, moves: true, two: true, again: true, wipe: false, rounds: 1, early: false, dead: 0 }
+
+priv struct World {
+    plan: Plan
+    net: proof.Chaos
+    now: base.Now
+    machines: Vec<Machine>
+    disks: fake.Disks
+    /// Every confirmed entry of any generation, by index, and how many entries the oldest log starts after.
+    truth: Vec<base.Entry>
+    /// Checkpoints that count, oldest first, and the one on its way: its table, then itself.
+    kept: Vec<(base.LogPos, base.BlobRef)>
+    making: Option<(u32, base.LogPos, u64, u64)>
+    stamp: u64
+    /// Machines that never come back.
+    dead: Vec<u32>
+    bad: str
+    last: str
+    // How often things happened
+    done: u64
+    gave_up: u64
+    adopted: u64
+    after_seal: u64
+}
+
+priv fn blame(mut w: World, why: str) { if w.bad.is_empty() { w.bad = why.clone() } }
+
+/// The log that makes this cluster, so that a restore finds the machines and groups in it.
+priv fn first_log(c: base.Cluster) -> Vec<base.Entry> {
+    let ops: Vec<base.Op> = [.Cluster { op: .Create { id: c.id.clone() } }]
+    for n in c.nodes { ops.push(.Cluster { op: .SetNode { node: n.clone() } }) }
+    for d in c.disks { ops.push(.Cluster { op: .SetDisk { disk: d.clone() } }) }
+    ops.push(.Cluster { op: .SetGroups { groups: c.groups.clone() } })
+    ops.push(.Cluster { op: .SetPromise { m: c.promise } })
+    ops.push(.Voters { voters: c.voters.clone() })
+    let out: Vec<base.Entry> = []
+    for op in move ops { out.push(base.Entry { pos: base.LogPos { term: 1, index: out.len() + 1 }, tag: base.FIRST_TAG, op: op.clone() }) }
+    out
+}
+
+priv fn voter(id: u32, node: u32) -> base.Voter { base.Voter { id, node, log_disk: node * 100, note_disk: node * 100 + 1 } }
+
+priv fn found(w: Wal) -> base.Found {
+    base.Found { hard: w.hard, start: w.start, checkpoint: w.checkpoint, entries: w.entries.clone(), doubt: false, noted: end_of(w.start, w.entries) }
+}
+
+priv fn world(plan: Plan) -> World {
+    let c = place.example(4, 4)
+    place.set_voters(mut c, [voter(1, 0), voter(2, 1), voter(3, 2)])
+    let log = first_log(c)
+    let machines: Vec<Machine> = []
+    for n in c.nodes {
+        let v = voter(n.id + 1, n.id)
+        let wal = no_wal()
+        if n.id < 3 { wal.entries = log.clone(); wal.hard.term = 1 }
+        machines.push(Machine { node: n.id, on: true, voter: v, rafts: [raft.Raft.new(v, found(wal), c, n.id.to_u64() + 1)], restores: [], blob: blob.Blob.new(base.at(n.id, .Blob), c.clone(), n.id.to_u64() + 5),
+            wal: move wal, seal: Seal.new(), state: c.clone(), told: 0, led: 0 })
+    }
+    World { plan, net: proof.Chaos.new(20, 20), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, disks: fake.Disks.new(), truth: [], kept: [], making: .None, stamp: 0, dead: [], bad: "", last: "",
+        done: 0, gave_up: 0, adopted: 0, after_seal: 0 }
+}
+
+// ---- What a machine's `Control` and `Meta` do
+
+/// Brings the news to the other roles of the machine.
+priv fn learn(mut w: World, i: u64, move s: base.Cluster) {
+    w.machines[i].state = move s
+    let o = base.Out.new(base.at(w.machines[i].node, .Control))
+    o.send(base.at(o.me.node, .Blob), 0, .Read, .State { s: w.machines[i].state.clone() })
+    w.net.add(move o.mail)
+}
+
+priv fn on_control(mut w: World, i: u64, m: base.Mail, c: base.ControlMsg) {
+    match c {
+        .Seal { generation } => {
+            let a = w.machines[i].seal.ask(w.machines[i].node, m.from, m.id, generation)
+            // A sealed machine has no part in an older cluster any more.
+            if !w.machines[i].seal.allows(w.machines[i].state.generation) { w.machines[i].rafts = []; w.machines[i].led = 0 }
+            let o = base.Out.new(m.to)
+            o.reply(m.from, m.id, .Control { m: move a })
+            w.net.add(move o.mail)
+        }
+        .Newer { s } => if (s.generation, s.ver) > (w.machines[i].state.generation, w.machines[i].state.ver) && w.machines[i].seal.allows(s.generation) { learn(mut w, i, s.clone()) },
+        _ => {}
+    }
+}
+
+priv fn judge(mut w: World, i: u64, e: base.LogEv) {
+    match e {
+        .Start { at, checkpoint } => {
+            if at.index > w.truth.len() || (at.index > 0 && w.truth[at.index - 1].pos != at) { blame(mut w, "started from something unconfirmed") }
+            if at.index > 0 && checkpoint.is_none() { blame(mut w, "started without its checkpoint") }
+            w.machines[i].told = at.index
+        }
+        .Committed { entries } => {
+            let news = w.machines[i].state.clone()
+            for e in entries {
+                if e.pos.index != w.machines[i].told + 1 { blame(mut w, "confirmed out of order"); return }
+                w.machines[i].told += 1
+                if e.pos.index > w.truth.len() { w.truth.push(e.clone()) }
+                else if base.encode(e) != base.encode(w.truth[e.pos.index - 1]) { blame(mut w, "machine $i confirmed another entry ${e.pos.index}: ${e.pos.term} instead of ${w.truth[e.pos.index - 1].pos.term}") }
+                if e.op is .Voters { voters } { news.voters = voters.clone() }
+            }
+            if news.voters != w.machines[i].state.voters { news.ver = cluster_at(w, w.machines[i].told).ver; if news.ver > w.machines[i].state.ver { learn(mut w, i, move news) } }
+        }
+        .Led { term } => {
+            if w.machines[i].told < w.truth.len() { blame(mut w, "leads without every confirmed change") }
+            w.machines[i].led = term
+        }
+        .Lost { .. } => { w.machines[i].led = 0 }
+        _ => {}
+    }
+}
+
+priv fn cluster_at(w: World, index: u64) -> base.Cluster {
+    let c = base.Cluster.empty()
+    replay(mut c, w.truth.slice(0, index))
+    c
+}
+
+/// The leader writes a table, and then a checkpoint that names it.
+priv fn flush(mut w: World, i: u64, mut t: std.Tape) {
+    if w.making.is_some() || w.machines[i].told < 30 { return }
+    let at = w.truth[w.machines[i].told - 1 - t.pick(3)].pos
+    if w.kept.len() > 0 && at.index <= w.kept[w.kept.len() - 1].0.index { return }
+    w.stamp += 1
+    w.making = .Some((w.machines[i].node, at, w.stamp, w.machines[i].led))
+    store(mut w, i, w.stamp, .Table, [1, 2, 3, 4, 5])
+}
+priv fn store(mut w: World, i: u64, id: u64, kind: base.BlobKind, move data: Vec<u8>) {
+    let o = base.Out.new(base.at(w.machines[i].node, .Meta))
+    let session = base.leader_session(w.machines[i].state.generation, std.num.max(w.machines[i].led, 1))
+    o.send(base.at(o.me.node, .Blob), id, .Read, .BlobReq { r: .Put { session, kind, owner: [115], data: move data } })
+    w.net.add(move o.mail)
+}
+
+priv fn on_flushed(mut w: World, i: u64, id: u64, r: base.BlobRsp) {
+    let .Some((node, at, n, term)) = w.making else { return }
+    if node != w.machines[i].node || n != id { return }
+    let .Stored { blob, .. } = r else { w.making = .None; return }
+    if blob.len == 5 {
+        w.stamp += 1
+        w.making = .Some((node, at, w.stamp, term))
+        let table = base.TableRef { blob, level: 0, lo: [], hi: [], rows: at.index, tag: base.FIRST_TAG }
+        let c = base.Checkpoint { ver: at.index, at, tag: base.FIRST_TAG, tables: [move table], packs: [], rest: [0, 0], cluster: cluster_at(w, at.index), kept: [] }
+        store(mut w, i, w.stamp, .Checkpoint, base.encode(c))
+        return
+    }
+    w.making = .None
+    // Only a leader's word counts. In s0 that takes a confirmed `Edit`.
+    if w.machines[i].led != term || term == 0 { return }
+    w.kept.push((at, blob))
+    for k in 0..w.machines.len() {
+        if !w.machines[k].on || w.machines[k].told < at.index || w.machines[k].rafts.is_empty() { continue }
+        let o = base.Out.new(base.at(w.machines[k].node, .Meta))
+        o.send(base.at(o.me.node, .Log), 0, .Read, .LogReq { r: .Trim { at, checkpoint: blob } })
+        w.net.add(move o.mail)
+    }
+    // Two are kept, and the pieces that the older one needs.
+    if w.kept.len() < 3 { return }
+    let drop = w.kept[0].1.id
+    w.kept.drop_front(1)
+    let since = w.kept[0].0.index
+    let ids: Vec<base.BlobId> = [drop]
+    for d in w.machines[0].state.disks {
+        let .Holds { shards, .. } = tell(mut w, d.id, .Holds { after: FROM, max: 100000 }) else { continue }
+        for h in shards { if (h.kind is .Piece) && (base.decode<raft.Span>(h.owner) ?? raft.Span { term: 0, prev: NIL, last: base.LogPos { term: 0, index: 1 << 60 } }).last.index <= since && !ids.contains(h.blob.id) { ids.push(h.blob.id) } }
+    }
+    for d in w.machines[0].state.disks { let _ = tell(mut w, d.id, .Free { ids: ids.clone() }) }
+}
+
+priv fn tell(mut w: World, disk: u32, move r: base.DiskReq) -> base.DiskRsp {
+    let to = base.at_lane(disk / 100, .Disk, disk)
+    let o = base.Out.new(to)
+    w.disks.on_mail(w.now, base.Mail { from: base.at(0, .Client), to, id: 1, class: .Read, msg: .DiskReq { r: move r } }, mut o)
+    if o.mail.is_empty() { return .Missing }
+    if o.mail[0].msg is .DiskRsp { r: x } { x.clone() } else { .Missing }
+}
+
+// ---- Running
+
+priv fn deliver(mut w: World, move m: base.Mail) {
+    let i = m.to.node.to_u64()
+    if i >= w.machines.len() || !w.machines[i].on { return }
+    let o = base.Out.new(m.to)
+    let now = w.now
+    // Answers go to the role that asked, and only a restore talks to disks and other machines as `Restore`.
+    match m.to.role {
+        .Log => { for r in mut w.machines[i].rafts { r.on_mail(now, m.clone(), mut o) } }
+        .Restore => { for r in mut w.machines[i].restores { r.on_mail(now, m.clone(), mut o) } }
+        .Blob => w.machines[i].blob.on_mail(now, move m, mut o),
+        .Disk => w.disks.on_mail(now, move m, mut o),
+        .Wal => {
+            let .WalReq { r } = m.msg else { return }
+            wal_do(mut w.machines[i].wal, r)
+            o.reply(m.from, m.id, .WalRsp { r: .Saved { last: end_of(w.machines[i].wal.start, w.machines[i].wal.entries) } })
+        }
+        .Control => if m.msg is .Control { m: c } { on_control(mut w, i, m, c) },
+        .Meta => match m.msg {
+            .LogEv { e } => judge(mut w, i, e),
+            .BlobRsp { r } => on_flushed(mut w, i, m.id, r),
+            _ => {}
+        },
+        _ => {}
+    }
+    w.net.add(move o.mail)
+}
+
+priv fn tick(mut w: World, ms: u64) {
+    w.now = base.Now { mono: w.now.mono + ms * 1000, wall: w.now.wall + ms }
+    let now = w.now
+    let sent: Vec<base.Mail> = []
+    for x in mut w.machines {
+        if !x.on { continue }
+        for r in mut x.rafts { let o = base.Out.new(base.at(x.node, .Log)); r.on_time(now, mut o); sent.append_move(move o.mail) }
+        for r in mut x.restores { let o = base.Out.new(base.at(x.node, .Restore)); r.on_time(now, mut o); sent.append_move(move o.mail) }
+        let o = base.Out.new(base.at(x.node, .Blob))
+        x.blob.on_time(now, mut o)
+        sent.append_move(move o.mail)
+    }
+    w.net.add(move sent)
+}
+
+priv fn stop(mut w: World, i: u64) {
+    w.machines[i].on = false
+    w.machines[i].led = 0
+    w.net.crash(w.machines[i].node)
+    if w.making is .Some(x) && x.0 == w.machines[i].node { w.making = .None }
+}
+/// Back on, with whatever is on its disks. A restore that was running is forgotten.
+priv fn start(mut w: World, i: u64) {
+    if w.dead.contains(i.to_u32()) { return }
+    let x = w.machines[i].node
+    w.machines[i].on = true
+    w.machines[i].restores = []
+    w.machines[i].blob = blob.Blob.new(base.at(x, .Blob), w.machines[i].state.clone(), w.now.mono)
+    w.machines[i].told = 0
+    let live = !w.machines[i].rafts.is_empty()
+    w.machines[i].rafts = []
+    if live { w.machines[i].rafts.push(raft.Raft.new(w.machines[i].voter, found(w.machines[i].wal), w.machines[i].state, w.now.mono + i)) }
+}
+
+priv fn leading(w: World) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..w.machines.len() {
+        if !w.machines[i].on || w.machines[i].led == 0 { continue }
+        if best is .Some(b) && w.machines[b].led > w.machines[i].led { continue }
+        best = .Some(i)
+    }
+    best
+}
+priv fn to_log(mut w: World, i: u64, id: u64, move r: base.LogReq) {
+    let o = base.Out.new(base.at(w.machines[i].node, .Meta))
+    o.send(base.at(o.me.node, .Log), id, .Read, .LogReq { r: move r })
+    w.net.add(move o.mail)
+}
+priv fn write(mut w: World, i: u64, n: u64) {
+    let ops: Vec<base.Op> = []
+    for _ in 0..n { w.stamp += 1; ops.push(.Fence { n: w.stamp }) }
+    to_log(mut w, i, w.machines[i].led, .Propose { ops: move ops })
+}
+
+priv fn step(mut w: World, mut t: std.Tape) {
+    match t.pick(40) {
+        0 | 1 | 2 => tick(mut w, 10),
+        3 => tick(mut w, 100),
+        4 | 5 | 6 => for i in 0..w.machines.len() { if w.machines[i].on && w.machines[i].led != 0 && t.pick(2) == 0 { write(mut w, i, 1 + t.pick(3)) } },
+        7 => if leading(w) is .Some(i) { flush(mut w, i, mut t) },
+        8 => match t.pick(12) {
+            0 | 1 => { let i = t.pick(4); if w.machines[i].on { stop(mut w, i) } }
+            2 | 3 | 4 | 5 => for i in 0..4 { if !w.machines[i].on { start(mut w, i); break } },
+            6 => { w.net.cut = if w.net.cut.is_empty() { [t.pick(4).to_u32()] } else { [] } }
+            7 | 8 => { w.net.cut = [] }
+            _ => if w.plan.moves && leading(w) is .Some(i) {
+                // The fourth machine takes the place of another voter, or gives it back.
+                let v: Vec<base.Voter> = []
+                let skip = t.pick(4)
+                for k in 0..4u64 { if k != skip { v.push(w.machines[k].voter) } }
+                to_log(mut w, i, 0, .SetVoters { voters: move v })
+            },
+        },
+        _ => for _ in 0..6 { if w.net.next(mut t) is .Some(m) { deliver(mut w, move m) } },
+    }
+}
+
+/// The process ends, and its log disk is empty afterwards.
+priv fn lose_log(mut w: World, i: u64) {
+    let on = w.machines[i].on
+    stop(mut w, i)
+    w.machines[i].wal = no_wal()
+    w.machines[i].rafts = []
+    if on { start(mut w, i) }
+}
+
+/// Puts a new restore on a machine, in place of what ran there.
+priv fn restore_on(mut w: World, wish: u64) {
+    let i = wish
+    while w.dead.contains(i.to_u32()) { i = (i + 1) % 4 }
+    lose_log(mut w, i)
+    start(mut w, i)
+    let r = Restore.new(base.at(w.machines[i].node, .Restore), w.machines[i].state, false)
+    r.flaw = w.plan.flaw
+    r.gone = w.dead.clone()
+    w.machines[i].restores = [move r]
+}
+
+/// A finished restore becomes the first voter of its generation. Until then nothing checks the log it found.
+priv fn finish(mut w: World) {
+    for i in 0..w.machines.len() {
+        if w.machines[i].restores.is_empty() || !w.machines[i].on { continue }
+        let r = w.machines[i].restores[0].clone()
+        if r.phase is .Failed { w.gave_up += 1; w.last = r.report(); w.machines[i].restores = []; continue }
+        let .Some(s) = r.finished() else { continue }
+        let .Some(v) = r.voter else { blame(mut w, "no voter"); return }
+        if s.map_ver < first_map(s.generation) || s.voters != [v] { blame(mut w, "wrong cluster state") }
+        w.done += 1
+        if r.known.generation + 1 < r.generation { w.adopted += 1 }
+        w.machines[i].restores = []
+        // Sealed meanwhile by a later restore: then it must not start. The next one knows this one's log.
+        if !w.machines[i].seal.allows(s.generation) { continue }
+        w.machines[i].voter = v
+        w.machines[i].led = 0
+        w.machines[i].told = 0
+        learn(mut w, i, s.clone())
+        w.machines[i].rafts = [raft.Raft.new(v, found(w.machines[i].wal), s, w.now.mono + i)]
+    }
+}
+
+priv fn play(plan: Plan, mut t: std.Tape) -> World {
+    let w = world(plan)
+    for n in 0..plan.steps * 8 {
+        if n >= plan.steps && !w.truth.is_empty() { break }
+        step(mut w, mut t)
+        if !w.bad.is_empty() { return move w }
+    }
+    // A cluster that never confirmed anything has nothing to bring back.
+    if w.truth.is_empty() { return move w }
+    for _ in 0..plan.rounds { disaster(mut w, mut t); if !w.bad.is_empty() { break } }
+    w
+}
+
+/// Two or three of the logs go, and the operator restores until some cluster goes on.
+priv fn disaster(mut w: World, mut t: std.Tape) {
+    let plan = w.plan
+    let from = w.truth.len()
+    // A machine that keeps its log may go on leading for a while.
+    let spared = t.pick(6)
+    for i in 0..4u64 {
+        // One voter alone, after a restore: only its own loss is a disaster.
+        if i == spared && (w.machines[i].state.voters.len() > 1 || w.machines[i].led == 0) { continue }
+        // Too early: some voters are still fine, and the old cluster is at work.
+        if plan.early && t.pick(3) != 0 { continue }
+        lose_log(mut w, i)
+        if plan.wipe && i < 3 { w.disks.wipe(w.machines[i].voter.log_disk) }
+    }
+    w.net.cut = []
+    for _ in 0..plan.dead {
+        let i = t.pick(4)
+        if !w.dead.contains(i.to_u32()) { stop(mut w, i); w.dead.push(i.to_u32()) }
+    }
+    let first = t.pick(4)
+    restore_on(mut w, first)
+    let second = (first + 1 + t.pick(3)) % 4
+    let when = t.pick(120)
+    let crash = t.pick(300)
+    let calm: u64 = 0
+    let most: u64 = if w.dead.len() > 1 { 800 } else { 12000 }
+    for n in 0..most {
+        // Machines that were off come back, sooner or later.
+        if n == 60 { for i in 0..4u64 { if !w.machines[i].on { start(mut w, i) } } }
+        if plan.two && n == when && w.machines[second].restores.is_empty() && !w.dead.contains(second.to_u32()) { restore_on(mut w, second) }
+        if plan.two && n == crash && t.pick(2) == 0 { if !w.dead.contains(first.to_u32()) { stop(mut w, first); start(mut w, first) } }
+        for _ in 0..60 { if w.net.next(mut t) is .Some(m) { deliver(mut w, move m) } }
+        tick(mut w, if t.pick(4) == 0 { 100 } else { 10 })
+        finish(mut w)
+        if !w.bad.is_empty() { return }
+        for i in 0..4u64 { if w.machines[i].on && w.machines[i].led != 0 && t.pick(4) == 0 { write(mut w, i, 1) } }
+        if n <= crash || n <= when { continue }
+        let busy = false
+        let lead = false
+        let top: u64 = 0
+        for x in w.machines { top = std.num.max(top, x.seal.over) }
+        for x in w.machines { if !x.restores.is_empty() { busy = true }; if x.led != 0 && x.state.generation == top && w.truth.len() > from { lead = true } }
+        if busy { continue }
+        if lead { calm += 1; if calm > 40 { return }; continue }
+        // The operator tries again, on a machine that knows little.
+        if n % 50 == 0 && plan.again { restore_on(mut w, t.pick(4)) }
+    }
+    // With so much gone, saying no is right. Going on without something confirmed is not.
+    if w.dead.len() > 1 { return }
+    blame(mut w, "no cluster after a long time, ${w.truth.len()} confirmed, ${picture(w)}")
+}
+priv fn picture(w: World) -> str {
+    let out = "last ${w.last}"
+    for x in w.machines {
+        out.push("\n  ${x.node} on ${x.on} led ${x.led} gen ${x.state.generation} over ${x.seal.over} rafts ${x.rafts.len()} told ${x.told} wal ${x.wal.start.index}+${x.wal.entries.len()} voters ${x.state.voters}")
+        for r in x.restores { out.push(" ${r.report()} ${r.why}") }
+    }
+    out
+}
+
+priv struct Count { empty: u64, done: u64, gave_up: u64, adopted: u64, confirmed: u64, kept: u64 }
+priv fn none() -> Count { Count { empty: 0, done: 0, gave_up: 0, adopted: 0, confirmed: 0, kept: 0 } }
+priv fn runs(name: str, plan: Plan, seed: u64, n: u64, mut c: Count) -> verify.Proof<()> {
+    verify.check(.{ name: name.clone(), seed, trials: n, shrink_replays: 0 }) { mut t =>
+        let w = play(plan, mut t)
+        c.done += w.done
+        c.gave_up += w.gave_up
+        c.adopted += w.adopted
+        c.confirmed += w.truth.len()
+        if w.truth.is_empty() { c.empty += 1 }
+        if w.kept.len() > 0 { c.kept += 1 }
+        t.show("why", w.bad)
+        w.bad.is_empty()
+    }
+}
+/// Runs that must hold. Also shows how often the hard cases came up.
+priv fn holds(name: str, plan: Plan, seed: u64, n: u64) -> Count needs { std.test.Asserts } {
+    let c = none()
+    runs(name, plan, seed, n, mut c).assert_ok()
+    often(c.empty * 10 < n, "$name: ${c.empty} of $n runs confirmed nothing")
+    c
+}
+priv fn often(ok: bool, what: str) needs { std.test.Asserts } { if !ok { std.test.assert_eq(what, "", "too rare") } }
+priv fn shown(c: Count) -> str { "done ${c.done}, gave up ${c.gave_up}, went on from another ${c.adopted}, confirmed ${c.confirmed}, with checkpoint ${c.kept}, empty ${c.empty}" }
+
+test "every log lost at any moment: one restore, nothing confirmed is missing" {
+    let c = holds("one", Plan { two: false, ..PLAN }, 1, 150)
+    often(c.done >= 150 && c.kept > 30, shown(c))
+}
+test "two restores at once, one of which may crash: only one cluster goes on" {
+    let c = holds("two", PLAN, 2, 150)
+    often(c.adopted > 50 && c.gave_up > 25, shown(c))
+}
+test "the voters' log disks are gone as well" {
+    let c = holds("wipe", Plan { wipe: true, ..PLAN }, 3, 150)
+    often(c.done >= 150, shown(c))
+}
+test "the same twice: the second restore finds what the first cluster confirmed" {
+    let c = holds("twice", Plan { rounds: 2, ..PLAN }, 4, 150)
+    often(c.done >= 150, shown(c))
+}
+test "a restore while the old cluster is still at work" {
+    let c = holds("early", Plan { early: true, ..PLAN }, 6, 150)
+    often(c.done >= 150, shown(c))
+}
+test "one machine is gone for good, with all its disks" {
+    let c = holds("dead", Plan { dead: 1, ..PLAN }, 7, 150)
+    often(c.done >= 150, shown(c))
+}
+test "two of four machines are gone: it says so, or loses nothing" {
+    let c = holds("half", Plan { dead: 2, ..PLAN }, 8, 150)
+    often(c.done >= 20 && c.gave_up > 100, shown(c))
+}
+
+priv fn caught(name: str, plan: Plan) needs { std.test.Asserts } { let c = none(); verify.breaks(name, runs(name, plan, 5, 3000, mut c), .{}).assert_caught() }
+
+test "mistake: nobody is sealed" { caught("NoSeal", Plan { flaw: .NoSeal, ..PLAN }) }
+test "mistake: the disks still take old writes" { caught("NoFence", Plan { flaw: .NoFence, early: true, ..PLAN }) }
+test "mistake: the old voters aren't asked again" { caught("NoCheck", Plan { flaw: .NoCheck, ..PLAN }) }
+test "mistake: the oldest checkpoint" { caught("OldCheckpoint", Plan { flaw: .OldCheckpoint, two: false, ..PLAN }) }
+test "mistake: the log after the checkpoint is forgotten" { caught("NoPieces", Plan { flaw: .NoPieces, ..PLAN }) }
+test "mistake: voters that only the log names aren't sealed" { caught("FirstVoters", Plan { flaw: .FirstVoters, ..PLAN }) }
+test "mistake: too many disks are missing, and it goes on" { caught("NeverUnsure", Plan { flaw: .NeverUnsure, dead: 2, wipe: true, two: false, steps: 400, ..PLAN }) }

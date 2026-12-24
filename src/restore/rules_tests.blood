@@ -1,0 +1,125 @@
+namespace restore
+
+priv fn four() -> base.Cluster {
+    let c = place.example(4, 4)
+    place.set_voters(mut c, [voter(1, 0), voter(2, 1), voter(3, 2)])
+    c
+}
+
+priv fn agreed(m: base.ControlMsg) -> Option<u64> { if m is .Sealed { generation, .. } { .Some(generation) } else { .None } }
+priv fn mail(name: u64, round: u64) -> u64 { (name << ROUNDS) | round }
+test "a machine's promise: a number belongs to one restore, and a higher one ends the lower" {
+    let (a, b) = (base.at(0, .Restore), base.at(1, .Restore))
+    let one: u32 = 7
+    let s = Seal.new()
+    assert s.allows(0)
+    // Round 1 and round 2 of the same restore are the same restore.
+    assert agreed(s.ask(one, a, mail(9, 1), 0)) == .Some(0)
+    assert agreed(s.ask(one, a, mail(9, 2), 0)) == .Some(0)
+    assert !s.allows(0) && s.allows(1)
+    // The same number for another machine, or for a later restore on the same one.
+    assert agreed(s.ask(one, b, mail(9, 1), 0)) == .None
+    assert agreed(s.ask(one, a, mail(10, 1), 0)) == .None
+    assert agreed(s.ask(one, b, mail(5, 1), 3)) == .Some(3)
+    // The first one is over now, and hears so.
+    assert agreed(s.ask(one, a, mail(9, 3), 0)) == .Some(3)
+    assert s.allows(4) && !s.allows(3)
+    // A number that can't be is refused, and changes nothing.
+    assert agreed(s.ask(one, a, 1, 0xffffffffffffffff)) == .None
+    assert s.over == 4
+}
+
+test "terms, map versions and voter numbers of generations never meet" {
+    for g in 1..GENERATIONS {
+        assert first_term(g) > first_term(g - 1) && first_map(g) > first_map(g - 1)
+        assert base.leader_session(g, first_term(g)) >= base.LEADER_SESSION
+    }
+    assert first_voter(1, []) == (1 << 20) | 1
+    assert first_voter(1, [voter(0x100001, 0)]) == 0x100002
+}
+
+test "a majority of the machines, not of the log disks" {
+    let v: Vec<base.Voter> = [voter(1, 0), voter(2, 1), voter(3, 2)]
+    assert !is_most(v, [0], []) && is_most(v, [0, 1], []) && is_most(v, [0], [2]) && !is_most(v, [3, 4, 5], [])
+    assert !is_most([voter(1, 0), voter(2, 1)], [0], [])
+    assert !is_most([], [0, 1], [])
+}
+
+test "which missing disks may hide a part of the log" {
+    let c = four()
+    assert !hidden(c, c.voters, [], false)
+    // Any one machine, but not two.
+    for n in 0..4u32 { assert !hidden(c, c.voters, [n * 100, n * 100 + 1, n * 100 + 2, n * 100 + 3], false) }
+    let two: Vec<u32> = []
+    for d in c.disks { if d.node < 2 { two.push(d.id) } }
+    assert hidden(c, c.voters, two, false)
+}
+
+/// `hidden` against every way to lose the disks: if it says no, the shards that a confirmed piece must have
+/// left on the others can be read, whichever they are.
+priv fn never_hidden(broken: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "hidden", seed: 31, trials: 3000 }) { mut t =>
+        let c = place.example(3 + t.pick(4).to_u32(), 1 + t.pick(4).to_u32())
+        let vs: Vec<base.Voter> = []
+        for i in 0..3u32 { vs.push(voter(i + 1, i)) }
+        let unread: Vec<u32> = []
+        for d in c.disks { if t.pick(4) == 0 { unread.push(d.id) } }
+        if !broken && hidden(c, vs, unread, false) { return true }
+        // What a piece has when it counts: synced shards that are safe without any `promise` machines.
+        for g in c.groups {
+            let synced: Vec<bool> = []
+            for _ in g.disks { synced.push(t.pick(5) != 0) }
+            // `Blob` also keeps enough of it off the voters' disks, where the group has that many others.
+            let apart: u64 = 0
+            let could: u64 = 0
+            for i in 0..g.disks.len() {
+                if vs.any({ v => v.log_disk == g.disks[i] || v.note_disk == g.disks[i] }) { continue }
+                could += 1
+                if synced[i] { apart += 1 }
+            }
+            if !place.safe(c, g.code, g.disks, synced, c.promise) || (could >= g.code.data() && apart < g.code.data()) { continue }
+            let left: u64 = 0
+            for i in 0..g.disks.len() { if synced[i] && !unread.contains(g.disks[i]) { left += 1 } }
+            if left < g.code.data() { return false }
+        }
+        true
+    }
+}
+test "nothing confirmed is hidden when it says so" {
+    never_hidden(false).assert_ok()
+    verify.breaks("missing disks don't count", never_hidden(true), .{}).assert_caught()
+}
+
+test "the log is cut into pieces that join to the same log" {
+    verify.check(.{ name: "chain", seed: 32, trials: 500 }) { mut t =>
+        let at = base.LogPos { term: 3, index: 10 }
+        // The last one is the leader's own. Without it, its pieces count for nothing.
+        let es: Vec<base.Entry> = []
+        for i in 0..t.pick(40) { es.push(base.Entry { pos: base.LogPos { term: 4, index: 11 + i }, tag: base.FIRST_TAG, op: if t.pick(3) == 0 { .Voters { voters: [voter(1, 0), voter(2, 1)] } } else { .Fence { n: i } } }) }
+        es.push(base.Entry { pos: base.LogPos { term: 5, index: 11 + es.len() }, tag: base.FIRST_TAG, op: .Noop })
+        let ps = chain(at, 5, es, 1 + t.pick(400))
+        base.encode(raft.join(at, ps)) == base.encode(es)
+    }.assert_ok()
+}
+
+test "the new generation: its voter comes last, and one job keeps the cleanup still" {
+    let c = four()
+    let last = base.LogPos { term: 9, index: 20 }
+    for g in 1..3u64 {
+        let new = opening(last, g, c.jobs, voter(first_voter(g, c.voters), 1))
+        assert new[0].pos == base.LogPos { term: first_term(g), index: last.index + 1 }
+        assert new[new.len() - 1].op is .Voters { .. }
+        replay(mut c, new)
+        last = new[new.len() - 1].pos
+        assert c.generation == g && c.map_ver >= first_map(g) && c.voters.len() == 1 && c.jobs.len() == 1 && c.jobs[0].kind == JOB
+    }
+}
+
+test "the voter sits on disks that can be read" {
+    let c = four()
+    assert seat(c, 1, 9, []) == .Some(base.Voter { id: 9, node: 1, log_disk: 100, note_disk: 101 })
+    let .Some(v) = seat(c, 1, 9, [100]) else { assert false; return }
+    assert v.log_disk != 100 && v.log_disk / 100 == 1 && v.note_disk != v.log_disk
+    assert seat(c, 1, 9, [100, 101, 102, 103]).is_none()
+    assert seat(c, 77, 9, []).is_none()
+}
