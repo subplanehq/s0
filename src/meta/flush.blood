@@ -1,0 +1,627 @@
+/// The leader's background work: one job at a time, in small steps, so that requests never wait long.
+///
+/// ```text
+/// flush:  Freeze (entry) ─► Resolve (entries) ─► packs ─► tables ─► checkpoint ─► Edit (entry)
+/// merge:                                         tables of two levels ─► tables ─► checkpoint ─► Edit (entry)
+/// ```
+/// - `Freeze` is an entry, so every voter sets the same rows aside, and any of them can finish the flush.
+/// - A job that loses its leader leaves only blobs that no table list names. Cleanup finds them.
+/// - Nothing is dropped from memory or from the log before the `Edit` that names the new tables is confirmed.
+namespace meta
+
+pub struct Tune {
+    /// Recent writes are flushed at this size,
+    pub flush_bytes: u64 = 536870912
+    /// or this long after the first one, in microseconds.
+    pub flush_after: u64 = 60_000_000
+    /// How long an old checkpoint is kept, in milliseconds.
+    pub keep_ms: u64 = 86_400_000
+    /// A table or pack is closed from this size on. The last row may make it a little larger.
+    pub table_bytes: u64 = 33554432
+    pub pack_bytes: u64 = 33554432
+    /// This many flushes are merged into level 1.
+    pub fresh_runs: u64 = 4
+    /// What level 1 may hold. Each further level holds ten times more.
+    pub level_bytes: u64 = 268435456
+    /// Rows and bytes that one step looks at, and steps in a turn.
+    pub rows: u64 = 4096
+    pub bytes: u64 = 1048576
+    pub steps: u64 = 4
+}
+
+/// Smaller bodies stay in their row. Naming a place in a pack takes about as much.
+const SMALL: u64 = 128
+const LEVELS: u32 = 7
+/// Rows that are looked up in tables at a time, and the most extents one entry names.
+const LOOK: u64 = 512
+const EXTENTS: u64 = 4096
+/// How long a write may take before it is tried again, and the pause after a failure.
+const WRITING: u64 = 60_000_000
+const PAUSE: u64 = 1_000_000
+/// The body of a row that stays where it is.
+const STAYS: u64 = std.u64.MAX
+
+/// The number that marks the actor's own entries. Nobody waits for them, and they don't make a flush necessary.
+pub const OWN: base.ReqId = base.ReqId { session: 0, seq: std.u64.MAX, client: (0, 0) }
+
+priv enum Step { Resolve, Pack, Rows, Merge, Sum, Publish, Done }
+
+/// A blob on its way to the store.
+priv struct Put { id: u64, kind: base.BlobKind, data: Vec<u8>, at: u64, idle: bool, lo: Vec<u8>, hi: Vec<u8>, rows: u64, live: u64 }
+
+/// Tables that follow each other, read a stretch at a time.
+priv struct Source { tables: Vec<base.TableRef>, at: u64, block: u64 }
+priv struct Span { id: u64, src: u64, blob: base.BlobId, first: u64, end: u64, off: u64, len: u64, data: Vec<u8>, at: u64 }
+
+pub struct Job {
+    step: Step
+    put: Option<Put> = .None
+    /// The level of the new tables.
+    level: u32
+    edit: base.Edit
+    b: table.Builder
+    /// Frozen rows up to here are looked up, are in a pack, and are in a table.
+    looked: Vec<u8> = []
+    packed: Vec<u8> = []
+    built: Vec<u8> = []
+    pb: table.PackBuilder
+    /// Whose bodies are in the pack: bucket and key. It goes behind the bodies, for `repack`.
+    owners: Vec<(u64, Vec<u8>)> = []
+    owner_bytes: u64 = 0
+    /// Where each body between `built` and `packed` went.
+    spots: Vec<(u64, u32)> = []
+    spot: u64 = 0
+    pack: Option<base.BlobRef> = .None
+    m: table.Merge
+    src: Vec<Source> = []
+    span: Option<Span> = .None
+}
+
+priv const NO_BLOB: base.BlobRef = base.BlobRef { id: base.BlobId { session: 0, seq: 0 }, group: 0, code: .C44, unit: 0, len: 0 }
+
+priv fn Job.new(s: State, step: Step, level: u32, flushed: base.LogPos) -> Job {
+    Job {
+        step, level, b: table.Builder.new(), pb: table.PackBuilder.new(), m: table.Merge.new(0, false),
+        edit: base.Edit { base: s.ver, flushed, add: [], drop: [], packs: [], drop_packs: [], checkpoint: NO_BLOB },
+    }
+}
+
+// ---- Choosing
+
+/// Tables to merge: the sources, newest first, and the level of the result.
+pub struct Plan { pub src: Vec<Vec<base.TableRef>>, pub level: u32, pub forget: bool }
+
+priv fn overlaps(t: base.TableRef, lo: Vec<u8>, hi: Vec<u8>) -> bool { !(std.bytes.cmp(t.hi, lo) is .Less) && !(std.bytes.cmp(t.lo, hi) is .Greater) }
+priv fn of_level(tables: Vec<base.TableRef>, n: u32) -> Vec<base.TableRef> {
+    let out: Vec<base.TableRef> = []
+    for t in tables { if t.level == n { out.push(t.clone()) } }
+    out
+}
+
+pub fn choose(tables: Vec<base.TableRef>, tune: Tune) -> Option<Plan> {
+    let src: Vec<Vec<base.TableRef>> = []
+    let into: u32 = 0
+    for r in runs(tables) { if tables[r.0].level == 0 { src.push(tables[r.0..r.1].to_vec()) } }
+    if src.len() >= tune.fresh_runs { into = 1 } else {
+        src = []
+        let room = tune.level_bytes
+        for n in 1..LEVELS - 1 {
+            let here = of_level(tables, n)
+            let size: u64 = 0
+            for t in here { size += t.blob.len }
+            if size > room {
+                // The one that drags the fewest bytes along, for its size.
+                let below = of_level(tables, n + 1)
+                let best: u64 = 0
+                let cost = std.u64.MAX
+                for i in 0..here.len() {
+                    let c: u64 = 0
+                    for t in below { if overlaps(t, here[i].lo, here[i].hi) { c += t.blob.len } }
+                    let per = c * 16 / std.num.max(here[i].blob.len, 1)
+                    if per < cost { cost = per; best = i }
+                }
+                src = [[here[best].clone()]]
+                into = n + 1
+                break
+            }
+            room *= 10
+        }
+    }
+    if into == 0 { return .None }
+    let lo = src[0][0].lo.clone()
+    let hi = src[0][0].hi.clone()
+    for s in src { for t in s {
+        if std.bytes.cmp(t.lo, lo) is .Less { lo = t.lo.clone() }
+        if std.bytes.cmp(t.hi, hi) is .Greater { hi = t.hi.clone() }
+    } }
+    let below: Vec<base.TableRef> = []
+    // A delete mark has done its work only if nothing older is left out that it could still hide.
+    let forget = true
+    for t in tables {
+        if !overlaps(t, lo, hi) { continue }
+        if t.level == into { below.push(t.clone()) } else if t.level > into { forget = false }
+    }
+    if !below.is_empty() { src.push(move below) }
+    .Some(Plan { src: move src, level: into, forget })
+}
+
+/// Picks the next job, if there is one.
+priv fn begin(mut a: Meta, now: base.Now) fails { Wait, Broken } {
+    if a.own != 0 || a.job.is_some() { return }
+    let frozen: Option<(base.LogPos, Vec<u8>)> = if a.s.frozen is .Some(f) { .Some((f.at, f.settled.clone())) } else { .None }
+    if frozen is .Some(f) {
+        let j = Job.new(a.s, Step.Resolve, 0, f.0)
+        j.looked = f.1.clone()
+        a.job = .Some(move j)
+        return
+    }
+    let due = if a.dirty is .Some(t) { now.mono - t >= a.tune.flush_after } else { false }
+    if due || a.s.mem.bytes >= a.tune.flush_bytes { return log_own(mut a, now, [.Freeze]) }
+    // One is kept until the next one is old enough, so there is always one from that long ago.
+    if a.s.kept.len() > 1 && a.s.kept[1].at_ms + a.tune.keep_ms < now.wall { return log_own(mut a, now, [.Expire { ver: a.s.kept[1].ver }]) }
+    if choose(a.s.tables, a.tune) is .Some(p) {
+        let j = Job.new(a.s, Step.Merge, p.level, a.s.flushed)
+        j.m = table.Merge.new(p.src.len(), p.forget)
+        for s in p.src {
+            for t in s { j.edit.drop.push(t.blob.id) }
+            j.src.push(Source { tables: s.clone(), at: 0, block: 0 })
+        }
+        a.job = .Some(move j)
+        return
+    }
+    if !a.s.dropped.is_empty() { return sweep(mut a, now)? }
+}
+
+/// Logs an entry of the actor's own. The next job waits until it is confirmed.
+priv fn log_own(mut a: Meta, now: base.Now, effects: Vec<Effect>) {
+    a.own = new_id(mut a)
+    let pos = a.next_pos
+    a.next_pos += 1
+    let id = a.own
+    propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: [], effects: base.encode(effects) })
+}
+
+/// Removes what a dropped bucket left behind: uploads and their parts. Nobody can reach them any more.
+priv fn sweep(mut a: Meta, now: base.Now) fails { Wait, Broken } {
+    let id = a.s.dropped[0].0
+    let start = space(UPLOAD, id)
+    // `UPLOAD` and `PART` of one bucket aren't next to each other.
+    if std.bytes.starts_with(a.swept, start) || std.bytes.starts_with(a.swept, space(PART, id)) { start = a.swept.clone() }
+    let effects: Vec<Effect> = []
+    for kind in [UPLOAD, PART] {
+        if start[0] > kind { continue }
+        if start[0] < kind { start = space(kind, id) }
+        let sc = Scan.new(a.s, start.clone(), past(space(kind, id)), std.u64.MAX)
+        while effects.len() < LOOK {
+            let r = sc.next(a.s, mut a.c) catch {
+                Wait { .. } => {
+                    if effects.is_empty() && !sc.at.is_empty() { a.swept = sc.at.clone() }
+                    fail Wait {}
+                }
+                _ => ?
+            }
+            let .Some(x) = r else { break }
+            if effects.is_empty() { a.swept = x.key.clone() }
+            effects.push(.Row { key: x.key.clone(), val: [], dead: true, born: false, old: .Dies })
+        }
+    }
+    if effects.is_empty() { effects.push(.Emptied { id }) }
+    log_own(mut a, now, effects)
+}
+
+// ---- Steps
+
+/// Goes on with the background work, as far as one turn may go.
+priv fn work(mut a: Meta, now: base.Now, mut out: base.Out) {
+    if a.term.is_none() || now.mono < a.rest_until { return }
+    for _ in 0..a.tune.steps {
+        if a.own != 0 || a.missing != 0 { return }
+        a.c.wants = []
+        let go: bool = try {
+            if a.job.is_none() { begin(mut a, now)? }
+            let .Some(j0) = std.mem.replace(mut a.job, .None) else { return }
+            let j = move j0
+            let r: Result<bool, Halt> = try { step(mut a, mut j, now, mut out)? } catch {
+                Wait { .. } => .Ok(false)
+                Broken { .. } => .Err(Halt {})
+            }
+            if r.is_err() { return pause(mut a, now) }
+            if j.step is .Done { return }
+            a.job = .Some(move j)
+            r is .Ok(true)
+        } catch {
+            Wait { .. } => false
+            Broken { .. } => return pause(mut a, now)
+        }
+        if !a.c.wants.is_empty() {
+            let wants = std.mem.take(mut a.c.wants)
+            a.missing = wants.len()
+            for w in wants { ask_block(mut a, w, 0, now, mut out) }
+            return
+        }
+        if !go { return }
+    }
+}
+priv struct Halt {}
+
+/// A table can't be read. Everything stays as it is, and the job starts over later.
+priv fn pause(mut a: Meta, now: base.Now) {
+    a.job = .None
+    a.rest_until = now.mono + PAUSE * 5
+}
+
+/// True if the next step can follow at once.
+priv fn step(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
+    if j.put is .Some(p) {
+        if (p.idle && now.mono - p.at > PAUSE) || now.mono - p.at > WRITING { send_put(mut a, mut j, now, mut out) }
+        return false
+    }
+    if j.span is .Some(x) {
+        if now.mono - x.at > SILENT { read_span(mut a, mut j, now, mut out) }
+        return false
+    }
+    match j.step {
+        .Resolve => resolve(mut a, mut j, now)?
+        .Pack => pack(mut a, mut j, now, mut out)
+        .Rows => build(mut a, mut j, now, mut out)
+        .Merge => merge(mut a, mut j, now, mut out)?
+        .Sum => {
+            let rest = if a.s.frozen is .Some(f) && j.edit.flushed.index > a.s.flushed.index { f.rest.clone() } else { a.s.base ?? a.s.rest() }
+            let data = base.encode(a.s.sum(j.edit, rest))
+            save(mut a, mut j, .Checkpoint, move data, 0, now, mut out)
+            j.step = Step.Publish
+            false
+        }
+        .Publish => {
+            a.own = new_id(mut a)
+            let id = a.own
+            propose(mut a, id, .Edit { e: j.edit.clone() })
+            j.step = Step.Done
+            false
+        }
+        .Done => false,
+    }
+}
+
+/// Finds what frozen rows replaced in tables, and logs it.
+priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Broken } {
+    let look: Vec<(Vec<u8>, Fate)> = []
+    if a.s.frozen is .Some(f) && !a.s.tables.is_empty() {
+        let full: Option<()> = try {
+            f.mem.rows.for_each_range(.Excluded(j.looked.clone()), .Unbounded) { k, c =>
+                if look.len() >= LOOK { fail Wait {} }
+                look.push((k.clone(), c.old.clone()))
+            }
+        }
+        let _ = full
+    }
+    if look.is_empty() {
+        j.step = Step.Pack
+        return true
+    }
+    let dead: Vec<base.Extent> = []
+    let fewer: Map<u64, (u64, u64)> = Map.new()
+    let waits = false
+    let last: Vec<u8> = []
+    for x in look {
+        last = x.0.clone()
+        if x.0[0] != CURRENT && x.0[0] != HISTORY && x.0[0] != PART { continue }
+        let r = in_tables(a.s, mut a.c, x.0) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+        let .Some(old) = r else { continue }
+        let w = lost(x.0, old.val, old.dead, x.1)
+        if w.objects > 0 {
+            let n = fewer.get_cloned(w.bucket) ?? (0, 0)
+            fewer.insert(w.bucket, (n.0 + w.objects, n.1 + w.bytes))
+        }
+        for e in w.extents { dead.push(e.clone()) }
+        if dead.len() >= EXTENTS { break }
+    }
+    if waits { fail Wait {} }
+    j.looked = last.clone()
+    if dead.is_empty() && fewer.is_empty() { return true }
+    let effects: Vec<Effect> = []
+    if !dead.is_empty() { effects.push(.Dead { extents: move dead }) }
+    fewer.for_each { b, n => effects.push(.Fewer { bucket: b, objects: n.0, bytes: n.1 }) }
+    // In one entry: whoever finishes this flush must not count these again.
+    effects.push(.Resolved { upto: move last })
+    log_own(mut a, now, effects)
+    false
+}
+
+priv fn body_of(key: [u8], val: Vec<u8>) -> Vec<base.Extent> {
+    if key[0] == CURRENT || key[0] == HISTORY { return (base.decode<base.Object>(val) catch { std.Malformed { .. } => return [] }).body.clone() }
+    if key[0] == PART { return (base.decode<base.Part>(val) catch { std.Malformed { .. } => return [] }).body.clone() }
+    []
+}
+
+/// Puts the small bodies of the next rows into a pack.
+priv fn pack(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool {
+    let bytes: u64 = 0
+    let rows: u64 = 0
+    let full = false
+    let more = false
+    let tune = a.tune.clone()
+    if a.s.frozen is .Some(f) {
+        let r: Option<()> = try {
+            f.mem.rows.for_each_range(.Excluded(j.packed.clone()), .Unbounded) { k, c =>
+                if rows >= tune.rows || bytes >= tune.bytes { more = true; fail Wait {} }
+                rows += 1
+                bytes += c.val.len()
+                let mine: u64 = 0
+                let spots: Vec<(u64, u32)> = []
+                if !c.dead {
+                    let body = body_of(k, c.val)
+                    for e in body { if e is .Inline { data } && data.len() >= SMALL { mine += data.len() } }
+                    if mine > 0 && j.pb.total() > 0 && j.pb.size() + j.owner_bytes + mine > tune.pack_bytes { full = true; fail Wait {} }
+                    for e in body {
+                        let .Inline { data } = e else { continue }
+                        spots.push(if data.len() >= SMALL && data.len() <= base.INLINE_MAX && j.pb.size() + data.len() + table.PACK_UNIT < base.BLOB_MAX { j.pb.add(data) } else { (STAYS, 0) })
+                    }
+                }
+                if mine > 0 {
+                    let n = name(k) catch { std.Malformed { .. } => Name { kind: 0, bucket: 0, key: [], rest: [] } }
+                    let same = if j.owners.last_view() is .Some(o) { o.0 == n.bucket && o.1 == n.key } else { false }
+                    if !same {
+                        j.owner_bytes += n.key.len() + 16
+                        j.owners.push((n.bucket, n.key.clone()))
+                    }
+                }
+                j.spots.append_move(move spots)
+                j.packed = k.clone()
+            }
+        }
+        let _ = r
+    }
+    if more && !full { return true }
+    j.step = Step.Rows
+    j.spot = 0
+    j.pack = .None
+    if j.pb.total() == 0 { return true }
+    let live = j.pb.total()
+    let data = std.mem.replace(mut j.pb, table.PackBuilder.new()).finish()
+    close_pack(mut data, std.mem.take(mut j.owners))
+    j.owner_bytes = 0
+    save(mut a, mut j, .Pack, move data, live, now, mut out)
+    false
+}
+
+/// Behind the bodies: the owners, their length and checksum.
+priv fn close_pack(mut data: Vec<u8>, owners: Vec<(u64, Vec<u8>)>) {
+    let list = base.encode(owners)
+    data.push_bytes(list)
+    data.push_u32_le(list.len().to_u32())
+    data.push_u32_le(std.hash.crc32(list))
+}
+pub const PACK_END: u64 = 8
+
+/// A row's value with its small bodies in the pack.
+priv fn in_pack(mut j: Job, key: [u8], val: Vec<u8>) -> Vec<u8> {
+    let blob = j.pack ?? NO_BLOB
+    let body = body_of(key, val)
+    let moved = false
+    for i in 0..body.len() {
+        let len = if body[i] is .Inline { data } { data.len() } else { continue }
+        let (off, crc) = j.spots[j.spot]
+        j.spot += 1
+        if off == STAYS { continue }
+        body[i] = .Packed { pack: blob, off, len, crc }
+        moved = true
+    }
+    if !moved { return val.clone() }
+    if key[0] == PART {
+        let p = base.decode<base.Part>(val) catch { std.Malformed { .. } => return val.clone() }
+        p.body = move body
+        return base.encode(p)
+    }
+    let o = base.decode<base.Object>(val) catch { std.Malformed { .. } => return val.clone() }
+    o.body = move body
+    base.encode(o)
+}
+
+/// Puts the rows whose bodies are packed into tables.
+priv fn build(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool {
+    let bytes: u64 = 0
+    let rows: u64 = 0
+    let tune = a.tune.clone()
+    let acked = a.s.acked
+    let at = j.built.clone()
+    let more = false
+    if a.s.frozen is .Some(f) && (std.bytes.cmp(at, j.packed) is .Less) {
+        let r: Option<()> = try {
+            f.mem.rows.for_each_range(.Excluded(at.clone()), .Included(j.packed.clone())) { k, c =>
+                if rows >= tune.rows || bytes >= tune.bytes || j.b.size() >= tune.table_bytes { more = true; fail Wait {} }
+                rows += 1
+                bytes += c.val.len()
+                j.built = k.clone()
+                if handled(k, acked) { return }
+                j.b.add(table.Row { key: k.clone(), pos: c.pos, dead: c.dead, val: if c.dead { [] } else { in_pack(mut j, k, c.val) } })
+            }
+        }
+        let _ = r
+    }
+    if more {
+        if j.b.size() < tune.table_bytes { return true }
+        close_table(mut a, mut j, now, mut out)
+        return false
+    }
+    j.spots = []
+    let left = false
+    if a.s.frozen is .Some(f) {
+        let r: Option<()> = try { f.mem.rows.for_each_range(.Excluded(j.packed.clone()), .Unbounded) { _, _ => left = true; fail Wait {} } }
+        let _ = r
+    }
+    if left { j.step = Step.Pack; return true }
+    j.step = Step.Sum
+    if j.b.rows() == 0 { return true }
+    close_table(mut a, mut j, now, mut out)
+    false
+}
+
+priv fn close_table(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
+    let b = std.mem.replace(mut j.b, table.Builder.new())
+    let (lo, hi, rows) = (b.lo(), b.hi(), b.rows())
+    save(mut a, mut j, .Table, b.finish(), 0, now, mut out)
+    if std.mem.replace(mut j.put, .None) is .Some(p0) {
+        let p = move p0
+        p.lo = move lo
+        p.hi = move hi
+        p.rows = rows
+        j.put = .Some(move p)
+    }
+}
+
+// ---- Merging
+
+priv fn merge(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
+    for _ in 0..a.tune.rows {
+        match j.m.pull() {
+            .Need { src } => return feed(mut a, mut j, src, now, mut out)?
+            // What it named was accounted for when the row that replaced it was flushed.
+            .Drop { .. } => {}
+            .Keep { row } => {
+                if handled(row.key, a.s.acked) { continue }
+                j.b.add(row.clone())
+                if j.b.size() >= a.tune.table_bytes {
+                    close_table(mut a, mut j, now, mut out)
+                    return false
+                }
+            }
+            .Done => {
+                j.step = Step.Sum
+                if j.b.rows() == 0 { return true }
+                close_table(mut a, mut j, now, mut out)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Reads on in a source, or ends it. The blocks don't go through the cache, which is for requests.
+priv fn feed(mut a: Meta, mut j: Job, src: u64, now: base.Now, mut out: base.Out) -> bool fails { Wait } {
+    if j.src[src].at >= j.src[src].tables.len() { j.m.end(src); return true }
+    let id = j.src[src].tables[j.src[src].at].blob.id
+    let first = j.src[src].block
+    let end = first
+    let from: u64 = 0
+    let to: u64 = 0
+    if a.c.indexes.get_view(id) is .Some(x) {
+        while end < x.blocks() {
+            let (off, len) = x.block(end)
+            if end == first { from = off }
+            if end > first && off + len - from > a.tune.bytes { break }
+            to = off + len
+            end += 1
+        }
+    } else {
+        want(mut a.c, id, INDEX)
+        fail Wait {}
+    }
+    if end == first {
+        j.src[src].at += 1
+        j.src[src].block = 0
+        return true
+    }
+    j.src[src].block = end
+    j.span = .Some(Span { id: 0, src, blob: id, first, end, off: from, len: to - from, data: [], at: 0 })
+    read_span(mut a, mut j, now, mut out)
+    false
+}
+
+priv fn read_span(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
+    let .Some(x0) = std.mem.replace(mut j.span, .None) else { return }
+    let x = move x0
+    if x.id != 0 { out.send(blob_at(a), x.id, .Background, .BlobReq { r: .Cancel }) }
+    let blob = NO_BLOB
+    for t in a.s.tables { if t.blob.id == x.blob { blob = t.blob } }
+    x.id = new_id(mut a)
+    x.data = []
+    x.at = now.mono
+    out.send(blob_at(a), x.id, .Background, .BlobReq { r: .Read { blob, off: x.off, len: x.len, room: x.len } })
+    j.span = .Some(move x)
+}
+
+/// The rows of a stretch of blocks.
+priv fn span_rows(c: Cache, x: Span) -> Vec<table.Row> fails { std.Malformed } {
+    let out: Vec<table.Row> = []
+    let .Some(i) = c.indexes.get_view(x.blob) else { fail std.Malformed { at: 0 } }
+    for b in x.first..x.end {
+        let (off, len) = i.block(b)
+        out.append_move(table.rows(x.data.view_of()[off - x.off..off - x.off + len])?)
+    }
+    out
+}
+
+// ---- Blobs
+
+priv fn save(mut a: Meta, mut j: Job, kind: base.BlobKind, move data: Vec<u8>, live: u64, now: base.Now, mut out: base.Out) {
+    j.put = .Some(Put { id: 0, kind, data: move data, at: 0, idle: false, lo: [], hi: [], rows: 0, live })
+    send_put(mut a, mut j, now, mut out)
+}
+
+priv fn send_put(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
+    let .Some(p0) = std.mem.replace(mut j.put, .None) else { return }
+    let p = move p0
+    if p.id != 0 && !p.idle { out.send(blob_at(a), p.id, .Background, .BlobReq { r: .Cancel }) }
+    // A new number each time, so an answer to an earlier try can't be taken for this one's.
+    p.id = new_id(mut a)
+    p.at = now.mono
+    p.idle = false
+    let session = base.leader_session(a.s.cluster.generation, a.term ?? 0)
+    out.send(blob_at(a), p.id, .Upload, .BlobReq { r: .Put { session, kind: p.kind, owner: std.bytes.of_str(OWN_BLOB), data: p.data.clone() } })
+    j.put = .Some(move p)
+}
+
+/// An answer of the blob store to the background work. False if it isn't about that.
+priv fn on_work(mut a: Meta, id: u64, r: base.BlobRsp, now: base.Now) -> bool {
+    let .Some(j0) = std.mem.replace(mut a.job, .None) else { return false }
+    let j = move j0
+    let mine = (if j.put is .Some(p) { p.id == id } else { false }) || (if j.span is .Some(x) { x.id == id } else { false })
+    if !mine { a.job = .Some(move j); return false }
+    let ok = if j.put.is_some() { on_put(mut j, r, now) } else { on_span(mut a, mut j, r, now) }
+    if ok { a.job = .Some(move j) } else { pause(mut a, now) }
+    true
+}
+
+priv fn on_put(mut j: Job, r: base.BlobRsp, now: base.Now) -> bool {
+    let .Some(p0) = std.mem.replace(mut j.put, .None) else { return true }
+    let p = move p0
+    p.at = now.mono
+    match r {
+        .Stored { blob, crc } => {
+            if blob.len == p.data.len() && crc == std.hash.crc32(p.data) {
+                match p.kind {
+                    .Pack => {
+                        j.edit.packs.push(base.PackRef { blob, live: p.live, total: p.live })
+                        j.pack = .Some(blob)
+                    }
+                    .Table => j.edit.add.push(base.TableRef { blob, level: j.level, lo: p.lo.clone(), hi: p.hi.clone(), rows: p.rows, tag: base.FIRST_TAG }),
+                    _ => { j.edit.checkpoint = blob }
+                }
+                return true
+            }
+            p.idle = true
+        }
+        .Failed { .. } => { p.idle = true }
+        _ => {}
+    }
+    j.put = .Some(move p)
+    true
+}
+
+priv fn on_span(mut a: Meta, mut j: Job, r: base.BlobRsp, now: base.Now) -> bool {
+    let .Some(x0) = std.mem.replace(mut j.span, .None) else { return true }
+    let x = move x0
+    x.at = now.mono
+    let .Data { data, last } = r else {
+        // Tried again when it is `SILENT` old.
+        j.span = .Some(move x)
+        return !(r is .Failed { .. })
+    }
+    x.data.push_bytes(data)
+    if !last { j.span = .Some(move x); return true }
+    if x.data.len() != x.len { return false }
+    let rows = span_rows(a.c, x) catch { std.Malformed { .. } => return false }
+    j.m.feed(x.src, move rows)
+    true
+}
