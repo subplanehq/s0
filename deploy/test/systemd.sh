@@ -1,8 +1,5 @@
 #!/bin/bash
-# install.sh on a machine with systemd and two disks: every refusal, install, reboot, kill, upgrade, a disk that isn't mounted, remove.
-# The machine is a privileged container and its disks are file images, so it needs Docker and loop devices. Also python3
-# with boto3, and a package from build.sh. Takes about two minutes. Removes what it made.
-# MACHINE_IMAGE names another image with systemd. The usual one is built from machine.Dockerfile, which needs a network.
+# Needs Docker, loop devices, python3 with boto3, and a package from build.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC2012
@@ -20,7 +17,7 @@ trap finish EXIT
 say() { echo "== $*"; }
 on() { docker exec -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD "$m" "$@"; }
 install() { on /root/package/install.sh "$@"; }
-refused() { # WORDS OPTIONS...
+refused() {
     want="$1"; shift
     if install "$@" > "$work/said" 2>&1; then echo "not refused: $*" >&2; exit 1; fi
     grep -q -- "$want" "$work/said" || { echo "refused with other words: $*" >&2; cat "$work/said" >&2; exit 1; }
@@ -63,7 +60,6 @@ if on sh -c 'id s0 || ls /etc/s0 /usr/local/bin/s0' >/dev/null 2>&1; then echo "
 say "install on two disks"
 install --data /mnt/disk1 --data /mnt/disk2 | tee "$work/said" | sed 's/\(secret key  \).*/\1.../'
 key="$(sed -n 's/.*root access key  //p' "$work/said")" secret="$(sed -n 's/.*root secret key  //p' "$work/said")"
-# To the host the machine looks like another one, so this opens the proxy as --address would.
 on sh -c 'sed -i "s/^S0_BIND=.*/S0_BIND=0.0.0.0/; s/^S0_HTTPS_PORT=.*/S0_HTTPS_PORT=19443/" /etc/s0/s0.env && systemctl restart s0-proxy'
 answers() { for _ in $(seq 150); do on bash -c '(exec 3<>/dev/tcp/127.0.0.1/9000) && (exec 3<>/dev/tcp/127.0.0.1/19443)' 2>/dev/null && return; sleep 0.2; done; echo "s0 doesn't answer" >&2; return 1; }
 answers
@@ -107,7 +103,7 @@ client verify
 say "a reboot, with the disks mounted late"
 on systemctl stop s0
 on umount /mnt/disk1 /mnt/disk2
-on chmod 777 /mnt/disk1 /mnt/disk2   # the worst case: s0 could write there
+on chmod 777 /mnt/disk1 /mnt/disk2
 docker restart -t 60 "$m" >/dev/null
 booted
 sleep 3
@@ -138,7 +134,6 @@ MINIO_ROOT_USER="$key" MINIO_ROOT_PASSWORD="$secret" install --keys /root/keys -
 docker cp -q "$m:/etc/s0/ca.crt" "$work/ca.crt"
 client verify
 [ "$(on sha256sum /etc/s0/keys)" = "$sum" ]
-# The journal also has the print of the wrong key by now, so only the last one counts.
 [ "$(on journalctl -u s0 --no-pager -o cat | sed -n 's/^s0: encryption key .*print //p' | tail -1)" = "$first" ]
 unsealed
 echo "all passed"

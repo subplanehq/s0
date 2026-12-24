@@ -1,8 +1,4 @@
-"""A pytest plugin for the Ceph suite. No test and no assertion is changed.
-
-- Only the tests named in $S0_TESTS run.
-- Every test gets its own bucket prefix, so that a bucket which one test
-  can't delete doesn't fail all later tests on the same worker."""
+"""Runs only the tests named in $S0_TESTS, each with its own bucket prefix. No test and no assertion is changed."""
 import os
 
 import pytest

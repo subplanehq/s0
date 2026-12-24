@@ -1,49 +1,29 @@
-/// Delivers event notifications to webhooks. An `Actor` for `Role.Notify`, plus the sender that does I/O.
-///
-/// Every machine has one, and only the leader's does anything: the others hear `NotLeader` from `Meta` and wait.
-///
-/// ```text
-/// meta ─events─► rules of the bucket ─► a queue for each target ─jobs─► work (threads) ─finished─► ack to meta
-/// ```
-///
-/// `feed.blood` reads the events and acknowledges them. A target that is down keeps its events, and they go out once
-/// it is back. Three things end an event without delivery: no rule of the bucket wants it, its bucket is gone, or the
-/// operator has dropped the target. The rules are those at the time of sending.
 namespace notify
 
-/// Calls to one target at the same time.
 priv const LIMIT: u64 = 16
-/// Microseconds until a call counts as lost, and the longest wait between two calls to a target that fails.
 priv const LOST: u64 = 120_000_000
 priv const SLOWEST: u64 = 60_000_000
 priv const TIMEOUT_MS: u64 = 30_000
 
-/// One call for a sender thread.
 pub struct Job { pub n: u64, pub call: base.HttpCall }
-/// What came of it. `reply` is `None` if nobody answered, and `why` says more.
 pub struct Done { pub n: u64, pub reply: Option<base.HttpReply>, pub why: str }
 
-/// Runs on any thread. `finished` gets the result.
 pub fn work(j: Job) -> Done needs { base.Outbound } {
     try { Done { n: j.n, reply: .Some(base.Outbound.call(j.call)?), why: "" } } catch { base.Unreachable { why } => Done { n: j.n, reply: .None, why } }
 }
 
-/// How long to wait after `fails` failures in a row, in microseconds.
 pub fn backoff(fails: u32) -> u64
     ensures { r => r <= 60_000_000 }
 {
     if fails == 0 { 0 } else { std.num.min(1_000_000u64 << std.num.min(fails - 1, 10).to_u64(), SLOWEST) }
 }
 
-/// The events for one target.
 priv struct Lane { name: str, target: Option<Target>, wait: Line, busy: u64, fails: u32, due: u64 }
 priv struct Item { event: base.Event, owner: str, rule: str }
 priv struct Call { lane: str, seq: u64, since: u64 }
-/// What the answer of `Meta` is for.
 @derive(Copy, Eq)
 priv enum Goal {
     List, Set
-    /// Is there such a target? Then drop it, or only say so.
     Find { dry: bool }
     Drop
 }
@@ -61,15 +41,12 @@ pub struct Notify {
     calls: Map<u64, Call>
     admin: Map<u64, Asked>
     told: u64
-    /// Totals since the start.
     pub delivered: u64
     pub failed: u64
     pub dropped: u64
-    /// Why the last call failed.
     pub trouble: str
 }
 
-/// `random` is 32 fresh bytes from the system. They seal the targets' secrets.
 pub fn Notify.new(me: base.Addr, ring: crypt.Ring, random: [u8]) -> Notify {
     Notify { me, feed: Feed.new(me, .Notify), ring: ring.clone(), pool: std.crypto.sha256(random), drawn: 0, now: base.Now { mono: 0, wall: 0 },
         items: Map.new(), lanes: [], calls: Map.new(), admin: Map.new(), told: 0, delivered: 0, failed: 0, dropped: 0, trouble: "" }
@@ -84,14 +61,11 @@ priv fn news(mut a: Notify, move n: News) {
     }
 }
 
-// ---- Reading events
-
 priv fn set_targets(mut a: Notify, docs: Vec<base.Doc>) {
     for i in 0..a.lanes.len() {
         let t: Option<Target> = .None
         let there = false
         for d in docs { if d.name == a.lanes[i].name { there = true; t = open(a.ring, d.name, d.body) } }
-        // One that can't be opened may come back with its key, so its events stay.
         if t != a.lanes[i].target { a.lanes[i].due = 0; a.lanes[i].fails = 0 }
         a.lanes[i].target = move t
         if there { continue }
@@ -109,10 +83,8 @@ priv fn set_targets(mut a: Notify, docs: Vec<base.Doc>) {
     }
 }
 
-/// One target of the event is done with it.
 priv fn settled(mut a: Notify, seq: u64) { if a.feed.settle(seq) { let _ = a.items.remove(seq) } }
 
-/// Puts new events into the queues of the targets that want them.
 priv fn queue_up(mut a: Notify, move events: Vec<base.Event>, buckets: Vec<(str, Option<base.Bucket>)>) {
     let known: Vec<(str, str, Vec<Rule>)> = []
     for b in buckets { if b.1 is .Some(x) { known.push((b.0.clone(), x.owner.clone(), rules(x))) } }
@@ -141,9 +113,6 @@ priv fn queue_up(mut a: Notify, move events: Vec<base.Event>, buckets: Vec<(str,
     }
 }
 
-// ---- Sending
-
-/// The calls that may start now. Hand each to `work`, on a thread that may wait.
 pub fn jobs(mut a: Notify) -> Vec<Job> {
     let out: Vec<Job> = []
     for i in 0..a.lanes.len() {
@@ -165,21 +134,17 @@ pub fn jobs(mut a: Notify) -> Vec<Job> {
 
 priv fn post(t: Target, move body: Vec<u8>) -> base.HttpCall {
     let h: Vec<(str, str)> = [("content-type", "application/json"), ("user-agent", "s0")]
-    // A token with a space in it names its own scheme.
     if !t.token.is_empty() { h.push(("authorization", if t.token.contains(" ") { t.token.clone() } else { "Bearer ${t.token}" })) }
     let head = base.Head { method: "POST", path: "", query: "", headers: move h, length: .Some(body.len()), peer: if t.inside { INSIDE } else { "" }, tls: t.url.starts_with("https://") }
     base.HttpCall { url: t.url.clone(), head: move head, body: move body, timeout_ms: TIMEOUT_MS }
 }
 
-/// Takes the result of a job.
 pub fn finished(mut a: Notify, now: base.Now, d: Done, mut out: base.Out) {
     a.now = now
-    // From before this machine stopped leading, or given up as lost.
     let .Some(c) = a.calls.remove(d.n) else { return }
     let ok = match d.reply { .Some(r) => (r.status >= 200 && r.status < 300) || a.feed.flaw == .AnyAnswer, .None => a.feed.flaw == .AnyAnswer }
     let why = match d.reply { .Some(r) => "it answered ${r.status}", .None => d.why.clone() }
     ended(mut a, c, ok, why)
-    // The next tick acknowledges it.
     let _ = out.me
 }
 
@@ -190,13 +155,10 @@ priv fn ended(mut a: Notify, c: Call, ok: bool, why: str) {
         if ok { a.lanes[i].fails = 0; a.lanes[i].due = 0; continue }
         a.lanes[i].fails = std.num.min(a.lanes[i].fails + 1, 1000)
         a.lanes[i].due = a.now.mono + backoff(a.lanes[i].fails)
-        // To the end of the queue, so that one event which the target can't take doesn't hold up the others.
         a.lanes[i].wait.push(c.seq)
     }
     if ok { a.delivered += 1; settled(mut a, c.seq) } else { a.failed += 1; a.trouble = "${c.lane}: $why" }
 }
-
-// ---- Commands
 
 @derive(std.Json)
 priv struct Wrong { error: str }
@@ -217,7 +179,6 @@ priv fn refuse(to: base.Addr, id: u64, status: u32, why: str, mut out: base.Out)
 
 priv fn say(to: base.Addr, id: u64, dry_run: bool, note: str, mut out: base.Out) { tell(to, id, 200, std.json.encode(Said { ok: true, dry_run, note: note.clone() }), mut out) }
 
-/// `target.set`, `target.list` and `target.drop`. Answers never hold a secret.
 priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out: base.Out) {
     let name = arg(r, "name")
     let dry = yes(arg(r, "dry-run"))
@@ -266,7 +227,6 @@ priv fn on_admin(mut a: Notify, q: Asked, r: base.MetaRsp, mut out: base.Out) {
             tell(q.to, q.id, 200, std.json.encode(ShownAll { targets: move all, trouble: a.trouble.clone() }), mut out)
         }
         .Done { .. } => {
-            // Whoever set it wants to see it work now.
             a.feed.hurry()
             say(q.to, q.id, false, if q.goal == .Drop { "Done. Events that waited for ${q.name} are gone" } else { "Done. Buckets name it as arn:s0:sqs::${q.name}:webhook for events, or arn:s0:replication::${q.name}:BUCKET for copies" }, mut out)
         }
@@ -274,13 +234,11 @@ priv fn on_admin(mut a: Notify, q: Asked, r: base.MetaRsp, mut out: base.Out) {
         _ => refuse(q.to, q.id, 503, "it may or may not have happened. Look with `s0 target list`", mut out),
     }
 }
-/// Webhook addresses often carry a secret in the query.
 priv fn shown_url(url: str) -> str { let at = url.find("?") ?? (return url.clone()); "${url[0..at]}?..." }
 
 priv fn stats(mut a: Notify, mut out: base.Out) {
     if a.now.mono - a.told < 1_000_000 { return }
     a.told = a.now.mono
-    // Only to show it: how long the oldest event has waited.
     let oldest: u64 = 0
     if a.feed.oldest() is .Some(seq) && a.items.get_view(seq) is .Some(x) && a.now.wall > x.event.at_ms { oldest = a.now.wall - x.event.at_ms }
     out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("notify_delivered", a.delivered), ("notify_failed", a.failed), ("notify_dropped", a.dropped), ("notify_waiting", a.feed.waiting()), ("notify_oldest_ms", oldest)] })

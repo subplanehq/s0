@@ -6,8 +6,6 @@ import server
 
 
 class Client:
-    """Runs command line programs as a user who may do everything with one bucket."""
-
     def __init__(self, d, home):
         self.url, self.home = d["url"], home
         self.key, self.places = d["root"], [d["tools"], str(pathlib.Path(sys.executable).parent), *os.environ["PATH"].split(":")]
@@ -36,7 +34,6 @@ def c(tmp_path):
 
 @pytest.fixture
 def tree(tmp_path):
-    """Files of awkward sizes and names, one of them big enough for a multipart upload."""
     d = tmp_path / "tree"
     files = {"empty": b"", "one": b"1", "dir/a b+c&d=e.txt": b"odd name", "dir/é ü.txt": "ünï".encode(), "dir/deep/er/x": os.urandom(70_000), "big.bin": os.urandom(20 * 2**20 + 3)}
     for name, data in files.items():

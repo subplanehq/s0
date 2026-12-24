@@ -1,4 +1,3 @@
-"""Requests that no honest client sends. Signs exactly what it is told and sends the bytes untouched."""
 import datetime, hashlib, hmac, socket
 from urllib.parse import quote, urlsplit
 
@@ -26,7 +25,6 @@ def canonical_query(query):
 
 
 def sign(method, url, target, key, headers=(), payload=EMPTY, at=None):
-    """The headers of a signed request. `target` is the path and query as they go on the wire."""
     path, _, query = target.partition("?")
     at = at or now()
     stamp, day = at.strftime("%Y%m%dT%H%M%SZ"), at.strftime("%Y%m%d")
@@ -42,7 +40,6 @@ def sign(method, url, target, key, headers=(), payload=EMPTY, at=None):
 
 
 def presign(method, url, target, key, seconds=60, at=None, headers=()):
-    """The target of a presigned URL. Only `host` and `headers` are signed."""
     path, _, query = target.partition("?")
     at = at or now()
     stamp, day = at.strftime("%Y%m%dT%H%M%SZ"), at.strftime("%Y%m%d")
@@ -59,7 +56,6 @@ def presign(method, url, target, key, seconds=60, at=None, headers=()):
 
 
 def chunked(parts, key, headers):
-    """A body in signed chunks, for a request signed by `sign` with STREAMING-AWS4-HMAC-SHA256-PAYLOAD."""
     stamp = headers["x-amz-date"]
     scope = f"{stamp[:8]}/us-east-1/s3/aws4_request"
     last = headers["authorization"].rpartition("=")[2]
@@ -82,7 +78,7 @@ class Answer:
 def _read(sock_file, method):
     line = sock_file.readline()
     if not line:
-        return Answer(0, {}, b"")  # closed without a word
+        return Answer(0, {}, b"")
     status = int(line.split()[1])
     headers = {}
     while (line := sock_file.readline().rstrip(b"\r\n")):
@@ -103,7 +99,6 @@ def _read(sock_file, method):
 
 
 def raw_bytes(url, data, answers=1, method="GET", timeout=10):
-    """Sends these bytes. Returns up to `answers` answers, and stops early if the server closes."""
     at = urlsplit(url)
     out = []
     with socket.create_connection((at.hostname, at.port), timeout) as s:
@@ -132,6 +127,5 @@ def send(method, url, target, headers=(), body=b""):
 
 
 def signed(method, url, target, key, headers=(), body=b"", extra=(), at=None):
-    """A correctly signed request. `extra` headers are added after signing."""
     h = sign(method, url, target, key, headers, hashlib.sha256(body).hexdigest(), at)
     return send(method, url, target, h | dict(extra), body)

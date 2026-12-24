@@ -1,4 +1,3 @@
-// The objects of a bucket: looking around, uploading, and everything about one object.
 import * as api from "./api.js"
 import { crc32 } from "./sign.js"
 import { button, confirm, count, dialog, field, fill, h, later, note, num, pick, problem, row, secret, size, span, table, tag, time } from "./ui.js"
@@ -84,8 +83,6 @@ async function walk(entry) {
   }
 }
 
-// ---- deleting
-
 async function dropMany(c, bucket, items, old, done) {
   const objects = items.filter((i) => !i.folder)
   for (const f of items.filter((i) => i.folder)) {
@@ -112,8 +109,6 @@ async function dropMany(c, bucket, items, old, done) {
   else if (ended) note(`Deleted ${count(ended, old ? "version" : "object")}`)
   if (ended) await done()
 }
-
-// ---- one object
 
 const PREVIEW = 2 * 1024 * 1024
 function about(c, bucket, o, done) {
@@ -191,8 +186,6 @@ async function share(bucket, o, query) {
   await dialog("Share a download link", [field("Works for", life), out], { yes: "", no: "Close" })
 }
 
-// ---- uploading
-
 const PART = 16 * 1024 * 1024
 const queue = []
 let running = 0
@@ -232,7 +225,6 @@ function next() {
   }
 }
 
-// fetch can't tell how much was sent, so bodies go by XMLHttpRequest.
 function push(method, path, options, data, signal, sent) {
   return new Promise((ok, no) => {
     const r = api.prepare(method, path, { ...options, body: undefined, headers: { ...options.headers, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" } })
@@ -277,7 +269,7 @@ async function send(u) {
     let retried = false
     await patiently(signal, async () => {
       try { await push("PUT", path, { headers: { "content-type": type, "x-amz-checksum-crc32": crc32(data), ...only } }, data, signal, show) } catch (e) {
-        // The first try may have arrived although its answer didn't. Then the object is ours.
+        // The first try may have arrived although its answer didn't.
         if (retried && e.code === "PreconditionFailed" && (await sameObject(path, data, signal))) return
         retried = true
         throw e

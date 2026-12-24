@@ -1,24 +1,15 @@
-/// Addresses that events and copies go to. The operator names them, and buckets refer to the names, so whoever
-/// owns a bucket can't make s0 call an address of their choice.
-///
-/// Stored as documents in the space `target`, sealed like other secrets.
 namespace notify
 
 pub const SPACE: str = "target"
 
 @derive(Eq, std.Json)
 pub struct Target {
-    /// `webhook` or `s3`.
     pub kind: str
-    /// A webhook's whole address. For `s3` only scheme, host and port.
     pub url: str
-    /// Sent to a webhook as `Authorization`. May be empty.
     pub token: str
-    /// The key for another cluster.
     pub access: str
     pub secret: str
     pub aws_region: str
-    /// The operator allowed private addresses and plain HTTP.
     pub inside: bool
 }
 
@@ -31,15 +22,12 @@ pub fn good_name(s: str) -> bool {
     true
 }
 
-/// `arn:s0:sqs::NAME:webhook` for events and `arn:s0:replication::NAME:BUCKET` for copies. MinIO's ARNs have the
-/// same shape, so a configuration can move here as it is. Answers the name and the last part.
 pub fn read_arn(arn: str) -> Option<(str, str)> {
     let p = arn.split(":")
     if p.len() != 6 || p[0] != "arn" || (p[1] != "s0" && p[1] != "minio") || !good_name(p[4]) || p[5].is_empty() { return .None }
     .Some((p[4].clone(), p[5].clone()))
 }
 
-/// Why the target can't be used, or `None`.
 pub fn wrong(t: Target) -> Option<str> {
     if t.kind != "webhook" && t.kind != "s3" { return .Some("kind is webhook or s3") }
     let rest = if t.url.starts_with("https://") { t.url[8..].clone() } else if t.url.starts_with("http://") { t.url[7..].clone() } else { return .Some("the address starts with https:// or http://") }
@@ -59,7 +47,6 @@ pub fn wrong(t: Target) -> Option<str> {
 pub fn seal(ring: crypt.Ring, name: str, t: Target, seed: [u8]) -> Vec<u8> requires seed.len() >= 32 {
     crypt.seal_doc(ring, SPACE, name, std.bytes.of_str(std.json.encode(t)), seed)
 }
-/// `None` if it is damaged, or if its key isn't loaded.
 pub fn open(ring: crypt.Ring, name: str, body: [u8]) -> Option<Target> {
     let .Ok(plain) = crypt.open_doc(ring, SPACE, name, body) else { return .None }
     let text = std.text.from_utf8_slice(plain) ?? (return .None)

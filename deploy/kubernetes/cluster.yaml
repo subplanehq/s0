@@ -1,6 +1,4 @@
-# A cluster of three machines, each on a node of its own: kubectl apply -f cluster.yaml
-# First make the secrets `s0-root`, `s0-keys` and `s0-tls` (README.md). For another namespace nothing here has to change.
-# Inside the cluster, clients use https://s0. Port 9001 is for the machines alone.
+# First make the secrets `s0-root`, `s0-keys` and `s0-tls`, see README.md.
 apiVersion: v1
 kind: Service
 metadata:
@@ -11,7 +9,6 @@ spec:
   ports:
     - { name: https, port: 443, targetPort: https }
 ---
-# Gives every machine a name that stays. The machines have to find each other before they are ready.
 apiVersion: v1
 kind: Service
 metadata:
@@ -24,7 +21,6 @@ spec:
   ports:
     - { name: internal, port: 9001 }
 ---
-# Node drains take one machine at a time.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -59,7 +55,6 @@ spec:
   replicas: 3
   # All at once: the first one creates the cluster only when every machine on the list answers.
   podManagementPolicy: Parallel
-  # An update waits this long after each machine, so that the last one has caught up.
   minReadySeconds: 30
   selector:
     matchLabels: { app: s0 }
@@ -67,14 +62,12 @@ spec:
     metadata:
       labels: { app: s0 }
     spec:
-      # Two machines on one node would fail together.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: DoNotSchedule
           labelSelector:
             matchLabels: { app: s0 }
-      # s0 finishes open requests for up to 10 seconds.
       terminationGracePeriodSeconds: 60
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -98,7 +91,6 @@ spec:
             - $(MACHINE)
             - --internal
             - $(MACHINE).s0-machines:9001
-            # The same list on every machine. Only the first start uses it.
             - --bootstrap
             - s0-0=s0-0.s0-machines:9001,s0-1=s0-1.s0-machines:9001,s0-2=s0-2.s0-machines:9001
           env:
@@ -109,7 +101,6 @@ spec:
             - { name: MINIO_ROOT_USER_FILE, value: /run/secrets/s0/user }
             - { name: MINIO_ROOT_PASSWORD_FILE, value: /run/secrets/s0/password }
             - { name: S0_BOOTSTRAP_SECRET_FILE, value: /run/secrets/s0/bootstrap }
-            # The encryption key, the same for all.
             - { name: S0_KEYS_FILE, value: /run/secrets/keys/keys }
           ports:
             - { name: https, containerPort: 9443 }
@@ -118,7 +109,6 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
-          # Starting reads the whole log, so it may take long. After that, s0 has to say that it is ready.
           startupProbe:
             exec: { command: [s0-entrypoint, check] }
             periodSeconds: 2
@@ -138,7 +128,6 @@ spec:
             - { name: keys, mountPath: /run/secrets/keys, readOnly: true }
             - { name: tls, mountPath: /run/secrets/tls, readOnly: true }
       volumes:
-        # Nothing here has to last, because the certificate comes from the secret.
         - name: proxy
           emptyDir: {}
         - name: root
@@ -147,7 +136,6 @@ spec:
           secret: { secretName: s0-keys, defaultMode: 0440 }
         - name: tls
           secret: { secretName: s0-tls, defaultMode: 0440 }
-  # Two disks for each machine. The volumes stay when the StatefulSet is deleted.
   volumeClaimTemplates:
     - metadata: { name: disk1 }
       spec:

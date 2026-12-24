@@ -1,5 +1,3 @@
-// The few things every page is made of. Text goes in as text nodes, never as HTML.
-
 export function h(tag, props, ...kids) {
   const [name, ...classes] = tag.split(".")
   const e = document.createElement(name || "div")
@@ -42,14 +40,12 @@ export function note(message, bad = false) {
   const e = h(bad ? "div.note.bad" : "div.note", { role: bad ? "alert" : undefined }, h("span", null, message), h("button.plain", { type: "button", "aria-label": "Dismiss", onclick: () => e.remove() }, "×"))
   const notes = document.getElementById("notes")
   notes.append(e)
-  // Shown again each time, which puts it above a dialog that opened meanwhile.
   if (notes.matches(":popover-open")) notes.hidePopover()
   notes.showPopover()
   setTimeout(() => e.remove(), bad ? 12000 : 5000)
 }
 export const problem = (e) => { if (e.name !== "AbortError") note(e.message, true) }
 
-// A button that can't be pressed twice, and says what went wrong.
 export function button(label, act, { kind = "", ...props } = {}) {
   const b = h("button" + (kind ? "." + kind : ""), { type: "button", ...props }, label)
   b.addEventListener("click", async () => {
@@ -61,7 +57,6 @@ export function button(label, act, { kind = "", ...props } = {}) {
 
 export async function copy(value, e) {
   try { await navigator.clipboard.writeText(value); note("Copied") } catch {
-    // Without HTTPS there is no clipboard, so the text is selected for the keyboard.
     e.focus()
     e.select()
     note("Press Ctrl+C to copy")
@@ -78,7 +73,6 @@ export function field(label, input, hint) {
 export const check = (label, input, hint) => h("label.check", null, input, h("span", null, label, hint && h("span.hint", null, hint)))
 export const pick = (options, value, props) => h("select", props, options.map(([v, label]) => h("option", { value: v, selected: v === value }, label)))
 
-// A dialog that ends with the answer of `act`, or null if it was closed. `act` may refuse by throwing.
 export function dialog(title, body, { yes = "Save", act, kind = "main", no = "Cancel", wide = false } = {}) {
   return new Promise((done) => {
     const wrong = h("p.wrong", { role: "alert", hidden: true })
@@ -122,7 +116,6 @@ export const tabs = (items) => h("nav.tabs", { "aria-label": "Views" }, items.ma
 export const waiting = () => h("p.empty", { "aria-busy": "true" }, "Loading…")
 export const failure = (e, again) => h("div.card.failed", { role: "alert" }, h("p", null, e.message), again && button("Try again", again))
 
-// Runs `load` and shows what it returns in place of a waiting line.
 export function later(load, signal) {
   const box = h("div")
   const run = async () => {

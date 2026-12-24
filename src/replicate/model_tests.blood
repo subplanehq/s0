@@ -1,56 +1,39 @@
-/// A model of copying one key, searched to the end: changes at the source, requests that arrive late or never, answers
-/// that get lost, new leaders, and somebody else who writes at the destination.
-/// It is apart from the code: `replicate_tests.blood` runs the real actor.
 namespace replicate
 
 @derive(Copy, Eq, Show)
 priv enum Slip {
     None
-    /// Writes without a condition.
     NoCondition
-    /// Goes on while a request without an answer may still arrive.
     NoWait
-    /// Doesn't compare positions.
     NoMark
     AnyOrder
-    /// Counts a change as done when its request is sent.
     EarlyDone
-    /// Sends the lock after the data.
     LockLater
-    /// Not mistakes: the search must be able to reach these.
     LateArrival, TakenOver
 }
 
-/// Changes at the source have the numbers 1 to `LAST`. The copy is one of them, `NOTHING` or `THEIRS`.
 priv const LAST: u8 = 4
 priv const NOTHING: u8 = 0
-/// Lost requests, lost answers and new leaders in one run.
 priv const TROUBLES: u8 = 3
 priv const THEIRS: u8 = 7
 priv const ANY: u8 = 9
-/// The change with a lock.
 priv const LOCKED: u8 = 2
 
 @derive(Copy, Eq, Hash, Show)
 priv enum At {
     Rest
-    /// The copy was looked at. Next is the write.
     Looked
     Sent
-    /// No answer came.
     Unsure
 }
-/// On its way. `to` 0 is a free place.
 @derive(Copy, Eq, Hash, Show)
 priv struct Request { to: u8, cond: u8, mine: bool }
 priv const FREE: Request = Request { to: 0, cond: 0, mine: false }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Pair {
-    /// The changes made, and which of them are deletes. Sets are bits.
     made: u8
     deletes: u8
-    /// What the leader has finished, and what `Meta` was told of.
     done: u8
     told: u8
     at: At
@@ -61,7 +44,6 @@ priv struct Pair {
     way: [Request; 2]
     trouble: u8
     foreign: bool
-    /// What went wrong.
     back: bool
     trampled: bool
     late: bool
@@ -75,10 +57,8 @@ priv struct Copying { slip: Slip }
 
 priv fn bit(n: u8) -> u8 { 1u8 << n }
 priv fn is_delete(s: Pair, n: u8) -> bool { s.deletes & bit(n) != 0 }
-/// The ETag comes from the content, and changes 1 and 3 have the same.
 priv fn tag(copy: u8) -> u8 { if copy == 3 { 1 } else { copy } }
 priv fn quiet(s: Pair) -> bool { s.way[0].to == 0 && s.way[1].to == 0 }
-/// What the copy should be in the end.
 priv fn goal(s: Pair) -> u8 { if s.made == 0 || is_delete(s, s.made) { NOTHING } else { s.made } }
 priv fn finish(s: Pair) -> Pair { Pair { at: .Rest, done: s.done | bit(s.pos), pos: 0, saw: 0, ..s } }
 priv fn all_told(s: Pair) -> bool { for n in 1u8..s.made + 1 { if s.told & bit(n) == 0 { return false } }; true }
@@ -106,7 +86,6 @@ impl verify.Model<Pair, Step> for Copying {
                 for n in 1u8..pos { if s.done & bit(n) == 0 && m.slip != .AnyOrder { return .None } }
                 let k = Pair { pos, saw: tag(s.copy), at: At.Looked, ..s }
                 let there: There = if s.copy == NOTHING { .Absent } else if s.copy == THEIRS || m.slip == .NoMark { .Foreign } else { .Ours { pos: s.copy.to_u64() } }
-                // The code's own rule.
                 .Some(if decide(there, pos.to_u64(), is_delete(s, pos)) == Act.Nothing { finish(k) } else { k })
             }
             .Send => {
@@ -152,7 +131,6 @@ impl verify.Model<Pair, Step> for Copying {
                 for i in 0..2 { n.way[i].mine = false }
                 .Some(n)
             }
-            // The time after which nothing can arrive any more.
             .Settle => if s.at != At.Unsure || !(quiet(s) || m.slip == .NoWait) { .None } else { .Some(Pair { at: At.Rest, pos: 0, saw: 0, ..s }) },
             .Tell => {
                 let told = s.told
@@ -173,7 +151,6 @@ impl verify.Model<Pair, Step> for Copying {
         if s.back { broken.push(fault("back")) }
         if s.trampled { broken.push(fault("trampled")) }
         if s.copy == LOCKED && !s.locked { broken.push(fault("weak")) }
-        // Everything is reported as done, and nothing is on its way that could still help.
         if all_told(s) && quiet(s) && s.at == At.Rest && s.copy != goal(s) && s.copy != THEIRS { broken.push(fault("lost")) }
         if m.slip == .LateArrival && s.late && s.copy != THEIRS { broken.push(fault("reached")) }
         if m.slip == .TakenOver && s.foreign && all_told(s) && s.made == LAST && s.copy == LAST { broken.push(fault("reached")) }
@@ -184,7 +161,6 @@ impl verify.Named<Step> for Copying { fn action_name(_m: Self, a: Step) -> str {
 
 @derive(Copy, Eq, Hash)
 priv enum Wish { Agreed }
-/// The source and the network go on. Requests that nobody waits for are lost in the end.
 @derive(Copy, Eq, Hash)
 priv struct Law { bit: u8 }
 impl verify.Temporal<Pair, Step, Wish, Law> for Copying {

@@ -1,23 +1,16 @@
-/// The way back: what clients wrote or deleted here goes to the old server as well, so that they can return to it.
-///
-/// It gets the newest version of a key, not the ones between. Its version IDs and dates there are new.
 namespace migrate
 
-/// The old server takes at most this many parts.
 priv const PARTS: u64 = 10000
 priv const PART_MAX: u64 = 33554432
 
-/// What to read of one part of an encrypted object. Each part has a key of its own.
 priv struct Leg { envelope: Vec<u8>, size: u64, off: u64, len: u64, body: Vec<base.Extent> }
 
-/// An object on its way out.
 priv struct Up {
     obj: base.Object
     upload: str
     part: u64
     etags: Vec<str>
     got: u64
-    /// The part at hand: what is still to be read of it, and the bytes that are here.
     legs: Vec<Leg>
     open: Option<crypt.Opener>
     stretches: Vec<base.Extent>
@@ -46,7 +39,6 @@ priv fn on_push(mut a: Migrate, id: u64, mut t: Task, got: Got, now: base.Now, m
             let .Data { data, .. } = r else { return }
             let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
             let u = move u0
-            // One stretch is read at a time, with room for all of it.
             let left = if u.stretches.is_empty() { 0 } else { u.stretches[0].len() }
             if data.len() > left { fail later("the blob store sent too much") }
             opened(mut u, data)?
@@ -59,7 +51,6 @@ priv fn on_push(mut a: Migrate, id: u64, mut t: Task, got: Got, now: base.Now, m
             if r.status == 404 && (t.step is .Part) { fail later("the upload to the old server is gone") }
             if r.status != 200 && r.status != 204 { fail never("the old server refuses it: ${refusal(r)}") }
             if t.step is .Sent {
-                // A finished upload can still be an error, although the status says 200.
                 if r.body.len() > 0 && refusal(r) != "HTTP 200" { fail later("the old server answers ${refusal(r)}") }
                 a.n.pushed += 1
                 a.pass.acts += 1
@@ -87,7 +78,6 @@ priv fn on_push(mut a: Migrate, id: u64, mut t: Task, got: Got, now: base.Now, m
     }
 }
 
-/// Takes `n` bytes off the front of what is still to come.
 priv fn cut_front(mut s: Vec<base.Extent>, n: u64) {
     if s[0] is .Packed { pack, off, len, crc } { s[0] = .Packed { pack, off: off + n, len: len - n, crc } }
 }
@@ -99,7 +89,6 @@ priv fn opened(mut u: Up, data: Vec<u8>) fails { Stop } {
     u.open = .Some(move o)
 }
 
-/// The part of `body` from byte `from`, `len` bytes long. A stretch of a whole blob looks like one of a pack.
 priv fn cut_body(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<base.Extent> {
     let out: Vec<base.Extent> = []
     let left = len
@@ -121,7 +110,6 @@ priv fn cut_body(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<base.Extent
 }
 priv const NO_HEAD: base.Head = base.Head { method: "GET", path: "", query: "", headers: [], length: .None, peer: "", tls: true }
 
-/// Reads the next part of the object from the blob store.
 priv fn next_part(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
     let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
     let u = move u0
@@ -152,7 +140,6 @@ priv fn next_part(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: 
     read_on(mut a, id, mut t, now, mut out)?
 }
 
-/// Goes on reading, or sends the part when all of it is here.
 priv fn read_on(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
     t.step = .Read
     let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
@@ -189,7 +176,6 @@ priv fn read_on(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: ba
         w.args = [("partNumber", "${u.etags.len() + 1}"), ("uploadId", u.upload.clone())]
         step = .Part
     }
-    // Asked for by servers that have locks.
     w.headers.push(("content-md5", std.enc.base64_str(std.crypto.md5(w.body), .Standard)))
     t.up = .Some(move u)
     old_call(mut a, id, mut t, step, move w, now)

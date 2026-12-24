@@ -1,6 +1,3 @@
-// The console's cluster pages against a real cluster: three `s0 server` processes on this machine, which grow from
-// one with a token from the console. Needs `.blood/s0`, built after the last change of site/.
-//
 //     node src/console/browser/cluster.mjs [--pictures DIR]
 import { createRequire } from "node:module"
 import { spawn } from "node:child_process"

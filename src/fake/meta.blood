@@ -1,5 +1,3 @@
-/// The S3 data model in memory, answering `MetaReq` at once and in order. It doubles as the
-/// reference that simulations compare the real cluster with, so correct matters more than fast.
 namespace fake
 
 priv struct Slot { bucket: u64, key: Vec<u8>, versions: Vec<base.Object> }
@@ -7,7 +5,6 @@ priv struct Upload { bucket: u64, key: Vec<u8>, id: str, obj: base.Object, parts
 
 pub struct Meta {
     pub buckets: Vec<base.Bucket>
-    /// Sorted by bucket and key. Versions are newest first.
     slots: Vec<Slot>
     uploads: Vec<Upload>
     docs: Vec<base.Doc>
@@ -31,7 +28,6 @@ priv fn bucket_at(m: Meta, name: str) -> Option<u64> {
     .None
 }
 
-/// Where the key is, or where it would go.
 priv fn slot_at(m: Meta, bucket: u64, key: [u8]) -> (u64, bool) {
     for i in 0..m.slots.len() {
         if m.slots[i].bucket < bucket { continue }
@@ -53,7 +49,6 @@ priv fn bare(o: base.Object) -> base.Object {
     c
 }
 
-/// Blobs of a body, for cleanup.
 priv fn drop_body(mut m: Meta, body: Vec<base.Extent>) {
     for e in body { if e is .Whole { blob } { m.garbage.push(blob) } }
 }
@@ -72,7 +67,6 @@ priv fn add_event(mut m: Meta, name: str, b: base.Bucket, key: Vec<u8>, o: base.
     }
 }
 
-/// Puts a new version of a key in place.
 priv fn store(mut m: Meta, b: base.Bucket, key: Vec<u8>, move o: base.Object, import: bool) -> base.Object {
     let keep = import && !o.vid.is_empty() && o.vid != "null"
     if !keep { o.vid = if b.versioning is .On { "v${m.pos}" } else { "null" } }
@@ -154,7 +148,6 @@ priv fn commit(mut m: Meta, c: base.Change, wall: u64) -> base.MetaRsp fails { N
             move done
         }
         .Put { key, obj, cond, import, .. } => {
-            // Without versioning there is only the version `null`.
             if import && !obj.vid.is_empty() && obj.vid != "null" && (b.versioning is .Never) { return no("InvalidBucketState") }
             if judge(m, b, key, cond) is .Some(f) { return base.MetaRsp.Failed { fault: move f } }
             if import && cond.if_none_match == "*" && slot_at(m, b.id, key).1 { return no("PreconditionFailed") }
@@ -216,7 +209,6 @@ priv fn commit(mut m: Meta, c: base.Change, wall: u64) -> base.MetaRsp fails { N
         }
         .Complete { key, upload, parts, etag, sums, cond, .. } => {
             let .Some(u) = upload_at(m, b.id, key, upload) else {
-                // Repeating it is fine while that object is still current.
                 let (i, there) = slot_at(m, b.id, key)
                 if there && m.slots[i].versions[0].etag == etag {
                     return .Done { vid: m.slots[i].versions[0].vid.clone(), pos: m.pos, obj: .Some(bare(m.slots[i].versions[0])) }
@@ -277,7 +269,6 @@ priv fn set_lock(mut m: Meta, b: base.Bucket, key: Vec<u8>, vid: Option<str>, re
     if retain is .Some(r) {
         let live = lock.until_ms > wall
         let weaker = r.1 < lock.until_ms || r.0 != lock.mode
-        // Compliance may only get longer. Governance may be weakened with the bypass permission.
         if live && weaker && ((lock.mode is .Compliance) || ((lock.mode is .Governance) && !bypass)) { return no("AccessDenied") }
         lock.mode = r.0
         lock.until_ms = r.1
@@ -309,7 +300,6 @@ priv fn judge(m: Meta, b: base.Bucket, key: Vec<u8>, c: base.Cond) -> Option<bas
 priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
     let .Some(bi) = bucket_at(m, q.bucket) else { return no("NoSuchBucket") }
     let id = m.buckets[bi].id
-    // Everything that could be listed, in order.
     let all: Vec<base.ListRow> = []
     if q.kind is .Uploads {
         for u in m.uploads { if u.bucket == id { all.push(base.ListRow { key: u.key.clone(), id: u.id.clone(), latest: true, obj: u.obj.clone() }) } }
@@ -324,8 +314,7 @@ priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
         }
     }
     let page = base.Page { rows: [], prefixes: [], more: false, next: [], next_id: "" }
-    // With an `after_id`, go on inside the key `after`, behind that version. Page.next_id carries the
-    // version's position as `ID@POS`, so that it still works when the version was deleted meanwhile.
+    // Page.next_id is `ID@POS`, so that a listing goes on even if that version was deleted meanwhile.
     let from = (try { std.num.parse_u64(q.after_id[(q.after_id.find("@")? + 1)..])? } catch { _ => 0 })
     let inside = q.after_id.is_empty()
     for r in all {
@@ -348,7 +337,6 @@ priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
             }
         }
         if !group.is_empty() {
-            // `after` may be a common prefix that was already listed.
             if group == q.after || page.prefixes.contains(group) { continue }
         }
         if page.rows.len() + page.prefixes.len() >= q.max.to_u64() { page.more = true; break }
@@ -365,7 +353,6 @@ priv fn list(m: Meta, q: base.ListReq) -> base.MetaRsp {
     .Page { page: move page }
 }
 
-/// Every blob that something still needs.
 priv fn needed(m: Meta) -> Set<base.BlobId> {
     let keep: Set<base.BlobId> = Set.new()
     for s in m.slots { for v in s.versions { for e in v.body { if e is .Whole { blob } { let _ = keep.insert(blob.id) } } } }
@@ -377,7 +364,6 @@ pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp 
     match r {
         .Commit { req, docs, change } => {
             if m.fenced.contains(req.session) { return .Failed { fault: .Fenced } }
-            // s0's own work, session 0, may ask again and again. It isn't remembered.
             for s in m.seen {
                 if req.session == 0 { break }
                 let same = if req.client == (0, 0) { s.0 == req } else { s.0.client == req.client }
@@ -437,7 +423,6 @@ pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp 
         .Named { blobs } => {
             let have = needed(m)
             let keep: Vec<base.BlobId> = []
-            // Garbage goes by its own way.
             for g in m.garbage { let _ = have.insert(g.id) }
             for b in blobs { if have.contains(b.0) { keep.push(b.0) } }
             .Named { keep: move keep }
