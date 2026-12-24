@@ -208,9 +208,9 @@ impl Crew for MemoryStore {
 /// - Once `control` is sealed, nothing of the old cluster goes on: Raft falls silent at once, before the promise leaves.
 ///   The server then starts again, and serves only the operator until it hears of the new cluster.
 /// - The end of a restore, here or elsewhere, starts everything again as part of the new cluster.
-pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, opened: bool, promised: bool, wrong: bool }
+pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, disks: Vec<u32>, pub offered: Vec<base.Disk>, opened: bool, promised: bool, wrong: bool }
 
-pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32], saved: Saved, lost: Option<base.Voter>) -> DiskStore<M> {
+pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32], saved: Saved, lost: Option<base.Voter>, disks: Vec<u32>) -> DiskStore<M> {
     let node = c.me.node
     let old = !c.state.id.is_empty()
     let logs: Vec<raft.Raft> = []
@@ -221,7 +221,7 @@ pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control
     let rescue = restore.Rescue.new(base.at(node, .Restore), saved.state, lost.is_some(), seed ^ 1)
     let quiet = lost.is_some() || saved.sealed()
     let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), seed)
-    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), opened: false, promised: false, wrong: false }
+    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), disks: disks.clone(), offered: [], opened: false, promised: false, wrong: false }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
@@ -315,6 +315,9 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         if c.control.should_stop() || c.wrong { return .Some(.Stop) }
         if c.opened || c.control.restored() { return .Some(.Again) }
         if c.control.sealed() { return if c.quiet { .None } else { .Some(.Again) } }
+        // A new disk has its number, or one is to be erased.
+        for d in c.offered { if c.control.state.disks.any({ x => x.node == c.node && x.path == d.path && x.serial == d.serial && !(x.state is .Out) }) { return .Some(.Again) } }
+        for d in c.control.wipes() { if c.disks.contains(d) { return .Some(.Again) } }
         // Before the cluster exists, the state doesn't name anybody yet.
         if c.control.state.id.is_empty() { return .None }
         let voter = if control.voter_on(c.control.state, c.node) is .Some(v) { v.id } else { 0 }

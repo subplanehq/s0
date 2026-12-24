@@ -31,7 +31,8 @@ test "folders: nothing wrong passes as empty" {
     let torn = blank("/a")
     torn.bad = true
     assert refusal([torn]).contains("damaged")
-    assert refusal([used("/a", 1), blank("/b")]).contains("/b is empty")
+    // It isn't told that the old note is gone for good, only that this folder is new.
+    assert refusal([used("/a", 1), blank("/b")]).contains("voter's note")
     assert refusal([used("/a", 1)]).contains("voter's note")
     assert refusal([used("/b", 2)]).contains("Raft log")
     assert refusal([used("/a", 1), used("/b", 1)]).contains("same disk")
@@ -200,4 +201,65 @@ test "a promise in one folder counts for the machine" {
     // The other folder has a newer state.
     let .Again { saved, .. } = judge([a, used("/b", 2)])? else { assert false; return }
     assert saved.at.index == 2 && saved.sealed()
+}
+
+test "a swapped disk becomes a new one, and takes the vote with it if it held the log" {
+    let dirs: Vec<str> = ["/a", "/b"]
+    let state = base.Cluster.empty()
+    state.id = ID.to_vec()
+    state.ver = 1
+    state.voters = [VOTER]
+    provide { std.sys.MemFs } {
+        for d in dirs { std.sys.Fs.make_dir_all(d)? }
+        let first = settle_in([look("/a")?, look("/b")?], ID.to_vec(), SEED.to_vec(), 0, ID)?
+        for i in 0..2 { state.disks.push(base.Disk { id: (i + 1).to_u32(), state: .Up, ..first[i].clone() }) }
+        for d in dirs { put_state(d, Saved.of(state))? }
+        become_voter(dirs, Vote { voter: VOTER, log: 0, note: 1, blank: true, lost: false })?
+        fill()?
+        make_ready(dirs)?
+        // The disk with the note is swapped. The log is of no use alone, but it is kept.
+        std.sys.Fs.remove_tree("/b")?
+        std.sys.Fs.make_dir_all("/b")?
+        for again in 0..2 {
+            let .Again { dirs: used, disks, blank, vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+            assert used == ["/a"] && disks == [1] && blank == ["/b"] && v.lost && v.log == 0 && v.note == 0 && v.voter.id == 1
+            lose_log(used, v)?
+            assert !std.sys.Fs.list("/a/log.lost")?.is_empty() && std.sys.Fs.list("/a/log")?.is_empty()
+            let .Some(like) = look("/a")?.label else { assert false; return }
+            let d = new_disk(look("/b")?, like, [again.to_u8(); 8])?
+            // It keeps the serial of the first time.
+            assert d.path == "/b" && d.serial == "0000000000000000"
+            if again == 1 { state.disks[1].state = .Out; state.disks.push(base.Disk { id: 9, state: .Up, ..d.clone() }) }
+        }
+        // The cluster took it, and still names the old voter.
+        state.ver = 2
+        put_state("/a", Saved.of(state))?
+        let .Again { dirs: used, disks, blank, vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert used == ["/a", "/b"] && disks == [1, 9] && blank.is_empty() && v.lost
+        let .Some(like) = look("/a")?.label else { assert false; return }
+        number_disks(used, disks, like)?
+        std.sys.Fs.write("/b/shards/super", [1])?
+        // Then there is a new voter, whose log is still to come.
+        state.ver = 3
+        state.voters = [base.Voter { id: 2, node: 0, log_disk: 1, note_disk: 9 }]
+        put_state("/a", Saved.of(state))?
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert v.blank && !v.lost && v.voter.id == 2 && v.note == 1
+        // The old disk comes back in place of the new one.
+        put_label("/b", Label { disk: 2, ..like.clone() })?
+        state.disks.retain { d => d.id != 2 }
+        state.ver = 4
+        put_state("/a", Saved.of(state))?
+        assert refusal([look("/a")?, look("/b")?]).contains("has replaced")
+        // Only an operator's word erases a disk, and only one that is out.
+        assert !to_wipe([look("/a")?], 9)
+        state.jobs = [base.Job { id: 1, kind: "wipe", target: "9", done: 0, total: 1, paused: false, note: "" }]
+        put_state("/a", Saved.of(state))?
+        assert !to_wipe([look("/a")?], 9)
+        state.disks[1].state = .Out
+        put_state("/a", Saved.of(state))?
+        assert to_wipe([look("/a")?, look("/b")?], 9) && !to_wipe([look("/a")?], 1)
+        wipe("/b")?
+        assert look("/b")?.label.is_none() && !look("/b")?.strangers
+    }
 }
