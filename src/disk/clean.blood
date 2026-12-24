@@ -121,6 +121,11 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
         if w.segs[g].live != 0 { w.segs[g].state = .Bad; return true }
         put_at(log, g * w.site.segment, put_seg(SegHead { no, free: true, moved: false }, w.site.mark(g)))?
         sync_log(mut w, log)?
+        for e in x.entries {
+            if !w.old.contains(e.id) { continue }
+            let rest = w.old.take_or_default(e.id).filter { d => d.no != no }
+            if !rest.is_empty() { w.old.insert(e.id, rest) }
+        }
         w.live -= w.segs[g].live
         w.segs[g] = Seg { no: 0, state: .Free, live: 0, all: 0, dead: 0 }
         w.free.push(x.seg)
@@ -164,6 +169,7 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
             // `large` in the index means that the record has blocks there, readable or not.
             let s = Spot { large: live[k].ext != 0, ..spots[k] }
             show(mut w, mut y, live[k].id, s, .Some(first + live[k].at.to_u64()))
+            w.old.push_entry(live[k].id, Dead { id: live[k].id, place: first + live[k].at.to_u64(), no })
         }
         for id in lost { let _ = y.bad.insert(id) }
         y.used = w.used()

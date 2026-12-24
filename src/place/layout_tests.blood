@@ -57,6 +57,31 @@ priv fn survives(c: base.Cluster, m: u32) -> bool {
     true
 }
 
+/// With any `m` machines down, is there a group that takes writes? With `apart`, also pieces of the log.
+priv fn open(c: base.Cluster, m: u32, apart: bool) -> bool {
+    let on: Vec<u32> = []
+    for n in c.nodes { if (n.state is .Up) && c.disks.any({ d => d.node == n.id && (d.state is .Up) }) { on.push(n.id) } }
+    let votes: Vec<u32> = []
+    for v in choose_voters(c, [], voters_of(m)) { votes.push(v.log_disk); votes.push(v.note_disk) }
+    let n = on.len()
+    for x in 0..if m > 0 { n } else { 1 } { for y in x..if m > 1 { n } else { x + 1 } { for z in y..if m > 2 { n } else { y + 1 } {
+        let found = false
+        for g in c.groups {
+            let there: Vec<bool> = []
+            let far: u64 = 0
+            for d in g.disks {
+                let h = c.node_of(d)
+                let ok = m == 0 || !(h == on[x] || h == on[y] || h == on[z])
+                there.push(ok)
+                if ok && !votes.contains(d) { far += 1 }
+            }
+            if safe(c, g.code, g.disks, there, m) && (!apart || far >= g.code.data()) { found = true; break }
+        }
+        if !found { return false }
+    } } }
+    true
+}
+
 /// Grows or shrinks by one step, checking the promise in force before, during and after.
 priv fn step(mut c: base.Cluster) {
     let p = plan_with(c, few([], .None))
@@ -69,6 +94,7 @@ priv fn step(mut c: base.Cluster) {
     assert publish(mut c, q, []) == .None
     assert survives(c, c.promise)
     arrive(mut c)
+    assert open(c, q.promise, false) && plan_with(c, few([], .None)).changed.is_empty()
     assert survives(c, q.promise) && kept(c) is .Some(k) && k >= q.promise
     if q.promise > c.promise { apply(mut c, .SetPromise { m: q.promise }) }
 }
@@ -185,7 +211,7 @@ test "disks fill evenly, by size" {
     let p = plan(c)
     let small: Vec<u64> = []
     let big: Vec<u64> = []
-    for d in c.disks { let k: u64 = 0; for g in p.groups { if g.disks.contains(d.id) { k += 1 } }; if d.node % 2 == 0 { small.push(k) } else { big.push(k) } }
+    for d in c.disks { let k: u64 = 0; for g in p.groups { if g.code == p.code && g.disks.contains(d.id) { k += 1 } }; if d.node % 2 == 0 { small.push(k) } else { big.push(k) } }
     small.sort()
     big.sort()
     // 96 on average: 64 on the small ones, 128 on the large.
@@ -206,6 +232,7 @@ priv fn rules(flaw: Flaw, trials: u64) -> verify.Proof<()> {
             if publish(mut c, p, gone) != .None || again.groups != p.groups { good = false; break }
             // New places never hold more on one machine than the promise in force allows, unless nothing else did before.
             if gone.is_empty() && !p.short && p.stuck == 0 && !survives(c, c.promise) { good = false; break }
+            if gone.is_empty() && !p.short && !open(c, p.promise, false) { good = false; break }
             if t.pick(2) == 0 {
                 arrive(mut c)
                 if gone.is_empty() && p.stuck == 0 && p.promise > c.promise && kept(c) is .Some(k) && k >= p.promise { apply(mut c, .SetPromise { m: p.promise }) }
@@ -225,6 +252,22 @@ test "plans keep the promise in force, and forget no shard" { rules(.None, 400).
 test "mistake: any number of shards on a machine" { verify.breaks("NoLimit", rules(.NoLimit, 400), .{}).assert_caught() }
 test "mistake: a shard on its way is sent elsewhere" { verify.breaks("MoveTwice", rules(.MoveTwice, 400), .{}).assert_caught() }
 test "mistake: the old place is forgotten" { verify.breaks("ForgetFrom", rules(.ForgetFrom, 400), .{}).assert_caught() }
+
+test "mistake: no group is ready for a machine that is down" { verify.breaks("NoSpare", rules(.NoSpare, 400), .{}).assert_caught() }
+
+test "blobs and the log can be written while machines are down" {
+    for n in [3u32, 4, 5, 6, 7, 9, 11, 12, 14] { for per in [3u32, 4, 6] {
+        let c = example(n, per)
+        let m = promise_of(n.to_u64())
+        assert publish(mut c, plan_with(c, few([], .None)), []) == .None
+        arrive(mut c)
+        assert (n, per, open(c, m, true)) == (n, per, true)
+        assert (n, per, plan_with(c, few([], .None)).changed.len()) == (n, per, 0)
+        assert c.groups[c.groups.len() - 1].code == if n < 6 && per > 2 { base.Code.C44 } else { base.Code.C84 }
+        // Nor may the first few that go make a hole.
+        if m > 1 { assert open(c, m - 1, true) }
+    } }
+}
 
 test "64 machines with 12 disks each" {
     let c = example(63, 12)

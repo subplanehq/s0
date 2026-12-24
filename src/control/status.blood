@@ -1,0 +1,173 @@
+/// What commands show. Only reads.
+namespace control
+
+@derive(std.Json)
+priv struct Status {
+    /// `ok`, `working` or `trouble`, and then one line on what it means.
+    health: str
+    line: str
+    /// What to do about it, or what to know.
+    todo: Vec<str>
+    machines: u64
+    up: u64
+    voters: u64
+    promise: u32
+    code: str
+    used_bytes: u64
+    size_bytes: u64
+    usable_bytes: u64
+    groups: u64
+    groups_moving: u64
+    /// Whether the rest could make up for a machine that is lost for good.
+    can_heal: bool
+    version: u64
+    leader: str
+}
+@derive(std.Json)
+priv struct MachineRow { id: u32, name: str, address: str, zone: str, state: str, release: str, disks: u64, voter: bool, leader: bool, silent_seconds: u64 }
+@derive(std.Json)
+priv struct DiskRow { id: u32, machine: str, path: str, serial: str, state: str, size_bytes: u64, used_bytes: u64, damaged: u64, slow_ms: u32, shards_moving: u64 }
+@derive(std.Json)
+priv struct JobRow { id: u64, what: str, done: u64, total: u64, paused: bool, note: str }
+@derive(std.Json)
+priv struct TokenRow { token: str, left: u32, until_ms: u64 }
+@derive(std.Json)
+priv struct SettingRow { name: str, value: str }
+@derive(std.Json)
+priv struct Upgrade { level: u32, releases: Vec<SettingRow>, held: bool, new_formats_at_ms: u64, note: str }
+
+/// Bytes on all disks, as last reported.
+priv fn held(a: Control) -> u64 {
+    let n: u64 = 0
+    for s in a.seen.values_view() { for d in s.disks { if active(a.state, d.0) { n += d.1.used } } }
+    n
+}
+priv fn code_name(c: base.Code) -> str { match c { .Copies { n } => if n == 1 { "1 copy" } else { "$n copies" }, .C44 => "4+4", .C84 => "8+4" } }
+priv fn name_of(c: base.Cluster, id: u32) -> str {
+    for n in c.nodes { if n.id == id { return n.name.clone() } }
+    "machine $id"
+}
+
+priv fn title(c: base.Cluster, j: base.Job) -> str {
+    match j.kind {
+        "remove" => if j.note.is_empty() { "removing ${name_of(c, number(j.target))}" } else { "${name_of(c, number(j.target))} is ${j.note}" },
+        "disk" => "emptying disk ${j.target}",
+        "wipe" => "erasing disk ${j.target}",
+        "stop" => "stopping ${name_of(c, number(j.target))}",
+        "voters" => "changing who holds the metadata log",
+        "scrub" => "scrubbing",
+        "restore" => "waiting until every machine has joined the restored cluster",
+        _ => j.kind.clone(),
+    }
+}
+
+priv fn status(a: Control) -> Status {
+    let c = a.state
+    let todo: Vec<str> = []
+    let bad = false
+    let wait = false
+    let up: u64 = 0
+    for n in c.nodes {
+        match n.state {
+            .Up => {
+                up += 1
+                let quiet = silent(a, n.id) / SECOND
+                if quiet >= 3 { wait = true; todo.push("${n.name} hasn't answered for $quiet seconds. After 10 it counts as down") }
+            }
+            .Down => {
+                bad = true
+                let quiet = silent(a, n.id) / SECOND
+                todo.push(if a.gone.contains(n.id) && a.last.short { "${n.name} is down. Its data needs a new machine: start one with a join token, then run `s0 machine replace ${n.name} --with NEW`" }
+                    else if a.gone.contains(n.id) { "${n.name} is down. The others are rebuilding its data. If it won't come back, run `s0 machine remove ${n.name} --dead`" }
+                    else { "${n.name} hasn't answered for $quiet seconds. After 15 minutes its data is rebuilt elsewhere" })
+            }
+            .Waiting => todo.push("${n.name} waits for a third machine and holds no data until then"),
+            .Leaving => todo.push("${n.name} is leaving. Keep it running"),
+        }
+    }
+    for d in c.disks { if d.state is .Out { bad = true; todo.push("Disk ${d.id} on ${name_of(c, d.node)} failed: ${d.path}, serial ${d.serial}. Swap it and mount the new one at the same path") } }
+    let moving: u64 = 0
+    for g in c.groups { if !place.settled(g) { moving += 1 } }
+    let size: u64 = 0
+    for d in c.disks { if d.state is .Up { size += d.size } }
+    let used = held(a)
+    if size > 0 && used >= size / 4 * 3 { bad = true; todo.push("Disks are more than 75% full. At 80% new data is refused. Add a machine or delete something") }
+    if a.last.could is .Some(m) { todo.push("With these machines, objects could survive $m lost ones, but less would fit. If you want that, run `s0 config set promise $m`") }
+    if a.last.stuck > 0 { bad = true; todo.push("${a.last.stuck} shards have no disk to go to. Add a machine or disks") }
+    for v in c.voters { if v.log_disk == v.note_disk { todo.push("${name_of(c, v.node)} has one disk. It can't notice when that comes back with old data") } }
+    if c.promise == 0 && c.groups.len() > 0 { todo.push(if c.nodes.len() < 3 { "Objects survive a lost disk at most, and no lost machine. That takes three machines" } else { "Until data has spread, a lost machine can still cost objects" }) }
+    // The largest machine is the hardest to do without.
+    let heals = false
+    let big: (u64, u32) = (0, 0)
+    for n in c.nodes { let s: u64 = 0; for d in c.disks { if d.node == n.id { s += d.size } }; if s > big.0 { big = (s, n.id) } }
+    if c.nodes.len() > 3 { let p = place.plan_with(c, place.Options { gone: [big.1], per_disk: a.per_disk, even: false, ..place.OPTIONS }); heals = !p.short && p.stuck == 0 && used / p.code.total() * p.code.data() <= p.usable / 10 * 8 }
+    let busy = moving > 0 || !c.jobs.is_empty()
+    let line = if bad { "Something needs you, see below" } else if moving > 0 { "$moving of ${c.groups.len()} groups are on their way" } else if busy { title(c, c.jobs[0]) } else if wait { "A machine doesn't answer, see below" } else { "All is well" }
+    let last = if c.groups.is_empty() { base.Code.Copies { n: 1 } } else { c.groups[c.groups.len() - 1].code }
+    Status { health: if bad { "trouble" } else if busy || wait { "working" } else { "ok" }, line: move line, todo: move todo, machines: c.nodes.len(), up, voters: c.voters.len(), promise: c.promise, code: code_name(last),
+        used_bytes: used, size_bytes: size, usable_bytes: a.last.usable, groups: c.groups.len(), groups_moving: moving, can_heal: heals, version: c.ver, leader: name_of(c, a.me.node) }
+}
+
+priv fn machines(a: Control) -> Vec<MachineRow> {
+    let out: Vec<MachineRow> = []
+    for n in a.state.nodes {
+        let disks: u64 = 0
+        for d in a.state.disks { if d.node == n.id { disks += 1 } }
+        let state = match n.state { .Waiting => "waiting", .Up => "up", .Down => "down", .Leaving => "leaving" }
+        out.push(MachineRow { id: n.id, name: n.name.clone(), address: n.addr.clone(), zone: n.zone.clone(), state: state.clone(), release: n.release.clone(), disks,
+            voter: a.state.voters.any({ v => v.node == n.id }), leader: n.id == a.me.node, silent_seconds: silent(a, n.id) / SECOND })
+    }
+    out
+}
+
+priv fn disks(a: Control) -> Vec<DiskRow> {
+    let moving: Map<u32, u64> = Map.new()
+    for g in a.state.groups { for i in 0..g.disks.len() { if g.disks[i] != g.from[i] { moving.insert(g.from[i], (moving.lookup(g.from[i]) ?? 0) + 1) } } }
+    let out: Vec<DiskRow> = []
+    for d in a.state.disks {
+        let s = base.DiskStat { size: d.size, used: 0, shards: 0, damaged: 0, slow_ms: 0 }
+        if a.seen.get_view(d.node) is .Some(x) { for y in x.disks { if y.0 == d.id { s = y.1 } } }
+        let state = match d.state { .Empty => "blank", .Up => "up", .Leaving => "leaving", .Out => "out" }
+        out.push(DiskRow { id: d.id, machine: name_of(a.state, d.node), path: d.path.clone(), serial: d.serial.clone(), state: state.clone(), size_bytes: d.size, used_bytes: s.used, damaged: s.damaged, slow_ms: s.slow_ms, shards_moving: moving.lookup(d.id) ?? 0 })
+    }
+    out
+}
+
+priv fn jobs(a: Control) -> Vec<JobRow> {
+    let c = a.state
+    let out: Vec<JobRow> = []
+    for j in c.jobs {
+        let done = j.done
+        let total = j.total
+        // Progress of a machine or disk that is leaving: groups that no longer need it.
+        if j.kind is "remove" | "disk" {
+            let left: u64 = 0
+            for g in c.groups { if g.from.any({ d => if j.kind == "disk" { "$d" == j.target } else { "${c.node_of(d)}" == j.target } }) { left += 1 } }
+            total = c.groups.len()
+            done = total - left
+        }
+        out.push(JobRow { id: j.id, what: title(c, j), done, total: if j.kind == "stop" { 0 } else { total }, paused: j.paused, note: if j.kind == "voters" { "" } else { j.note.clone() } })
+    }
+    out
+}
+
+priv fn tokens(a: Control) -> Vec<TokenRow> {
+    let out: Vec<TokenRow> = []
+    for t in a.state.tokens { out.push(TokenRow { token: token_name(t.hash), left: t.left, until_ms: t.until_ms }) }
+    out
+}
+
+priv fn settings(a: Control) -> Vec<SettingRow> {
+    let out: Vec<SettingRow> = []
+    for s in SETTINGS { out.push(SettingRow { name: s.clone(), value: place.setting(a.state, s) ?? "" }) }
+    out
+}
+
+priv fn upgrade(a: Control) -> Upgrade {
+    let releases: Vec<SettingRow> = []
+    for n in a.state.nodes { releases.push(SettingRow { name: n.name.clone(), value: n.release.clone() }) }
+    let at = std.num.parse_u64(place.setting(a.state, "upgrade-at") ?? "") ?? 0
+    let held = place.setting(a.state, "upgrade-hold") == .Some("1")
+    let note = if at == 0 { "No new formats are waiting" } else if held { "New formats are held back, so you can still go back to the old release" } else { "Until new formats go on, you can still go back to the old release" }
+    Upgrade { level: a.state.level, releases: move releases, held, new_formats_at_ms: at, note: note.clone() }
+}

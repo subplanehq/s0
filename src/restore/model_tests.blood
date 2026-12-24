@@ -1,0 +1,309 @@
+/// A model of the whole protocol, searched to the end. It follows `docs/spikes/07-lose-all-metadata/Restore.tla`
+/// and adds what that one took for granted: mail and shards on their way, fenced disks, and numbers that two
+/// restores fight over. Any step may wait as long as the others like, so a crash needs no step of its own.
+///
+/// Machine 0 leads the old cluster, 1 and 2 follow. One restore runs on machine 1 and one on machine 2, and each
+/// may become the only voter of a generation. A log piece is confirmed, and can be read, with a shard on both
+/// of two disks. The machines' promises are kept by the real `Seal`. Checkpoints aren't here: `gc` has a model of them.
+namespace restore
+
+@derive(Copy, Eq, Show)
+priv enum Slip {
+    None, NoSeals, OneIsEnough, NoFences, FenceAfterList, NoSecondRound, SecondRoundEarly, NumberForTwo, FirstVotersOnly, OldLogWins, RaisesAndGoesOn, OpensThoughSealed, GoneCountAsSealed, NewsStopsNothing
+    /// Not mistakes: the search must be able to reach these.
+    Adopted, BothOpened, LateConfirm, HalfWritten
+}
+
+/// Entries of a log, newest in the lowest four bits. 1 and 2 are the old cluster's. Generation `g` begins with
+/// `2g + 1`, and its voter may write `2g + 2`.
+priv fn starts(a: u32, b: u32) -> bool {
+    let x = b
+    while x > a { x = x >> 4 }
+    a == x
+}
+priv fn mark(g: u8) -> u32 { (2 * g + 1).to_u32() }
+/// The bit of an entry's piece.
+priv fn bit_of(e: u32) -> u8 { 1u8 << (e.to_u8() - 1) }
+
+priv const SEALING: u8 = 0
+priv const READING: u8 = 1
+priv const WRITING: u8 = 2
+priv const ASKING: u8 = 3
+priv const SAVED: u8 = 4
+priv const OPENED: u8 = 5
+priv const LEFT: u8 = 6
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Try { step: u8, gen: u8, won: bool, voters: u8, sealed: u8, fenced: u8, listed: u8, seen: u8 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Whole {
+    /// The old leader: entries proposed and confirmed, and how many each follower has.
+    prop: u8
+    sure: u8
+    acks: [u8; 2]
+    /// Pieces that were sent, and those on each disk. The oldest generation each disk takes writes of.
+    sent: u8
+    disks: [u8; 2]
+    floor: [u8; 2]
+    /// Each machine's promise, and which restore has the number.
+    over: [u8; 3]
+    by: [u8; 3]
+    /// The newest generation it was told about. Its writes go under that map then, whoever they are from.
+    knows: [u8; 3]
+    tries: [Try; 2]
+    /// The log that each generation begins with, and which restore made it.
+    logs: [u32; 3]
+    home: [u8; 3]
+    /// Everything that was confirmed to anyone, in order.
+    truth: u32
+    /// Machine 0 is gone.
+    dead: bool
+    bad: bool
+    late: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Go { Propose, Ack { n: u8 }, Land { d: u8, e: u8 }, Confirm, Ask { r: u8, n: u8 }, Fence { r: u8, d: u8 }, List { r: u8, d: u8 }, Written { r: u8 }, Open { r: u8 }, Add { g: u8 }, Sure { g: u8 }, Tell { g: u8, n: u8 }, Die }
+
+/// `entries` of the old cluster, and at most `gens` generations after it.
+@derive(Copy)
+priv struct Lost {
+    slip: Slip, entries: u8, gens: u8
+    /// The old leader's machine dies before anyone restores, and both operators say that it is gone.
+    gone: bool
+    /// `Control` stops the old cluster on news of a newer one, but forgets to raise the machine's promise.
+    /// Then only the second round is left to stop an older restore on that machine.
+    forgets: bool
+}
+priv fn small(slip: Slip) -> Lost { Lost { slip, entries: 1, gens: 2, gone: false, forgets: false } }
+
+/// `log` is confirmed up to its end.
+priv fn confirm(w: Whole, log: u32) -> Whole {
+    if starts(log, w.truth) { w } else if starts(w.truth, log) { Whole { truth: log, ..w } } else { Whole { bad: true, ..w } }
+}
+priv fn old_log(n: u8) -> u32 { if n == 0 { 0 } else if n == 1 { 1 } else { 0x12 } }
+priv fn set_try(w: Whole, r: u8, t: Try) -> Whole { let n = w; n.tries[r.to_u64()] = t; n }
+priv fn sealing(t: Try, gen: u8) -> Try { Try { step: SEALING, gen, sealed: 0, ..t } }
+priv fn reading(t: Try) -> Try { Try { step: READING, fenced: 0, listed: 0, seen: 0xff, ..t } }
+priv fn list(set: u8) -> Vec<u32> { let v: Vec<u32> = []; for i in 0u8..3 { if set & (1u8 << i) != 0 { v.push(i.to_u32()) } }; v }
+priv fn most(m: Lost, voters: u8, sealed: u8) -> bool {
+    if m.slip == .OneIsEnough { return sealed != 0 }
+    if m.slip == .GoneCountAsSealed { return is_most(list(voters), list(sealed | 1)) }
+    is_most(judges(list(voters), [0, 1, 2], if m.gone { [0] } else { [] }), list(sealed))
+}
+
+priv fn ask(m: Lost, w: Whole, r: u8, n: u8) -> Option<Whole> {
+    let t = w.tries[r.to_u64()]
+    let bit = 1u8 << n
+    if !(t.step == SEALING || t.step == ASKING) || t.voters & bit == 0 || t.sealed & bit != 0 { return .None }
+    if m.gone && (!w.dead || n == 0) { return .None }
+    let k = n.to_u64()
+    let who: u8 = if m.slip == .NumberForTwo { 1 } else { r + 1 }
+    let at = base.at(0, .Restore)
+    let s = Seal { over: w.over[k].to_u64(), by: if w.by[k] == 0 { .None } else { .Some((at, w.by[k].to_u64())) } }
+    let a = s.ask(n.to_u32(), at, who.to_u64() << ROUNDS, t.gen.to_u64() - 1)
+    let x = w
+    if m.slip != .NoSeals { x.over[k] = s.over.to_u8(); if s.by is .Some(b) { x.by[k] = b.1.to_u8() } }
+    let up_to: u8 = if a is .Sealed { generation, .. } { generation.to_u8() + 1 } else { 0 }
+    if up_to != t.gen {
+        let next = std.num.max(t.gen, up_to) + 1
+        if next > m.gens || (t.won && m.slip != .RaisesAndGoesOn) { return .Some(set_try(x, r, Try { step: LEFT, ..t })) }
+        return .Some(set_try(x, r, if t.won { Try { gen: next, sealed: 0, ..t } } else { sealing(t, next) }))
+    }
+    let got = Try { sealed: t.sealed | bit, ..t }
+    if !most(m, got.voters, got.sealed) { return .Some(set_try(x, r, got)) }
+    .Some(set_try(x, r, if t.step == SEALING { reading(Try { won: true, ..got }) } else { Try { step: SAVED, ..got } }))
+}
+
+/// Both disks said what they hold.
+priv fn found_all(m: Lost, w: Whole, r: u8) -> Whole {
+    let t = w.tries[r.to_u64()]
+    let g: u8 = 0
+    if m.slip != .OldLogWins { for x in 1u8..m.gens + 1 { if t.seen & bit_of(mark(x)) != 0 { g = x } } }
+    let log: u32 = 0
+    if g == 0 { for e in 1u32..3 { if t.seen & bit_of(e) == 0 { break }; log = (log << 4) | e } } else {
+        log = w.logs[g.to_u64() - 1]
+        if t.seen & bit_of(mark(g) + 1) != 0 { log = (log << 4) | (mark(g) + 1) }
+    }
+    let voters: u8 = if g == 0 { 0b111 } else { 0b10 << w.home[g.to_u64() - 1] }
+    if g >= t.gen && m.slip != .NoSeals {
+        if g + 1 > m.gens { return set_try(w, r, Try { step: LEFT, ..t }) }
+        return set_try(w, r, sealing(Try { won: false, voters, ..t }, g + 1))
+    }
+    if m.slip != .FirstVotersOnly && !most(m, voters, t.sealed) { return set_try(w, r, sealing(Try { voters, ..t }, t.gen)) }
+    let n = set_try(w, r, Try { step: if m.slip == .SecondRoundEarly { ASKING } else { WRITING }, sealed: 0, fenced: 0, listed: 0, seen: 0, voters: if m.slip == .FirstVotersOnly { t.voters } else { voters }, ..t })
+    n.logs[t.gen.to_u64() - 1] = (log << 4) | mark(t.gen)
+    n.home[t.gen.to_u64() - 1] = r
+    n.sent |= bit_of(mark(t.gen))
+    n
+}
+
+impl verify.Model<Whole, Go> for Lost {
+    fn init(m: Self, mut out: Vec<Whole>) {
+        let _ = m.slip
+        let t = Try { step: SEALING, gen: 1, won: false, voters: 0b111, sealed: 0, fenced: 0, listed: 0, seen: 0 }
+        out.push(Whole { prop: 0, sure: 0, acks: [0, 0], sent: 0, disks: [0, 0], floor: [0, 0], over: [0, 0, 0], by: [0, 0, 0], knows: [0, 0, 0], tries: [t, t], logs: [0, 0, 0], home: [0, 0, 0], truth: 0, dead: false, bad: false, late: false })
+    }
+    fn actions(m: Self, w: Whole, mut out: Vec<Go>) {
+        if w.bad { return }
+        out.push(.Propose)
+        out.push(.Die)
+        out.push(.Confirm)
+        out.push(.Ack { n: 1 })
+        out.push(.Ack { n: 2 })
+        for r in 0u8..2 {
+            let at = w.tries[r.to_u64()].step
+            if at == SEALING || at == ASKING { for n in 0u8..3 { out.push(.Ask { r, n }) } }
+            if at == READING { for d in 0u8..2 { out.push(.Fence { r, d }); out.push(.List { r, d }) } }
+            if at == WRITING { out.push(.Written { r }) }
+            if at == SAVED { out.push(.Open { r }) }
+        }
+        for d in 0u8..2 { for e in 1u8..9 { if w.sent & ~w.disks[d.to_u64()] & bit_of(e.to_u32()) != 0 { out.push(.Land { d, e }) } } }
+        for g in 1u8..m.gens + 1 {
+            if w.logs[g.to_u64() - 1] == 0 { continue }
+            out.push(.Add { g })
+            out.push(.Sure { g })
+            for n in 0u8..3 { out.push(.Tell { g, n }) }
+        }
+    }
+    fn step(m: Self, w: Whole, a: Go) -> Option<Whole> {
+        match a {
+            // The old cluster. A sealed machine has no part in it any more, but what it sent before still counts.
+            .Propose => {
+                if w.dead || w.over[0] != 0 || w.prop == m.entries { return .None }
+                .Some(Whole { prop: w.prop + 1, sent: w.sent | bit_of(w.prop.to_u32() + 1), ..w })
+            }
+            .Ack { n } => {
+                let i = n.to_u64() - 1
+                if w.over[n.to_u64()] != 0 || w.acks[i] == w.prop { return .None }
+                let x = w
+                x.acks[i] += 1
+                .Some(x)
+            }
+            .Confirm => {
+                let e = w.sure + 1
+                if w.dead || w.over[0] != 0 || w.knows[0] != 0 && m.slip != .NewsStopsNothing || e > w.prop || (w.acks[0] < e && w.acks[1] < e) || w.disks[0] & w.disks[1] & bit_of(e.to_u32()) == 0 { return .None }
+                .Some(confirm(Whole { sure: e, late: w.late || w.over[1] != 0 || w.over[2] != 0, ..w }, old_log(e)))
+            }
+            .Land { d, e } => {
+                let b = bit_of(e.to_u32())
+                if w.sent & b == 0 || w.disks[d.to_u64()] & b != 0 { return .None }
+                let g = (e - 1) / 2
+                let from = if g == 0 { 0 } else { w.home[g.to_u64() - 1] + 1 }
+                if w.floor[d.to_u64()] > std.num.max(g, w.knows[from.to_u64()]) { return .None }
+                let x = w
+                x.disks[d.to_u64()] |= b
+                .Some(x)
+            }
+            .Die => if !m.gone || w.dead { .None } else { .Some(Whole { dead: true, ..w }) },
+            // A restore.
+            .Ask { r, n } => ask(m, w, r, n),
+            .Fence { r, d } => {
+                let t = w.tries[r.to_u64()]
+                let b = 1u8 << d
+                if t.step != READING || t.fenced & b != 0 || (m.slip == .FenceAfterList && t.listed & b == 0) { return .None }
+                let x = set_try(w, r, Try { fenced: t.fenced | b, ..t })
+                if m.slip != .NoFences { x.floor[d.to_u64()] = std.num.max(x.floor[d.to_u64()], t.gen) }
+                .Some(if x.tries[r.to_u64()].fenced == 3 && t.listed == 3 { found_all(m, x, r) } else { x })
+            }
+            .List { r, d } => {
+                let t = w.tries[r.to_u64()]
+                let b = 1u8 << d
+                if t.step != READING || t.listed & b != 0 || (m.slip != .FenceAfterList && t.fenced & b == 0) { return .None }
+                let x = set_try(w, r, Try { listed: t.listed | b, seen: t.seen & w.disks[d.to_u64()], ..t })
+                .Some(if x.tries[r.to_u64()].listed == 3 && t.fenced == 3 { found_all(m, x, r) } else { x })
+            }
+            .Written { r } => {
+                let t = w.tries[r.to_u64()]
+                if t.step != WRITING || w.disks[0] & w.disks[1] & bit_of(mark(t.gen)) == 0 { return .None }
+                .Some(set_try(w, r, Try { step: if m.slip == .NoSecondRound { SAVED } else { ASKING }, ..t }))
+            }
+            .Open { r } => {
+                let t = w.tries[r.to_u64()]
+                if t.step != SAVED { return .None }
+                if w.over[r.to_u64() + 1] > t.gen && m.slip != .OpensThoughSealed { return .None }
+                let log = w.logs[t.gen.to_u64() - 1]
+                let x = set_try(w, r, Try { step: OPENED, ..t })
+                // Everything confirmed must be in the log that goes on from here.
+                .Some(if starts(w.truth, log) { Whole { truth: log, ..x } } else { Whole { bad: true, ..x } })
+            }
+            // The cluster of a generation: one voter, until it is sealed.
+            .Add { g } => {
+                let r = w.home[g.to_u64() - 1]
+                let t = w.tries[r.to_u64()]
+                let b = bit_of(mark(g) + 1)
+                if t.step != OPENED || t.gen != g || w.over[r.to_u64() + 1] > g || w.sent & b != 0 { return .None }
+                .Some(Whole { sent: w.sent | b, ..w })
+            }
+            .Sure { g } => {
+                let r = w.home[g.to_u64() - 1]
+                let b = bit_of(mark(g) + 1)
+                let log = (w.logs[g.to_u64() - 1] << 4) | (mark(g) + 1)
+                if w.sent & b == 0 || w.over[r.to_u64() + 1] > g || w.disks[0] & w.disks[1] & b == 0 || starts(log, w.truth) { return .None }
+                .Some(confirm(w, log))
+            }
+            .Tell { g, n } => {
+                let t = w.tries[w.home[g.to_u64() - 1].to_u64()]
+                let i = n.to_u64()
+                if t.step != OPENED || t.gen != g || w.knows[i] >= g || (n == 0 && w.dead) { return .None }
+                let s = Seal { over: w.over[i].to_u64(), by: .None }
+                if !s.allows(g.to_u64()) { return .None }
+                s.learn(g.to_u64())
+                let x = w
+                x.knows[i] = g
+                if !m.forgets && m.slip != .NewsStopsNothing && s.over.to_u8() > w.over[i] { x.over[i] = s.over.to_u8(); x.by[i] = 0 }
+                .Some(x)
+            }
+        }
+    }
+    fn check(m: Self, w: Whole, mut broken: Vec<verify.FailureId>) {
+        if w.bad { broken.push(wrong("lost")) }
+        let both = w.tries[0].step == OPENED && w.tries[1].step == OPENED
+        if both && w.tries[0].gen == w.tries[1].gen { broken.push(wrong("two_clusters")) }
+        let hit = match m.slip {
+            .Adopted => w.tries[1].step == OPENED && w.tries[1].gen > 1 && starts(w.logs[0], w.truth) && w.logs[0] != 0 && w.tries[0].step != OPENED,
+            .BothOpened => both && w.truth & 0xf == mark(2) + 1,
+            .LateConfirm => w.late && w.tries[0].step == OPENED,
+            .HalfWritten => w.disks[0] & bit_of(mark(1)) != 0 && w.disks[1] & bit_of(mark(1)) == 0 && w.floor[1] == 2 && w.tries[1].step == OPENED,
+            _ => false,
+        }
+        if hit { broken.push(wrong("reached")) }
+    }
+}
+impl verify.Named<Go> for Lost { fn action_name(_m: Self, a: Go) -> str { "$a" } }
+priv fn wrong(move why: str) -> verify.FailureId { verify.FailureId.invariant("restore", .Custom(why)) }
+
+priv fn searched(m: Lost) -> verify.Proof<Go> {
+    verify.spec<Lost, Whole, Go>(m).try_explore(.{ name: "restore", max_states: .Some(30_000_000) }).verdict
+}
+priv fn breaks(m: Lost, move why: str) -> verify.BreakVerdict { verify.breaks("${m.slip}", searched(m), op: .Some("restore"), kind: .Some(.Custom(why))) }
+priv fn slips(slip: Slip, move why: str) -> verify.BreakVerdict { breaks(small(slip), why) }
+
+test "model: two restores, one old entry" { searched(small(.None)).assert_proved() }
+test "model: the old leader's machine is gone" { searched(Lost { gone: true, ..small(.None) }).assert_proved() }
+test "model: the second round is enough where promises aren't raised by news" { searched(Lost { forgets: true, ..small(.None) }).assert_proved() }
+/// With the old leader alive as well, and with two old entries, it takes too long for every run. See README.md.
+test "model: three generations" { searched(Lost { gens: 3, gone: true, ..small(.None) }).assert_proved() }
+test "model: every planted mistake about promises is caught" {
+    verify.assert_all_break([
+        slips(.NoSeals, "two_clusters"), slips(.OneIsEnough, "two_clusters"), slips(.NoFences, "lost"), slips(.FenceAfterList, "lost"), slips(.NumberForTwo, "two_clusters"),
+        breaks(Lost { gone: true, ..small(.GoneCountAsSealed) }, "two_clusters"),
+    ])
+}
+test "model: every planted mistake about the order of things is caught" {
+    verify.assert_all_break([
+        slips(.OldLogWins, "lost"), slips(.OpensThoughSealed, "lost"), slips(.NewsStopsNothing, "lost"),
+    ])
+}
+test "model: every planted mistake about the second round is caught" {
+    verify.assert_all_break([
+        breaks(Lost { forgets: true, ..small(.NoSecondRound) }, "lost"), breaks(Lost { forgets: true, ..small(.SecondRoundEarly) }, "lost"),
+    ])
+}
+test "model: overlooked voters, and a number raised in the second round, are caught" {
+    verify.assert_all_break([breaks(Lost { forgets: true, ..small(.FirstVotersOnly) }, "lost"), breaks(Lost { forgets: true, gens: 3, ..small(.RaisesAndGoesOn) }, "lost")])
+}
+test "model: the search gets to the hard cases" {
+    verify.assert_all_break([slips(.Adopted, "reached"), slips(.BothOpened, "reached"), slips(.LateConfirm, "reached"), slips(.HalfWritten, "reached")])
+}

@@ -67,6 +67,12 @@ priv fn default_of(b: base.Bucket) -> Default fails { base.Fault } {
     d
 }
 
+priv fn customer_ok(ring: Ring, d: Default) -> bool { d.customer ?? !ring.customer_opt_in }
+
+/// Whether the bucket takes customer keys now. `begin` asks this itself. A block also stops uploads that
+/// began before it, so ask again for each part and before completing. Reads are never blocked.
+pub fn customer_allowed(ring: Ring, b: base.Bucket) -> bool fails { base.Fault } { customer_ok(ring, default_of(b)?) }
+
 /// How to store a new object.
 priv fn wanted(ring: Ring, b: base.Bucket, h: base.Head) -> Want fails { base.Fault } {
     for x in h.headers {
@@ -79,7 +85,7 @@ priv fn wanted(ring: Ring, b: base.Bucket, h: base.Head) -> Want fails { base.Fa
     let d = default_of(b)?
     if customer(ring, h)? is .Some(c) {
         if sse.is_some() || id.is_some() { fail refuse("InvalidArgument", "Server Side Encryption with Customer provided key is incompatible with the encryption method specified") }
-        if !(d.customer ?? !ring.customer_opt_in) { fail refuse("AccessDenied", "This bucket doesn't allow encryption with customer keys.") }
+        if !customer_ok(ring, d) { fail refuse("AccessDenied", "This bucket doesn't allow encryption with customer keys.") }
         return Want { kind: .Customer, name: "", version: 0, md5: c.md5, secret: c.secret }
     }
     let kind = match sse {

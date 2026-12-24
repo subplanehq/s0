@@ -1,0 +1,319 @@
+/// A model of one shard in the log, searched to the end, and the real code against it.
+///
+/// The shard is stored, moved by the cleaner, freed and stored again, in any order, over four segments.
+/// Power can go before or after every sync. The question is always the same: does a start find the shard
+/// exactly when it should? Not in the model: torn records, lists, and the blocks of large shards. The random
+/// runs in `crash_tests.blood` have them.
+namespace disk
+
+const SEGS: u8 = 4
+const RECS: u8 = 3
+
+/// A record. `kind` 0: none, 1: the shard, 2: a freed copy.
+/// For the shard, `a` is its order. For a freed copy, `a` is the segment number and `b` the record there.
+@derive(Copy, Eq, Hash, Show)
+priv struct R { kind: u8, a: u8, b: u8 }
+/// A segment. `no` 0: free.
+@derive(Copy, Eq, Hash, Show)
+priv struct G { no: u8, n: u8, r: [R; 3] }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Log {
+    g: [G; 4]
+    /// The segments that new and moved records go to.
+    s: [u8; 2]
+    next: u8
+    order: u8
+    down: bool
+    /// Not on the disk: where the shard is, as segment and record, if anywhere.
+    at: Option<(u8, u8)>
+    /// Older copies that are still on the disk: segment number and record.
+    old: [(u8, u8); 6]
+    victim: Option<u8>
+    /// What was confirmed, and whether something else may be true too, because the power went.
+    sure: bool
+    maybe: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act {
+    /// `cut`: it reaches the disk, then the power goes before the answer.
+    Store { cut: bool }
+    Release { cut: bool }
+    /// The cleaner copies what counts in segment `g`.
+    Move { g: u8, cut: bool }
+    /// The cleaner marks the segment it copied as free.
+    Empty { cut: bool }
+    /// Stream `s` goes on in segment `to`.
+    Turn { s: u8, to: u8 }
+    PowerOff
+    Start
+}
+
+@derive(Copy, Eq)
+priv enum Slip { None, OldCopiesForgotten, NotesDropped, EmptiedEarly, OlderWins }
+
+@derive(Copy)
+priv struct One { nos: u8, orders: u8, slip: Slip }
+
+const NO_OLD: [(u8, u8); 6] = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+const NOTHING: R = R { kind: 0, a: 0, b: 0 }
+const EMPTY: G = G { no: 0, n: 0, r: [NOTHING, NOTHING, NOTHING] }
+
+priv fn new_log() -> Log {
+    let g = [EMPTY, EMPTY, EMPTY, EMPTY]
+    g[0] = G { no: 1, ..EMPTY }
+    g[1] = G { no: 2, ..EMPTY }
+    Log { g, s: [0, 1], next: 3, order: 0, down: false, at: .None, old: NO_OLD, victim: .None, sure: false, maybe: false }
+}
+
+priv fn room(l: Log, s: u64) -> u8 { RECS - l.g[l.s[s].to_u64()].n }
+/// Adds a record to a stream and says where it went.
+priv fn add_rec(mut l: Log, s: u64, r: R) -> (u8, u8) {
+    let g = l.s[s]
+    let n = l.g[g.to_u64()].n
+    l.g[g.to_u64()].r[n.to_u64()] = r
+    l.g[g.to_u64()].n = n + 1
+    (g, n)
+}
+priv fn names(l: Log, no: u8) -> bool { for g in l.g { if g.no == no && no != 0 { return true } }; false }
+priv fn count_old(l: Log) -> u8 { let n: u8 = 0; for (no, _) in l.old { if no != 0 { n += 1 } }; n }
+priv fn add_old(mut l: Log, no: u8, i: u8) { for k in 0u64..6 { if l.old[k].0 == 0 { l.old[k] = (no, i); return } }; assert false }
+
+/// What a start finds: the newest copy, unless it was freed, and all older copies that nobody freed.
+priv fn started_log(m: One, was: Log) -> Log {
+    let l = was
+    l.down = false
+    l.victim = .None
+    l.at = .None
+    l.old = NO_OLD
+    let best: (u8, u8) = (0, 0)
+    for g in 0u8..SEGS { for i in 0u8..l.g[g.to_u64()].n {
+        let r = l.g[g.to_u64()].r[i.to_u64()]
+        let no = l.g[g.to_u64()].no
+        if no == 0 || r.kind != 1 { continue }
+        let wins = r.a > best.0 || r.a == best.0 && no > best.1
+        if m.slip is .OlderWins { wins = l.at.is_none() || !wins }
+        if wins {
+            if l.at is .Some((h, j)) { add_old(mut l, l.g[h.to_u64()].no, j) }
+            l.at = .Some((g, i))
+            best = (r.a, no)
+        } else { add_old(mut l, no, i) }
+    } }
+    for g in l.g { for r in g.r {
+        if g.no == 0 || r.kind != 2 { continue }
+        if l.at is .Some((h, j)) && l.g[h.to_u64()].no == r.a && j == r.b { l.at = .None }
+    } }
+    if m.slip is .OldCopiesForgotten { l.old = NO_OLD }
+    // Copies that have a note already don't need another one.
+    for k in 0u64..6 { for g in l.g { for r in g.r { if g.no != 0 && r.kind == 2 && l.old[k] == (r.a, r.b) { l.old[k] = (0, 0) } } } }
+    if l.at.is_some() == l.sure || l.maybe { l.sure = l.at.is_some(); l.maybe = false }
+    l
+}
+
+impl verify.Model<Log, Act> for One {
+    fn init(_m: Self, mut out: Vec<Log>) { out.push(new_log()) }
+
+    fn actions(m: Self, l: Log, mut out: Vec<Act>) {
+        if l.down { out.push(.Start); return }
+        out.push(.PowerOff)
+        for cut in [false, true] {
+            if l.at.is_none() { out.push(.Store { cut }) } else { out.push(.Release { cut }) }
+            if l.victim.is_some() { out.push(.Empty { cut }) }
+            else { for g in 0u8..SEGS { if l.g[g.to_u64()].no != 0 && g != l.s[0] && g != l.s[1] { out.push(.Move { g, cut }) } } }
+        }
+        if l.next <= m.nos { for s in 0u8..2 { for to in 0u8..SEGS { if l.g[to.to_u64()].no == 0 { out.push(.Turn { s, to }) } } } }
+    }
+
+    fn step(m: Self, was: Log, a: Act) -> Option<Log> {
+        let l = was
+        if l.down != (a is .Start) { return .None }
+        match a {
+            .PowerOff => { l.down = true }
+            .Start => return .Some(started_log(m, l)),
+            .Turn { s, to } => {
+                if l.g[to.to_u64()].no != 0 || l.next > m.nos { return .None }
+                l.g[to.to_u64()] = G { no: l.next, ..EMPTY }
+                l.next += 1
+                l.s[s.to_u64()] = to
+            }
+            .Store { cut } => {
+                if l.at.is_some() || room(l, 0) == 0 || l.order >= m.orders { return .None }
+                l.order += 1
+                let at = add_rec(mut l, 0, R { kind: 1, a: l.order, b: 0 })
+                if cut { l.maybe = true; l.down = true } else { l.at = .Some(at); l.sure = true }
+            }
+            .Release { cut } => {
+                let .Some((g, i)) = l.at else { return .None }
+                if room(l, 0) < 1 + count_old(l) { return .None }
+                let _ = add_rec(mut l, 0, R { kind: 2, a: l.g[g.to_u64()].no, b: i })
+                // Older copies go too, or one of them would be the newest after this one's segment is reused.
+                for (no, j) in l.old { if no != 0 { let _ = add_rec(mut l, 0, R { kind: 2, a: no, b: j }) } }
+                l.old = NO_OLD
+                if cut { l.maybe = true; l.down = true } else { l.at = .None; l.sure = false }
+            }
+            .Move { g, cut } => {
+                if l.victim.is_some() || l.g[g.to_u64()].no == 0 || g == l.s[0] || g == l.s[1] { return .None }
+                let v = l.g[g.to_u64()]
+                // Shards first, then notes, as `step` does.
+                for kind in 1u8..3 { for i in 0u8..v.n {
+                    let r = v.r[i.to_u64()]
+                    if r.kind != kind { continue }
+                    if r.kind == 2 && (r.a == v.no || !names(l, r.a) || (m.slip is .NotesDropped)) { continue }
+                    if r.kind == 1 && l.at != .Some((g, i)) { continue }
+                    if room(l, 1) == 0 { return .None }
+                    let to = add_rec(mut l, 1, r)
+                    if r.kind == 1 && !cut { l.at = .Some(to); if !(m.slip is .OldCopiesForgotten) { add_old(mut l, v.no, i) } }
+                } }
+                if m.slip is .EmptiedEarly && cut { l.g = was.g; l.g[g.to_u64()] = EMPTY }
+                l.victim = .Some(g)
+                if cut { l.down = true }
+            }
+            .Empty { cut } => {
+                let .Some(g) = l.victim else { return .None }
+                let no = l.g[g.to_u64()].no
+                l.g[g.to_u64()] = EMPTY
+                l.victim = .None
+                for k in 0u64..6 { if l.old[k].0 == no { l.old[k] = (0, 0) } }
+                if cut { l.down = true }
+            }
+        }
+        .Some(l)
+    }
+
+    fn check(_m: Self, l: Log, mut broken: Vec<verify.FailureId>) {
+        if l.down || l.at.is_some() == l.sure { return }
+        broken.push(verify.FailureId.invariant("log", .Custom(if l.sure { "stored_shard_lost" } else { "freed_shard_back" })))
+    }
+}
+impl verify.Named<Act> for One { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+priv fn searched(slip: Slip, nos: u8) -> verify.Proof<Act> { verify.spec<One, Log, Act>(One { nos, orders: 3, slip }).try_explore(.{ name: "log" }).verdict }
+
+test "model: a start finds the shard exactly when it should" { searched(.None, 6).assert_proved() }
+test "model: every planted mistake breaks it" {
+    verify.assert_all_break([
+        verify.breaks("old_copies_forgotten", searched(.OldCopiesForgotten, 6), op: .Some("log"), kind: .Some(.Custom("freed_shard_back"))),
+        verify.breaks("notes_dropped", searched(.NotesDropped, 6), op: .Some("log"), kind: .Some(.Custom("freed_shard_back"))),
+        verify.breaks("emptied_early", searched(.EmptiedEarly, 6), op: .Some("log"), kind: .Some(.Custom("stored_shard_lost"))),
+        verify.breaks("older_wins", searched(.OlderWins, 6), op: .Some("log"), kind: .Some(.Custom("stored_shard_lost"))),
+    ])
+}
+
+// ---- the real code against the model ----
+
+/// Runs all actions so far on a new disk after each one, unless it did that before, with the writer's own steps, so that the model
+/// says which segment is used next. `now` is what the model expects.
+priv struct Real { m: One, now: Log, done: Vec<Act>, bad: bool, seen: Set<Vec<Act>> }
+
+priv const PLAIN: Config = Config { capacity: 1048576, segment: 24576, large: 8192 }
+
+/// Goes on with stream `s` in segment `to`, and makes that visible to a start.
+priv fn turn(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, s: u64, to: u32) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    seal(mut w, s, v, log)?
+    w.free.retain { g => g != to }
+    w.free.push(to)
+    begin(mut w, s, v)?
+    flush(mut w, s, log)?
+    sync_log(mut w, log)?
+}
+
+/// Does what `a` says, where the model was in `was` before and is in `next` after it.
+priv fn act(c: Cell, was: Log, next: Log, a: Act) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    let log = std.sys.Fs.open(c.site.log, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move log)
+    match a {
+        .Store { .. } => { let _ = one(c, put(1, 100)) }
+        .Release { .. } => { let _ = one(c, .Free { ids: [bid(1)] }) }
+        .Turn { s, to } => Shared.with_mutex(c.w) { mut w => turn(mut w, c.v, log, s.to_u64(), to.to_u32())? },
+        .Move { g, .. } => Shared.with_mutex(c.w) { mut w =>
+            w.victim = .Some(Victim { seg: g.to_u32(), entries: load(w.site, log, g.to_u64()).entries, next: 0 })
+            // With nothing to copy, the first step would free the segment at once.
+            if next.g[next.s[1].to_u64()].n > was.g[was.s[1].to_u64()].n { let _ = step(mut w, c.v, log)? }
+        },
+        .Empty { .. } => { let _ = Shared.with_mutex(c.w) { mut w => step(mut w, c.v, log)? } }
+        .PowerOff | .Start => {}
+    }
+}
+
+/// How the disk differs from the model, if it does.
+priv fn differs(c: Cell, l: Log) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.open(c.site.log, .Read)?
+    defer std.sys.Fs.close_quiet(move log)
+    for g in 0u64..4 {
+        let n = load(c.site, log, g).entries.len()
+        if n != l.g[g].n.to_u64() { return .Some("segment $g has $n records") }
+        if (Shared.with_mutex(c.v) { mut x => x.segs[g].no == 0 }) != (l.g[g].no == 0) { return .Some("segment $g is free, or isn't") }
+    }
+    let spots = Shared.with_mutex(c.v) { mut x => spots_of(x, bid(1)) }
+    let at: Option<(u8, u8)> = .None
+    for s in spots {
+        let g = s.place / c.site.units()
+        let i: u8 = 0
+        for e in load(c.site, log, g).entries { if e.at.to_u64() < s.place % c.site.units() { i += 1 } }
+        at = .Some((g.to_u8(), i))
+    }
+    if spots.len() > 1 || at.is_some() != l.at.is_some() { return .Some("${spots.len()} copies count") }
+    if at != l.at { return .Some("another copy counts: $at") }
+    .None
+}
+
+/// Four segments for the model, and three that stay free, so that nothing is cleaned unasked.
+priv fn prepare(c: Cell) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
+    let log = std.sys.Fs.open(c.site.log, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move log)
+    put_at(log, 7 * c.site.segment - base.BLOCK, std.bytes.Bytes.zeroed(base.BLOCK).view_of())?
+    Shared.with_mutex(c.w) { mut w =>
+        for _ in 0..7 { grow(mut w, c.v) }
+        for s in 0u64..2 { turn(mut w, c.v, log, s, s.to_u32())? }
+    }
+}
+
+priv fn open_plain() -> Option<Cell> needs { std.sys.Fs, std.sys.Random } {
+    let d: Option<Disk> = try open_with("/d", 1, PLAIN)
+    if move d is .Some(d) { .Some(Cell.of(move d)) } else { .None }
+}
+
+priv fn replay(m: One, all: Vec<Act>) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let .Some(c) = open_plain() else { return .Some("doesn't open") }
+    let good = try { prepare(c)?; true } catch { std.sys.IoError { .. } => false, NoRoom {} => false }
+    let l = new_log()
+    for a in all {
+        let next = verify.Model.step(m, l, a) ?? l
+        if a is .Start {
+            Cell.done(move c)
+            let .Some(d) = open_plain() else { return .Some("doesn't open again") }
+            c = move d
+        } else if good { good = try { act(c, l, next, a)?; true } catch { std.sys.IoError { .. } => false, NoRoom {} => false } }
+        l = next
+    }
+    // Without power there is nothing to ask. A start will show what is there.
+    let bad: Option<str> = if !good { .Some("a step failed") } else if l.down { .None } else { try { differs(c, l)? } catch { std.sys.IoError { path, .. } => .Some("can't read $path") } }
+    Cell.done(move c)
+    bad
+}
+
+impl verify.Sut<Log, Act> for Real {
+    fn reset(mut sut: Self) { sut.now = new_log(); sut.done = []; sut.bad = false }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        sut.now = verify.Model.step(sut.m, sut.now, a) ?? fail verify.Refused {}
+        sut.done.push(a)
+        if !sut.seen.insert(sut.done.clone()) { return }
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            if replay(sut.m, sut.done) is .Some(why) { let _ = dbg("${sut.done}: $why"); sut.bad = true }
+        }
+    }
+    fn observe(sut: Self) -> Log { if sut.bad { Log { next: 99, ..sut.now } } else { sut.now } }
+}
+
+priv fn agree(nos: u8, orders: u8) needs { std.test.Asserts } {
+    let m = One { nos, orders, slip: .None }
+    let sp = verify.spec<One, Log, Act>(m)
+    let space = sp.explore(.{ name: "log" })
+    let real = Real { m, now: new_log(), done: [], bad: false, seen: Set.new() }
+    sp.conform(space, mut real, .{ name: "log" })
+    assert real.seen.len() >= space.states_len() - 1
+}
+// Two more segments, and the shard stored once. Then one more, and stored again after a free.
+test "the real disk does what the model says, on every edge" { agree(4, 1) }
+test "the real disk does what the model says, also when a shard comes back" { agree(3, 2) }

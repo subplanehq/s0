@@ -1,0 +1,410 @@
+namespace control
+
+priv fn ok(r: base.AdminRsp) -> bool { if r.status != 200 { let _ = dbg("${r.status} ${r.json}") }; r.status == 200 }
+priv fn up(c: base.Cluster) -> u64 { let n: u64 = 0; for x in c.nodes { if x.state is .Up { n += 1 } }; n }
+/// Lets everything finish.
+priv fn calm(mut t: Town) {
+    for _ in 0..200 {
+        t.wait(2000)
+        let c = t.state()
+        if c.jobs.is_empty() && !c.groups.any({ g => !place.settled(g) }) && t.leader.is_some() { t.wait(3000); if t.state().jobs.is_empty() && !t.state().groups.any({ g => !place.settled(g) }) { return } }
+    }
+}
+priv fn write_some(mut t: Town, n: u64) { for _ in 0..n { t.write() } }
+
+/// Machines join until there are `n`.
+priv fn grow(mut t: Town, n: u64, disks: u32) {
+    let secret = t.token(n - t.boxes.len())
+    assert secret.len() == 32
+    while t.boxes.len() < n { let _ = t.arrive("m${t.boxes.len() + 1}", disks, 1 << 40, secret) }
+    calm(mut t)
+}
+
+test "growing 1, 3, 4, 6, 12 and back over real messages keeps the promise" {
+    let t = Town.new(1, 4, [], .None)
+    t.wait(3000)
+    write_some(mut t, 20)
+    let have: u64 = 1
+    for n in [3u64, 4, 6, 12] {
+        grow(mut t, n, 4)
+        let c = t.state()
+        assert up(c) == n && c.promise == place.promise_of(n) && c.voters.len() == place.voters_of(c.promise).to_u64()
+        write_some(mut t, 20)
+        assert t.broken(c.promise, false) == .None
+        have = n
+    }
+    while have > 3 {
+        let want = place.promise_of(have - 1)
+        if want < t.state().promise {
+            // Leaving would break the promise, so it has to be lowered first.
+            let r = t.run("machine.remove", [("machine", "m$have")])
+            assert r.status == 409 && r.json.contains("s0 config set promise $want")
+            assert ok(t.run("config.set", [("name", "promise"), ("value", "$want")]))
+            t.wait(3000)
+        }
+        assert ok(t.run("machine.remove", [("machine", "m$have")]))
+        for _ in 0..30 { t.wait(500); assert t.broken(t.state().promise, false) == .None }
+        calm(mut t)
+        have -= 1
+        let c = t.state()
+        assert c.nodes.len() == have && c.promise == want
+        assert t.broken(want, false) == .None
+    }
+    assert t.state().voters.len() == 3 && !t.voters_reused
+}
+
+test "the second machine waits for the third" {
+    let t = Town.new(2, 2, [], .None)
+    t.wait(3000)
+    let secret = t.token(2)
+    let _ = t.arrive("m2", 2, 1 << 40, secret)
+    t.wait(5000)
+    let c = t.state()
+    assert c.nodes.len() == 2 && up(c) == 1 && c.voters.len() == 1 && !c.groups.any({ g => g.disks.any({ d => c.node_of(d) != 0 }) })
+    let _ = t.arrive("m3", 2, 1 << 40, secret)
+    calm(mut t)
+    assert up(t.state()) == 3 && t.state().promise == 1 && t.state().tokens.is_empty()
+}
+
+test "a token works for its count, for an hour, and only as it was made" {
+    let t = Town.new(3, 2, [], .None)
+    t.wait(3000)
+    let secret = t.token(1)
+    let bad = secret.clone()
+    bad[5] = bad[5] ^ 1
+    let x = t.arrive("wrong", 1, 1 << 40, bad)
+    t.wait(3000)
+    assert t.boxes[x].node == base.NO_NODE && t.boxes[x].says[0].contains("token create")
+    let y = t.arrive("m2", 1, 1 << 40, secret)
+    t.wait(3000)
+    let z = t.arrive("m3", 1, 1 << 40, secret)
+    t.wait(3000)
+    assert t.boxes[y].node != base.NO_NODE && t.boxes[z].node == base.NO_NODE
+    let old = t.token(1)
+    t.now.wall += 3_600_001
+    let w = t.arrive("m4", 1, 1 << 40, old)
+    t.wait(3000)
+    assert t.boxes[w].node == base.NO_NODE && t.state().tokens.is_empty()
+    // The state holds no secret.
+    let s = t.token(1)
+    let bytes = base.encode(t.state())
+    for i in 0..bytes.len() - 32 { assert bytes.view_of()[i..i + 32] != s.view_of() }
+}
+
+test "a machine that isn't blank, or has a taken name, is refused" {
+    let t = Town.new(4, 2, [], .None)
+    t.wait(3000)
+    let secret = t.token(5)
+    let x = t.arrive("m1", 1, 1 << 40, secret)
+    t.wait(3000)
+    assert t.boxes[x].says[0].contains("already in the cluster")
+    let y = t.arrive("m2", 1, 1 << 40, secret)
+    if t.boxes[y].ctl.wish is .Some(w) { let d = w.disks.clone(); d[0].state = .Up; t.boxes[y].ctl.join(Wish { secret: w.secret.clone(), node: w.node.clone(), disks: move d }) }
+    t.wait(3000)
+    assert t.boxes[y].says[0].contains("isn't blank") && t.state().nodes.len() == 1
+}
+
+test "a first start from a list waits for every machine, and makes one cluster" {
+    let t = Town.new(5, 3, ["m2", "m3"], .None)
+    let _ = t.arrive("m2", 3, 1 << 40, [])
+    t.wait(5000)
+    assert t.state().id.is_empty()
+    let _ = t.arrive("m3", 3, 1 << 40, [])
+    calm(mut t)
+    let c = t.state()
+    assert up(c) == 3 && c.promise == 1 && c.voters.len() == 3
+}
+
+test "a dead machine at 3 needs a new one, and comes back otherwise" {
+    let t = Town.new(6, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    write_some(mut t, 30)
+    t.boxes[1].up = false
+    t.wait(12_000)
+    assert !t.state().nodes.any({ n => n.name == "m2" && !(n.state is .Down) })
+    let r = t.run("machine.remove", [("machine", "m2"), ("dead", "true")])
+    assert r.status == 409 && r.json.contains("promise")
+    t.wait(1_000_000)
+    let s = t.run("status", [])
+    assert s.json.contains("machine replace m2 --with NEW") && s.json.contains("trouble")
+    let secret = t.token(1)
+    let _ = t.arrive("m4", 3, 1 << 40, secret)
+    t.wait(10_000)
+    let done = t.run("machine.replace", [("machine", "m2"), ("with", "m4")])
+    assert ok(done)
+    calm(mut t)
+    let c = t.state()
+    assert !c.nodes.any({ n => n.name == "m2" }) && c.promise == 1 && c.voters.len() == 3 && !c.groups.any({ g => !place.settled(g) })
+    assert t.broken(1, false) == .None
+    assert t.run("status", []).json.contains("\"health\":\"ok\"")
+}
+
+test "a blank disk is taken without a command, also when it held the log" {
+    let t = Town.new(7, 4, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 4)
+    write_some(mut t, 30)
+    for v in t.state().voters {
+        if v.node != t.boxes[1].node { continue }
+        let d = v.log_disk
+        t.dead.push(d)
+        t.lose_disk(d)
+        t.wait(20_000)
+        assert t.run("status", []).json.contains("Swap it")
+        t.swap(1, d)
+        calm(mut t)
+        let c = t.state()
+        assert !c.disks.any({ x => x.id == d }) && c.disks.len() == 12 && c.voters.len() == 3
+        for w in c.voters { assert w.node != v.node || (w.id != v.id && w.log_disk != d) }
+    }
+    assert t.broken(1, false) == .None && !t.voters_reused
+}
+
+test "stopping: refused while another machine is down, and the leader hands over" {
+    let t = Town.new(8, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    write_some(mut t, 20)
+    let l = t.leader ?? 0
+    assert ok(t.run("machine.stop", [("machine", t.boxes[l].name.clone())]))
+    t.wait(5000)
+    assert !t.boxes[l].up && t.leader != .Some(l)
+    t.wait(15_000)
+    let r = t.run("machine.stop", [("machine", t.boxes[(l + 1) % 3].name.clone())])
+    assert r.status == 409 && r.json.contains("down")
+    t.restart(l)
+    calm(mut t)
+    // It doesn't stop again because of an old wish.
+    assert t.boxes[l].up && up(t.state()) == 3 && t.broken(1, false) == .None
+}
+
+test "refusals say what to do, and a dry run changes nothing" {
+    let t = Town.new(9, 3, [], .None)
+    t.wait(3000)
+    let list: Vec<(str, Vec<(str, str)>, u32, str)> = [
+        ("machine.remove", [("machine", "m1")], 409, "only machine"), ("machine.remove", [("machine", "m9")], 404, "machine list"),
+        ("machine.replace", [("machine", "m1"), ("with", "m9")], 404, "join token"), ("disk.replace", [("disk", "1")], 409, "only metadata log"),
+        ("disk.wipe", [("disk", "2")], 409, "in use"), ("disk.replace", [("disk", "77")], 404, "disk list"), ("config.set", [("name", "promise"), ("value", "7")], 400, "0, 1, 2 or 3"),
+        ("config.set", [("name", "colour"), ("value", "red")], 404, "config get"), ("upgrade.check", [("release", "1.4.0")], 409, "one step"), ("upgrade.check", [("release", "x")], 400, "1.5"),
+        ("job.cancel", [("job", "5")], 404, "job list"), ("token.create", [("count", "0")], 400, "between"), ("token.drop", [("token", "ab")], 404, "token list"),
+        ("restore.start", [], 409, "nothing to restore"), ("make.coffee", [], 404, "no command"),
+    ]
+    for x in list {
+        let r = t.run(x.0, x.1)
+        if r.status != x.2 || !r.json.contains(x.3) { let _ = dbg("${x.0}: ${r.status} ${r.json}"); assert false }
+    }
+    grow(mut t, 4, 3)
+    let ver = t.state().ver
+    let r = t.run("machine.remove", [("machine", "m4"), ("dry-run", "true")])
+    assert ok(r) && r.json.contains("\"dry_run\":true") && r.json.contains("\"promise_during\":1") && t.state().ver == ver
+    assert ok(t.run("machine.remove", [("machine", "m4")]))
+    t.pace = 0
+    let two = t.run("disk.replace", [("disk", "5")])
+    assert two.status == 409 && two.json.contains("removing m4")
+    let j = t.run("job.list", [])
+    assert j.json.contains("removing m4")
+    let c = t.state()
+    for x in c.jobs { if x.kind == "remove" { assert ok(t.run("job.cancel", [("job", "${x.id}")])) } }
+    t.pace = 1000
+    calm(mut t)
+    assert up(t.state()) == 4
+}
+
+/// Runs a command that has to be refused, and checks that nothing changed.
+priv fn refused(mut t: Town, name: str, args: Vec<(str, str)>, why: str) -> bool {
+    let before = t.state()
+    let r = t.run(name, args)
+    let c = t.state()
+    let same = c.nodes == before.nodes && c.disks == before.disks && c.jobs == before.jobs && c.promise == before.promise && c.settings == before.settings
+    if r.status < 400 || !r.json.contains(why) || !same { let _ = dbg("$name: ${r.status} ${r.json}"); return false }
+    true
+}
+test "refusals while something is wrong or going on" {
+    let t = Town.new(13, 4, [], .None)
+    t.wait(3000)
+    grow(mut t, 4, 4)
+    assert refused(mut t, "machine.remove", [("machine", "m2"), ("dead", "true")], "still answers")
+    assert refused(mut t, "machine.replace", [("machine", "m2"), ("with", "m2")], "replace itself")
+    // Full disks: three machines have no room for the data of four.
+    t.used = 700 << 30
+    t.wait(10_000)
+    assert refused(mut t, "machine.remove", [("machine", "m4")], "80% full")
+    t.used = 1 << 30
+    t.wait(10_000)
+    // Two scrubs, and two machines down.
+    assert ok(t.run("scrub.start", []))
+    t.wait(1000)
+    assert refused(mut t, "scrub.start", [], "already running")
+    for j in t.state().jobs { assert ok(t.run("job.cancel", [("job", "${j.id}")])) }
+    let l = t.leader ?? 0
+    let a = (l + 1) % 4
+    let b = (l + 2) % 4
+    let name = t.boxes[a].name.clone()
+    let other = t.boxes[b].name.clone()
+    t.boxes[a].up = false
+    t.wait(15_000)
+    // While it is down the others can still write, or none of this could be confirmed.
+    assert !t.closed()
+    assert refused(mut t, "machine.stop", [("machine", name.clone())], "already down")
+    assert refused(mut t, "machine.stop", [("machine", other.clone())], "$name is down")
+    assert refused(mut t, "machine.remove", [("machine", name.clone())], "use --dead")
+    assert refused(mut t, "machine.remove", [("machine", other.clone())], "$name is down")
+    assert refused(mut t, "machine.replace", [("machine", other.clone()), ("with", name.clone())], "isn't ready")
+    assert refused(mut t, "disk.replace", [("disk", "${t.state().disks[0].id}")], "is down")
+    assert refused(mut t, "upgrade.check", [("release", "1.1.0")], "isn't up")
+}
+
+test "new formats go on a day after the last upgrade, unless held" {
+    let t = Town.new(10, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    assert ok(t.run("upgrade.check", [("release", "1.1.0")]))
+    for i in 0..3u64 {
+        t.boxes[i].up = false
+        t.wait(2000)
+        t.boxes[i].release = "1.1.0"
+        t.boxes[i].level = 2
+        t.restart(i)
+        calm(mut t)
+        assert t.state().level == 1
+    }
+    t.now.wall += 80_000_000
+    assert ok(t.run("upgrade.hold", []))
+    t.now.wall += 80_000_000
+    t.wait(5000)
+    assert t.state().level == 1 && t.run("upgrade.status", []).json.contains("held back")
+    assert ok(t.run("upgrade.hold", [("off", "true")]))
+    t.wait(5000)
+    let c = t.state()
+    assert c.level == 2 && may_run(c, "1.0.0", 1).is_some() && may_run(c, "1.2.0", 2) == .None && may_run(c, "1.3.0", 2).is_some()
+}
+
+priv fn scrubbing(t: Town) -> Option<u64> { for j in t.state().jobs { if j.kind == "scrub" { return .Some(j.id) } }; .None }
+priv const DAY: u64 = 86_400_000
+test "every shard is read again after 30 days" {
+    let t = Town.new(12, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    t.now.wall += 29 * DAY
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    t.now.wall += DAY
+    t.wait(3000)
+    let .Some(id) = scrubbing(t) else { assert false; return }
+    // A new leader goes on where the last one stopped, from the note.
+    let l = t.leader ?? 0
+    let node = t.boxes[l].node
+    t.hand(l, base.Mail { from: base.at(node, .Repair), to: base.at(node, .Control), id: 0, class: .Background, msg: .Control { m: .JobAt { id, done: 7, total: 0, note: "group 7", over: false } } })
+    t.wait(1000)
+    t.any_leader()
+    t.wait(3000)
+    assert t.state().jobs.any({ j => j.id == id && j.done == 7 && j.note == "group 7" })
+    let l = t.leader ?? 0
+    let node = t.boxes[l].node
+    t.hand(l, base.Mail { from: base.at(node, .Repair), to: base.at(node, .Control), id: 0, class: .Background, msg: .Control { m: .JobAt { id, done: 9, total: 9, note: "", over: true } } })
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    t.now.wall += 29 * DAY
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    assert ok(t.run("config.set", [("name", "scrub-days"), ("value", "0")]))
+    t.now.wall += 5 * DAY
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    // Cancelled means until next time.
+    assert ok(t.run("scrub.start", []))
+    t.wait(1000)
+    assert ok(t.run("job.cancel", [("job", "${scrubbing(t) ?? 0}")]))
+    assert ok(t.run("config.set", [("name", "scrub-days"), ("value", "")]))
+    t.wait(3000)
+    assert scrubbing(t) == .None
+}
+
+test "a restore stops the old cluster, and all machines join the new one before it grows" {
+    let t = Town.new(14, 4, [], .None)
+    t.wait(3000)
+    let secret = t.token(3)
+    for i in 2..5u64 { let _ = t.arrive("m$i", 4, 1 << 40, secret) }
+    for _ in 0..60 { t.wait(500); if t.voters.len() == 3 { break } }
+    write_some(mut t, 20)
+    let map = t.state().map_ver
+    let asker = base.at_lane(900, .Client, 1)
+    // A change of voters was under way. Its numbers belong to the old cluster.
+    assert t.state().jobs.any({ j => j.kind == "voters" })
+    // Two of the three voters, and the fourth machine is away.
+    let away: u64 = 0
+    for i in 0..4u64 { if !t.votes(i) { away = i } }
+    t.boxes[away].up = false
+    t.wait(12_000)
+    let two: Vec<u64> = []
+    for i in 0..4u64 { if i != away && two.len() < 2 { two.push(i) } }
+    for i in two { t.hand(i, base.Mail { from: asker, to: base.at(t.boxes[i].node, .Control), id: 256, class: .Read, msg: .Control { m: .Seal { generation: 0 } } }) }
+    t.wait(5000)
+    for i in two { assert t.boxes[i].ctl.sealed() && !t.boxes[i].seal.allows(0) }
+    // Nobody can lead the old cluster, also not after a restart, and what is left of it isn't believed.
+    assert t.leader.is_none()
+    for i in two { t.restart(i) }
+    t.wait(5000)
+    assert t.leader.is_none() && t.run("status", []).status == 503
+    t.restored(two[0], 1)
+    t.wait(20_000)
+    let c = t.state()
+    assert c.generation == 1 && c.map_ver >= 1 << 32 && map < 1 << 32
+    // The machine that is away could still go on with the old one.
+    assert c.voters.len() == 1 && c.jobs.any({ j => j.kind == "restore" })
+    t.restart(away)
+    calm(mut t)
+    let c = t.state()
+    assert !c.jobs.any({ j => j.kind == "restore" }) && c.voters.len() == 3 && !t.voters_reused
+    for v in c.voters { assert v.id > 1 << 20 }
+    for b in t.boxes { assert b.ctl.state.generation == 1 && !b.ctl.sealed() }
+    assert t.broken(1, false) == .None
+}
+test "the answer to a restore waits until the promise is on disk" {
+    let a = Control.new(base.at(0, .Control), place.example(3, 2), 1)
+    let now = base.Now { mono: 5_000_000, wall: 1 }
+    let out = base.Out.new(base.at(0, .Control))
+    base.Actor.on_mail(mut a, now, base.Mail { from: base.at(9, .Client), to: base.at(0, .Control), id: 256, class: .Read, msg: .Control { m: .Seal { generation: 0 } } }, mut out)
+    base.Actor.on_time(mut a, now, mut out)
+    assert !out.mail.any({ m => m.msg is .Control { m: .Sealed { .. } } })
+    assert a.take_seal() is .Some(s) && !s.allows(0) && s.allows(1)
+    base.Actor.on_time(mut a, now, mut out)
+    assert !out.mail.any({ m => m.msg is .Control { m: .Sealed { .. } } })
+    a.seal_saved()
+    base.Actor.on_time(mut a, now, mut out)
+    assert out.mail.any({ m => m.to.node == 9 && m.id == 256 && (m.msg is .Control { m: .Sealed { generation: 0, .. } }) }) && a.take_seal().is_none()
+}
+
+test "a member that starts with another address tells the cluster" {
+    let t = Town.new(15, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    t.boxes[1].up = false
+    t.wait(5000)
+    let s = t.run("status", [])
+    assert s.json.contains("m2 hasn't answered for") && s.json.contains("A machine doesn't answer")
+    t.boxes[1].addr = "elsewhere:7000"
+    t.restart(1)
+    t.wait(5000)
+    let c = t.state()
+    assert c.nodes.any({ n => n.name == "m2" && n.addr == "elsewhere:7000" && n.key == t.boxes[1].key }) && c.nodes.len() == 3
+    // Nothing is said twice.
+    let ver = c.ver
+    t.wait(10_000)
+    assert t.state().ver == ver
+}
+
+test "a lost token text is noticed" {
+    let k = Ticket { cluster: [1, 2], hosts: ["a:1"], keys: [Vec.filled(32, 7u8)], secret: Vec.filled(32, 9u8) }
+    let s = k.text()
+    assert read_ticket(s)? == k
+    verify.check(.{ name: "ticket", seed: 3, trials: 300 }) { mut t =>
+        let b = std.bytes.of_str(s)
+        let i = t.pick(b.len())
+        let old = b[i]
+        b[i] = t.uint_span(33, 126).to_u8()
+        let text = std.text.from_utf8(b) ?? ""
+        b[i] == old || (try read_ticket(text)).is_err()
+    }.assert_ok()
+}
