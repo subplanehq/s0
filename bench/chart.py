@@ -69,23 +69,23 @@ for i, s in enumerate(NAMES):
     bar(round(lx), 34, 26, i, 2); lx = text(lx + 34, 44, s, RED if i == 0 else GREY) + 24
 A, B = 28, 548
 panel(A, 96, 'SPEED', 'longer is better', True, [
-    ('Small writes', '4 KB, per second', '', 13797, 1865, 1383),
-    ('Small reads', '4 KB, per second', '', 57680, 4629, 4916),
-    ('Read big files', '128 MiB objects', ' MB/s', 1050, 1541, 1116),
-    ('Save checkpoint', '8 writers', ' MB/s', 442, 501, 217),
-    ('Load a model', '2 GiB', ' MB/s', 967, 1096, 745)])
+    ('Small writes', '4 KB, per second', '', 17472, 2395, 2320),
+    ('Small reads', '4 KB, per second', '', 71182, 6120, 6189),
+    ('Read big files', '128 MiB objects', ' MB/s', 2964, 1634, 1149),
+    ('Save checkpoint', '8 writers', ' MB/s', 1298, 591, 240),
+    ('Load a model', '2 GiB', ' MB/s', 2719, 1196, 830)])
 panel(A, 482, 'WAITING', 'shorter is better', False, [
-    ('Small write', 'slowest 1%', ' ms', 13.7, 63.7, 84.0),
-    ('Read during save', 'slowest 1%', ' ms', 25, 352, 5398),
-    ('Restart', 'after a crash', ' s', .72, .34, 14.9)])
+    ('Small write', 'slowest 1%', ' ms', 7.1, 49.8, 54.1),
+    ('Read during save', 'slowest 1%', ' ms', 26, 383, 3065),
+    ('Restart', 'after a crash', ' s', .17, .59, 18.5)])
 panel(B, 96, 'MEMORY', 'shorter is better', False, [
-    ('Idle', 'after start', ' MB', 21, 154, 122),
-    ('Small files', '4 KB load, peak', ' MB', 609, 393, 622),
-    ('AI loads', 'peak', ' MB', 592, 922, 2160),
-    ('2,000 slow uploads', 'peak', ' MB', 651, 4400, 6330)])
+    ('Idle', 'after start', ' MB', 25, 150, 115),
+    ('Small files', '4 KB load, peak', ' MB', 155, 408, 671),
+    ('AI loads', 'peak', ' MB', 131, 1009, 2166),
+    ('2,000 slow uploads', 'peak', ' MB', 116, 4315, 5866)])
 panel(B, 420, 'SIZE', 'shorter is better', False, [
-    ('Download', 'container image', ' MB', 24.5, 286, 301),
-    ('Program', 'one file', ' MB', 8.2, 754, 249)])
+    ('Download', 'container image', ' MB', 24.7, 286, 301),
+    ('Program', 'one file', ' MB', 8.4, 754, 249)])
 text(B, 630, 'White marks the best of the three.', GREY, 13)
 for i, s in enumerate(('One shared cloud machine: 2 cores, 1 disk, 1 copy,', 'no TLS, every write synced. Gaps under 2× may be',
                        'noise. RustFS 1.1.0, SeaweedFS 4.59, 2026-12-24.')):
