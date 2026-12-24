@@ -1,14 +1,15 @@
 /// One actor and hand-written mail, for orders of events that random runs hardly ever find.
 namespace raft
 
-priv struct One { a: Raft, now: base.Now, sent: Vec<base.Mail> }
+/// `keep` also notes what went to the blob store.
+priv struct One { a: Raft, now: base.Now, sent: Vec<base.Mail>, keep: bool }
 
 priv const SELF: base.Voter = base.Voter { id: 1, node: 1, log_disk: 0, note_disk: 0 }
 
 priv fn one(found: base.Found, state: base.Cluster, flaw: Flaw) -> One {
     let a = Raft.new(SELF, found, state, 1)
     a.flaw = flaw
-    One { a: move a, now: base.Now { mono: 1_000_000, wall: 5000 }, sent: [] }
+    One { a: move a, now: base.Now { mono: 1_000_000, wall: 5000 }, sent: [], keep: false }
 }
 
 /// Delivers mail and everything its disks and the blob store answer at once.
@@ -24,6 +25,7 @@ priv fn give(mut o: One, move m: base.Mail) {
 }
 priv fn answer(mut o: One, mut queue: Vec<base.Mail>, move mail: Vec<base.Mail>, mut seq: u64) {
     for y in move mail {
+        if o.keep && y.to.role == base.Role.Blob { o.sent.push(y.clone()) }
         let back: base.Msg = match y.msg {
             .WalReq { r } => .WalRsp { r: .Saved { last: NIL } },
             .BlobReq { r } => if r is .Put { data, .. } {
@@ -232,4 +234,42 @@ test "a log in memory does what a plain list does" {
         }
         fine
     }
+}
+
+/// The indexes `Control` is told of when a restarted voter is elected with a new group map that nobody confirmed
+/// to it, and whether that came before the first log piece.
+priv fn foretold(move found: base.Found, map_at: u64) -> (Vec<u64>, bool) {
+    let f = move found
+    let end = f.entries[f.entries.len() - 1].pos.index
+    for i in end + 1..=map_at {
+        let op: base.Op = if i == map_at { .Cluster { op: .SetGroups { groups: [] } } } else { .Noop }
+        f.entries.push(base.Entry { pos: base.LogPos { term: 1, index: i }, tag: base.FIRST_TAG, op: move op })
+    }
+    f.noted = base.LogPos { term: 1, index: map_at }
+    let o = one(f, state(trio()), .None)
+    o.a.store = true
+    o.keep = true
+    elect(mut o)
+    let got: Vec<u64> = []
+    let order = false
+    let shipped = false
+    for m in o.sent {
+        if m.msg is .BlobReq { .. } { shipped = true }
+        if m.to.role == base.Role.Control && m.msg is .LogEv { e } && e is .Ahead { entries, .. } {
+            order = !shipped
+            for e in entries { got.push(e.pos.index) }
+        }
+    }
+    (got, order && shipped)
+}
+test "a new leader tells Control what its log holds before its first piece" {
+    assert foretold(first(trio()), 4) == ([1, 4], true)
+}
+
+test "a machine that is joining doesn't raise the term of the only voter" {
+    let me = first([voter(2, 2)])
+    let o = one(me, state([]), .None)
+    wait(mut o, 5000)
+    assert o.a.hard.term == 1
+    assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .Vote { pre: true, .. } })
 }
