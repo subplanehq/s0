@@ -57,8 +57,8 @@ pub struct Blob {
     state: base.Cluster
     /// By disk: its machine, and whether shards on it count.
     homes: Map<u32, (u32, bool)>
-    /// The groups that can be written to, best first. `apart` is for log pieces: groups with enough shards away
-    /// from the voters' disks come first.
+    /// The groups that can be written to, best first. `apart` is for log pieces: first groups that outlive the
+    /// loss of all voters' disks, then those that outlive the loss of the disks with a log, then the rest.
     ranks: Vec<Rank>
     apart: Vec<Rank>
     voter_disks: Vec<u32>
@@ -150,11 +150,11 @@ priv fn sort_groups(mut a: Blob) {
     if n == 0 { return }
     let code = a.state.groups[n - 1].code
     // By class, and in it those whose disks all work first. For log pieces, a class has two parts: groups
-    // without any voter's disk come before those that just have enough others. The last two classes have fewer.
+    // without any voter's disk come before those that just have enough others. There are two classes for each level.
     let ranks: Vec<Vec<u64>> = []
     let apart: Vec<Vec<u64>> = []
     for _ in 0..4 { ranks.push([]) }
-    for _ in 0..16 { apart.push([]) }
+    for _ in 0..24 { apart.push([]) }
     for i in 0..n {
         let g = a.state.groups[i]
         if g.disks.len() != g.code.total() || g.from.len() != g.disks.len() { continue }
@@ -166,10 +166,20 @@ priv fn sort_groups(mut a: Blob) {
         let far = off_voters(a, g)
         ranks[class * 2 + some].push(i)
         let part: u64 = if far == g.disks.len() { 0 } else { 1 }
-        apart[(if far >= g.code.data() { class } else { class + 2 }) * 4 + part * 2 + some].push(i)
+        let level: u64 = if far >= g.code.data() { 0 } else if place.avoids(a.state.voters, g).is_empty() { 2 } else { 1 }
+        apart[(level * 2 + class) * 4 + part * 2 + some].push(i)
     }
     for k in 0..4 { if !ranks[k].is_empty() { a.ranks.push(Rank { class: k / 2, whole: k % 2 == 0, groups: ranks[k].clone() }) } }
-    for k in 0..16 { if !apart[k].is_empty() { a.apart.push(Rank { class: k / 4, whole: k % 2 == 0, groups: apart[k].clone() }) } }
+    for k in 0..24 { if !apart[k].is_empty() { a.apart.push(Rank { class: k / 4, whole: k % 2 == 0, groups: apart[k].clone() }) } }
+}
+/// Whether enough shards for reading are on other disks than `avoid`.
+priv fn outlives(avoid: Vec<u32>, disks: Vec<u32>, there: Vec<bool>, need: u64) -> bool
+    requires disks.len() == there.len()
+{
+    if avoid.is_empty() { return true }
+    let n: u64 = 0
+    for i in 0..disks.len() { if there[i] && !avoid.contains(disks[i]) { n += 1 } }
+    n >= need
 }
 /// How many disks of a group no voter uses.
 priv fn off_voters(a: Blob, g: base.Group) -> u64 {
@@ -209,19 +219,18 @@ priv fn probe(mut a: Blob, now: base.Now, mut out: base.Out) {
     for d in ask { let id = next(mut a); tell_disk(a, d, id, .Read, .Stat, mut out) }
 }
 
-/// How many disks of a group don't answer, and whether the others keep the promise. For a log piece that
-/// includes outliving every voter's disks, if the group has enough others at all. `restore` relies on this.
+/// How many disks of a group don't answer, and whether the others keep the promise. A log piece also
+/// has to outlive the disks in `place.avoids`. `restore` relies on this.
 priv fn without_suspects(a: Blob, g: base.Group, piece: bool, now: base.Now) -> (u64, bool) {
-    let (bad, far): (u64, u64) = (0, 0)
+    let bad: u64 = 0
     let there: Vec<bool> = []
     for d in g.disks {
         let ok = !suspected(a, d, now)
         there.push(ok)
-        if !ok { bad += 1 } else if !a.voter_disks.contains(d) { far += 1 }
+        if !ok { bad += 1 }
     }
     if bad == 0 { return (0, true) }
-    let k = g.code.data()
-    (bad, (!piece || far >= k || off_voters(a, g) < k) && enough(g.code, nodes_of(a.homes, g.disks), there, a.state.promise))
+    (bad, (!piece || outlives(place.avoids(a.state.voters, g), g.disks, there, g.code.data())) && enough(g.code, nodes_of(a.homes, g.disks), there, a.state.promise))
 }
 
 /// A group for a new blob, and whether it keeps the promise with only the disks that answer. The cluster

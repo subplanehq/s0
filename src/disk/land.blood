@@ -1,0 +1,290 @@
+/// A hard disk with a part of an SSD in front.
+///
+/// Both parts are whole disks of their own: a log, large shards, an index. Small and middle-sized shards land on the
+/// SSD. When that is half full, the oldest move on to the hard disk. A shard moves in three steps: store it on the
+/// hard disk, sync, free it on the SSD. So after a power cut it is on one part or on both, and both copies are the
+/// same, because the bytes of a blob never change. Nothing else needs to be remembered.
+///
+/// What keeps this right:
+/// - A free goes to both parts, and never runs while a shard moves. Otherwise the shard could come back.
+/// - Reads and lists ask the SSD first. A shard only moves the other way, so nobody can miss it.
+namespace disk
+
+/// Shards above this size go straight to the hard disk: 2 MiB, from an object of about 8 MB. Then it writes long
+/// pieces, which it is good at. Less if the part of the SSD is small.
+priv const LAND_MAX: u64 = 2097152
+priv fn land_max(p: Place) -> u64 { std.num.min(LAND_MAX, Shared.with_mutex(p.fast[0].w) { mut w => w.cfg.capacity / 64 }) }
+/// Bytes that move in one go.
+priv const MOVE: u64 = 4194304
+
+/// One data disk as the rest of s0 sees it: `main`, and maybe an SSD in front.
+linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>> }
+/// Segments up to this number have nothing left that can move.
+struct Move1 { past: u64, count: u64 }
+
+fn Place.of(move d: Disk) -> Place {
+    let Disk { writer, view, fast } = move d
+    let cells: Vec<Cell> = Vec.new_linear<Cell>()
+    for f in move fast { cells.push_linear(Cell.of(move f)) }
+    Place { main: Cell.of(Disk { writer: move writer, view: move view, fast: [] }), fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }) }
+}
+fn Place.done(move p: Place) {
+    let Place { main, fast, moving } = move p
+    Cell.done(move main)
+    fast.drain_with { move c => Cell.done(move c) }
+    Shared.release_mutex(move moving)
+}
+fn Place.again(p: Place) -> Place {
+    let cells: Vec<Cell> = Vec.new_linear<Cell>()
+    for i in 0..p.fast.len() { cells.push_linear(p.fast[i].again()) }
+    Place { main: p.main.again(), fast: move cells, moving: p.moving.share() }
+}
+
+/// Counts for the part that new shards go to.
+fn Place.took(p: Place, which: u64, from: u64, bytes: u64) needs { std.sys.Clock } {
+    if p.fast.is_empty() { p.main.took(which, from, bytes) } else { p.fast[0].took(which, from, bytes) }
+}
+fn Place.trim(p: Place, punch: |str, u64, u64| -> bool) {
+    p.main.trim(punch)
+    for i in 0..p.fast.len() { p.fast[i].trim(punch) }
+}
+
+// ---- writes ----
+
+/// Which part a request goes to.
+@derive(Copy, Eq)
+priv enum Goes { Main, Fast, Both }
+
+fn Place.write(p: Place, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
+    if p.fast.is_empty() { return p.main.write(reqs) }
+    if !reqs.any({ r => r is .Free { .. } }) { return spread(p, reqs) }
+    Shared.with_mutex(p.moving) { mut _m => spread(p, reqs) }
+}
+
+priv fn spread(p: Place, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
+    let most = land_max(p)
+    let gone: Set<base.BlobId> = Set.new()
+    let opened: Map<(base.BlobId, u8), Goes> = Map.new()
+    let parts: Vec<Option<Goes>> = []
+    let (a, b): (Vec<base.DiskReq>, Vec<base.DiskReq>) = ([], [])
+    for r in reqs {
+        let to: Option<Goes> = match r {
+            .Put { head, data } => {
+                // It has moved on already. Not if it is freed just before.
+                if !gone.contains(head.blob.id) && has(p.main, head.blob.id) && check(p.main, head.blob.id, head.shard) is .Ok { .None }
+                else { .Some(if data.len() > most { .Main } else { .Fast }) }
+            }
+            .Open { id, shard, size, .. } => {
+                let t: Goes = if comes(p.main, id, shard) || size > most { .Main } else { .Fast }
+                opened.insert((id, shard), t)
+                .Some(t)
+            }
+            .Append { id, shard, .. } => .Some(opened.lookup((id, shard)) ?? if comes(p.main, id, shard) { .Main } else { .Fast }),
+            .Seal { head } => .Some(opened.lookup((head.blob.id, head.shard)) ?? if comes(p.main, head.blob.id, head.shard) || has(p.main, head.blob.id) && !comes(p.fast[0], head.blob.id, head.shard) { .Main } else { .Fast }),
+            .Free { ids } => { for x in ids { let _ = gone.insert(x) }; .Some(.Both) }
+            _ => .Some(.Both),
+        }
+        if to is .Some(t) { if t != .Main { a.push(r.clone()) }; if t != .Fast { b.push(r.clone()) } }
+        parts.push(to)
+    }
+    let x = if a.is_empty() { [] } else { p.fast[0].write(a) }
+    let y = if b.is_empty() { [] } else { p.main.write(b) }
+    let (i, j) = (0u64, 0u64)
+    let out: Vec<base.DiskRsp> = []
+    for t in parts {
+        match t {
+            .None => out.push(.Stored),
+            .Some(.Main) => { out.push(y[j].clone()); j += 1 }
+            .Some(.Fast) => { out.push(x[i].clone()); i += 1 }
+            // Done only when both are.
+            .Some(.Both) => { out.push(if y[j] is .Ok { x[i].clone() } else { y[j].clone() }); i += 1; j += 1 }
+        }
+    }
+    // The SSD is full for now. The hard disk is slower, but it has room. What follows a refused `Open` goes there too.
+    let again: Vec<u64> = []
+    let refused: Set<base.BlobId> = Set.new()
+    for k in 0..reqs.len() {
+        if parts[k] != .Some(.Fast) { continue }
+        match reqs[k] {
+            .Put { head, .. } => { if out[k] is .Full && !gone.contains(head.blob.id) { again.push(k) } }
+            .Open { id, .. } => { if out[k] is .Full && !gone.contains(id) { again.push(k); let _ = refused.insert(id) } }
+            .Append { id, .. } => { if refused.contains(id) { again.push(k) } }
+            .Seal { head } => { if refused.contains(head.blob.id) { again.push(k) } }
+            _ => {}
+        }
+    }
+    if !again.is_empty() {
+        let late: Vec<base.DiskReq> = []
+        for k in again { late.push(reqs[k].clone()) }
+        let z = p.main.write(late)
+        for n in 0..again.len() { out[again[n]] = z[n].clone() }
+    }
+    out
+}
+
+/// Whether something with this ID may be there. Wrong only if two IDs have the same hash.
+priv fn has(c: Cell, id: base.BlobId) -> bool { Shared.with_mutex(c.v) { mut x => x.index.nth(hash_of(id), 0).is_some() } }
+/// Whether the shard is being sent, piece by piece.
+priv fn comes(c: Cell, id: base.BlobId, shard: u8) -> bool { Shared.with_mutex(c.w) { mut w => coming_at(w, id, shard).is_some() } }
+
+// ---- reads ----
+
+fn Place.look(p: Place, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } {
+    if p.fast.is_empty() { return p.main.look(req) }
+    let a = p.fast[0].look(req)
+    match req {
+        .Read { .. } | .Head { .. } | .Check { .. } => {
+            if !(a is .Missing | .Damaged | .Broken { .. }) { return move a }
+            let b = p.main.look(req)
+            if b is .Missing { move a } else { move b }
+        }
+        .Holds { max, .. } => both_lists(move a, p.main.look(req), std.num.clamp(max.to_u64(), 1, 10000)),
+        .Stat => {
+            if !(a is .Stat { .. }) { return move a }
+            let b = p.main.look(req)
+            if a is .Stat { s: f } && b is .Stat { s: m } {
+                .Stat { s: base.DiskStat { size: f.size + m.size, used: f.used + m.used, shards: f.shards + m.shards, damaged: f.damaged + m.damaged, slow_ms: std.num.max(f.slow_ms, m.slow_ms) } }
+            } else { move b }
+        }
+        _ => move a,
+    }
+}
+
+/// Two pages of shards in ID order as one, without repeats. A page that isn't the last says nothing about what
+/// comes after its end.
+priv fn both_lists(move a: base.DiskRsp, move b: base.DiskRsp, max: u64) -> base.DiskRsp {
+    let .Holds { shards: x, more: x_more } = a else { return move a }
+    let .Holds { shards: y, more: y_more } = b else { return move b }
+    let end = LAST_BLOB
+    if x_more { end = x[x.len() - 1].blob.id }
+    if y_more && y[y.len() - 1].blob.id < end { end = y[y.len() - 1].blob.id }
+    let out: Vec<base.Held> = []
+    let (i, j) = (0u64, 0u64)
+    while i < x.len() || j < y.len() {
+        let left = j == y.len() || i < x.len() && (x[i].blob.id, x[i].shard) <= (y[j].blob.id, y[j].shard)
+        let h = if left { x[i].clone() } else { y[j].clone() }
+        if h.blob.id > end { break }
+        // Never between two shards of one blob: the next page starts after an ID.
+        if out.len() >= max && out[out.len() - 1].blob.id != h.blob.id { return .Holds { shards: move out, more: true } }
+        if left { i += 1 } else { j += 1 }
+        if out.is_empty() || (out[out.len() - 1].blob.id, out[out.len() - 1].shard) != (h.blob.id, h.shard) { out.push(move h) }
+    }
+    .Holds { shards: move out, more: x_more || y_more }
+}
+
+// ---- moving on ----
+
+/// Cleaning on both parts, and shards that move on. Says whether there is more to do.
+fn Place.idle(p: Place) -> bool needs { std.sys.Fs } {
+    if p.fast.is_empty() { return p.main.idle() }
+    let moved = Shared.with_mutex(p.moving) { mut m => move_on(p, mut m) }
+    let a = p.fast[0].idle()
+    let b = p.main.idle()
+    moved || a || b
+}
+
+/// Moves some of the oldest shards if the SSD is more than half as full as it may get. What the cleaner moved counts
+/// as new.
+priv fn move_on(p: Place, mut m: Move1) -> bool needs { std.sys.Fs } {
+    let from = p.fast[0]
+    let full = Shared.with_mutex(from.w) { mut w => w.broken.is_none() && w.used() * 5 > w.cfg.capacity * 2 }
+    if !full || Shared.with_mutex(p.main.w, { mut w => w.broken.is_some() }) { return false }
+    let past = m.past
+    let next: Option<(u64, u64)> = Shared.with_mutex(from.w) { mut w =>
+        let best: Option<(u64, u64)> = .None
+        for g in 0..w.segs.len() {
+            let s = w.segs[g]
+            if s.state == .Full && s.live > 0 && s.no > past && (if best is .Some((_, no)) { s.no < no } else { true }) { best = .Some((g, s.no)) }
+        }
+        best
+    }
+    // Everything was tried. Begin again with the next call, because some may have failed for a while only.
+    let .Some((g, no)) = next else { m.past = 0; return false }
+    let ids = oldest(from, g, no)
+    if ids.is_empty() { m.past = no; return true }
+    let puts: Vec<base.DiskReq> = []
+    // What the hard disk has after this.
+    let free: Vec<base.BlobId> = []
+    for (id, shard) in ids {
+        if whole_shard(from, id, shard) is .Some((head, data)) { puts.push(.Put { head, data }) }
+        // Damaged here. If it is whole there, this copy is of no use.
+        else if check(p.main, id, shard) is .Ok { free.push(id) }
+    }
+    let got = take_in(p.main, puts)
+    for k in 0..puts.len() { if got[k] is .Stored && (puts[k] is .Put { head, .. }) { free.push(head.blob.id) } }
+    // The hard disk is full, or there is only damage here. Go on with the next segment.
+    if free.is_empty() { m.past = no; return true }
+    m.count += free.len()
+    from.write([.Free { ids: move free }])[0] is .Ok
+}
+
+/// Up to `MOVE` bytes of shards from a full segment. A blob with two shards here waits: a free would take both.
+priv fn oldest(c: Cell, g: u64, no: u64) -> Vec<(base.BlobId, u8)> needs { std.sys.Fs } {
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(c.site.log, .Read)
+    if move fd is .Some(log) {
+        defer std.sys.Fs.close_quiet(move log)
+        let l = load(c.site, log, g)
+        let out: Vec<(base.BlobId, u8)> = []
+        if l.head.no != no { return out }
+        let size: u64 = 0
+        for e in l.entries {
+            if e.kind is .Freed || size >= MOVE { continue }
+            let at = look(c.v, e.id, c.site.units())
+            if at.len() != 1 || at[0].spot.place != g * c.site.units() + e.at.to_u64() { continue }
+            out.push((e.id, e.shard))
+            size += e.len.to_u64()
+        }
+        out
+    } else { [] }
+}
+
+/// A shard with its head, if all of it is right.
+priv fn whole_shard(c: Cell, id: base.BlobId, shard: u8) -> Option<(base.ShardHead, Vec<u8>)> needs { std.sys.Fs } {
+    (try with_shard(c, id, shard) { g, big =>
+        let size = g.rec.len.to_u64()
+        if g.head.own.len() != blocks(size) { return .None }
+        let d = piece(g, big, 0, size)
+        if move d is .Some(d) { .Some((g.head.clone(), move d)) } else { .None }
+    }).ok()
+}
+
+/// Stores shards that this disk accepted before, also if the map changed since.
+priv fn take_in(c: Cell, puts: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
+    Shared.with_mutex(c.w) { mut w =>
+        let ver = w.sup.map_ver
+        w.sup.map_ver = 0
+        let out = serve(mut w, c, puts)
+        w.sup.map_ver = ver
+        out
+    }
+}
+
+// ---- opening ----
+
+/// Opens the hard disk in `dir` with its part of an SSD in `fast`, which may take `size` bytes there. Both are made
+/// if they are new. An SSD can be put in front of a disk that has data already. From then on they belong together:
+/// neither opens without the other, because then shards would seem lost.
+pub fn open_pair(dir: str, fast: str, size: u64, id: u32) -> Disk needs { std.sys.Fs, std.sys.Random, Volume } fails { std.sys.IoError, NotOurs } {
+    pair_up(dir, fast, id, sized(dir)?, Config.for_size(size))?
+}
+fn pair_up(dir: str, fast: str, id: u32, cfg: Config, fast_cfg: Config) -> Disk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NotOurs } {
+    let main = open_part(dir, id, cfg)?
+    let f = open_part(fast, id, fast_cfg)?
+    let want = "${main.writer.site.key} ${f.writer.site.key}"
+    let a = mate(fast)?
+    let b = mate(dir)?
+    if a != "" && a != want || b != "" && b != want { fail NotOurs { why: "$dir and $fast don't belong together" } }
+    if a == "" && b == "" && f.view.index.len() > 0 { fail NotOurs { why: "$fast has data of its own" } }
+    if a == "" || b == "" {
+        // The SSD first. If the power goes in between, the next start gets here again.
+        for d in [fast.clone(), dir.clone()] { std.sys.Fs.write_durable(std.path.join(d, "pair"), std.bytes.of_str(want), .Stable)? }
+    }
+    main.fast.push(move f)
+    main
+}
+/// What a directory says about the pair it belongs to. Empty if it stands alone.
+fn mate(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(dir, "pair")
+    if !std.sys.Fs.exists(p)? { return "" }
+    std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(p, 4096)?.view_of())
+}
