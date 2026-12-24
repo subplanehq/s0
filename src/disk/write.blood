@@ -214,7 +214,11 @@ priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, from: u64, to: u6
     }
 }
 
-priv fn has_space(w: Writer, len: u64) -> bool { (w.used() + len) / 4 <= w.cfg.capacity / 5 }
+/// Data may fill 80% of a disk. What the metadata's leader stores may take 90%, because without it nothing could be
+/// deleted any more. The rest is for cleaning.
+priv fn has_space(w: Writer, id: base.BlobId, len: u64) -> bool {
+    (w.used() + len) / (if id.session >= base.LEADER_SESSION { 9 } else { 8 }) <= w.cfg.capacity / 10
+}
 
 /// The index has 8 bits for the size of a record.
 priv fn fits_index(w: Writer, head: u64, len: u64) -> bool { HEAD + head + (if len < w.cfg.large { len } else { 0 }) <= 255 * UNIT }
@@ -285,7 +289,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 if old_map(w, head.map_ver) { out.push(.OldMap { ver: w.sup.map_ver }); continue }
                 if !sums_match(head.own, 0, data) || head.own.len() != blocks(data.len()) { out.push(.Damaged); continue }
                 if already(mut w, c, log, head.blob.id, head.shard, mut kill) { out.push(.Stored); continue }
-                if free < 3 || !has_space(w, data.len()) { out.push(.Full); continue }
+                if free < 3 || !has_space(w, head.blob.id, data.len()) { out.push(.Full); continue }
                 w.order += 1
                 let packed = base.encode(head)
                 if !fits_index(w, packed.len(), data.len()) { out.push(.Damaged); continue }
@@ -304,7 +308,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
             .Open { id, shard, size, map_ver } => {
                 if old_map(w, map_ver) { out.push(.OldMap { ver: w.sup.map_ver }); continue }
                 if c.begun(id, shard) is .Some(r) { out.push(r); continue }
-                if !has_space(w, size) { out.push(.Full); continue }
+                if !has_space(w, id, size) { out.push(.Full); continue }
                 let ext: Option<(u64, u64)> = .None
                 if size >= w.cfg.large {
                     let .Some(at) = find_large(mut w, blocks(size)) else { out.push(.Full); continue }

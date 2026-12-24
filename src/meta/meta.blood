@@ -66,6 +66,8 @@ pub struct Meta {
     left: Map<base.BlobId, u64>
     swept: Vec<u8>
     dirty: Option<u64>
+    /// Whether the disks are, as far as `Control` knows.
+    full: bool
 }
 
 pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
@@ -74,7 +76,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
         gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], rounds: [],
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
-        tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, worked: 0, held: [], look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
+        tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, worked: 0, held: [], look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None, full: false,
     }
 }
 pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
@@ -99,6 +101,7 @@ impl base.Actor for Meta {
                     if a.job.is_some() { work(mut a, a.tune.steps, now, mut out) }
                 }
             }
+            .Control { m } => { if m is .Space { used, size } { a.full = size > 0 && used / 8 >= size / 10 } }
             _ => return
         }
         work_between(mut a, now, mut out)
@@ -233,6 +236,17 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.c.empty_to = Map.new()
 }
 
+/// Small objects never reach a disk's own limit, because they come with the log. Deletes, and what only sets something, go on.
+/// What already has its blobs may go on too: refusing it would only leave them behind.
+priv fn takes_room(c: base.Change) -> bool {
+    match c {
+        .Put { obj, .. } => !obj.body.any({ x => x is .Whole { .. } }),
+        .PutPart { part, .. } => !part.body.any({ x => x is .Whole { .. } }),
+        .StartUpload { .. } | .CreateBucket { .. } => true,
+        _ => false,
+    }
+}
+
 priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut out: base.Out) {
     let .Some(term) = a.term else { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
     if a.open.contains((from, id)) { return }
@@ -258,6 +272,7 @@ priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut
                     return
                 }
             }
+            if a.full && takes_room(change) { return fail_to(from, id, .Full, mut out) }
             if judged != 0 && judged != term { return fail_to(from, id, .StaleTerm, mut out) }
             if req.session != 0 { a.repeats.insert(asked(req), t.id) }
             t.passes = passes(change)
