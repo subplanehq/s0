@@ -578,13 +578,17 @@ pub fn choose_voters(c: base.Cluster, gone: Vec<u32>, count: u32) -> Vec<base.Vo
     let out: Vec<base.Voter> = []
     let taken: Vec<u64> = []
     let zones: Vec<u64> = []
+    let down: Set<u32> = Set.new()
+    for n in c.nodes { if n.state is .Down { let _ = down.insert(n.id) } }
     for _ in 0..s.zones { zones.push(0) }
     while out.len() < count.to_u64() {
-        // Zones with the fewest voters first, then present voters, then machines with a second disk, then the lowest number.
-        let top: Option<((u64, u64, u64), u64)> = .None
+        // A machine that is down can't become a voter, so it comes last. The present voter on one may still come back.
+        // Then zones with the fewest voters, then present voters, then machines with a second disk, then the lowest number.
+        let top: Option<((u64, u64, u64, u64), u64)> = .None
         for h in 0..s.hosts.len() {
             if taken.contains(h) { continue }
-            let score = (zones[s.hosts[h].zone], if voter_at(c, s, h).is_some() { 0u64 } else { 1 }, if s.hosts[h].count > 1 { 0u64 } else { 1 })
+            let there = voter_at(c, s, h).is_some()
+            let score = (if !there && down.contains(s.hosts[h].id) { 1u64 } else { 0 }, zones[s.hosts[h].zone], if there { 0u64 } else { 1 }, if s.hosts[h].count > 1 { 0u64 } else { 1 })
             if top is .Some(t) && !less(score, t.0) { continue }
             top = .Some((score, h))
         }
@@ -595,10 +599,11 @@ pub fn choose_voters(c: base.Cluster, gone: Vec<u32>, count: u32) -> Vec<base.Vo
     }
     out
 }
-priv fn less(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+priv fn less(a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> bool {
     if a.0 != b.0 { return a.0 < b.0 }
     if a.1 != b.1 { return a.1 < b.1 }
-    a.2 < b.2
+    if a.2 != b.2 { return a.2 < b.2 }
+    a.3 < b.3
 }
 /// The voter on machine `h`, if both its disks are still good.
 priv fn voter_at(c: base.Cluster, s: Site, h: u64) -> Option<base.Voter> {
