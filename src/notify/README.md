@@ -5,11 +5,11 @@
 ## For operators
 
 1. Name the address. Only operators may, so bucket owners can't make s0 call an address of their choice:
-   `S0_TARGET_TOKEN=.. s0 target set NAME --url URL --yes`. The token is optional and is sent as `Authorization: Bearer`. Add `--inside` for private addresses or plain HTTP.
+   `S0_TARGET_TOKEN=.. s0 target set NAME --url URL`. The token is optional and is sent as `Authorization: Bearer`. Add `--inside` for private addresses or plain HTTP.
    This replaces the whole target, so give the token again when only the address changes.
 2. In the bucket's notification configuration, use the ARN `arn:s0:sqs::NAME:webhook`. MinIO's `arn:minio:sqs::NAME:webhook` works too.
 
-`s0 target list` shows what waits and the last failure, never a secret. `s0 target drop NAME` ends a target, **and the events that wait for it are gone**.
+`s0 target list` shows what waits and the last failure, never a secret. `s0 target drop NAME --yes` ends a target, **and the events that wait for it are gone**.
 
 ## What receivers can rely on
 
@@ -33,10 +33,13 @@ provide { std.sys.Host, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS),
 
 ## What was tested
 
-On 2026-12-24, against the stand-in metadata:
+On 2026-12-24:
 
-- 60 random runs with new leaders, lost and late results, and failing servers: every event arrived, and none was left behind. Three planted mistakes in the acknowledgements are caught. These are samples, not proofs.
+- Against the stand-in metadata, 60 random runs with new leaders, lost and late results, and failing servers: every event arrived, and none was left behind. Three planted mistakes in the acknowledgements are caught. These are samples, not proofs.
 - `Outbound.Live` by hand: a local HTTP server, a refused connection, a time limit, a redirect (not followed), private addresses (refused), and one HTTPS site through a proxy.
+- In the real server, by its authors: three processes on one machine, 120 changes, a process killed and deliveries refused in between. All 120 events arrived.
+
+It doesn't run with `--memory`.
 
 ## Limits
 
