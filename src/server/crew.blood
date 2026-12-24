@@ -10,6 +10,8 @@ pub trait Crew {
     fn kept(mut c: Self);
     fn notice(mut c: Self) -> str;
     fn ready(c: Self) -> bool;
+    /// Whether its encryption keys fit what is stored, so that clients may write.
+    fn sure(c: Self) -> bool;
     fn over(c: Self) -> Option<End>;
 }
 
@@ -105,6 +107,7 @@ pub struct Gateway {
     pub s3: s3.S3
     keeper: Vec<Keeper>
     blobs: Vec<blob.Blob>
+    pub held: bool
 }
 
 pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: crypt.Ring, state: Option<base.Cluster>, keeper: Option<Vec<base.Change>>) -> Gateway {
@@ -116,7 +119,7 @@ pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: c
     if state is .Some(s) { blobs.push(blob.Blob.new(base.at_lane(node, .Blob, lane), s.clone(), std.bytes.load_u64_le(random, 0))) }
     let keep: Vec<Keeper> = []
     if keeper is .Some(docs) { keep.push(Keeper.new(docs)) }
-    Gateway { s3: move a, keeper: move keep, blobs: move blobs }
+    Gateway { s3: move a, keeper: move keep, blobs: move blobs, held: false }
 }
 
 /// Does the work that is better done for many requests at once: always when `idle`, otherwise only once it piles up.
@@ -134,7 +137,7 @@ impl Crew for Gateway {
     fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me || (!c.keeper.is_empty() && (to.role is .Meta)) || (!c.blobs.is_empty() && to == base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane)) }
     fn hand(mut c: Gateway, now: base.Now, move m: base.Mail, mut out: base.Out) {
         if !c.keeper.is_empty() && ((m.to.role is .Meta) || ((m.to.role is .Blob) && (m.from.role is .S3))) { c.keeper[0].answer(m, mut out); return }
-        if !c.keeper.is_empty() && (m.to.role is .S3) && (m.msg is .HttpEv { e }) && (e is .Head { head }) && !for_operator(head.path) { out.reply(m.from, m.id, turn_away(head)); return }
+        if (c.held || !c.keeper.is_empty()) && (m.to.role is .S3) && (m.msg is .HttpEv { e }) && (e is .Head { head }) && !for_operator(head.path) { out.reply(m.from, m.id, turn_away(head)); return }
         if m.to.role is .S3 { base.Actor.on_mail(mut c.s3, now, move m, mut out) }
         else { base.Actor.on_mail(mut c.blobs[0], now, move m, mut out) }
     }
@@ -148,6 +151,7 @@ impl Crew for Gateway {
     fn kept(mut c: Gateway) { let _ = c.s3.me }
     fn notice(mut c: Gateway) -> str { let _ = c.s3.me; "" }
     fn ready(c: Gateway) -> bool { let _ = c.s3.me; true }
+    fn sure(c: Gateway) -> bool { !c.held }
     fn over(c: Gateway) -> Option<End> { let _ = c.s3.me; .None }
 }
 
@@ -191,6 +195,7 @@ impl Crew for MemoryStore {
     fn kept(mut c: MemoryStore) { let _ = c.node }
     fn notice(mut c: MemoryStore) -> str { let _ = c.node; "" }
     fn ready(c: MemoryStore) -> bool { let _ = c.node; true }
+    fn sure(c: MemoryStore) -> bool { let _ = c.node; true }
     fn over(c: MemoryStore) -> Option<End> { let _ = c.node; .None }
 }
 
@@ -317,6 +322,7 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         if c.root.refused || (!c.root.checked && !c.quiet && c.time - c.began < SOON_US) { return false }
         c.old || c.root.done
     }
+    fn sure(c: DiskStore<M>) -> bool { !c.root.refused && (c.root.checked || c.quiet) }
     fn over(c: DiskStore<M>) -> Option<End> {
         if c.root.refused { return .Some(.Refuse) }
         if c.control.should_stop() || c.wrong { return .Some(.Stop) }

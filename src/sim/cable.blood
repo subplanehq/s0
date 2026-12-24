@@ -1,0 +1,80 @@
+namespace sim
+
+/// The real links between machines, over sockets in memory.
+pub shareable service Cables {
+    fn reset(seed: u64);
+    /// The process starts. A socket that a power cut left behind is reset by then.
+    fn plug(node: u32, seed: Vec<u8>, door: wire.Door, state: base.Cluster, now: base.Now, flaw: wire.Flaw) -> bool;
+    /// One round of the thread that has the links. `cut` holds who is out of touch: mail between them stays on its way.
+    fn round(me: u32, node: u32, now: base.Now, move mail: Vec<base.Mail>, cut: Vec<(u32, u32)>, tick: bool) -> Heard;
+    /// The process ends, and its sockets with it.
+    fn unplug(node: u32);
+    /// The power is gone: nobody else hears of it.
+    fn silence(node: u32);
+    fn rough(f: std.sim.NetFaults);
+}
+
+pub struct Heard { pub mail: Vec<base.Mail>, pub notes: Vec<str>, pub busy: bool }
+
+priv struct Cable { w: wire.Wire, poll: std.sys.Poller, dead: bool }
+priv struct Plugs { all: Map<u32, Cable> }
+
+priv fn ip_of(host: str) -> str { let n = std.num.parse_u64(host.replace("m", "")) ?? 200; "10.0.0.${n + 1}" }
+pub fn seed32(v: [u8]) -> [u8; 32] { let a: [u8; 32] = [0; 32]; for i in 0..std.num.min(v.len(), 32) { a[i] = v[i] }; a }
+
+priv fn held(w: wire.Wire, me: u32, cut: Vec<(u32, u32)>, token: std.sys.Token) -> bool {
+    let .Some((far, dialing)) = w.far_end(token) else { return false }
+    cut.any({ c => (c.0 == far && c.1 == me) || (dialing && c.0 == me && c.1 == far) })
+}
+
+priv fn go_round(mut c: Cable, node: u32, now: base.Now, move mail: Vec<base.Mail>, cut: Vec<(u32, u32)>, tick: bool) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let came = base.Out.new(base.at(node, .Observe))
+    let events: Vec<std.sys.PollEvent> = []
+    let busy = !mail.is_empty()
+    let _ = try std.sys.Poll.wait(mut c.poll, mut events, .Some(0))
+    for e in events { if c.w.owns(e.token) && !held(c.w, node, cut, e.token) { busy = true; c.w.ready(mut c.poll, e, now, mut came) } }
+    for m in move mail { if m.to.node == node && m.msg is .State { s } { c.w.set_state(mut c.poll, s) } else { c.w.send(m) } }
+    c.w.flush_all(mut c.poll)
+    for h in c.w.wanted() { c.w.found(h, [ip_of(h)]) }
+    if tick { c.w.on_time(mut c.poll, now, mut came) }
+    for k in 0..came.mail.len() { if came.mail[k].to.node == base.NO_NODE { came.mail[k].to.node = node } }
+    Heard { mail: move came.mail, notes: c.w.take_notes(), busy }
+}
+
+priv fn take_out(s: Shared<Mutex<Plugs>>, node: u32) -> Option<Cable> { Shared.with_mutex(s) { mut r => r.all.remove(node) } }
+priv fn put_in(s: Shared<Mutex<Plugs>>, node: u32, move c: Cable) { Shared.with_mutex(s) { mut r => { r.all.insert(node, move c) } } }
+priv fn pull(s: Shared<Mutex<Plugs>>, node: u32) needs { std.sys.Net, std.sys.Poll } { if take_out(s, node) is .Some(c) { c.w.stop(mut c.poll) } }
+priv fn start_cable(node: u32, seed: Vec<u8>, door: wire.Door, state: base.Cluster) -> Cable needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let c = Cable { w: wire.Wire.new(wire.Config { listen: "${ip_of("$node")}:7000", trusted: false, seed: seed32(seed), release: RELEASE, level: control.LEVEL, door: door.clone() }, state), poll: std.sys.Poll.open()?, dead: false }
+    c.w.start(mut c.poll)?
+    c
+}
+
+priv fn set_clock(now: base.Now) needs { std.sim.ClockCtrl } { std.sim.ClockCtrl.set_mono(now.mono * 1000) }
+
+pub layer Cables.Live(): Cables needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl, std.sim.TapeCtrl } {
+    let s: Shared<Mutex<Plugs>> = Shared.new_mutex<Plugs>(Plugs { all: Map.new() })
+    fn reset(seed: u64) {
+        Shared.with_mutex(s) { mut r => { r.all = Map.new() } }
+        std.sim.Env.seed(seed)
+    }
+    fn plug(node: u32, seed: Vec<u8>, door: wire.Door, state: base.Cluster, now: base.Now, flaw: wire.Flaw) -> bool {
+        pull(s, node)
+        set_clock(now)
+        let got = (try start_cable(node, seed, door, state)).ok()
+        if move got is .Some(c) { c.w.flaw = flaw; put_in(s, node, move c); true } else { false }
+    }
+    fn round(me: u32, node: u32, now: base.Now, move mail: Vec<base.Mail>, cut: Vec<(u32, u32)>, tick: bool) -> Heard {
+        set_clock(now)
+        let .Some(c) = take_out(s, node) else { return Heard { mail: [], notes: [], busy: false } }
+        let h = if c.dead { Heard { mail: [], notes: [], busy: false } } else { go_round(mut c, me, now, move mail, cut, tick) }
+        put_in(s, node, move c)
+        h
+    }
+    fn unplug(node: u32) { pull(s, node) }
+    fn silence(node: u32) { if take_out(s, node) is .Some(c) { c.dead = true; put_in(s, node, move c) } }
+    fn rough(f: std.sim.NetFaults) { std.sim.Env.set_net_faults(f) }
+}
+
+/// Everything that a run needs.
+pub layer Room.Live = { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll, Cables.Live }
