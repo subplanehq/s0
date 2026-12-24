@@ -117,12 +117,13 @@ test "every role on this machine has exactly one seat" {
 
 test "with disks, no seat is shared by a disk and anything else" {
     let s = Seats { node: 0, gates: 2, blobs_at_gates: true, disks: [7, 9], linked: false }
-    assert s.count() == s.gates + 3 + 2 * (1 + READERS)
+    assert s.count() == s.gates + 3 + 2 * (1 + READERS + LOADERS)
     let id = base.BlobId { session: 1, seq: 1 }
     let read = base.DiskReq.Read { id, shard: 0, off: 0, len: 1 }
     let seen: Vec<u64> = [s.store(), s.log()]
+    let piece = base.DiskReq.Append { id, shard: 0, off: 0, data: [] }
     for d in [7u32, 9] {
-        for r in [base.DiskReq.Free { ids: [] }, read.clone()] {
+        for r in [base.DiskReq.Free { ids: [] }, read.clone(), piece.clone()] {
             let .Some(i) = s.of(letter(base.at_lane(0, .Disk, d), r.clone())) else { assert false; return }
             assert i < s.count() && i > 1 && !seen.contains(i)
             seen.push(i)
@@ -138,7 +139,10 @@ test "every reader's seat leads back to its disk's first reader, and no other se
     for gates in 1..4 { for disks in 0..4 { for linked in [false, true] {
         let s = Seats { node: 0, gates, blobs_at_gates: true, disks: Vec.filled(disks, 7), linked }
         let firsts: Vec<Option<u64>> = Vec.filled(s.count() + 2, .None)
-        for i in 0..disks { for j in 0..READERS { firsts[s.reader(i, j)] = .Some(s.reader(i, 0)) } }
+        for i in 0..disks {
+            for j in 0..READERS { firsts[s.reader(i, j)] = .Some(s.reader(i, 0)) }
+            for j in 0..LOADERS { assert s.loader(i, j) < s.watch() && s.loader(i, j) != s.writer(i) && s.links() != .Some(s.loader(i, j)) }
+        }
         for seat in 0..firsts.len() { assert s.readers_of(seat) == firsts[seat] }
     } } }
 }
