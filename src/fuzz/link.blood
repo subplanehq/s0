@@ -1,0 +1,80 @@
+/// What another machine sends: the handshake, then pieces that hold mail.
+namespace fuzz
+
+priv fn me_of(n: u8) -> wire.Me {
+    let seed: [u8; 32] = [n; 32]
+    wire.Me { seed, key: std.crypto.ed25519_public(seed), card: wire.Card { cluster: std.bytes.of_str("cluster"), boot: 1, release: "0.1.0", level: 1 }, secret: std.bytes.of_str("sixteen bytes and more") }
+}
+
+/// Bytes from someone who knows no key: never proven, never more in memory than was sent.
+pub fn stranger(d: [u8]) {
+    if d.is_empty() { return }
+    let me = me_of(1)
+    let l = if d[0] & 1 == 0 { wire.Link.listen([9; 32]) } else { wire.Link.dial([9; 32], .Read, .Join) }
+    let heard: Vec<wire.Heard> = []
+    let at: u64 = 1
+    while at < d.len() {
+        let n = std.num.min(d.len() - at, if d[0] & 2 == 0 { 1 << 20 } else { 7 })
+        l.rx.push_bytes(d[at..at + n])
+        at += n
+        l.feed(me, mut heard) catch { wire.Bad { .. } => break }
+    }
+    assert heard.is_empty()
+}
+
+/// A peer with a good key. The input says which pieces it sends, or which bit of its handshake is wrong.
+pub fn peer(d: [u8]) {
+    if d.len() < 4 { return }
+    let us = me_of(1)
+    let them = me_of(2)
+    // An impostor names a key that isn't its own.
+    let lies = d[0] & 64 != 0
+    if lies { them.seed = [3; 32] }
+    let mode: wire.Mode = match d[0] % 3 { 0 => .Member, 1 => .Join, _ => .Bootstrap }
+    let spoil = std.bytes.load_u16_le(d, 1).to_u64()
+    let l = wire.Link.listen([9; 32])
+    l.mail_max = if d[0] & 128 == 0 { wire.GUEST_MAIL } else { 3 * wire.PIECE }
+    let heard: Vec<wire.Heard> = []
+    let wire_out = std.bytes.Bytes.new()
+    let hand = wire.Hand.dial([8; 32], .Read, mode, mut wire_out)
+    let hello = wire_out.len()
+    flip(mut wire_out, spoil, 0)
+    l.rx.push_bytes(wire_out)
+    l.feed(us, mut heard) catch { wire.Bad { .. } => { assert spoil < 8 * hello; return } }
+    assert heard.is_empty()
+    let answer = std.bytes.Bytes.new()
+    answer.push_bytes(l.tx)
+    l.tx.clear()
+    let proved = hand.feed(them, mut answer, mut wire_out) catch { wire.Bad { .. } => { assert spoil < 8 * hello; return } }
+    if !(proved is .Proved { .. }) { assert spoil < 8 * hello; return }
+    assert spoil >= 8 * hello
+    wire_out.clear()
+    let (seal, _) = hand.finish(them, mut wire_out)
+    let proof = wire_out.len()
+    flip(mut wire_out, spoil, hello)
+    l.rx.push_bytes(wire_out)
+    l.feed(us, mut heard) catch { wire.Bad { .. } => { assert lies || spoil < 8 * (hello + proof); return } }
+    if lies || spoil < 8 * (hello + proof) { assert heard.is_empty(); return }
+    assert heard.len() == 1 && heard[0] is .Proved { who } && who.key.view_of() == them.key
+    l.welcome(us, mut heard)
+    heard.clear()
+    let at: u64 = 3
+    while at + 3 <= d.len() {
+        let kind: wire.Kind = match d[at] & 15 { 0 | 1 | 2 | 3 => .Whole, 4 => .Part, 5 => .Last, 6 => .Ping, 7 => .Pong, 8 => .Welcome, 9 => .Refused, _ => .Whole }
+        // A long piece repeats its bytes, so that a small input reaches the limits.
+        let n = std.num.min(std.bytes.load_u16_le(d, at + 1).to_u64(), d.len() - at - 3)
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(d[at + 3..at + 3 + n])
+        if d[at] & 64 != 0 && n > 0 { while body.len() < wire.PIECE { let have = std.num.min(body.len(), wire.PIECE - body.len()); body.push_bytes(base.copy_of(body.view_range(0, have))) } }
+        at += 3 + n
+        let sent = std.bytes.Bytes.new()
+        seal.push(kind, body, mut sent)
+        l.rx.push_bytes(sent)
+        l.feed(us, mut heard) catch { wire.Bad { .. } => return }
+        for h in heard { if h is .Mail { m } { let _ = wire.guest_may_send(m, them.key.to_vec()); assert base.encode(m).len() <= l.mail_max } }
+        heard.clear()
+    }
+}
+priv fn flip(mut b: std.bytes.Bytes, bit: u64, from: u64) {
+    if bit / 8 >= from && bit / 8 - from < b.len() { let i = bit / 8 - from; b.set(i, b.byte(i) ^ (1u8 << (bit % 8).to_u8())) }
+}
