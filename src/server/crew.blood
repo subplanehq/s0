@@ -4,7 +4,9 @@
 ///     seat 0 .. gates-1    one gateway core each: its sockets (`Http`) and its `S3` lane
 ///     seat gates           the store: metadata and every other role without I/O
 ///     seat gates+1         the log disk, if there are data disks
-///     two more per disk    one that writes and one that reads, see `worker.blood`
+///     five more per disk   one that writes and four that read, see `worker.blood`
+///     one more             the links to other machines, if there is an address for them
+///     the last             counters, health and the audit log
 namespace server
 
 pub trait Crew {
@@ -18,6 +20,17 @@ pub trait Crew {
     fn news(mut c: Self) -> Option<Saved>;
     /// Lines for the operator, or nothing.
     fn notice(mut c: Self) -> str;
+    /// Whether clients may be let in: there is a root user.
+    fn ready(c: Self) -> bool;
+    /// Whether the server should end now, and how.
+    fn over(c: Self) -> Option<End>;
+}
+
+@derive(Copy, Eq, Show)
+pub enum End {
+    Stop
+    /// Everything starts again in the same process, because this machine has a new part to play in the cluster.
+    Again
 }
 
 /// Delivers `todo` and all that follows from it, in order, until the crew has nothing left to say.
@@ -37,20 +50,38 @@ pub fn settle<C: Crew>(mut c: C, now: base.Now, mut todo: Vec<base.Mail>, mut aw
 /// Which seats this process has.
 @derive(Eq)
 pub struct Seats {
+    /// This machine. Mail to any other goes out over the links.
+    pub node: u32
     pub gates: u64
     /// With data disks, each gateway has its own `Blob` actor. In memory all share the store's.
     pub blobs_at_gates: bool
-    /// The disks of this machine. Each has a seat that writes and one that reads.
+    /// The disks of this machine. Each has a seat that writes and `READERS` that read.
     pub disks: Vec<u32>
+    /// Whether there are links to other machines.
+    pub linked: bool
 }
 pub fn Seats.store(s: Seats) -> u64 { s.gates }
 pub fn Seats.log(s: Seats) -> u64 { s.gates + 1 }
-pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + 2 * i }
-pub fn Seats.reader(s: Seats, i: u64) -> u64 { s.gates + 3 + 2 * i }
-pub fn Seats.count(s: Seats) -> u64 { if s.disks.is_empty() { s.gates + 1 } else { s.gates + 2 + 2 * s.disks.len() } }
+/// A disk gives several times more to several readers than to one.
+pub const READERS: u64 = 4
+pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + (1 + READERS) * i }
+pub fn Seats.reader(s: Seats, i: u64, j: u64) -> u64 requires j < READERS { s.gates + 3 + (1 + READERS) * i + j }
+/// Which reader takes `r`. Neighbouring stretches of one shard go to different ones.
+priv fn reader_of(r: base.DiskReq) -> u64 {
+    match r {
+        .Read { id, off, .. } => (id.seq % READERS + off / 131072) % READERS,
+        .Head { id, .. } => id.seq % READERS,
+        _ => 0,
+    }
+}
+pub fn Seats.count(s: Seats) -> u64 { if s.disks.is_empty() { s.gates + 2 } else { s.gates + 3 + (1 + READERS) * s.disks.len() + if s.linked { 1 } else { 0 } } }
+pub fn Seats.watch(s: Seats) -> u64 { s.count() - 1 }
+
+pub fn Seats.links(s: Seats) -> Option<u64> { if s.disks.is_empty() || !s.linked { .None } else { .Some(s.gates + 2 + (1 + READERS) * s.disks.len()) } }
 
 /// The seat on this machine that takes `m`. `None` if nobody does.
 pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
+    if m.to.node != s.node { return s.links() }
     let lane = m.to.lane.to_u64()
     match m.to.role {
         .Http | .S3 => if lane < s.gates { .Some(lane) } else { .None },
@@ -59,10 +90,11 @@ pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
         .Disk => {
             if s.disks.is_empty() { return .Some(s.store()) }
             for i in 0..s.disks.len() {
-                if s.disks[i] == m.to.lane { return .Some(if (m.msg is .DiskReq { r }) && only_reads(r) { s.reader(i) } else { s.writer(i) }) }
+                if s.disks[i] == m.to.lane { return .Some(if (m.msg is .DiskReq { r }) && only_reads(r) { s.reader(i, reader_of(r)) } else { s.writer(i) }) }
             }
             .None
         }
+        .Observe => .Some(s.watch()),
         // Test clients are never part of a server.
         .Client => .None,
         _ => .Some(s.store()),
@@ -100,6 +132,8 @@ impl Crew for Gateway {
     }
     fn news(mut c: Gateway) -> Option<Saved> { let _ = c.s3.me; .None }
     fn notice(mut c: Gateway) -> str { let _ = c.s3.me; "" }
+    fn ready(c: Gateway) -> bool { let _ = c.s3.me; true }
+    fn over(c: Gateway) -> Option<End> { let _ = c.s3.me; .None }
 }
 
 priv fn tick_one<A: base.Actor>(mut a: A, me: base.Addr, now: base.Now, mut todo: Vec<base.Mail>) {
@@ -123,7 +157,7 @@ pub fn MemoryStore.new(node: u32, first: Vec<base.Change>, now: base.Now) -> Mem
 
 impl Crew for MemoryStore {
     /// Everything that isn't the gateway's comes here, so that a question nobody can answer yet gets a refusal.
-    fn plays(c: MemoryStore, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Client) }
+    fn plays(c: MemoryStore, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Observe | .Client) }
     fn hand(mut c: MemoryStore, now: base.Now, move m: base.Mail, mut out: base.Out) {
         match m.to.role {
             .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
@@ -141,35 +175,74 @@ impl Crew for MemoryStore {
     }
     fn news(mut c: MemoryStore) -> Option<Saved> { let _ = c.node; .None }
     fn notice(mut c: MemoryStore) -> str { let _ = c.node; "" }
+    fn ready(c: MemoryStore) -> bool { let _ = c.node; true }
+    fn over(c: MemoryStore) -> Option<End> { let _ = c.node; .None }
 }
 
 /// The store of a machine with data disks. `M` is the `Meta` actor.
-pub struct DiskStore<M> { node: u32, meta: M, raft: raft.Raft, steward: Steward, pub life: lifecycle.Lifecycle }
+/// A machine that doesn't vote has no Raft log. `voter` is its number as a voter, or 0.
+pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, gc: gc.Gc, pub life: lifecycle.Lifecycle, roots: Vec<base.Mail>, old: bool }
 
-pub fn DiskStore.new<M>(move meta: M, move r: raft.Raft, move steward: Steward) -> DiskStore<M> {
-    let node = r.me.node
-    DiskStore { node, meta: move meta, raft: move r, steward: move steward, life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)) }
+pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, seed: u64) -> DiskStore<M> {
+    let node = c.me.node
+    let old = !c.state.id.is_empty()
+    let logs: Vec<raft.Raft> = []
+    let voter: u32 = 0
+    if move r is .Some(x) { voter = x.me.id; logs.push(move x) }
+    let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), seed)
+    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), roots: [], old }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
-    fn plays(c: DiskStore<M>, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Blob | .Wal | .Disk | .Client) }
+    fn plays(c: DiskStore<M>, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Blob | .Wal | .Disk | .Observe | .Client) }
     fn hand(mut c: DiskStore<M>, now: base.Now, move m: base.Mail, mut out: base.Out) {
         match m.to.role {
             .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
-            .Log => base.Actor.on_mail(mut c.raft, now, move m, mut out),
-            .Control => base.Actor.on_mail(mut c.steward, now, move m, mut out),
+            .Log => if !c.raft.is_empty() { base.Actor.on_mail(mut c.raft[0], now, move m, mut out) } else { no_log(m, mut out) },
+            .Control => {
+                if m.to.lane == ROOT_LANE { if m.msg is .MetaRsp { r } { c.root.answer(m.id, r, mut out) }; return }
+                if m.from.node == c.node && (m.msg is .LogEv { e }) && (e is .Led { term }) { c.root.led(term, mut c.roots) }
+                base.Actor.on_mail(mut c.control, now, move m, mut out)
+                out.mail.append_move(std.mem.take(mut c.roots))
+            }
             .Lifecycle => base.Actor.on_mail(mut c.life, now, move m, mut out),
+            .Repair => base.Actor.on_mail(mut c.repair, now, move m, mut out),
+            .Gc => base.Actor.on_mail(mut c.gc, now, move m, mut out),
             _ => refuse(move m, mut out),
         }
     }
     fn tick(mut c: DiskStore<M>, now: base.Now, mut todo: Vec<base.Mail>) {
-        tick_one(mut c.raft, base.at(c.node, .Log), now, mut todo)
+        if !c.raft.is_empty() { tick_one(mut c.raft[0], base.at(c.node, .Log), now, mut todo) }
         tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
-        tick_one(mut c.steward, base.at(c.node, .Control), now, mut todo)
+        tick_one(mut c.control, base.at(c.node, .Control), now, mut todo)
+        tick_one(mut c.repair, base.at(c.node, .Repair), now, mut todo)
+        tick_one(mut c.gc, base.at(c.node, .Gc), now, mut todo)
         tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
     }
-    fn news(mut c: DiskStore<M>) -> Option<Saved> { c.steward.take_saved() }
-    fn notice(mut c: DiskStore<M>) -> str { c.steward.take_notice() }
+    fn news(mut c: DiskStore<M>) -> Option<Saved> {
+        let .Some((state, at)) = c.control.take_saved() else { return .None }
+        .Some(Saved { at, state: move state })
+    }
+    fn notice(mut c: DiskStore<M>) -> str {
+        let lines = c.control.take_notices()
+        let root = c.root.take_notice()
+        if !root.is_empty() { lines.push(move root) }
+        std.text.join(lines, "\n")
+    }
+    /// A cluster that existed before this start has had its root user since its first one.
+    fn ready(c: DiskStore<M>) -> bool { c.old || c.root.done }
+    fn over(c: DiskStore<M>) -> Option<End> {
+        if c.control.should_stop() { return .Some(.Stop) }
+        // Before the cluster exists, the state doesn't name anybody yet.
+        if c.control.state.id.is_empty() { return .None }
+        let voter = if control.voter_on(c.control.state, c.node) is .Some(v) { v.id } else { 0 }
+        if voter != c.voter { .Some(.Again) } else { .None }
+    }
+}
+
+/// This machine doesn't vote, so it never leads.
+priv fn no_log(m: base.Mail, mut out: base.Out) {
+    if (m.msg is .LogReq { r }) && (r is .Confirm) { out.reply(m.from, m.id, .LogEv { e: .ReadFailed { hint: base.NO_NODE } }) }
 }
 
 /// For roles whose part isn't in this server. Whoever waits for an answer gets one.
