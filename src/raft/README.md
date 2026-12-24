@@ -31,6 +31,7 @@
 
 - **Voter IDs** start at 1 and are never used twice. A replaced log disk means a new ID.
 - **`Propose`:** the mail's `id` is the term from `Led`, or 0. With any other term it is dropped, and so is everything before `Led`. `Voters` in a proposal is ignored: use `SetVoters`.
+- **`SetVoters` with nobody in it** ends the steps towards the last set. Send it before the entry that says whom the cluster wants instead. A machine stops being a voter once it hears that nobody wants it, and one that came in after that would be waited for for ever.
 - **`SetVoters`** is forgotten when the leader changes, so repeat it until `Voters` says it is done. Wipe a voter's disk only after its removal is confirmed. The same `Voters` can come more than once.
 - **Starting a cluster:** only a machine whose `state.voters` is itself alone starts by itself. All others start empty and wait to be asked.
 - **Pieces** are needed as soon as placement groups exist. Until then a single voter confirms on its own, up to the first `SetGroups`.

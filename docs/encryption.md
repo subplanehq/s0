@@ -1,6 +1,6 @@
 # Encryption at rest
 
-**Status:** built in `src/crypt`. What the rest of s0 uses of it is listed [below](#what-is-connected).
+**Status:** built in `src/crypt` and connected to the server. See [what is connected](#what-is-connected).
 
 ## Read this first
 
@@ -25,6 +25,26 @@ What we did check: published test vectors pass, and [a separate reader](encrypti
 
 **Not encrypted:** bucket and object names, sizes, tags, user metadata, checksums, and the ETag of objects that use the server key. A checksum or MD5 lets someone with the disk confirm a guess about a small object's contents. With named or customer keys the ETag is not an MD5 of the contents (it is random, or for a part with a customer key an HMAC under that key, so that a part sent again keeps its ETag), but client-requested checksums are still stored.
 
+## Turning it on
+
+```sh
+umask 077
+printf 's0-keys 1\ns0 1 raw %s\n' "$(openssl rand -base64 32)" > /etc/s0/keys
+s0 server --data /mnt/disk1 --keys /etc/s0/keys
+```
+
+**Do this before the first start of a new cluster.** If `--keys` comes later, secret keys that were stored before, the root user's included, stay readable on the disks. New secrets are then sealed.
+
+| Setting | Does |
+|---|---|
+| `--keys FILE` | Loads the server's keys. A full path. s0 refuses a file that other users can read |
+| `--encrypt-all` | Encrypts every new object with the key `s0`, unless the request or the bucket asks for another kind. Needs `--keys` |
+| `--customer-keys-over-http` | Accepts customer keys without TLS. Only for a private network |
+| `--block-customer-keys` | Refuses customer keys unless the bucket's setting allows them |
+| `VAULT_ADDR`, `VAULT_TOKEN` | In the environment, for keys that Vault wrapped. The address must be `https://`, unless Vault runs on the same machine |
+
+At the start s0 prints the name, version and a short print of each key, never the key. All keys load, or s0 doesn't start.
+
 ## Three kinds of keys
 
 | Client asks for | Key | Who keeps it |
@@ -33,15 +53,15 @@ What we did check: published test vectors pass, and [a separate reader](encrypti
 | `aws:kms` with a key ID | The key with that name. Without an ID, the one in the bucket's setting | The operator's key file, or Vault |
 | Customer key headers | Sent with every request | The client. s0 stores only a salted check value and the key's MD5, which it must repeat in answers |
 
-- **A bucket's default** applies when a request says nothing. The operator can also encrypt everything.
+- **A bucket's default** applies when a request says nothing. `--encrypt-all` covers the rest.
 - **Anything unclear is refused,** never stored plainly: unknown methods, contradicting or repeated headers, unknown key IDs.
-- **Customer keys need TLS,** unless the operator declared the network private.
+- **Customer keys need TLS,** unless `--customer-keys-over-http` is set.
 - **Anyone who may write to a bucket may use any named key.** To limit that, use a bucket policy on `s3:x-amz-server-side-encryption-aws-kms-key-id`.
 - **Not supported:** `aws:kms:dsse`, encryption contexts, and AWS KMS itself.
 
 ## The key file
 
-Every machine has the same file, readable only by s0:
+Every machine has the same file. Only the user that runs s0 may be able to read it:
 
 ```text
 s0-keys 1
@@ -57,9 +77,9 @@ payroll 1 vault my-transit-key vault:v1:...
 2. Remove `next` on every machine.
 3. Keep version 1. Objects written with it still need it. A job that wraps old objects' keys again doesn't exist yet. The format allows it without rewriting any data.
 
-`Ring.prints` gives a short print for each key, so machines can be compared without showing keys.
+Each key's print in the start-up lines is the same on every machine that has the same key.
 
-**Vault** (or OpenBao) can hold the key that wraps the lines of source `vault`. Make a line's value with `vault write transit/encrypt/my-transit-key plaintext=$(openssl rand -base64 32)`. s0 asks Vault only while it reads the file. If Vault is down, running machines go on, but a machine that starts must wait for it. Disabling a key in Vault therefore takes effect at the next restart.
+**Vault** (or OpenBao) can hold the key that wraps the lines of source `vault`. Make a line's value with `vault write transit/encrypt/my-transit-key plaintext=$(openssl rand -base64 32)`. s0 asks Vault only while it reads the file. If Vault is down, running machines go on, but s0 doesn't start: it prints the reason and exits, so whatever runs it must try again. Disabling a key in Vault therefore takes effect at the next restart.
 
 ## How it works
 
@@ -129,11 +149,13 @@ On 2026-12-24:
 | Piece | State |
 |---|---|
 | Uploads, downloads, HEAD and copies | Work with all three kinds of keys. Tested through the S3 part, and with the AWS client on simulated storage |
-| Multipart uploads | The same. Completing one that has a customer key needs that key too |
-| Key file and Vault | `load` is ready. The server doesn't read a key file yet, so only customer keys can work |
-| Users' secret keys | The S3 part encrypts them if the server has the key `s0`. **Without a key file they are stored as plain text.** So are keys made before the file existed, and the first root key, until they are written again |
+| Multipart uploads | The same. Completing an upload with a customer key needs that key only if the upload has a checksum algorithm, as in S3 |
+| Key file and Vault | Loaded by the server at each start |
+| Users' secret keys, temporary credentials, the root key and the seed of new secrets | Sealed with the key `s0` from the moment the server has it. **Without `--keys` they are stored as plain text,** and what was stored that way stays so |
 
 ## Tested, and not
 
 - **Tested:** random ranges, sizes and piece lengths, for objects and parts. Flipped bits, swapped chunks and parts, cut bodies, changed envelopes, wrong and missing keys, contradicting headers, bad key files. The random tests each come with a planted mistake that they catch. They are evidence, not proof.
-- **Not tested:** a real Vault, only an imitation of its answers. Timing leaks. Whether keys stay in memory after use: s0 wipes a body's key once an upload is complete, but copies elsewhere may remain.
+- **Tried on a real server, on one machine:** the steps on this page. With Vault 1.18.3, a key wrapped in Vault loads, objects stay readable while Vault is down, and a start without Vault fails with a clear message. With one data folder, replacing a key in the three steps keeps old objects readable. An encrypted object isn't found on the disk by searching for its contents, while a plain one is.
+- **The S3 suite's required encryption tests** pass, according to the [list of known failures](../tests/s3/known-failures.txt), which has none of them.
+- **Not tested:** OpenBao, Vault over TLS, and expired Vault tokens. Timing leaks. Whether keys stay in memory after use: s0 wipes a body's key once an upload is complete, but copies elsewhere may remain.
