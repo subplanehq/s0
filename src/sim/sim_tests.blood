@@ -115,3 +115,47 @@ test "promise 9, honest uncertainty: an unknown outcome that is called a success
 test "promise 9, honest uncertainty: a retry that counts twice is noticed" {
     provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { bug: .NewIds, ..CROWD }, 20) != "" }
 }
+
+test "promise 1, no lost writes: a vote that a power cut takes back is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { flaw: .ForgetVote, only: .Some(15), ..VOTES }, 20).contains("second leader") }
+}
+test "promise 1, no lost writes: a voter that lost its log and doesn't care is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { flaw: .IgnoreDoubt, only: .Some(16), ..VOTES }, 10).contains("confirmed") }
+}
+test "promise 1, no lost writes: counting copies of an older leader's entries is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { flaw: .CountOldTerms, only: .Some(17), tight: true, ..VOTES }, 40).contains("confirmed") }
+}
+test "the moments that those three need harm nobody" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } {
+        let c = Counts {}
+        for what in 15u64..18 {
+            for seed in 1u64..=3 {
+                let w = run(Plan { only: .Some(what), tight: true, ..VOTES }, seed)
+                assert "fault $what seed $seed ${w.bad}" == "fault $what seed $seed "
+                c = c.plus(w.count)
+            }
+        }
+        assert c.plays > 9
+    }
+}
+
+test "uploads in parts: a lost part is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { bug: .OnePart }, 5).contains("nobody wrote") }
+}
+test "encryption: a secret on a disk is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { bug: .Unsealed, sealed: true, ms: 1000 }, 1).contains("can be read on a disk") }
+}
+test "expiry: ages by the leader's own clock are noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { hasty: .OwnClock, only: .Some(10), gap: 500, ..AGES }, 20).contains("too early") }
+}
+test "expiry: a new object that goes instead of the old one is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { hasty: .Blind, only: .Some(9), gap: 600, ..AGES }, 10).contains("too early") }
+}
+test "threads: an end that overtakes its data is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { bug: .Overtakes }, 5) != "" }
+}
+test "threads: one that sleeps on with mail is noticed" {
+    provide { Rack.Live, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { assert noticed(Plan { bug: .NoWake }, 10) != "" }
+}
+priv const VOTES: Plan = Plan { disks: 6, clients: 3 }
+priv const AGES: Plan = Plan { disks: 6, aging: true, clients: 8, keys: 1, ms: 30000 }
