@@ -5,7 +5,7 @@ namespace disk
 struct Blob1 { n: u64, len: u64, sure: bool, maybe: Vec<bool> }
 fn Blob1.last(b: Blob1) -> bool { if b.maybe.is_empty() { b.sure } else { b.maybe[b.maybe.len() - 1] } }
 
-struct Life { rnd: u64, blobs: Vec<Blob1>, next: u64, cleaned: u64, cuts: u64, ops: u64 }
+struct Life { rnd: u64, blobs: Vec<Blob1>, next: u64, cleaned: u64, cuts: u64, ops: u64, trims: u64 }
 fn Life.pick(mut l: Life, n: u64) -> u64 { l.rnd = mix(l.rnd); (l.rnd >> 8) % n }
 
 /// Small enough that the log is cleaned all the time.
@@ -18,7 +18,7 @@ fn Life.new_len(mut l: Life) -> u64 {
 /// Sends random batches until the disk breaks or `batches` are done. Returns a broken promise, if any.
 fn Life.work(mut l: Life, c: Cell, batches: u64) -> Option<str> needs { std.sys.Fs } {
     for _ in 0..batches {
-        if l.pick(4) == 0 { let _ = c.idle(); continue }
+        if l.pick(4) == 0 { let _ = c.idle(); c.trim(zeros); continue }
         let reqs: Vec<base.DiskReq> = []
         // Which blob each request is about, and whether it should be there afterwards.
         let want: Vec<Option<(u64, bool)>> = []
@@ -49,6 +49,7 @@ fn Life.work(mut l: Life, c: Cell, batches: u64) -> Option<str> needs { std.sys.
             l.blobs[i].maybe.push(true)
         }
         let got = c.write(reqs)
+        c.trim(zeros)
         if got.len() != reqs.len() { return .Some("one answer for each request") }
         for k in 0..got.len() {
             match got[k] {
@@ -97,7 +98,7 @@ fn Life.judge(mut l: Life, c: Cell) -> Option<str> needs { std.sys.Fs } {
 priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
     let reset = try { std.sim.Disk.run(.Reset)?; true } catch { std.sys.IoError { .. } => false }
     if !reset { return .Some("no disk") }
-    l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: l.cleaned, cuts: l.cuts, ops: 0 }
+    l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: l.cleaned, cuts: l.cuts, ops: 0, trims: l.trims }
     for life in 0..count {
         // One life in three is cut while it starts.
         let far: u64 = if l.pick(3) == 0 { 12 } else { 400 }
@@ -111,6 +112,7 @@ priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim
             bad = l.judge(c)
             // A cut makes reads fail too. Then nothing can be said.
             if bad.is_none() { let n = l.pick(150); bad = l.work(c, n) }
+            l.trims += Shared.with_mutex(c.w) { mut w => w.share.given }
             l.cleaned += Shared.with_mutex(c.w) { mut w => w.counts.cleaned }
             Cell.done(move c)
         } else { l.cuts += 1 }
@@ -124,10 +126,10 @@ priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim
 
 priv fn seeds(from: u64, to: u64) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
     let bad: u64 = 0
-    let l = Life { rnd: 0, blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0 }
+    let l = Life { rnd: 0, blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0, trims: 0 }
     for seed in from..to { if lives(seed, 25, mut l) is .Some(w) { bad += 1; let _ = dbg("seed $seed: $w") } }
-    let _ = dbg("${l.cleaned} segments cleaned, ${l.cuts} starts cut short, $bad bad")
-    assert l.cleaned > 0 && l.cuts > 0
+    let _ = dbg("${l.cleaned} segments cleaned, ${l.cuts} starts cut short, ${l.trims} pieces given back, $bad bad")
+    assert l.cleaned > 0 && l.trims > 0 && l.cuts > 0
     bad
 }
 

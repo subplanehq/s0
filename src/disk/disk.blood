@@ -2,7 +2,7 @@
 ///
 /// - `format.blood`: the bytes on disk. `index.blood`: where each shard is. `space.blood`: free blocks.
 /// - `write.blood`: everything that changes the disk. One thread for each disk.
-/// - `clean.blood`: makes room in the log.
+/// - `clean.blood`: makes room in the log. `share.blood`: the space that log and large shards share.
 /// - `read.blood`: reads, from any number of threads, also while the disk is written.
 /// - `start.blood`: what is on the disk after a restart.
 ///
@@ -90,6 +90,10 @@ pub fn Cell.write(c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs {
 }
 /// Answers `Read`, `Head`, `Holds`, `Stat` and `Check`. Never waits for a write.
 pub fn Cell.look(c: Cell, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } { read(c, req) }
+/// When the disk is nearly full, gives free space in the middle of the files back, so that log and large shards can
+/// use each other's. `punch` does it for a part of a file, or says that it can't.
+/// Without this the disk works too, but space that the log used stays with the log, and the same for large shards.
+pub fn Cell.trim(c: Cell, punch: |str, u64, u64| -> bool) { Shared.with_mutex(c.w) { mut w => share_out(mut w, punch) } }
 /// A little cleaning. Says whether there is more to do.
 pub fn Cell.idle(c: Cell) -> bool needs { std.sys.Fs } { Shared.with_mutex(c.w) { mut w => rest(mut w, c.v) } }
 
@@ -109,8 +113,8 @@ priv fn pick(s: Shared<Mutex<Vec<Cell>>>, disk: u32) -> Option<Cell> {
 }
 priv fn unknown(disk: u32) -> base.DiskRsp { .Broken { why: "no disk $disk here" } }
 
-priv fn write_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
-    if pick(s, disk) is .Some(c) { let r = c.write(reqs); Cell.done(move c); return r }
+priv fn write_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs, Volume } {
+    if pick(s, disk) is .Some(c) { let r = provide { std.sys.Fs.Direct() } { c.write(reqs) }; c.trim(give_back); Cell.done(move c); return r }
     let out: Vec<base.DiskRsp> = []
     for _ in reqs { out.push(unknown(disk)) }
     out
@@ -119,13 +123,13 @@ priv fn read_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, req: base.DiskReq) -> ba
     if pick(s, disk) is .Some(c) { let r = c.look(req); Cell.done(move c); return r }
     unknown(disk)
 }
-priv fn idle_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32) -> bool needs { std.sys.Fs } {
-    if pick(s, disk) is .Some(c) { let r = c.idle(); Cell.done(move c); return r }
+priv fn idle_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32) -> bool needs { std.sys.Fs, Volume } {
+    if pick(s, disk) is .Some(c) { let r = c.idle(); c.trim(give_back); Cell.done(move c); return r }
     false
 }
 
 /// The real disks. They come from `open`.
-pub layer Drives.Live(move disks: Vec<Disk>): base.Drives needs { std.sys.Fs } {
+pub layer Drives.Live(move disks: Vec<Disk>): base.Drives needs { std.sys.Fs, Volume } {
     let s: Shared<Mutex<Vec<Cell>>> = cells(move disks)
     defer close(move s)
     fn write(disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> { write_on(s, disk, reqs) }
