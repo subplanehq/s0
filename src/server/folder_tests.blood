@@ -154,3 +154,50 @@ test "a machine that joined finds its disks under their new numbers" {
         }
     }
 }
+
+test "a voter that lost its log never votes again, also when files are back in its folder" {
+    let dirs: Vec<str> = ["/a", "/b"]
+    let state = base.Cluster.empty()
+    state.voters = [VOTER]
+    provide { std.sys.MemFs } {
+        for d in dirs { std.sys.Fs.make_dir_all(d)? }
+        let _ = settle_in([look("/a")?, look("/b")?], ID.to_vec(), SEED.to_vec(), 0, ID)?
+        for d in dirs { put_state(d, Saved.of(state))? }
+        become_voter(dirs, Vote { voter: VOTER, log: 0, note: 1, blank: true, lost: false })?
+        fill()?
+        make_ready(dirs)?
+        std.sys.Fs.remove_tree("/a/log")?
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert v.lost && !v.blank
+        lose_log(dirs, v)?
+        // What a restore that was cut off leaves behind.
+        std.sys.Fs.write("/a/log/log-1", [1])?
+        std.sys.Fs.write("/b/note/note", [1])?
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert v.lost
+        // The restore is through. Its state may have reached one folder only, and the labels are still the old ones.
+        let new = base.Cluster.empty()
+        new.generation = 1
+        new.voters = [base.Voter { id: 1 << 20 | 1, ..VOTER }]
+        let promise = restore.Seal.new()
+        promise.learn(1)
+        put_state("/b", Saved { log: 1 << 20 | 1, seal: promise.clone(), ..Saved.of(new) })?
+        let .Again { vote: .Some(v), saved, .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert !v.lost && !v.blank && v.voter.id == 1 << 20 | 1 && !saved.sealed()
+        own_log(dirs, v)?
+        put_state("/a", Saved { seal: promise.clone(), ..Saved.of(new) })?
+        put_state("/b", Saved { seal: promise.clone(), ..Saved.of(new) })?
+        let .Again { vote: .Some(v), .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
+        assert !v.lost && !v.blank
+    }
+}
+
+test "a promise in one folder counts for the machine" {
+    let a = used("/a", 1)
+    let promise = restore.Seal.new()
+    let _ = promise.ask(0, base.at(1, .Restore), 256, 0)
+    if a.state is .Some(s) { a.state = .Some(Saved { seal: promise.clone(), ..s.clone() }) }
+    // The other folder has a newer state.
+    let .Again { saved, .. } = judge([a, used("/b", 2)])? else { assert false; return }
+    assert saved.at.index == 2 && saved.sealed()
+}
