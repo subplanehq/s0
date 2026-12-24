@@ -1,6 +1,6 @@
 # The failure simulator
 
-**What it is:** a whole cluster in one process: the real log, Raft, metadata, blob, disk, repair and S3 parts of every machine, on simulated disks, a simulated network and simulated clocks. One seed decides everything, so any run can be repeated exactly. The rules it checks are in [invariants.md](../../docs/invariants.md), and which failures it causes in [failure-matrix.md](../../docs/failure-matrix.md).
+**What it is:** a whole cluster in one process: the real log, Raft, metadata, blob, disk, repair, restore and S3 parts of every machine, on simulated disks, a simulated network and simulated clocks. One seed decides everything, so any run can be repeated exactly. The rules it checks are in [invariants.md](../../docs/invariants.md), and which failures it causes in [failure-matrix.md](../../docs/failure-matrix.md).
 
 ```sh
 blood build src/sim --release -o /tmp/sim
@@ -24,12 +24,12 @@ A seed means the same run only on the same commit. So report a broken seed with 
 
 1. 1, 3, 4 or 5 machines start. Buckets, a user and a policy are made.
 2. For 12 seconds of virtual time, clients read, write, delete, list and lock while faults happen.
-   Meanwhile an operator adds machines, removes them, and replaces burnt ones and broken disks (`Chore` in `world.blood`). In half of the seeds the metadata is saved, merged and cleaned up every few seconds (`brisk`).
+   Meanwhile an operator adds machines, removes them, and replaces burnt ones and broken disks (`Chore` in `world.blood`). In half of the seeds the metadata is saved, merged and cleaned up every few seconds (`brisk`). In some of the others, all voters lose their logs at the same moment, and as many of them as machines may be lost also lose that disk with its objects. The operator then restores the metadata (`Ruin`).
 3. Everything heals, every client must get an answer, and the cluster must finish all its jobs.
 4. As many machines as was promised are lost for good. Every key and every locked object must still be readable, from every gateway left.
 5. All that clients were told must fit one store that does one thing after another (`proof.History`).
 
-At most as many machines as was promised ever have lying or rotting disks, and at most one clock is ahead, because the design promises nothing beyond that.
+At most as many machines as was promised ever have lying or rotting disks, and at most one clock is ahead, because the design promises nothing beyond that. Two more things are kept out for the same reason: no disk lies before all logs are lost, and the restore isn't run on the machine whose clock is ahead. A restored cluster begins with one voter, and then a lock ends by that machine's clock alone.
 
 If no group could take new blobs without the lost machines, they lose their data disks instead, and stay. The count `dead` says how often they were lost whole.
 
@@ -48,11 +48,12 @@ If no group could take new blobs without the lost machines, they lose their data
 | A machine that was no longer wanted as a voter stopped voting while Raft was just making it one. Nothing could be confirmed again | Fixed in `control` and `raft`, #148 |
 | The promise rose to one lost machine while a blob written before was still short of shards. Losing one machine then lost a confirmed object (seed 952) | Fixed in `control` and `repair`, #154 |
 | A machine died while its voter was moving to another disk. The change waited for the dead machine, and the operator couldn't remove it either (seed 1180) | Fixed in `control`, #155 |
-| A machine's log named a metadata save that had been freed. It missed no entries, so nobody sent it a newer save. Once it led, nothing was confirmed any more (seeds 2076 and 2697) | Open, reported to `raft` |
+| A machine's log named a metadata save that had been freed. It missed no entries, so nobody sent it a newer save. Once it led, nothing was confirmed any more (seeds 2076 and 2697) | Fixed in `raft` and `meta`, #157 |
+| A deleted blob left shards on disks that its group had moved away from. Repair couldn't complete it and couldn't let go of it, so a machine could never be removed (seed 10366) | Fixed in `repair`, #158 |
 
 ## Limits
 
-- **Not in it yet:** restore, encryption, uploads in parts and lifecycle rules.
+- **Not in it yet:** encryption, uploads in parts and lifecycle rules.
 - **Not `server`'s own threads.** `machine.blood` passes mail between the crews by itself, so mistakes in how threads hand it on don't show here. `wire` isn't in it either: mail arrives whole or not at all.
-- **Last long run:** seeds 1 to 1,500 on main at `b9054fe` and 2,001 to 2,800 at `b450b0f`, on 24 December 2026. 2,296 of 2,300 held. Three of the others are the bugs above. The fourth, 1428, came from a setting of the simulator that is changed now. Seeds give other runs after each change, so these numbers hold for those states only.
+- **Last long run:** seeds 10,001 to 11,274 on main at `40643ca`, and 11,300 to 12,645, 12,700 to 13,891 and 14,000 to 15,050 at `5953863`, on 24 December 2026: 4,861 of 4,862 held. The other one, 10366, is the last row above. None of these had a restore. About 165 runs with one held after that. Seeds give other runs after each change, so these numbers hold for those states only.
 - **Runs are samples, not a proof.** A mistake in the parts that needs a rare order of events can stay unseen. Of the mistakes that can be planted in Raft (`raft.Flaw`), `ForgetVote`, `IgnoreDoubt` and `CountOldTerms` weren't noticed in 400 seeds. The model and the runs in `src/raft` cover those.
