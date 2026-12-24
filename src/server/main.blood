@@ -153,7 +153,7 @@ priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, 
             fail BadSetting { why: "$d is empty, and no disk is mounted there. The other data folders are disks of their own. If this one is dead, use --lost-disk $d" }
         }
         let x = new_disk(look(d)?, like, std.sys.Random.bytes(8)?)?
-        x.size = room_for(s, d)?.0
+        x.size = room_for(s, d)?
         std.sys.Stdio.eprintln("s0: $d is empty, so it becomes a new disk")
         offers.push(move x)
     }
@@ -198,6 +198,10 @@ priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, 
     make_ready(s.data)?
     provide { disk.Drives.Live(move drives) } {
         if vote is .Some(v) && move opened is .Some((w, found)) {
+            if !shut && give_up_log(s.data, v, saved.state, found)? {
+                std.sys.Stdio.eprintln("s0: the disk at ${s.data[v.log]} has lost a part of the Raft log that it had confirmed. What is left is now in ${std.path.join(s.data[v.log], "log.lost")}")
+                return .None
+            }
             let r: Option<raft.Raft> = if shut { .None } else { .Some(raft.Raft.new(v.voter, move found, saved.state, seed_of_life()?)) }
             let store = DiskStore.new(move m, move r, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, lost, disks)
             store.life.day_ms = s.day_ms
@@ -222,7 +226,7 @@ priv fn founders(s: Settings) -> (Vec<u8>, Vec<base.Disk>) needs { std.sys.Fs, d
             let .Some(x) = look(d)?.label else { fail BadSetting { why: "$d has lost its label" } }
             if x.disk.to_u64() != n { continue }
             id = x.cluster.clone()
-            out.push(base.Disk { id: 0, node: 0, path: d.clone(), serial: x.serial.clone(), size: room_for(s, d)?.0, ssd: true, state: .Up })
+            out.push(base.Disk { id: 0, node: 0, path: d.clone(), serial: x.serial.clone(), size: room_for(s, d)?, ssd: true, state: .Up })
         }
     }
     (move id, move out)
@@ -259,7 +263,7 @@ priv fn begin(s: Settings, bad: Vec<Bad>) -> Start needs { std.sys.Host, disk.Vo
         (t.cluster.clone(), wire.Door { hosts: t.hosts.clone(), keys: t.keys.clone(), secret: [] }, t.secret.clone())
     }
     let disks = settle_in(looks, cluster, seed.clone(), base.NO_NODE, std.sys.Random.bytes(8 * looks.len())?)?
-    for i in 0..disks.len() { disks[i].size = room_for(s, disks[i].path)?.0 }
+    for i in 0..disks.len() { disks[i].size = room_for(s, disks[i].path)? }
     let (node, state) = ask_in(s, door, secret, seed, disks)?
     belong(s.data, node, Saved.of(state))?
     let ids: Vec<u32> = []
@@ -276,13 +280,15 @@ priv fn begin(s: Settings, bad: Vec<Bad>) -> Start needs { std.sys.Host, disk.Vo
 
 priv fn is_mount(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(dir)?.dev != std.sys.Fs.stat(std.path.join(dir, ".."))?.dev }
 
-priv fn room_for(s: Settings, dir: str) -> (u64, bool) needs { std.sys.Fs, disk.Volume } fails { BadSetting, std.sys.IoError } {
+priv fn room_for(s: Settings, dir: str) -> u64 needs { std.sys.Fs, disk.Volume } fails { BadSetting, std.sys.IoError } {
     let room: u64 = 0
     let sharing: u64 = 0
+    let logs: u64 = 0
     let dev = std.sys.Fs.stat(dir)?.dev
-    for d in s.data { if std.sys.Fs.stat(d)?.dev == dev { sharing += 1; room += size_of_shards(d)? } }
+    for d in s.data { if std.sys.Fs.stat(d)?.dev == dev { sharing += 1; room += space_in(std.path.join(d, "shards"))?; logs += space_in(std.path.join(d, "log"))? } }
     let .Some(free) = disk.free_in(dir) else { fail BadSetting { why: "can't find out how big the disk under $dir is" } }
-    ((room + free) / 100 * 98 / sharing, sharing > 1)
+    // Something else may have filled the disk. Shards keep what they have then, or not even a delete could be saved.
+    std.num.max(disk.for_shards(room + logs + free), room) / sharing
 }
 
 priv fn open_log(log: str, note: str, level: u32) -> (wal.Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
@@ -296,7 +302,7 @@ priv fn open_voter(s: Settings, vote: Option<Vote>, level: u32) -> Option<(wal.W
 priv enum NotOpen { Bad { why: str }, Io { kind: std.sys.IoKind, dir: str } }
 /// Each reads the lists of all it has, so side by side.
 priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Fs, std.sys.Random, disk.Volume, std.tasks.Tasks } fails { BadSetting, std.sys.IoError } {
-    let rooms: Vec<(u64, bool)> = []
+    let rooms: Vec<u64> = []
     for i in 0..disks.len() { rooms.push(room_for(s, s.data[i])?) }
     let all = std.tasks.run_workers(disks.len()) { i => open_drive(s.data[i], disks[i], rooms[i]) }
     let drives: Vec<disk.Disk> = []
@@ -309,9 +315,9 @@ priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.
     }
     drives
 }
-priv fn open_drive(path: str, id: u32, room: (u64, bool)) -> Result<disk.Disk, NotOpen> needs { std.sys.Fs, std.sys.Random, disk.Volume } {
+priv fn open_drive(path: str, id: u32, room: u64) -> Result<disk.Disk, NotOpen> needs { std.sys.Fs, std.sys.Random, disk.Volume } {
     let dir = std.path.join(path, "shards")
-    try { .Ok(if room.1 { disk.open_with(dir, id, disk.Config.for_size(room.0))? } else { disk.open(dir, id)? }) } catch {
+    try { .Ok(disk.open_with(dir, id, disk.Config.for_size(room))?) } catch {
         disk.NotOurs { why } => .Err(NotOpen.Bad { why })
         std.sys.IoError { kind, .. } => .Err(NotOpen.Io { kind, dir: path.clone() })
     }
@@ -319,10 +325,10 @@ priv fn open_drive(path: str, id: u32, room: (u64, bool)) -> Result<disk.Disk, N
 
 priv struct Links { seed: Vec<u8>, secret: Vec<u8>, root: Option<Vec<base.Change>> }
 
-priv fn size_of_shards(dir: str) -> u64 needs { std.sys.Fs, disk.Volume } fails { std.sys.IoError } {
-    let shards = std.path.join(dir, "shards")
+priv fn space_in(dir: str) -> u64 needs { std.sys.Fs, disk.Volume } fails { std.sys.IoError } {
     let n: u64 = 0
-    for e in std.sys.Fs.list(shards)? { n += disk.taken_by(std.path.join(shards, e.name))? }
+    if !std.sys.Fs.exists(dir)? { return 0 }
+    for e in std.sys.Fs.list(dir)? { n += disk.taken_by(std.path.join(dir, e.name))? }
     n
 }
 
@@ -359,7 +365,7 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
         if !seats.disks.is_empty() {
             let _ = jobs.try_send(.Worker { seat: seats.log(), poll: open_poll(mut wakers)?, work: .Log })
             for i in 0..seats.disks.len() {
-                let _ = jobs.try_send(.Worker { seat: seats.writer(i), poll: open_poll(mut wakers)?, work: .Write { disk: seats.disks[i] } })
+                let _ = jobs.try_send(.Worker { seat: seats.writer(i), poll: open_poll(mut wakers)?, work: .Write { disk: seats.disks[i], dir: s.data[i].clone() } })
                 for j in 0..seats.readers() { let _ = jobs.try_send(.Worker { seat: seats.reader(i, j), poll: open_poll(mut wakers)?, work: .Read { disk: seats.disks[i] } }) }
                 for j in 0..seats.lanes { let _ = jobs.try_send(.Worker { seat: seats.loader(i, j), poll: open_poll(mut wakers)?, work: .Load { disk: seats.disks[i] } }) }
             }

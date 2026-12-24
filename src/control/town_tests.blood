@@ -29,6 +29,7 @@ pub struct Town {
     pub lose: u64
     pub blobs: Vec<Stored>
     pub dead: Vec<u32>
+    pub mute: Vec<u32>
     pub flaw: Flaw
     pub answer: Option<base.AdminRsp>
     pub pace: u64
@@ -68,7 +69,7 @@ pub fn Town.new(seed: u64, disks: u32, expect: Vec<str>, flaw: Flaw) -> Town {
     let key: Vec<u8> = Vec.filled(32, 1u8)
     let (ops, v) = found([7u8; 16], person("m1", key, "1.0.0"), blanks("m1", disks, 1 << 40))
     let c = Control.new(base.at(0, .Control), base.Cluster.empty(), seed)
-    let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, space: Map.new(), used_voters: [1], voters_reused: false, target: [], slow: 0, looking: false, book: base.Cluster.empty(), voter_late: false, cut: .None }
+    let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], mute: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, space: Map.new(), used_voters: [1], voters_reused: false, target: [], slow: 0, looking: false, book: base.Cluster.empty(), voter_late: false, cut: .None }
     dress(mut c, t, "1.0.0", 1)
     c.create(move ops, expect.clone())
     t.boxes.push(Box { name: "m1", key: move key, node: 0, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [], seal: restore.Seal.new(), addr: "" })
@@ -204,6 +205,7 @@ priv fn Town.take(mut t: Town, i: u64, move out: base.Out) {
             }
             .Disk => {
                 let .DiskReq { r: .Stat } = m.msg else { continue }
+                if t.mute.contains(m.to.lane) { continue }
                 let rsp: base.DiskRsp = if t.dead.contains(m.to.lane) { .Broken { why: "it is dead" } } else { .Stat { s: base.DiskStat { size: 1 << 40, used: t.used, shards: 1, damaged: 0, slow_ms: 1 } } }
                 t.queue.push(base.Mail { from: m.to, to: m.from, id: m.id, class: .Read, msg: .DiskRsp { r: move rsp } })
             }
@@ -379,12 +381,13 @@ priv fn Town.repair(mut t: Town) {
                 if t.blobs[b].at[i].contains(g.disks[i]) && !t.dead.contains(g.disks[i]) { continue }
                 let have: u64 = 0
                 for s in t.blobs[b].at { if s.any({ d => t.works(c, d) }) { have += 1 } }
+                if !t.works(c, g.disks[i]) && g.from[i] == g.disks[i] { continue }
                 if left == 0 || have < g.code.data() || !t.works(c, g.disks[i]) { full = false; continue }
                 left -= 1
                 t.blobs[b].at[i].push(g.disks[i])
             }
         }
-        for d in g.disks { if !t.works(c, d) { full = false } }
+        for i in 0..g.disks.len() { if !t.works(c, g.disks[i]) { whole = false; if g.from[i] != g.disks[i] { full = false } } }
         if !full { whole = false }
         if place.settled(g) { for b in mut t.blobs { if b.group == g.id && full { for i in 0..g.disks.len() { b.at[i] = [g.disks[i]] } } } }
         else if full { done.push(g.id) }

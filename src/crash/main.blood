@@ -1,0 +1,123 @@
+/// blood build crash.main --release -o crash && ./crash cuts one 1 0 1
+/// crash cuts|again|all SHAPE SEED [WORKER OF]
+/// crash show SHAPE SEED CUT BEFORE PIECES AGAIN ALL    tells what happens, only with --dev
+namespace crash
+
+pub const ALONE: sim.Plan = sim.Plan { machines: 1, disks: 2, clients: 3, keys: 2, ms: 3000, faults: false }
+
+fn shape(name: str) -> sim.Plan {
+    match name {
+        "one" => sim.Plan { disks: 1, ..ALONE },
+        "two" => ALONE,
+        "eight" => sim.Plan { disks: 8, ..ALONE },
+        "brisk" => sim.Plan { brisk: true, ms: 8000, ..ALONE },
+        "wide" => sim.Plan { machines: 3, disks: 3, ms: 6000, ..ALONE },
+        "slow" => sim.Plan { machines: 3, disks: 3, ms: 90_000, pace: 500_000, ..ALONE },
+        "three" => sim.Plan { machines: 3, disks: 2, ..ALONE },
+        _ => sim.Plan { machines: 3, disks: 2, brisk: true, ms: 8000, ..ALONE },
+    }
+}
+
+fn number(a: Vec<str>, i: u64, or: u64) -> u64 { if i < a.len() { std.num.parse_u64(a[i]) ?? or } else { or } }
+fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { sim.Rack.Live, Rig.Live, sim.Rack.Rigged, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } { work(std.os.args()) }
+}
+
+fn work(a: Vec<str>) -> u8 needs { std.sys.Stdio, sim.Rack, Rig, std.sys.Fs, std.sys.Random } {
+    if a.len() < 3 { say("crash cuts|again|all SHAPE SEED [WORKER OF]"); return 2 }
+    let how = a[0].clone()
+    let p = shape(a[1])
+    let seed = number(a, 2, 1)
+    let (me, of) = (number(a, 3, 0), number(a, 4, 1))
+    Rig.set(Setup {})
+    let w = sim.run(p, seed)
+    if !w.bad.is_empty() { say("without a fault: ${w.bad}"); return 1 }
+    let (_, all) = Rig.count()
+    say("$all changes, ${w.count}")
+    if how == "show" {
+        Rig.set(Setup { cut: number(a, 3, 1), before: number(a, 4, 0) > 0, pieces: number(a, 5, 1) > 0, again: number(a, 6, 0), all: number(a, 7, 0) > 0 })
+        say(sim.run(sim.Plan { talk: true, ..p }, seed).bad)
+        return 0
+    }
+    if how == "faults" { return faults(p, seed, me, of) }
+    if how == "stuck" { return stuck(p, seed, me, of) }
+    if how == "show-fault" {
+        Rig.set(Setup { machine: number(a, 3, 0), fault: FAULTS[number(a, 4, 0) % FAULTS.len()], under: a[5].clone(), nth: number(a, 6, 1), pieces: false })
+        let w = sim.run(sim.Plan { talk: true, ill: .Some(number(a, 3, 0).to_u32()), ..p }, seed)
+        say("${w.bad} ${w.count}")
+        return 0
+    }
+    if how == "show-stuck" {
+        let w = sim.run(sim.Plan { talk: true, ill: .Some(number(a, 3, 0).to_u32()), stuck: .Some((number(a, 4, 0), number(a, 5, 0))), ..p }, seed)
+        say("${w.bad} ${w.count}")
+        return 0
+    }
+    let bad: u64 = 0
+    let runs: u64 = 0
+    let ok: u64 = 0
+    for k in 1..=all * 2 {
+        if k % of != me { continue }
+        let s = Setup { cut: (k + 1) / 2, before: k % 2 == 1, pieces: k / 2 % 3 != 0, again: if how == "again" { 1 + std.hash.mix64(k) % 40 } else { 0 }, all: how == "all" }
+        Rig.set(s)
+        let w = sim.run(p, seed)
+        runs += 1
+        ok += w.count.ok
+        if !w.bad.is_empty() { bad += 1; say("cut ${s.cut} before ${s.before} pieces ${s.pieces} again ${s.again}: ${w.bad}") }
+        let (cuts, _) = Rig.count()
+        if cuts == 0 { say("cut ${s.cut} never came") }
+    }
+    say("$runs runs, $bad bad, $ok confirmed")
+    if bad > 0 { 1 } else { 0 }
+}
+
+pub const FAULTS: [Fault; 14] = [.LostWrite, .Misplaced { by: 4096, back: true }, .Misplaced { by: 65536, back: false }, .Misplaced { by: 512, back: false }, .Torn, .Flipped, .WrongRead { by: 4096 }, .WrongRead { by: 65536 }, .FlippedRead, .NoReads, .NoWrites, .SyncFails, .Full { times: 3 }, .Full { times: 1_000_000 }]
+
+/// Each kind of fault at each place, on one disk of one machine out of three.
+fn faults(p: sim.Plan, seed: u64, me: u64, of: u64) -> u8 needs { std.sys.Stdio, sim.Rack, Rig, std.sys.Fs, std.sys.Random } {
+    let bad: u64 = 0
+    let n: u64 = 0
+    for f in FAULTS {
+        let (runs, hits, early): (u64, u64, u64) = (0, 0, 0)
+        for machine in 0..std.num.min(2u64, p.machines.to_u64()) { for under in ["/d0/log/", "/d1/note/", "/d1/shards/", "/d0/", "/"] {
+            let nth: u64 = 1
+            loop {
+                n += 1
+                if n % of == me {
+                    Rig.set(Setup { machine, fault: f, under: under.clone(), nth, pieces: false })
+                    let w = sim.run(sim.Plan { ill: .Some(machine.to_u32()), ..p }, seed)
+                    runs += 1
+                    if Rig.hit() { hits += 1 }
+                    // Until the cluster has its three voters it promises nothing, and one dead voter of two can stop it.
+                    if !w.bad.is_empty() && w.state().promise == 0 { early += 1 }
+                    else if !w.bad.is_empty() { bad += 1; say("$f on machine $machine, $nth under $under: ${w.bad}") }
+                }
+                nth = nth * 5 / 4 + 1
+                if nth > 3000 { break }
+            }
+        } }
+        say("$f: $runs runs, $hits hit, $early too early to count")
+    }
+    say("$bad bad")
+    if bad > 0 { 1 } else { 0 }
+}
+
+/// Each disk of one machine stops answering, at many moments.
+fn stuck(p: sim.Plan, seed: u64, me: u64, of: u64) -> u8 needs { std.sys.Stdio, sim.Rack, Rig, std.sys.Fs, std.sys.Random } {
+    let bad: u64 = 0
+    Rig.set(Setup {})
+    let w = sim.run(p, seed)
+    let plain = w.count.ok
+    let n: u64 = 0
+    for machine in 0u32..p.machines { for d in 0..p.disks + 1 { for k in 1u64..15 {
+        n += 1
+        if n % of != me { continue }
+        let ms = k * k * 400
+        let w = sim.run(sim.Plan { ill: .Some(machine), stuck: .Some((d, ms)), ..p }, seed)
+        if !w.bad.is_empty() { bad += 1; say("disk $d of machine $machine stuck from $ms ms: ${w.bad}") }
+        else if w.count.ok * 4 < plain * 3 { bad += 1; say("disk $d of machine $machine stuck from $ms ms: only ${w.count.ok} confirmed, ${w.count.leaders} leaders") }
+    } } }
+    say("$bad bad of $n")
+    if bad > 0 { 1 } else { 0 }
+}

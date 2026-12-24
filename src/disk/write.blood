@@ -214,10 +214,17 @@ priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, from: u64, to: u6
     }
 }
 
-/// Data may fill 80% of a disk. What the metadata's leader stores may take 90%, because without it nothing could be
-/// deleted any more. The rest is for cleaning.
+/// Data may fill 80% of a disk. What the metadata's leader stores may take 90%, and has room of its own, because without
+/// it nothing could be deleted any more. The rest is for cleaning.
 priv fn has_space(w: Writer, id: base.BlobId, len: u64) -> bool {
-    (w.used() + len) / (if id.session >= base.LEADER_SESSION { 9 } else { 8 }) <= w.cfg.capacity / 10
+    if id.session >= base.LEADER_SESSION { (w.used() + len) / 9 <= (w.cfg.capacity + w.cfg.spare) / 10 } else { (w.used() + len) / 8 <= w.cfg.capacity / 10 }
+}
+priv fn extra(w: Writer, id: base.BlobId) -> u64 { if id.session >= base.LEADER_SESSION { w.cfg.spare } else { 0 } }
+priv fn find_for(mut w: Writer, id: base.BlobId, len: u64) -> Option<u64> {
+    w.share.extra = extra(w, id)
+    let at = find_large(mut w, blocks(len))
+    w.share.extra = 0
+    at
 }
 
 /// The index has 8 bits for the size of a record.
@@ -273,13 +280,15 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
     let adds = false
     let writes = false
     for k in i..j {
-        if reqs[k] is .Put { .. } | .Seal { .. } { adds = true; writes = true }
+        let new: Option<base.BlobId> = match reqs[k] { .Put { head, .. } => .Some(head.blob.id), .Seal { head } => .Some(head.blob.id), _ => .None }
+        if new is .Some(id) { adds = true; writes = true; w.share.extra = std.num.max(w.share.extra, extra(w, id)) }
         if reqs[k] is .Free { .. } { writes = true }
     }
     // Frees may use the last segment but one, because they make room. The last one is for cleaning.
     let size: u64 = 0
     for k in i..j { size += size_of(reqs[k]) }
     let free = if adds || writes && !fits(w, 0, size / UNIT + 1, size / (DEAD + ENTRY)) { make_room(mut w, c.v, log, if adds { 3 } else { 2 })? } else { 2 }
+    w.share.extra = 0
     let todo: Vec<Todo> = []
     let kill: Vec<(base.BlobId, Copy1)> = []
     let dirty = false
@@ -295,7 +304,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 if !fits_index(w, packed.len(), data.len()) { out.push(.Damaged); continue }
                 let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: data.len().to_u32(), ext: 0, batch: 0 }
                 if data.len() >= w.cfg.large {
-                    let .Some(at) = find_large(mut w, blocks(data.len())) else { out.push(.Full); continue }
+                    let .Some(at) = find_for(mut w, head.blob.id, data.len()) else { out.push(.Full); continue }
                     put_big(big, at * base.BLOCK, data)?
                     w.counts.shards += data.len()
                     dirty = true
@@ -311,7 +320,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 if !has_space(w, id, size) { out.push(.Full); continue }
                 let ext: Option<(u64, u64)> = .None
                 if size >= w.cfg.large {
-                    let .Some(at) = find_large(mut w, blocks(size)) else { out.push(.Full); continue }
+                    let .Some(at) = find_for(mut w, id, size) else { out.push(.Full); continue }
                     ext = .Some((at, blocks(size)))
                 }
                 c.begin(Coming { id, shard, size, got: 0, ext, tail: std.bytes.Bytes.new(), sums: [], stage: .Waits })

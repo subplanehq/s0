@@ -56,6 +56,12 @@ pub struct Plan {
     pub chores: [Option<Chore>; 3] = [Option<Chore>.None, Option<Chore>.None, Option<Chore>.None]
     pub talk: bool = false
     pub only: Option<u64> = .None
+    /// Between two requests of a client, in µs at most, before the faults begin and without any.
+    pub pace: u64 = 20_000
+    /// This machine has a bad disk, so it may fail to start, and nothing may depend on it in the end.
+    pub ill: Option<u32> = .None
+    /// From this moment in ms on, one disk of `ill` gives no answers any more. Disk 0 stands for the log.
+    pub stuck: Option<(u64, u64)> = .None
 }
 
 priv enum Event {
@@ -184,7 +190,7 @@ pub fn World.new(plan: Plan, mut t: std.Tape) -> World {
     let machines: Vec<Machine> = []
     for n in 0..plan.machines { machines.push(Machine.new(n, plan.disks, 0 - t.pick(2000).to_i64())) }
     World {
-        plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, idle: false, ill: [], early: .None,
+        plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, idle: false, ill: if plan.ill is .Some(n) { [n] } else { [] }, early: .None,
         judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, old: 0, back: 0, worse: false, before: 0, bare: [], said: .None, play: .None, rings: rings_of(plan), has: [0u64 for _ in 0..(plan.machines + SPARE).to_u64()], want: 0, count: Counts {}, bad: "",
     }
 }
@@ -199,6 +205,8 @@ priv fn grown(w: World) -> bool {
     for v in c.voters {
         for p in w.machines[v.node.to_u64()].parts { if c.disks.any({ d => (d.state is .Up) && ((p.mute && d.id == v.log_disk) || (p.mute_note && d.id == v.note_disk)) }) { return false } }
     }
+    // Disks that failed stay out until somebody swaps them, so without any left that machine is no full member.
+    if w.plan.ill is .Some(n) && !c.disks.any({ d => d.node == n && !(d.state is .Out) }) && c.disks.any({ d => d.node == n }) { return c.jobs.is_empty() }
     let up: u32 = 0
     for n in c.nodes { if n.state is .Up { up += 1 } }
     let out: u64 = 0
@@ -352,11 +360,15 @@ priv fn deliver(mut w: World, n: u32, move mail: Vec<base.Mail>, mut t: std.Tape
 priv fn rouse(mut w: World, i: u64, seat: u64, mut t: std.Tape) {
     if w.machines[i].busy[seat] { return }
     w.machines[i].busy[seat] = true
+    if w.plan.stuck is .Some((disk, ms)) && w.plan.ill == .Some(w.machines[i].node) && w.now >= ms * 1000 && of_disk(w.machines[i].seats, seat, disk) { return }
     if w.plan.bug == .NoWake && seat > GATES && t.pick(2000) == 0 { return }
     let us = if seat > GATES { if !w.calm && t.pick(200) == 0 { t.pick(1_500_000) } else { 50 + t.pick(1000) } }
         else if !w.calm && t.pick(500) == 0 { t.pick(50_000) } else { 1 + t.pick(20) }
     at(mut w, us, .Seat { node: w.machines[i].node, life: w.machines[i].life, seat })
 }
+
+/// The log is on the first disk.
+priv fn of_disk(s: server.Seats, seat: u64, disk: u64) -> bool { seat >= s.writer(disk) && seat < s.writer(disk + 1) || disk == 0 && seat == s.log() }
 
 priv fn tell(w: World, m: base.Mail) {
     if !w.plan.talk { return }
@@ -683,7 +695,7 @@ pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> b
         .Links { node, life, tick } => { if tick { at(mut w, 10_000, .Links { node, life, tick }) }; use_links(mut w, node, tick, mut cells, mut t) }
         .Post { node, m, .. } => post(mut w, node, move m, mut t),
         .Client { i } => {
-            at(mut w, 1000 + t.pick(if w.calm && !w.idle { 20_000 } else { 300_000 }), .Client { i })
+            at(mut w, 1000 + t.pick(if w.calm && !w.idle { w.plan.pace } else { 300_000 }), .Client { i })
             let up: Vec<u32> = []
             for m in w.machines { if m.open() && m.frozen <= w.now { up.push(m.node) } }
             if !up.is_empty() { client(mut w, i, up[t.pick(up.len())], mut t) }
@@ -1050,10 +1062,12 @@ priv fn story(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { 
     // Also while the cluster is founded.
     if w.plan.faults && w.plan.machines > 1 && t.pick(3) == 0 { for _ in 0..2 { at(mut w, t.pick(1_500_000), .Blink { node: t.pick(w.plan.machines.to_u64()).to_u32() }) } }
     if !go(mut w, 60_000, mut cells, mut t, { w => w.desk.ready() }) { w.wrong("the cluster doesn't get going"); return }
-    if (w.plan.only.is_some() || t.pick(2) == 0) && !settle_down(mut w, false, mut cells, mut t) { w.wrong("the cluster never gets to its full size"); return }
+    // A disk that hangs so early may hold the only copy of something. Then the promise waits until it is swapped or works again.
+    if (w.plan.only.is_some() || t.pick(2) == 0) && !settle_down(mut w, false, mut cells, mut t) && w.plan.stuck.is_none() { w.wrong("the cluster never gets to its full size"); return }
     at(mut w, t.pick(5_000_000), .Operator)
     if w.plan.faults { w.calm = false; at(mut w, 1000, .Fault) }
     let _ = go(mut w, w.plan.ms, mut cells, mut t, { w => w.now == 0 })
+    if w.plan.ill is .Some(n) { w.plan.stuck = .None; stop(mut w, n, mut cells, mut t) }
     heal(mut w)
     w.desk.stop = true
     if !go(mut w, 120_000, mut cells, mut t, { w => w.desk.idle() }) { w.wrong("somebody never got an answer:${w.desk.waits()}"); return }
@@ -1118,6 +1132,9 @@ priv fn kind(m: base.Msg) -> str {
         .LogReq { r } => match r { .Propose { ops } => "Propose ${ops.len()}", .SetVoters { voters } => "SetVoters ${[(v.id, v.node) for v in voters]}", .Trim { at, checkpoint } => "Trim at $at, saved in ${checkpoint.id}", _ => "Confirm" },
         .BlobReq { r } => match r { .Put { .. } => "Put", .Read { blob, .. } => "Read ${blob.id}", .Free { blobs } => "Free ${[b.id for b in blobs]}", _ => "blob" },
         .BlobRsp { r } => match r { .Failed { fault } => "$fault", .Stored { blob, .. } => "Stored ${blob.id}", .Data { data, last } => "Data ${data.len()} $last", _ => "blob" },
+        .Control { m: .Beyond { total, own, .. } } => "$total objects and $own pieces of metadata are beyond repair",
+        .Control { m: .JobAt { id, done, total, note, over } } => "job $id at $done of $total $note over $over",
+        .Control { m: .Settled { map_ver, groups } } => "map $map_ver has ${groups.len()} groups in place",
         .DiskReq { r } => match r { .Put { head, .. } => "Put ${head.blob.id} shard ${head.shard} group ${head.blob.group}", .Read { id, shard, .. } => "Read $id shard $shard", .SetMap { ver } => "SetMap $ver", .Free { ids } => "Free $ids", .Open { id, shard, .. } => "Open $id shard $shard", .Seal { head } => "Seal ${head.blob.id} shard ${head.shard} group ${head.blob.group}", _ => "disk" },
         .DiskRsp { r } => match r { .OldMap { ver } => "OldMap $ver", .Broken { why } => "Broken $why", .Missing => "Missing", .Damaged => "Damaged", .Full => "Full", .Stored => "Stored", .Data { data, .. } => "Data ${data.len()}", _ => "disk" },
         .State { s } => "State ver ${s.ver} map ${s.map_ver} groups ${s.groups.len()}",
