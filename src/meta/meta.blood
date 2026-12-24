@@ -29,6 +29,8 @@ priv struct Task {
     asked: bool = false
     answer: Option<base.MetaRsp> = .None
     logged: bool = false
+    /// Background work: moves the bodies of the key in `q` out of the pack that is emptied.
+    moves: bool = false
 }
 
 /// Bytes on their way from the blob store.
@@ -76,6 +78,11 @@ pub struct Meta {
     /// Blocks it waits for.
     missing: u64
     rest_until: u64
+    look_again: u64
+    /// Keys on their way out of a pack.
+    moving: u64
+    /// Packs that were emptied, or couldn't be, and when.
+    left: Map<base.BlobId, u64>
     /// Nothing of a dropped bucket is left before this key.
     swept: Vec<u8>
     /// Since when something waits for a flush.
@@ -89,7 +96,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
         gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], round: .None,
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
-        tune: Tune {}, job: .None, own: 0, missing: 0, rest_until: 0, swept: [], dirty: .None,
+        tune: Tune {}, job: .None, own: 0, missing: 0, rest_until: 0, look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
     }
 }
 pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
@@ -233,6 +240,8 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.job = .None
     a.own = 0
     a.missing = 0
+    a.moving = 0
+    a.left = Map.new()
     a.c.empty_to = Map.new()
 }
 
@@ -302,6 +311,7 @@ priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
 /// Answers and forgets a task, and lets the next ones through its gates.
 priv fn finish(mut a: Meta, id: u64, rsp: base.MetaRsp, mut out: base.Out) {
     let .Some(t) = a.tasks.remove(id) else { return }
+    if t.moves { a.moving -= std.num.min(a.moving, 1) }
     for w in t.who {
         out.reply(w.0, w.1, .MetaRsp { r: rsp.clone() })
         let _ = a.open.remove(w)
@@ -343,6 +353,23 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         // Refusals are remembered too. Otherwise a late copy of a refused PUT could succeed after its data was freed.
         propose(mut a, id, .Apply { req, pos: k.pos, at_ms: now.wall, answer: base.encode(v.answer), effects: if v.effects.is_empty() { [] } else { base.encode(v.effects) } })
         return
+    }
+    if t.moves {
+        let effects: Vec<Effect> = []
+        // Without the job there are no bytes to move.
+        if a.job is .Some(j) && t.q is .Lookup { bucket, key, .. } {
+            let r = try { moved(a.s, mut a.c, bucket, key, j.old.id, j.bytes)? } catch {
+                Wait { .. } => return hold(mut a, move t, now, mut out)
+                // It stays where it is.
+                Broken { .. } => []
+            }
+            effects = move r
+        }
+        a.tasks.insert(id, move t)
+        if effects.is_empty() { return finish(mut a, id, .Ok, mut out) }
+        let pos = a.next_pos
+        a.next_pos += 1
+        return propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: base.encode(base.MetaRsp.Ok), effects: base.encode(effects) })
     }
     if t.q is .Freed { blobs } {
         let effects: Vec<Effect> = try { freed(a.s, mut a.c, blobs)? } catch {

@@ -40,8 +40,9 @@ Each machine reports for itself. Worth an alert:
 | `s0_raft_broken`, `s0_raft_doubt` | 1 |
 | `s0_cluster_machines{state="down"}`, `s0_cluster_disks{state="out"}` | above 0 |
 | `s0_cluster_groups_moving` | above 0 for hours |
+| `s0_repair_unreadable_blobs_total` | goes up: objects can't be read until disks come back |
 | `s0_blob_wrong_shards_total`, `s0_repair_bad_shards_total` | goes up |
-| `s0_report_age_seconds` | above 10: a part of s0 hangs |
+| `s0_report_age_seconds` | above 30: a part of s0 hangs |
 
 There are no latency metrics yet, because no part reports times.
 
