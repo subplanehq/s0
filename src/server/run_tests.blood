@@ -11,8 +11,9 @@ test "pieces of uploads wait, take turns by size, and stay in order" {
         let turns: u64 = 0
         for n in 0..t.pick(60) {
             let id = t.pick(4)
-            let m = event(id, if t.pick(4) == 0 { .Sent { bytes: n } } else { .Body { data: Vec.filled(n, 7u8) } })
-            sent.push((id, n))
+            let kind = t.pick(6)
+            let m = event(id, if kind == 0 { .Sent { bytes: n } } else if kind == 1 { .End } else { .Body { data: Vec.filled(n, 7u8) } })
+            sent.push((id, if kind == 1 { ENDED } else { n }))
             if late.wants(m) { late.push(move m) } else { todo.push(move m) }
             if t.pick(5) == 0 || n == 59 { let _ = late.take(100, mut todo) }
             for x in std.mem.take(mut todo) { got.push((x.id, size_of(x))) }
@@ -35,7 +36,8 @@ test "pieces of uploads wait, take turns by size, and stay in order" {
         fine
     }
 }
-priv fn size_of(m: base.Mail) -> u64 { if m.msg is .HttpEv { e } { match e { .Body { data } => data.len(), .Sent { bytes } => bytes, _ => 0 } } else { 0 } }
+priv fn size_of(m: base.Mail) -> u64 { if m.msg is .HttpEv { e } { match e { .Body { data } => data.len(), .Sent { bytes } => bytes, .End => ENDED, _ => 0 } } else { 0 } }
+priv const ENDED: u64 = 1000
 
 priv fn answer(id: u64, class: base.Class) -> base.Mail { base.Mail { from: base.at(0, .Disk), to: base.at(0, .Blob), id, class, msg: .DiskRsp { r: .Got { upto: id } } } }
 
@@ -77,4 +79,15 @@ test "a worker ends although its last mail and the end of the store came with on
         run_worker(post, 0, mut poll, .Read { disk: 1 })?
         assert !post.is_store_open()
     }
+}
+
+test "the ends of uploads come after the data of all others that is there" {
+    let late = Late.new()
+    for id in 1..4 { late.push(event(id, .Body { data: [7] })); late.push(event(id, .End)) }
+    late.push(event(1, .Sent { bytes: 5 }))
+    let todo: Vec<base.Mail> = []
+    let _ = late.take(100, mut todo)
+    let order: Vec<(u64, u64)> = []
+    for m in todo { order.push((m.id, size_of(m))) }
+    assert order == [(1u64, 1u64), (2, 1), (3, 1), (1, ENDED), (2, ENDED), (3, ENDED), (1, 5)]
 }
