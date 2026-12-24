@@ -136,7 +136,7 @@ pub fn World.state(w: World) -> base.Cluster {
 priv fn grown(w: World) -> bool {
     let c = w.state()
     for v in c.voters {
-        if w.machines[v.node.to_u64()].parts is .Some(p) && c.disks.any({ d => (d.state is .Up) && ((p.mute && d.id == v.log_disk) || (p.mute_note && d.id == v.note_disk)) }) { return false }
+        for p in w.machines[v.node.to_u64()].parts { if c.disks.any({ d => (d.state is .Up) && ((p.mute && d.id == v.log_disk) || (p.mute_note && d.id == v.note_disk)) }) { return false } }
     }
     let up: u32 = 0
     for n in c.nodes { if n.state is .Up { up += 1 } }
@@ -168,8 +168,8 @@ priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Ve
             if p.doubt { w.count.doubts += 1 }
             talk(w, "start $n doubt ${p.doubt} last ${p.last}")
             w.judge.started(i)
-            w.machines[i].asker = .None
-            w.machines[i].parts = .Some(move p)
+            w.machines[i].asker = []
+            w.machines[i].parts = [move p]
             w.machines[i].dirs = move dirs
             w.machines[i].disks = move disks
             w.machines[i].state = move has
@@ -177,7 +177,7 @@ priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Ve
         }
         .Some(.Asks { c }) => {
             talk(w, "$n asks to join")
-            w.machines[i].asker = .Some(move c)
+            w.machines[i].asker = [move c]
             at(mut w, t.pick(10000), .Tick { node: n, life: w.machines[i].life })
         }
         .None => {
@@ -199,8 +199,8 @@ priv fn stop(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) n
 }
 priv fn halt(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { std.sys.Fs } {
     let i = n.to_u64()
-    w.machines[i].parts = .None
-    w.machines[i].asker = .None
+    w.machines[i].parts = []
+    w.machines[i].asker = []
     w.machines[i].life += 1
     w.machines[i].frozen = 0
     w.machines[i].log_mail = []
@@ -219,28 +219,24 @@ priv fn halt(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) n
 priv fn tend(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
     let i = n.to_u64()
     Rack.turn(i)
-    if std.mem.replace(mut w.machines[i].asker, .None) is .Some(c0) {
-        let c = move c0
-        let got = c.take_joined()
-        let state = c.state.clone()
-        w.machines[i].asker = .Some(move c)
+    if !w.machines[i].asker.is_empty() {
+        let got = w.machines[i].asker[0].take_joined()
         let .Some(node) = got else { return }
         if node != n { w.wrong("machine $n was let in as $node"); return }
         talk(w, "$n is let in")
-        w.machines[i].asker = .None
+        let state = w.machines[i].asker[0].state.clone()
+        w.machines[i].asker = []
         wake_up(mut w, n, .Some(state), mut cells, mut t)
         return
     }
-    let .Some(p0) = std.mem.replace(mut w.machines[i].parts, .None) else { return }
-    let p = move p0
-    let news = server.Crew.news(mut p.store)
-    let over = server.Crew.over(p.store)
+    if w.machines[i].parts.is_empty() { return }
+    let news = server.Crew.news(mut w.machines[i].parts[0].store)
+    let over = server.Crew.over(w.machines[i].parts[0].store)
     if news is .Some(s) {
         w.machines[i].state = s.state.clone()
         for d in w.machines[i].dirs { let _ = try server.put_state(d, s) }
-        if !Rack.is_cut() { server.Crew.kept(mut p.store) }
+        if !Rack.is_cut() { server.Crew.kept(mut w.machines[i].parts[0].store) }
     }
-    w.machines[i].parts = .Some(move p)
     if news.is_some() {
         if Rack.is_cut() { w.count.midway += 1; stop(mut w, n, mut cells, mut t); at(mut w, 1000 + t.pick(3_000_000), .Start { node: n }); return }
     }
@@ -279,10 +275,8 @@ priv fn settle(mut w: World, n: u32, move todo: Vec<base.Mail>, mut t: std.Tape)
             }
             let mm = own(mut w, twist(w, now, move m))
             if mm.to.role == base.Role.Meta { watch(mut w, i, mm) }
-            if w.machines[i].parts is .Some(p0) { let _ = p0 } else { return }
-            let .Some(p) = std.mem.replace(mut w.machines[i].parts, .None) else { return }
-            p.hand(now, move mm, mut o)
-            w.machines[i].parts = .Some(move p)
+            if w.machines[i].parts.is_empty() { return }
+            w.machines[i].parts[0].hand(now, move mm, mut o)
             list.append_move(move o.mail)
         }
     }
@@ -355,7 +349,7 @@ priv fn send(mut w: World, from: u32, move m: base.Mail, mut t: std.Tape) {
     let to = m.to.node
     if to == base.NO_NODE {
         let doors: Vec<u32> = []
-        for x in w.machines { if x.parts.is_some() && x.node != from { doors.push(x.node) } }
+        for x in w.machines { if !x.parts.is_empty() && x.node != from { doors.push(x.node) } }
         if doors.is_empty() { return }
         to = doors[t.pick(doors.len())]
         m.from.node = wire.GUEST + from
@@ -379,11 +373,10 @@ priv fn use_one(mut w: World, n: u32, d: u64, mut cells: Vec<disk.Cell>, mut t: 
     let got: Vec<base.Mail> = []
     if d == 0 {
         let mail = std.mem.take(mut w.machines[i].log_mail)
-        let .Some(p) = std.mem.replace(mut w.machines[i].parts, .None) else { return }
-        let before = p.mute
-        got = p.write_log(mail)
-        if p.mute && !before { w.count.mutes += 1 }
-        w.machines[i].parts = .Some(move p)
+        if w.machines[i].parts.is_empty() { return }
+        let before = w.machines[i].parts[0].mute
+        got = w.machines[i].parts[0].write_log(mail)
+        if w.machines[i].parts[0].mute && !before { w.count.mutes += 1 }
     } else {
         let mail = std.mem.take(mut w.machines[i].disk_mail[d - 1])
         let id = w.machines[i].disks[d - 1]
@@ -416,18 +409,17 @@ pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> b
     match move e {
         .Mail { to, m } => {
             let i = to.to_u64()
-            if (m.to.node >= wire.GUEST) != w.machines[i].asker.is_some() { return true }
-            if w.machines[i].asker is .Some(_) { ask(mut w, to, .Some(m.clone()), mut t) } else { settle(mut w, to, [m.clone()], mut t) }
+            if (m.to.node >= wire.GUEST) != !w.machines[i].asker.is_empty() { return true }
+            if !w.machines[i].asker.is_empty() { ask(mut w, to, .Some(move m), mut t) } else { settle(mut w, to, [move m], mut t) }
         }
         .Tick { node, life } => {
             let i = node.to_u64()
             let now = clock(w, w.machines[i])
             at(mut w, 10_000, .Tick { node, life })
-            if w.machines[i].asker is .Some(_) { ask(mut w, node, .None, mut t) }
+            if !w.machines[i].asker.is_empty() { ask(mut w, node, .None, mut t) }
             else {
-                let .Some(p) = std.mem.replace(mut w.machines[i].parts, .None) else { return true }
-                let mail = p.tick(now)
-                w.machines[i].parts = .Some(move p)
+                if w.machines[i].parts.is_empty() { return true }
+                let mail = w.machines[i].parts[0].tick(now)
                 settle(mut w, node, move mail, mut t)
             }
         }
@@ -460,11 +452,9 @@ pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> b
 priv fn ask(mut w: World, n: u32, m: Option<base.Mail>, mut t: std.Tape) {
     let i = n.to_u64()
     let now = clock(w, w.machines[i])
-    let .Some(c0) = std.mem.replace(mut w.machines[i].asker, .None) else { return }
-    let c = move c0
-    let out = base.Out.new(c.me)
-    if m is .Some(x) { base.Actor.on_mail(mut c, now, x.clone(), mut out) } else { base.Actor.on_time(mut c, now, mut out) }
-    w.machines[i].asker = .Some(move c)
+    if w.machines[i].asker.is_empty() { return }
+    let out = base.Out.new(w.machines[i].asker[0].me)
+    if m is .Some(x) { base.Actor.on_mail(mut w.machines[i].asker[0], now, x.clone(), mut out) } else { base.Actor.on_time(mut w.machines[i].asker[0], now, mut out) }
     for x in out.mail { send(mut w, n, x.clone(), mut t) }
 }
 
@@ -622,7 +612,7 @@ priv fn command(mut w: World, name: str, move args: Vec<(str, str)>, mut t: std.
 }
 priv fn order(mut w: World, n: u32, name: str, move args: Vec<(str, str)>, mut t: std.Tape) needs { std.sys.Fs, Rack } {
     let l = n.to_u64()
-    if w.machines[l].parts.is_none() || w.machines[l].frozen > w.now { return }
+    if w.machines[l].parts.is_empty() || w.machines[l].frozen > w.now { return }
     talk(w, "operator says $name $args")
     settle(mut w, n, [base.Mail { from: base.at(n, .Client), to: base.at(n, .Control), id: 1, class: .Read, msg: .AdminReq { r: base.AdminReq { name: name.clone(), args: move args, who: "root" } } }], mut t)
 }
