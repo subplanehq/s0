@@ -40,6 +40,8 @@ pub struct Repair {
     purse: i64
     purse_at: u64
     lead: Option<Lead>
+    /// Disks that didn't answer lately, until when.
+    suspect: Map<u32, u64>
     stats_at: u64
     count: Counts
 }
@@ -50,7 +52,7 @@ priv struct Counts { built: u64 = 0, moved: u64 = 0, failed: u64 = 0, bytes: u64
 pub fn Repair.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Repair {
     // Question numbers of an earlier life mustn't match ours.
     let r = Repair { me, state: base.Cluster.empty(), homes: Map.new(), groups: Map.new(), last: (seed & 0xffffffff) << 24, jobs: Map.new(), keys: Map.new(), queue: [],
-        asks: Map.new(), told: [], told_at: 0, purse: 0, purse_at: 0, lead: .None, stats_at: 0, count: Counts {} }
+        asks: Map.new(), told: [], told_at: 0, purse: 0, purse_at: 0, lead: .None, suspect: Map.new(), stats_at: 0, count: Counts {} }
     learn(mut r, move state)
     r
 }
@@ -70,6 +72,16 @@ priv fn learn(mut r: Repair, move s: base.Cluster) {
     for i in 0..r.state.groups.len() { r.groups.insert(r.state.groups[i].id, i) }
 }
 priv fn usable(r: Repair, disk: u32) -> bool { if r.homes.lookup(disk) is .Some(h) { h.1 } else { false } }
+/// A disk that is out can often still be read, so its shards needn't be worked out from others.
+priv fn readable(r: Repair, disk: u32) -> bool {
+    if usable(r, disk) { return true }
+    let out = false
+    for d in r.state.disks { if d.id == disk && d.state is .Out { out = true } }
+    if !out { return false }
+    for n in r.state.nodes { if n.id == node_of(r, disk) { return (n.state is .Up) || (n.state is .Leaving) } }
+    false
+}
+priv fn suspected(r: Repair, disk: u32, now: base.Now) -> bool { (r.suspect.lookup(disk) ?? 0) > now.mono }
 priv fn node_of(r: Repair, disk: u32) -> u32 { if r.homes.lookup(disk) is .Some(h) { h.0 } else { base.NO_NODE } }
 priv fn group_of(r: Repair, id: u32) -> Option<base.Group> {
     if r.groups.lookup(id) is .Some(i) { .Some(r.state.groups[i].clone()) } else { .None }
@@ -85,19 +97,24 @@ impl base.Actor for Repair {
         match move m.msg {
             .Repair { m: r } => match r {
                 .Build { .. } | .Scrub { .. } => order(mut a, from, id, class, r, now, mut out),
-                .Built { .. } | .Scrubbed { .. } => {}
+                .Built { .. } | .Scrubbed { .. } => lead_built(mut a, id, r, now),
             },
             .DiskRsp { r } => on_disk(mut a, id, from.lane, move r, now, mut out),
             .State { s } => {
                 if s.generation < a.state.generation || (s.generation == a.state.generation && s.ver < a.state.ver) { return }
+                let before = looks(a)
                 learn(mut a, s.clone())
+                lead_state(mut a, before, now)
             }
+            // `Control` passes on who leads.
+            .LogEv { e } => on_log(mut a, e, now),
             _ => {}
         }
     }
 
     fn on_time(mut a: Repair, now: base.Now, mut out: base.Out) {
         work_time(mut a, now, mut out)
+        lead_time(mut a, now, mut out)
         if now.mono - a.stats_at >= 1_000_000 {
             a.stats_at = now.mono
             let c = a.count
