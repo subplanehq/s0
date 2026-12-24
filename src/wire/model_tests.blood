@@ -1,0 +1,108 @@
+/// A model of two machines that dial each other at the same moment, searched to the end. It uses the real
+/// `keep_new`. Each side sees the other's decisions late, and one connection may break at any time.
+///
+/// Connection 0 was dialed by machine 0, connection 1 by machine 1. There is at most one of each at a time,
+/// so a second connection in the same direction isn't covered here, but by the tests with sockets.
+namespace wire
+
+@derive(Copy, Eq, Hash)
+priv enum End { Off, Try, Live }
+/// What is on its way.
+@derive(Copy, Eq, Hash)
+priv enum Fly { Nothing, Final, Welcome, Refusal }
+@derive(Copy, Eq, Hash)
+priv struct Two { d: [End; 2], l: [End; 2], fly: [Fly; 2], breaks: u8 }
+@derive(Copy, Eq, Hash)
+priv enum Do { Dial(u64), Judge(u64), Hear(u64), EndSeen(u64), Break(u64) }
+@derive(Copy, Eq)
+priv enum Choice { Real, Newest, Oldest }
+@derive(Copy)
+priv struct Calls { rule: Choice }
+@derive(Copy, Eq, Hash)
+priv enum Goal { Settled }
+
+priv fn Calls.replaces(m: Calls, me: u64, old_mine: bool, new_mine: bool) -> bool {
+    match m.rule { .Real => keep_new(me.to_u32(), 1 - me.to_u32(), old_mine, new_mine), .Newest => true, .Oldest => false }
+}
+
+impl verify.Named<Do> for Calls {
+    fn action_name(_m: Self, a: Do) -> str { match a { .Dial(c) => "dial $c", .Judge(c) => "judge $c", .Hear(c) => "hear $c", .EndSeen(c) => "end $c", .Break(c) => "break $c" } }
+}
+impl verify.Model<Two, Do> for Calls {
+    fn init(_m: Self, mut out: Vec<Two>) { out.push(Two { d: [End.Off; 2], l: [End.Off; 2], fly: [Fly.Nothing; 2], breaks: 1 }) }
+    fn actions(m: Self, s: Two, mut out: Vec<Do>) {
+        for c in 0..2u64 { for a in [Do.Dial(c), Do.Judge(c), Do.Hear(c), Do.EndSeen(c), Do.Break(c)] { if verify.Model.step(m, s, a).is_some() { out.push(a) } } }
+    }
+    fn step(m: Self, s: Two, a: Do) -> Option<Two> {
+        let n = s
+        match a {
+            .Dial(c) => {
+                let free = s.d[c] == End.Off && s.l[c] == End.Off && s.fly[c] == Fly.Nothing
+                if !free || s.l[1 - c] == End.Live { return .None }
+                n.d[c] = .Try
+                n.fly[c] = .Final
+            }
+            .Judge(c) => {
+                if s.fly[c] != Fly.Final { return .None }
+                let me = 1 - c
+                if s.d[me] == End.Live && !m.replaces(me, true, false) { n.fly[c] = .Refusal } else {
+                    if s.d[me] == End.Live { n.d[me] = .Off }
+                    n.l[c] = .Live
+                    n.fly[c] = .Welcome
+                }
+            }
+            .Hear(c) => {
+                if s.fly[c] == Fly.Refusal { n.d[c] = .Off }
+                else if s.fly[c] == Fly.Welcome {
+                    if s.l[1 - c] == End.Live && !m.replaces(c, false, true) { n.d[c] = .Off } else {
+                        n.l[1 - c] = .Off
+                        n.d[c] = .Live
+                    }
+                } else { return .None }
+                n.fly[c] = .Nothing
+            }
+            .EndSeen(c) => {
+                if s.fly[c] != Fly.Nothing || (s.d[c] == End.Off) == (s.l[c] == End.Off) { return .None }
+                n.d[c] = .Off
+                n.l[c] = .Off
+            }
+            .Break(c) => {
+                if s.breaks == 0 || s.d[c] == End.Off { return .None }
+                n.d[c] = .Off
+                n.l[c] = .Off
+                n.fly[c] = .Nothing
+                n.breaks -= 1
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Two, mut broken: Vec<verify.FailureId>) {
+        // One machine never counts two connections as live.
+        for me in 0..2u64 { if s.d[me] == End.Live && s.l[1 - me] == End.Live { broken.push(verify.FailureId.invariant("live", .Custom("two at once"))) } }
+    }
+}
+impl verify.Temporal<Two, Do, Goal, u8> for Calls {
+    fn law(_m: Self, a: Do) -> Option<u8> { match a { .Dial(c) => .Some(c.to_u8()), .Judge(c) => .Some(2 + c.to_u8()), .Hear(c) => .Some(4 + c.to_u8()), .EndSeen(c) => .Some(6 + c.to_u8()), .Break(_) => .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn holds(_m: Self, _p: Goal, s: Two) -> bool {
+        let up: u64 = 0
+        for c in 0..2u64 { if s.d[c] == End.Live && s.l[c] == End.Live && s.fly[c] == Fly.Nothing && s.d[1 - c] == End.Off && s.l[1 - c] == End.Off && s.fly[1 - c] == Fly.Nothing { up += 1 } }
+        up == 1
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(verify.Property.EventuallyAlways { pred: Goal.Settled })
+        for i in 0..8u8 { fair.push(verify.Fairness.Weak { law: i }) }
+    }
+}
+
+test "two machines that dial each other at once end up with one connection, the same for both" {
+    let sp = verify.spec<Calls, Two, Do>(Calls { rule: .Real })
+    let found = sp.explore(.{ name: "calls" })
+    sp.liveness(found, .{ name: "calls" })
+    // Planted mistakes: each side keeps the newer one, or the older one. Then both can close the other's forever.
+    for rule in [Choice.Newest, Choice.Oldest] {
+        let bad = verify.spec<Calls, Two, Do>(Calls { rule })
+        let all = bad.try_explore(.{ name: "calls" })
+        verify.breaks("rule", bad.try_liveness(all.space, .{ name: "calls" }), op: .Some("<>[]"), kind: .Some(.Liveness)).assert_caught()
+    }
+}

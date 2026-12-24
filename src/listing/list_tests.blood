@@ -26,6 +26,11 @@ test "names, prefixes and what is echoed" {
     let n = doc(get(mut b, .ListObjects, [("delimiter", "/"), ("encoding-type", "url")]))
     assert names(n) == "asdf%2Bb | foo%2B1/ foo/ quux%20ab/"
     assert n.get_text("Delimiter") == .Some("/") && n.get_text("Marker") == .Some("") && n.get_text("MaxKeys") == .Some("1000")
+    // Clients don't decode the prefix of version 1.
+    for f in [(base.S3Op.ListObjects, "\n"), (base.S3Op.ListObjectsV2, "%0A"), (base.S3Op.ListObjectVersions, "%0A")] {
+        let echo = doc(get(mut b, f.0, [("prefix", "\n"), ("encoding-type", "url")]))
+        assert echo.get_text("Prefix") == .Some(f.1.clone())
+    }
     let v2 = doc(get(mut b, .ListObjectsV2, [("prefix", "foo"), ("max-keys", "1"), ("start-after", "foo+")]))
     assert names(v2) == "foo+1/bar | " && v2.get_text("KeyCount") == .Some("1") && v2.get_text("IsTruncated") == .Some("true")
     assert !v2.has("Delimiter") && v2.get_text("StartAfter") == .Some("foo+") && !(v2.kid("Contents") ?? v2).has("Owner")
@@ -154,6 +159,23 @@ test "a client may delete each page before it asks for the next" {
         next = [("max-keys", "2"), ("key-marker", n.get_text("NextKeyMarker") ?? ""), ("version-id-marker", n.get_text("NextVersionIdMarker") ?? "")]
     }
     assert b.change(.DropBucket { name: "box" }) is .Done { .. }
+}
+
+test "a null version as the marker, also when it is gone" {
+    let b = box(["a", "a"], true)
+    let id = b.meta.buckets[0].id
+    // A null version between two others, as a bucket gets by suspending versions for a while.
+    b.meta.buckets[0].versioning = .Suspended
+    put(mut b, "a")
+    b.meta.buckets[0].versioning = .On
+    put(mut b, "a")
+    assert id > 0
+    let first = doc(get(mut b, .ListObjectVersions, [("max-keys", "2")]))
+    assert first.get_text("NextVersionIdMarker") == .Some("null")
+    let rest: Vec<(str, str)> = [("key-marker", "a"), ("version-id-marker", "null")]
+    assert doc(get(mut b, .ListObjectVersions, rest)).all("Version").len() == 2
+    let _ = b.change(.Delete { bucket: "box", key: [97], vid: .Some("null"), cond: base.Cond.none(), bypass: false })
+    assert doc(get(mut b, .ListObjectVersions, rest)).all("Version").len() == 3
 }
 
 test "uploads in progress" {

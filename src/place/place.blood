@@ -1,8 +1,9 @@
-/// Pure rules about cluster state: applying changes, choosing the code, building groups, and
-/// deciding whether shards are safe enough.
-///
-/// STAND-IN: `apply` and `safe` are meant to stay. `plan` ignores zones, disk sizes and existing groups.
+/// Pure rules about cluster state: applying changes, and deciding whether shards are safe enough.
+/// `layout.blood` chooses the code, the groups and the voters. The rules are in README.md.
 namespace place
+
+/// In `Group.from`: this shard is nowhere yet and has to be built.
+pub const NOWHERE: u32 = 0xffffffff
 
 /// Applies one confirmed change. Every machine does this in the same order, so it must never fail or guess.
 pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
@@ -40,7 +41,34 @@ pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
             if !value.is_empty() { c.settings.push((name.clone(), value.clone())) }
         }
         .Restored { generation } => { if generation > c.generation { c.generation = generation } }
+        .PutGroups { groups } => {
+            let at: Map<u32, u64> = Map.new()
+            for i in 0..c.groups.len() { at.insert(c.groups[i].id, i) }
+            for g in groups {
+                if at.lookup(g.id) is .Some(i) { c.groups[i] = g.clone() } else {
+                    at.insert(g.id, c.groups.len())
+                    c.groups.push(g.clone())
+                }
+            }
+            c.map_ver += 1
+        }
+        .Settled { groups } => {
+            let at: Map<u32, u64> = Map.new()
+            for i in 0..c.groups.len() { at.insert(c.groups[i].id, i) }
+            for g in groups {
+                let .Some(i) = at.lookup(g.id) else { continue }
+                // Only if nothing was moved again meanwhile.
+                if c.groups[i].code == g.code && c.groups[i].disks == g.disks { c.groups[i].from = g.disks.clone() }
+            }
+        }
     }
+}
+
+/// Applies a confirmed set of voters. Whoever keeps cluster state from the log calls this for `Op.Voters`,
+/// or versions would differ between machines.
+pub fn set_voters(mut c: base.Cluster, voters: Vec<base.Voter>) {
+    c.ver += 1
+    c.voters = voters.clone()
 }
 
 /// Do the synced shards alone survive the loss of any `m` machines? Never a fixed count.
@@ -48,15 +76,23 @@ pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
 pub fn safe(c: base.Cluster, code: base.Code, disks: Vec<u32>, synced: Vec<bool>, m: u32) -> bool
     requires disks.len() == code.total() && synced.len() == disks.len()
 {
+    let nodes: Vec<u32> = []
+    for d in disks { nodes.push(c.node_of(d)) }
+    safe_on(code, nodes, synced, m)
+}
+
+/// `safe`, for shards whose machines are known.
+pub fn safe_on(code: base.Code, on: Vec<u32>, synced: Vec<bool>, m: u32) -> bool
+    requires on.len() == code.total() && synced.len() == on.len()
+{
     let nodes: Vec<(u32, u64)> = []
     let have: u64 = 0
-    for i in 0..disks.len() {
+    for i in 0..on.len() {
         if !synced[i] { continue }
         have += 1
-        let n = c.node_of(disks[i])
         let known = false
-        for x in mut nodes { if x.0 == n { x.1 += 1; known = true } }
-        if !known { nodes.push((n, 1)) }
+        for x in mut nodes { if x.0 == on[i] { x.1 += 1; known = true } }
+        if !known { nodes.push((on[i], 1)) }
     }
     let need = code.data()
     if m == 0 { return have >= if code.total() > need { need + 1 } else { need } }
@@ -67,42 +103,44 @@ pub fn safe(c: base.Cluster, code: base.Code, disks: Vec<u32>, synced: Vec<bool>
     have >= lost + need
 }
 
-/// The promise, voter count and code for the machines and disks that are up (architecture.md, section 3).
-pub struct Plan { pub promise: u32, pub voters: u32, pub code: base.Code, pub groups: Vec<base.Group> }
-
-pub fn plan(c: base.Cluster) -> Plan {
-    let disks: Vec<u32> = []
-    // One disk of each machine in turn, so that neighbours in the list are on different machines.
-    let round: u64 = 0
-    while true {
-        let any = false
-        for n in c.nodes {
-            let k: u64 = 0
-            for d in c.disks {
-                if d.node != n.id || !(d.state is .Up) { continue }
-                if k == round { disks.push(d.id); any = true }
-                k += 1
+/// The most machine losses that every blob survives, wherever its group is on its way. A shard on a disk
+/// that is out counts as lost. `None` if even one disk loss could be too much for a code with parity.
+pub fn kept(c: base.Cluster) -> Option<u32> {
+    let homes = homes(c)
+    let least: u32 = 3
+    for g in c.groups {
+        if g.disks.len() != g.code.total() || g.from.len() != g.disks.len() { return .None }
+        for part in 0..2 {
+            if part == 1 && g.from == g.disks { continue }
+            let nodes: Vec<u32> = []
+            let there: Vec<bool> = []
+            for d in if part == 0 { g.disks } else { g.from } {
+                let h = homes.lookup(d)
+                nodes.push(if h is .Some(x) { x.0 } else { base.NO_NODE })
+                there.push(if h is .Some(x) { x.1 } else { false })
             }
-        }
-        if !any { break }
-        round += 1
-    }
-    let n = c.nodes.len()
-    let (promise, voters): (u32, u32) = if n >= 12 { (3, 7) } else if n >= 6 { (2, 5) } else if n >= 3 { (1, 3) } else { (0, 1) }
-    let total = disks.len()
-    let code = if n >= 6 && total >= 12 { base.Code.C84 } else if total >= 8 { base.Code.C44 } else {
-        let want = if promise > 0 { promise + 1 } else { 2 }
-        base.Code.Copies { n: if want.to_u64() > total { total.to_u32() } else { want } }
-    }
-    let groups: Vec<base.Group> = []
-    if total > 0 {
-        for g in 0..total * 4 {
-            let picked: Vec<u32> = []
-            for i in 0..code.total() { picked.push(disks[(g + i) % total]) }
-            groups.push(base.Group { id: g.to_u32(), code, disks: picked.clone(), from: picked })
+            if !safe_on(g.code, nodes, there, 0) { return .None }
+            while least > 0 && !safe_on(g.code, nodes, there, least) { least -= 1 }
         }
     }
-    Plan { promise, voters, code, groups: move groups }
+    .Some(least)
+}
+
+/// Each disk's machine, and whether the disk still counts.
+priv fn homes(c: base.Cluster) -> Map<u32, (u32, bool)> {
+    let out: Map<u32, (u32, bool)> = Map.new()
+    let known: Set<u32> = Set.new()
+    for n in c.nodes { let _ = known.insert(n.id) }
+    for d in c.disks { out.insert(d.id, (d.node, known.contains(d.node) && ((d.state is .Up) || (d.state is .Leaving)))) }
+    out
+}
+
+/// Every shard of the group is where the map says.
+pub fn settled(g: base.Group) -> bool { g.from == g.disks }
+
+pub fn setting(c: base.Cluster, name: str) -> Option<str> {
+    for s in c.settings { if s.0 == name { return .Some(s.1.clone()) } }
+    .None
 }
 
 /// A cluster for tests: `machines` machines with `per` disks each, planned and ready. Disk IDs are `machine * 100 + n`.
@@ -115,7 +153,7 @@ pub fn example(machines: u32, per: u32) -> base.Cluster {
             apply(mut c, .SetDisk { disk: base.Disk { id: n * 100 + d, node: n, path: "/d$d", serial: "", size: 1 << 40, ssd: true, state: .Up } })
         }
     }
-    let p = plan(c)
+    let p = plan_with(c, Options { per_disk: 24, ..OPTIONS })
     apply(mut c, .SetGroups { groups: p.groups.clone() })
     apply(mut c, .SetPromise { m: p.promise })
     c

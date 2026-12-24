@@ -26,7 +26,7 @@ test "object tags" {
     assert text(on(mut b, .GetObjectTagging, .None, [], "")).contains("<Tag><Key>a</Key><Value>1 &lt; 2</Value></Tag>")
     let many = ""
     for i in 0..11 { many.push("<Tag><Key>$i</Key><Value/></Tag>") }
-    assert is_error(on(mut b, .PutObjectTagging, .None, [], "<Tagging><TagSet>$many</TagSet></Tagging>"), 400, "BadRequest")
+    assert is_error(on(mut b, .PutObjectTagging, .None, [], "<Tagging><TagSet>$many</TagSet></Tagging>"), 400, "InvalidTag")
     assert is_error(on(mut b, .PutObjectTagging, .None, [], "<Tagging><TagSet><Tag><Key>${std.text.repeat("a", 129)}</Key><Value/></Tag></TagSet></Tagging>"), 400, "InvalidTag")
     assert latest(mut b).tags.len() == 1
     assert on(mut b, .DeleteObjectTagging, .None, [], "").status == 204
@@ -46,9 +46,11 @@ test "retention and legal hold" {
     assert text(on(mut b, .GetObjectRetention, .None, [], "")).contains("<RetainUntilDate>2100-01-01T00:00:00.000Z<")
     assert on(mut b, .PutObjectLegalHold, .None, [], "<LegalHold><Status>ON</Status></LegalHold>").status == 200
     assert text(on(mut b, .GetObjectLegalHold, .None, [], "")).contains("<Status>ON<")
-    assert is_error(on(mut b, .PutObjectRetention, .None, [], "<Retention/>"), 403, "AccessDenied")
-    assert on(mut b, .PutObjectRetention, .None, [BYPASS], "<Retention/>").status == 200
-    assert latest(mut b).lock == base.Lock { mode: .None, until_ms: 0, hold: true }
+    assert is_error(on(mut b, .PutObjectRetention, .None, [BYPASS], "<Retention/>"), 400, "MalformedXML")
+    assert latest(mut b).lock == base.Lock { mode: .Governance, until_ms: 4102444800000, hold: true }
+    let less = keep.replace("2100", "2090")
+    assert is_error(on(mut b, .PutObjectRetention, .None, [], less), 403, "AccessDenied")
+    assert on(mut b, .PutObjectRetention, .None, [BYPASS], less).status == 200
     for bad in ["<Retention><Mode>governance</Mode><RetainUntilDate>2100-01-01T00:00:00Z</RetainUntilDate></Retention>", "<Retention><Mode>GOVERNANCE</Mode></Retention>", ""] {
         assert is_error(on(mut b, .PutObjectRetention, .None, [], bad), 400, "MalformedXML")
     }
@@ -105,10 +107,10 @@ test "what a new object carries" {
     let b = box([], true)
     let k = b.meta.buckets[0].clone()
     let r = fake.request(.PutObject, "box", "k", [])
-    r.head.headers = [("content-type", "a/b"), ("host", "x"), ("x-amz-meta-one", "1"), ("content-encoding", "aws-chunked, gzip"), ("x-amz-tagging", "a=1&b=x%20y+z"),
+    r.head.headers = [("content-type", "a/b"), ("host", "x"), ("x-amz-meta-one", "1"), ("content-encoding", "deflate,aws-chunked, gzip"), ("x-amz-tagging", "b=x%20y+z&a=1"),
         ("x-amz-object-lock-mode", "COMPLIANCE"), ("x-amz-object-lock-retain-until-date", "2100-01-01T00:00:00Z"), ("x-amz-object-lock-legal-hold", "ON")]
     let .Ok(o) = describe(b.now, r, k) else { assert false; return }
-    assert o.headers == [("content-type", "a/b"), ("x-amz-meta-one", "1"), ("content-encoding", "gzip")]
+    assert o.headers == [("content-type", "a/b"), ("x-amz-meta-one", "1"), ("content-encoding", "deflate, gzip")]
     assert o.tags == [("a", "1"), ("b", "x y z")] && o.owner == "root"
     assert o.lock == base.Lock { mode: .Compliance, until_ms: 4102444800000, hold: true }
     let bad: Vec<(str, str)> = [("x-amz-object-lock-mode", "COMPLIANCE"), ("x-amz-object-lock-retain-until-date", "2100-01-01T00:00:00Z"), ("x-amz-object-lock-legal-hold", "yes"),
@@ -163,6 +165,11 @@ test "a multipart upload from start to end" {
     assert is_error(finish(mut b, id, [("x-amz-mp-object-size", "3")], list), 400, "InvalidRequest")
     assert is_error(finish(mut b, id, [], ""), 400, "MalformedXML")
     assert is_error(finish(mut b, id, [], list.replace("PartNumber>2<", "PartNumber>3<")), 400, "InvalidPart")
+    // A part that was sent twice may be listed twice. The last one counts, and has to be there.
+    let gone = "<Part><PartNumber>1</PartNumber><ETag>${std.text.repeat("0", 32)}</ETag></Part>"
+    let after = list.replace("<Part><PartNumber>2<", "$gone<Part><PartNumber>2<")
+    assert after != list && is_error(finish(mut b, id, [], after), 400, "InvalidPart")
+    list = "$gone$list"
     let a = finish(mut b, id, [("x-amz-checksum-crc64nvme", crc.clone())], list)
     assert a.status == 200 && doc(a).get_text("ChecksumCRC64NVME") == .Some(crc) && head_of(a, "x-amz-version-id").starts_with("v")
     let o = latest(mut b)

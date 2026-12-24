@@ -67,6 +67,12 @@ test "published presigned URL" {
     assert code_of(authenticate(d, h, at_time(THEN))) == ""
     assert code_of(authenticate(d, h, at_time(THEN + 86_399_999))) == ""
     assert code_of(authenticate(d, h, at_time(THEN + 86_400_000))) == "AccessDenied"
+    // A lifetime below zero has expired. Any other that isn't 1 second to 7 days is a mistake.
+    for t in [("-1", "AccessDenied"), ("-1000", "AccessDenied"), ("0", "AuthorizationQueryParametersError"), ("604801", "AuthorizationQueryParametersError"),
+        ("-", "AuthorizationQueryParametersError"), ("--1", "AuthorizationQueryParametersError"), ("-x", "AuthorizationQueryParametersError"), ("", "AuthorizationQueryParametersError")] {
+        let odd = request("GET", "/test.txt", std.text.replace(q, "X-Amz-Expires=86400", "X-Amz-Expires=${t.0}"), [("host", "examplebucket.s3.amazonaws.com")], 0)
+        assert code_of(authenticate(d, odd, at_time(THEN))) == t.1
+    }
     // F-SIG-UNSIGNED-HEADER: whoever holds the URL can't turn it into a copy.
     let copy = h.clone()
     copy.headers.push(("x-amz-copy-source", "/secret/key"))
@@ -195,9 +201,13 @@ test "every checksum kind: right, wrong, and too short" {
         for step in [1u64, 5, 16] { assert code_of(run_body(d, h, text, step)) == "" }
         assert code_of(run_body(d, h, b"hello, checksumz", 16)) == "BadDigest"
     }
+    // What isn't a checksum at all can't match either.
+    for v in ["bad", "YmFk", "", "peQkv8F5MrJbcsQLQfdojg"] {
+        assert code_of(run_body(d, request("PUT", "/b/k", "", [("x-amz-checksum-md5", v.clone())], 16), text, 16)) == "BadDigest"
+    }
     for kind in KINDS {
         assert sum_kind(sum_name(kind)) == .Some(kind)
         assert sum_of(kind, text).len() == sum_len(kind)
-        assert code_of(run_body(d, request("PUT", "/b/k", "", [(sum_name(kind).clone(), "AAAA")], 16), text, 16)) == "InvalidRequest"
+        assert code_of(run_body(d, request("PUT", "/b/k", "", [(sum_name(kind).clone(), "AAAA")], 16), text, 16)) == "BadDigest"
     }
 }

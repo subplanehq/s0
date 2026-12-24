@@ -1,0 +1,447 @@
+/// Chooses the promise, the code, the disks of each group and the voters, for the machines there are.
+///
+/// It starts from the groups that exist and changes as little as it can: first what sits on lost disks, has to
+/// leave or stands in the way of a higher promise, then what evens out the disks.
+/// Only the leader's `control` runs this, and publishes the result through the log.
+namespace place
+
+pub const PER_DISK: u64 = 96
+
+/// Planted mistakes, for tests only.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Any number of shards on one machine.
+    NoLimit
+    /// A shard on its way is sent somewhere else.
+    MoveTwice
+    /// `from` is forgotten when a shard moves.
+    ForgetFrom
+}
+
+pub struct Options {
+    /// Machines that have been silent for so long that their data is rebuilt elsewhere.
+    pub gone: Vec<u32>
+    /// Shards per disk to aim for.
+    pub per_disk: u64
+    /// Whether to move data only to even out the disks.
+    pub even: bool
+    pub flaw: Flaw
+}
+pub const OPTIONS: Options = Options { gone: [], per_disk: PER_DISK, even: true, flaw: .None }
+
+/// The promise, voter count and code for the machines and disks that are up (architecture.md, section 3).
+pub struct Plan {
+    /// What the groups will keep once they have settled. Publish it only then, and once the voters are there.
+    pub promise: u32
+    pub voters: u32
+    pub code: base.Code
+    /// All groups. `changed` names those that differ from before.
+    pub groups: Vec<base.Group>
+    pub changed: Vec<u32>
+    /// Too few machines or disks are left for the promise in force. New machines have to come.
+    pub short: bool
+    /// Shards that should leave their disk and have nowhere to go.
+    pub stuck: u64
+    /// Bytes of objects that fit with this promise and code, before anything is kept free. 0 if `short`.
+    pub usable: u64
+    /// The number of machines allows this promise, but it would shrink `usable`. The operator decides.
+    pub could: Option<u32>
+}
+
+/// A disk that may be given data, and the index of its machine in `Site.hosts`.
+priv struct Spot { id: u32, host: u64, size: f64 }
+/// `spots[first..first + count]` are its disks.
+priv struct Host { id: u32, zone: u64, first: u64, count: u64 }
+priv struct Site { spots: Vec<Spot>, at: Map<u32, u64>, hosts: Vec<Host>, zones: u64 }
+
+/// How many shards of one group a machine and a zone may hold.
+@derive(Copy)
+priv struct Limits { node: u64, zone: u64 }
+
+/// Shards that each disk should hold and holds, and how far behind each machine is.
+priv struct Load { want: Vec<f64>, have: Vec<f64>, behind: Vec<f64> }
+
+priv struct Work {
+    groups: Vec<base.Group>
+    touched: Set<u32>
+    /// Disks whose data is lost, or counts as lost.
+    alive: Set<u32>
+    stuck: u64
+    flaw: Flaw
+}
+
+/// The disks in use on machines that are staying. A machine that is only briefly down counts.
+priv fn site(c: base.Cluster, gone: Vec<u32>) -> Site {
+    let s = Site { spots: [], at: Map.new(), hosts: [], zones: 0 }
+    let names: Map<str, u64> = Map.new()
+    let nodes = c.nodes.clone()
+    nodes.sort_by { a, b => a.id.cmp(b.id) }
+    for n in nodes {
+        if (n.state is .Waiting) || (n.state is .Leaving) || gone.contains(n.id) { continue }
+        let mine: Vec<base.Disk> = []
+        for d in c.disks { if d.node == n.id && (d.state is .Up) { mine.push(d.clone()) } }
+        if mine.is_empty() { continue }
+        mine.sort_by { a, b => a.id.cmp(b.id) }
+        let zone = names.lookup(n.zone) ?? s.zones
+        if zone == s.zones { names.insert(n.zone.clone(), zone); s.zones += 1 }
+        let host = s.hosts.len()
+        s.hosts.push(Host { id: n.id, zone, first: s.spots.len(), count: mine.len() })
+        for d in mine {
+            s.at.insert(d.id, s.spots.len())
+            s.spots.push(Spot { id: d.id, host, size: std.num.max(d.size, 1).to_f64() })
+        }
+    }
+    s
+}
+
+// ---- limits ----
+
+/// The most shards of a group that a machine may hold for the promise `m`.
+priv fn strict(code: base.Code, m: u32) -> u64 {
+    if m == 0 { code.total() } else { (code.total() - code.data()) / m.to_u64() }
+}
+
+/// Shards of one group that fit with at most `cap` on a machine.
+priv fn holds(s: Site, cap: u64) -> u64 {
+    let sum: u64 = 0
+    for h in s.hosts { sum += std.num.min(h.count, cap) }
+    sum
+}
+
+/// The limits that keep `m`, or `None` if these disks can't hold a group that way.
+priv fn limits(s: Site, code: base.Code, m: u32) -> Option<Limits> {
+    let total = code.total()
+    let node = strict(code, m)
+    if node == 0 || holds(s, node) < total { return .None }
+    // Room for one more disk beside the machine, if there are enough machines. Copies spread as far as they go.
+    if m <= 1 {
+        let least: u64 = if code is .Copies { .. } { 1 } else { 3 }
+        for k in least..node { if holds(s, k) >= total { node = k; break } }
+    }
+    // Losing a whole zone is survived too if the zones allow it. That is no promise.
+    let spare = total - code.data()
+    if s.zones < 2 || spare == 0 { return .Some(Limits { node, zone: total }) }
+    let zones: Vec<u64> = []
+    for _ in 0..s.zones { zones.push(0) }
+    for h in s.hosts { zones[h.zone] += std.num.min(h.count, node) }
+    let sum: u64 = 0
+    for z in zones { sum += std.num.min(z, spare) }
+    .Some(Limits { node, zone: if sum >= total { spare } else { total } })
+}
+
+/// What fits below `each` per disk, with the limits taken per `each` as well. Lowers `out` to what the limits leave.
+priv fn pour(s: Site, l: Limits, column: f64, mut out: Vec<f64>) -> f64 {
+    let zones: Vec<f64> = []
+    for _ in 0..s.zones { zones.push(0.0) }
+    let cap = l.node.to_f64() * column
+    for h in s.hosts {
+        let x: f64 = 0.0
+        for j in h.first..h.first + h.count { x += out[j] }
+        if x > cap { for j in h.first..h.first + h.count { out[j] = out[j] * cap / x }; x = cap }
+        zones[h.zone] += x
+    }
+    let most = l.zone.to_f64() * column
+    let sum: f64 = 0.0
+    for z in zones { sum += if z > most { most } else { z } }
+    for h in s.hosts {
+        if zones[h.zone] <= most { continue }
+        for j in h.first..h.first + h.count { out[j] = out[j] * most / zones[h.zone] }
+    }
+    sum
+}
+
+/// How many shards each disk should hold of `count` groups: by size, as far as the limits allow.
+priv fn wants(s: Site, l: Limits, total: u64, count: u64) -> Vec<f64> {
+    let column = count.to_f64()
+    let least = s.spots[0].size
+    for d in s.spots { if d.size < least { least = d.size } }
+    let lo: f64 = 0.0
+    // At this level every disk holds a shard of every group.
+    let hi: f64 = column / least
+    let out: Vec<f64> = []
+    for round in 0..50 {
+        let level = if round == 49 { hi } else { (lo + hi) / 2.0 }
+        out = []
+        for d in s.spots { let x = level * d.size; out.push(if x > column { column } else { x }) }
+        if pour(s, l, column, mut out) >= column * total.to_f64() { hi = level } else { lo = level }
+    }
+    out
+}
+
+/// Bytes of objects that fit if every group has this code and these limits.
+priv fn usable(s: Site, code: base.Code, l: Limits) -> u64 {
+    // The largest column of shards of which the disks hold `total`.
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    for d in s.spots { hi += d.size }
+    for _ in 0..50 {
+        let column = (lo + hi) / 2.0
+        let out: Vec<f64> = []
+        for d in s.spots { out.push(if d.size < column { d.size } else { column }) }
+        if pour(s, l, column, mut out) >= column * code.total().to_f64() { lo = column } else { hi = column }
+    }
+    (lo * code.data().to_f64()).to_u64()
+}
+
+// ---- the plan ----
+
+/// Machine losses that this many machines should survive.
+pub fn promise_of(machines: u64) -> u32 { if machines >= 12 { 3 } else if machines >= 6 { 2 } else if machines >= 3 { 1 } else { 0 } }
+pub fn voters_of(promise: u32) -> u32 { promise * 2 + 1 }
+
+/// The cheapest code that keeps `m`. 8+4 on fewer than 6 machines only if the setting `code` asks for it.
+priv fn code_for(s: Site, m: u32, wish: str) -> Option<(base.Code, Limits)> {
+    if s.spots.is_empty() { return .None }
+    let c84 = base.Code.C84
+    let c44 = base.Code.C44
+    if wish != "4+4" && (s.hosts.len() >= 6 || wish == "8+4") && limits(s, c84, m) is .Some(l) { return .Some((c84, l)) }
+    if limits(s, c44, m) is .Some(l) { return .Some((c44, l)) }
+    let code = base.Code.Copies { n: if m > 0 { m + 1 } else { std.num.min(s.spots.len(), 2).to_u32() } }
+    if limits(s, code, m) is .Some(l) { .Some((code, l)) } else { .None }
+}
+
+/// The highest promise the operator allows: the setting `promise`, or 3.
+pub fn allowed(c: base.Cluster) -> u32 {
+    let n = std.num.parse_u64(setting(c, "promise") ?? "3") catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 }
+    std.num.min(n, 3).to_u32()
+}
+
+pub fn plan(c: base.Cluster) -> Plan { plan_with(c, OPTIONS) }
+
+pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
+    let s = site(c, o.gone)
+    let wish = setting(c, "code") ?? ""
+    // The promise in force is never lowered here. Only the operator does that, with the setting.
+    let floor = std.num.min(c.promise, allowed(c))
+    let m = std.num.min(promise_of(s.hosts.len()), allowed(c))
+    let pick = code_for(s, m, wish)
+    while pick.is_none() && m > 0 { m -= 1; pick = code_for(s, m, wish) }
+    let short = pick.is_none() || m < floor
+    let space: u64 = 0
+    let could: Option<u32> = .None
+    if short { m = floor } else if pick is .Some((code, l)) {
+        space = usable(s, code, l)
+        // A higher promise can cost space. Then it waits for the operator, who asks for it with the setting.
+        if m > floor && floor > 0 && setting(c, "promise").is_none() && code_for(s, floor, wish) is .Some((old, ol)) {
+            let now = usable(s, old, ol)
+            if now > space + space / 1000 { could = .Some(m); m = floor; pick = .Some((old, ol)); space = now }
+        }
+    }
+    let w = Work { groups: c.groups.clone(), touched: Set.new(), alive: alive(c, o.gone), stuck: 0, flaw: o.flaw }
+    widen(mut w, m)
+    let next: u32 = 0
+    let codes: Vec<base.Code> = []
+    for g in w.groups {
+        next = std.num.max(next, g.id + 1)
+        if !codes.contains(g.code) { codes.push(g.code) }
+    }
+    let code = if pick is .Some(p) && !short { p.0 } else if codes.is_empty() { base.Code.Copies { n: 1 } } else { w.groups[w.groups.len() - 1].code }
+    if !codes.contains(code) { codes.push(code) }
+    let keeps = m
+    for k in codes {
+        let mine: Vec<u64> = []
+        for i in 0..w.groups.len() { if w.groups[i].code == k { mine.push(i) } }
+        if s.spots.is_empty() { w.stuck += mine.len() * k.total(); continue }
+        // What was built with another code keeps as much of the promise as it can, but never less than is in force.
+        let at = m
+        let l = limits(s, k, at)
+        while l.is_none() && at > floor { at -= 1; l = limits(s, k, at) }
+        if !mine.is_empty() { keeps = std.num.min(keeps, at) }
+        let lim = l ?? Limits { node: strict(k, floor), zone: k.total() }
+        let goal: u64 = if k == code && l.is_some() && !short { std.num.max(s.spots.len() * o.per_disk / k.total(), 1) } else { 0 }
+        let count = std.num.max(goal, mine.len())
+        if count == 0 { continue }
+        let load = weigh(s, w, mine, wants(s, lim, k.total(), count))
+        leave(mut w, s, lim, mine, mut load)
+        while mine.len() < count {
+            let g = base.Group { id: next, code: k, disks: [], from: [] }
+            for _ in 0..k.total() {
+                let .Some(j) = best(s, lim, g.disks, [], .None, load, next, o.flaw) else { break }
+                g.disks.push(s.spots[j].id)
+                load.add(s, j, 1.0)
+            }
+            if g.disks.len() != k.total() { break }
+            g.from = g.disks.clone()
+            let _ = w.touched.insert(next)
+            mine.push(w.groups.len())
+            w.groups.push(move g)
+            next += 1
+        }
+        if o.even && l.is_some() && !short { even(mut w, s, lim, mine, mut load) }
+    }
+    let changed: Vec<u32> = []
+    for g in w.groups { if w.touched.contains(g.id) { changed.push(g.id) } }
+    Plan { promise: keeps, voters: voters_of(m), code, groups: w.groups.clone(), changed: move changed, short, stuck: w.stuck, usable: space, could }
+}
+
+/// Disks that can still be read, also if they are leaving.
+priv fn alive(c: base.Cluster, gone: Vec<u32>) -> Set<u32> {
+    let nodes: Set<u32> = Set.new()
+    for n in c.nodes { if !gone.contains(n.id) { let _ = nodes.insert(n.id) } }
+    let out: Set<u32> = Set.new()
+    for d in c.disks { if nodes.contains(d.node) && ((d.state is .Up) || (d.state is .Leaving)) { let _ = out.insert(d.id) } }
+    out
+}
+
+/// Plain copies can't survive more losses than there are copies, so their groups get more.
+/// Blobs that are already there have as many copies as their group, whatever their own reference says.
+priv fn widen(mut w: Work, m: u32) {
+    for i in 0..w.groups.len() {
+        let .Copies { n } = w.groups[i].code else { continue }
+        if n > m { continue }
+        for _ in n..m + 1 { w.groups[i].disks.push(NOWHERE); w.groups[i].from.push(NOWHERE) }
+        w.groups[i].code = .Copies { n: m + 1 }
+        let _ = w.touched.insert(w.groups[i].id)
+    }
+}
+
+priv fn weigh(s: Site, w: Work, mine: Vec<u64>, move want: Vec<f64>) -> Load {
+    let l = Load { want: move want, have: [], behind: [] }
+    for _ in s.spots { l.have.push(0.0) }
+    for h in s.hosts {
+        let x: f64 = 0.0
+        for j in h.first..h.first + h.count { x += l.want[j] }
+        l.behind.push(x)
+    }
+    for i in mine { for d in w.groups[i].disks { if s.at.lookup(d) is .Some(j) { l.add(s, j, 1.0) } } }
+    l
+}
+priv fn Load.add(mut l: Load, s: Site, j: u64, x: f64) {
+    l.have[j] += x
+    l.behind[s.spots[j].host] -= x
+}
+
+/// The disk that should take a shard of a group whose shards are on `others`: the one furthest behind, by machine
+/// first. `skip` is the shard being replaced. Disks in `from` may still hold another shard, and a disk never holds two.
+priv fn best(s: Site, l: Limits, others: Vec<u32>, from: Vec<u32>, skip: Option<u64>, load: Load, group: u32, flaw: Flaw) -> Option<u64> {
+    let busy: Vec<u32> = others.clone()
+    for i in 0..from.len() { if skip != .Some(i) { busy.push(from[i]) } }
+    let on: Vec<u64> = []
+    for i in 0..others.len() {
+        if skip == .Some(i) { continue }
+        if s.at.lookup(others[i]) is .Some(j) { on.push(s.spots[j].host) }
+    }
+    let top: Option<(f64, u64)> = .None
+    for h in 0..s.hosts.len() {
+        let used: u64 = 0
+        let zone: u64 = 0
+        for o in on { if o == h { used += 1 }; if s.hosts[o].zone == s.hosts[h].zone { zone += 1 } }
+        if (used >= l.node || zone >= l.zone) && flaw != .NoLimit { continue }
+        let x = s.hosts[h].first
+        let n = s.hosts[h].count
+        let urgent = load.behind[h] / std.num.min(l.node, n).to_f64()
+        for j in x..x + n {
+            if busy.contains(s.spots[j].id) { continue }
+            // A little chance, so that each disk shares groups with many others, and they can rebuild it together.
+            let luck = (std.hash.mix64((group.to_u64() << 32) | s.spots[j].id.to_u64()) % 1000).to_f64() / 1000.0
+            let score = urgent * 4.0 + load.want[j] - load.have[j] + luck
+            if top is .Some(t) && t.0 >= score { continue }
+            top = .Some((score, j))
+        }
+    }
+    if top is .Some(t) { .Some(t.1) } else { .None }
+}
+
+/// Sends shard `i` of group `g` to spot `j`. `from` stays: that is where the shard still is.
+priv fn send(mut w: Work, s: Site, g: u64, i: u64, j: u64, mut load: Load) {
+    if s.at.lookup(w.groups[g].disks[i]) is .Some(old) { load.add(s, old, -1.0) }
+    load.add(s, j, 1.0)
+    w.groups[g].disks[i] = s.spots[j].id
+    if w.flaw == .ForgetFrom { w.groups[g].from[i] = s.spots[j].id }
+    let _ = w.touched.insert(w.groups[g].id)
+}
+
+/// Moves what sits on lost disks, has to leave, or is too much for one machine or zone.
+priv fn leave(mut w: Work, s: Site, l: Limits, mine: Vec<u64>, mut load: Load) {
+    for g in mine {
+        for i in 0..w.groups[g].disks.len() {
+            let d = w.groups[g].disks[i]
+            if s.at.lookup(d) is .Some(j) {
+                let used: u64 = 0
+                let zone: u64 = 0
+                for x in w.groups[g].disks {
+                    let .Some(k) = s.at.lookup(x) else { continue }
+                    if s.spots[k].host == s.spots[j].host { used += 1 }
+                    if s.hosts[s.spots[k].host].zone == s.hosts[s.spots[j].host].zone { zone += 1 }
+                }
+                if used <= l.node && zone <= l.zone { continue }
+            }
+            // A shard on its way arrives first, unless its new disk is lost. Otherwise blobs written meanwhile
+            // would have it in a third place, which the map doesn't name.
+            if w.groups[g].from[i] != d && w.alive.contains(d) && w.flaw != .MoveTwice { continue }
+            let to = best(s, l, w.groups[g].disks, w.groups[g].from, .Some(i), load, w.groups[g].id, w.flaw)
+            if to is .Some(j) { send(mut w, s, g, i, j, mut load) } else { w.stuck += 1 }
+        }
+    }
+}
+
+/// Moves shards from disks that hold too many to disks that hold too few.
+priv fn even(mut w: Work, s: Site, l: Limits, mine: Vec<u64>, mut load: Load) {
+    let holders: Vec<Vec<(u64, u64)>> = []
+    for _ in s.spots { holders.push([]) }
+    for g in mine {
+        if !settled(w.groups[g]) && w.flaw != .MoveTwice { continue }
+        for i in 0..w.groups[g].disks.len() { if s.at.lookup(w.groups[g].disks[i]) is .Some(j) { holders[j].push((g, i)) } }
+    }
+    for a in 0..s.spots.len() {
+        // A little unevenness isn't worth moving data for.
+        if load.have[a] - load.want[a] <= std.num.max(load.want[a] * 0.03, 1.0) { continue }
+        for h in holders[a] {
+            if load.have[a] - load.want[a] < 1.0 { break }
+            let (g, i) = h
+            if w.groups[g].disks[i] != s.spots[a].id { continue }
+            let .Some(j) = best(s, l, w.groups[g].disks, w.groups[g].from, .Some(i), load, w.groups[g].id, w.flaw) else { continue }
+            if load.want[j] - load.have[j] < 0.5 { continue }
+            send(mut w, s, g, i, j, mut load)
+        }
+    }
+}
+
+// ---- voters ----
+
+/// Which machines should vote: `count` of them, spread over zones, keeping those that already do.
+/// New ones have `id` 0, and `control` numbers them. A machine without a second disk has its note beside its log.
+pub fn choose_voters(c: base.Cluster, gone: Vec<u32>, count: u32) -> Vec<base.Voter> {
+    let s = site(c, gone)
+    let out: Vec<base.Voter> = []
+    let taken: Vec<u64> = []
+    let zones: Vec<u64> = []
+    for _ in 0..s.zones { zones.push(0) }
+    while out.len() < count.to_u64() {
+        // Zones with the fewest voters first, then present voters, then machines with a second disk, then the lowest number.
+        let top: Option<((u64, u64, u64), u64)> = .None
+        for h in 0..s.hosts.len() {
+            if taken.contains(h) { continue }
+            let score = (zones[s.hosts[h].zone], if voter_at(c, s, h).is_some() { 0u64 } else { 1 }, if s.hosts[h].count > 1 { 0u64 } else { 1 })
+            if top is .Some(t) && !less(score, t.0) { continue }
+            top = .Some((score, h))
+        }
+        let .Some((_, h)) = top else { break }
+        taken.push(h)
+        zones[s.hosts[h].zone] += 1
+        out.push(voter_at(c, s, h) ?? new_voter(c, s, h))
+    }
+    out
+}
+priv fn less(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    if a.1 != b.1 { return a.1 < b.1 }
+    a.2 < b.2
+}
+/// The voter on machine `h`, if both its disks are still good.
+priv fn voter_at(c: base.Cluster, s: Site, h: u64) -> Option<base.Voter> {
+    for v in c.voters { if v.node == s.hosts[h].id && s.at.contains(v.log_disk) && s.at.contains(v.note_disk) { return .Some(v) } }
+    .None
+}
+/// The log goes on an SSD if there is one.
+priv fn new_voter(c: base.Cluster, s: Site, h: u64) -> base.Voter {
+    let first = s.hosts[h].first
+    let log = s.spots[first].id
+    let ssd: Set<u32> = Set.new()
+    for d in c.disks { if d.ssd { let _ = ssd.insert(d.id) } }
+    for j in first..first + s.hosts[h].count { if ssd.contains(s.spots[j].id) { log = s.spots[j].id; break } }
+    let note = log
+    for j in first..first + s.hosts[h].count { if s.spots[j].id != log { note = s.spots[j].id; break } }
+    base.Voter { id: 0, node: s.hosts[h].id, log_disk: log, note_disk: note }
+}

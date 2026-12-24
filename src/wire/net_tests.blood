@@ -234,6 +234,39 @@ test "machines on a list start a cluster with a shared secret" {
     }
 }
 
+test "a silent machine is given up after five seconds, but not for our own pause" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.start(2)?
+        n.run(300)?
+        // Both stand still for a while, as when the whole computer sleeps.
+        n.now += 20 * SECOND
+        n.run(500)?
+        assert n.full(2)
+        for x in n.boxes[0].wire.stats() { if x.0 == "wire_links_lost" { assert x.1 == 0 } }
+        n.hung.push(1)
+        n.run(4_000)?
+        assert n.boxes[0].wire.linked(2, .Read)
+        n.run(3_000)?
+        assert !n.boxes[0].wire.linked(2, .Read) && !n.boxes[0].wire.linked(2, .Upload)
+        for i in 0..2u64 { n.kill(i) }
+    }
+}
+
+test "a release that can't read the cluster's formats is told so" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let n = Net.new()
+        let s = cluster(2, 1)
+        s.level = 2
+        let c = config(1, PORT + 1, Door.none())
+        c.level = 2
+        n.add(move c, s)?
+        n.add(config(2, PORT + 2, Door.none()), s)?
+        n.run(3_000)?
+        assert !n.boxes[0].wire.linked(2, .Read) && n.boxes[1].told("too old")
+        for i in 0..2u64 { n.kill(i) }
+    }
+}
+
 test "holding a class stops only that class" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
         let n = Net.start(2)?
