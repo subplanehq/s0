@@ -1,0 +1,565 @@
+/// One round over all buckets, and what the operator can order.
+namespace migrate
+
+/// Settings that must be there before the objects come, and those that must not act before the end.
+priv const EARLY: [str; 4] = ["migrate", "versioning", "object-lock", "encryption"]
+priv const LATE: [str; 4] = ["lifecycle", "policy", "tagging", "cors"]
+/// These speak of other servers. The operator sets them again.
+priv const LEFT: [str; 2] = ["notification", "replication"]
+/// Clients that may wait for a key at the same time.
+priv const FETCHES: u64 = 64
+
+/// Names this move in the bucket setting, so that buckets of an earlier one aren't taken for its own.
+priv fn token(s: Saved) -> Vec<u8> { std.bytes.of_str("${s.at_ms}") }
+
+priv fn begin(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    if a.trial.is_some() && a.next.is_none() { start_pass(mut a, .Check, now); names(mut a, now, mut out); return }
+    let s = if a.next is .Some(n) { n.clone() } else if a.saved is .Some(o) && !over(o.phase) { o.clone() } else { rest(mut a, now, 5 * SECOND); return }
+    let kind: Kind = match s.phase { .Copy | .Final => if a.pass.kind is .Late { .Late } else { .Compare }, .Ready | .Back => .Push, .Cutover => .Cut, .WentBack | .Done => .Compare }
+    start_pass(mut a, kind, now)
+    a.pass.frozen = s.phase is .Final
+    a.stage = .Save
+    let seed = draw(mut a)
+    let body = crypt.seal_doc(a.ring, SPACE, NAME, s.encode(), seed)
+    a.next = .Some(move s)
+    let _ = commit(mut a, PASS, .PutDoc { space: SPACE, name: NAME, body: move body, if_ver: .None }, now, mut out)
+}
+priv fn start_pass(mut a: Migrate, move kind: Kind, now: base.Now) {
+    let p = no_pass(kind)
+    p.began = now.mono
+    a.last = std.mem.replace(mut a.pass, move p)
+}
+priv fn over(p: Phase) -> bool { p is .WentBack | .Done }
+
+/// Drops the pass. Clients that wait for a key go on waiting.
+priv fn cancel(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    let gone: Vec<u64> = []
+    for id in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(id) else { continue }; if t.waiters.is_empty() { gone.push(id) } }
+    for id in gone { if a.tasks.remove(id) is .Some(t) { for x in t.asks { drop_ask(mut a, x, mut out) } } }
+    let asks: Vec<u64> = []
+    for id in a.asks.keys_view() { let .Some(k) = a.asks.get_view(id) else { continue }; if k.who == PASS { asks.push(id) } }
+    for id in asks { let _ = a.asks.remove(id) }
+    rest(mut a, now, 0)
+}
+/// The pass can't go on. The next one begins anew.
+priv fn halt(mut a: Migrate, why: str, now: base.Now, mut out: base.Out) {
+    a.trouble = why.clone()
+    if a.pass.kind is .Check {
+        if a.trial is .Some(t) { out.reply(t.1, t.2, .AdminRsp { r: refused(502, why) }) }
+        a.trial = .None
+    }
+    cancel(mut a, now, mut out)
+    a.due = now.mono + 10 * SECOND
+}
+
+priv fn names(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    a.stage = .Names
+    if a.pass.kind is .Late | .Push | .Cut {
+        // The last comparison wrote down which buckets are part of the move.
+        a.pass.names = if a.saved is .Some(s) { s.buckets.clone() } else { [] }
+        return next_bucket(mut a, now, mut out)
+    }
+    let known: Vec<str> = if !(a.pass.kind is .Check) && a.saved is .Some(s) { s.buckets.clone() } else { [] }
+    if known.is_empty() { let _ = ask_old(mut a, PASS, want("GET", "", [], []), now); return }
+    a.pass.names = move known
+    next_bucket(mut a, now, mut out)
+}
+
+priv fn next_bucket(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    a.pass.old = no_side()
+    a.pass.here = no_side()
+    a.pass.olds = []
+    a.pass.heres = []
+    a.pass.hidden_at = 0
+    a.pass.b = .None
+    a.pass.sets = []
+    if a.pass.names.is_empty() {
+        // What is still under way decides when the pass ends.
+        a.pass.name = ""
+        a.stage = .Merge
+        a.go = true
+        return
+    }
+    a.pass.name = a.pass.names[0].clone()
+    a.pass.names.drop_front(1)
+    if a.pass.kind is .Compare | .Check {
+        a.stage = .Locks
+        let _ = ask_old(mut a, PASS, want("GET", a.pass.name, [], [("object-lock", "")]), now)
+    } else { here(mut a, now, mut out) }
+}
+priv fn here(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    a.stage = .Here
+    let _ = ask_meta(mut a, PASS, .GetBucket { name: a.pass.name.clone() }, now, mut out)
+}
+priv fn skip(mut a: Migrate, why: str, now: base.Now, mut out: base.Out) {
+    problem(mut a, "${a.pass.name}: $why")
+    next_bucket(mut a, now, mut out)
+}
+priv fn set_bucket(mut a: Migrate, name: str, doc: Vec<u8>, now: base.Now, mut out: base.Out) {
+    let _ = commit(mut a, PASS, .SetBucket { name: a.pass.name.clone(), setting: name.clone(), doc: doc.clone() }, now, mut out)
+}
+
+priv fn strings(list: [str]) -> Vec<str> { let v: Vec<str> = []; for s in list { v.push(s.clone()) }; v }
+
+/// The next setting. After the last one, the bucket is looked up again, because the objects depend on them.
+priv fn set_next(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    a.stage = .Set
+    if a.pass.sets.is_empty() {
+        match a.pass.kind {
+            .Compare => here(mut a, now, mut out),
+            _ => next_bucket(mut a, now, mut out),
+        }
+        return
+    }
+    let name = a.pass.sets[0].clone()
+    let .Some(b) = a.pass.b else { return }
+    if name == "migrate" {
+        let .Some(s) = a.saved else { return }
+        if a.flaw == .NoMarks || bucket.setting(b, "migrate") == .Some(token(s)) { a.pass.sets.drop_front(1); a.go = true; return }
+        set_bucket(mut a, "migrate", token(s), now, mut out)
+        a.pass.acts += 1
+        return
+    }
+    if name == "object-lock" { copy_setting(mut a, name, if a.pass.old_locks { a.pass.lock_doc.clone() } else { [] }, now, mut out); return }
+    let _ = ask_old(mut a, PASS, want("GET", a.pass.name, [], [(name, "")]), now)
+}
+
+priv fn setting_on(mut a: Migrate) { a.stage = .Set; a.go = true }
+
+/// `doc` is what the old server has, or empty.
+priv fn copy_setting(mut a: Migrate, name: str, doc: Vec<u8>, now: base.Now, mut out: base.Out) {
+    let .Some(b) = a.pass.b else { return }
+    a.pass.sets.drop_front(1)
+    let new: Vec<u8> = doc.clone()
+    if name == "versioning" && !doc.is_empty() {
+        // MinIO adds elements of its own.
+        let n = try { bucket.read(doc)? } catch { std.Malformed { .. } => bucket.leaf("", "") }
+        new = match n.get_text("Status") {
+            .Some(s) => bucket.Node { name: "VersioningConfiguration", text: "", kids: [bucket.leaf("Status", s)] }.write(),
+            .None => [],
+        }
+    }
+    if new.is_empty() { return setting_on(mut a) }
+    if bucket.one_of(LEFT, name) {
+        let n = try { bucket.read(new)? } catch { std.Malformed { .. } => bucket.leaf("", "") }
+        if !n.kids.is_empty() { problem(mut a, "${a.pass.name}: its $name settings don't move. Set them again on s0") }
+        return setting_on(mut a)
+    }
+    match bucket.check(name, new, b, "s0") {
+        .Err(f) => problem(mut a, "${a.pass.name}: its $name settings can't move: ${told_by(f)}"),
+        .Ok(d) => if !(a.pass.kind is .Check) && bucket.setting(b, name) != .Some(d.clone()) {
+            set_bucket(mut a, name, d, now, mut out)
+            a.pass.acts += 1
+            return
+        }
+    }
+    setting_on(mut a)
+}
+priv fn told_by(f: base.Fault) -> str { if f is .S3 { code, detail } { if detail.is_empty() { code.clone() } else { "$code, $detail" } } else { f.code() } }
+
+priv fn on_pass(mut a: Migrate, got: Got, now: base.Now, mut out: base.Out) {
+    match got {
+        .Lost { why } => halt(mut a, why, now, mut out),
+        .Blob { .. } => {}
+        .Meta { r } => match r {
+            .Failed { fault } => {
+                let code = fault.code()
+                if (a.stage is .Here) && code == "NoSuchBucket" {
+                    if !(a.pass.kind is .Compare) { return skip(mut a, "the bucket is gone on s0", now, mut out) }
+                    a.stage = .Create
+                    let owner = if a.saved is .Some(s) { s.who.clone() } else { "" }
+                    let _ = commit(mut a, PASS, .CreateBucket { name: a.pass.name.clone(), owner, locks: a.pass.old_locks }, now, mut out)
+                } else if a.stage is .Set { problem(mut a, "${a.pass.name}: s0 refuses its ${a.pass.sets[0]} settings: ${told_by(fault)}"); if a.pass.sets[0] == "migrate" { a.pass.sets.drop_front(1) }; setting_on(mut a) }
+                else { halt(mut a, "s0 can't do it right now: ${told_by(fault)}", now, mut out) }
+            }
+            .Done { pos, .. } => match a.stage {
+                .Save => saved(mut a, pos, now, mut out),
+                .Create => { a.pass.acts += 1; here(mut a, now, mut out) }
+                .Set => {
+                    if a.pass.kind is .Cut { a.stage = .Merge; a.go = true; return }
+                    if !a.pass.sets.is_empty() && a.pass.sets[0] == "migrate" { a.pass.sets.drop_front(1); a.stage = .Here; let _ = ask_meta(mut a, PASS, .GetBucket { name: a.pass.name.clone() }, now, mut out); return }
+                    // Later settings are judged by the earlier ones.
+                    here(mut a, now, mut out)
+                }
+                _ => {}
+            },
+            .Bucket { bucket: b } if a.stage is .Here => found_bucket(mut a, b, now, mut out),
+            .Page { page } => {
+                if a.stage is .Empty {
+                    if !page.rows.is_empty() { return skip(mut a, "s0 already has a bucket with this name, and it isn't empty", now, mut out) }
+                    a.pass.sets = strings(EARLY)
+                    return setting_on(mut a)
+                }
+                a.pass.here.asked = false
+                a.pass.here.done = !page.more
+                a.pass.here.next_key = page.next.clone()
+                a.pass.here.next_id = page.next_id.clone()
+                a.pass.heres.drop_front(a.pass.here.at)
+                a.pass.here.at = 0
+                for x in page.rows { a.pass.heres.push(x.clone()) }
+                a.go = true
+            }
+            _ => {}
+        },
+        .Old { r } => on_pass_old(mut a, r, now, mut out),
+    }
+}
+
+priv fn found_bucket(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: base.Out) {
+    let first = a.pass.b.is_none()
+    a.pass.b = .Some(b.clone())
+    match a.pass.kind {
+        .Compare => {
+            let .Some(s) = a.saved else { return }
+            let own = bucket.setting(b, "migrate") == .Some(token(s)) || a.flaw == .NoMarks
+            if first && !own {
+                a.stage = .Empty
+                let _ = ask_meta(mut a, PASS, .List { q: base.ListReq { kind: .Versions, bucket: b.name.clone(), prefix: [], delimiter: [], after: [], after_id: "", max: 1 }, docs: 0 }, now, mut out)
+            } else if first { a.pass.sets = strings(EARLY); setting_on(mut a) }
+            else if !a.pass.sets.is_empty() { setting_on(mut a) }
+            else { a.pass.ours.push(b.name.clone()); a.stage = .Merge; a.go = true }
+        }
+        .Late => { if first { a.pass.sets = strings(LATE) }; setting_on(mut a) }
+        .Cut => { a.stage = .Set; set_bucket(mut a, "migrate", [], now, mut out) }
+        _ => { a.stage = .Merge; a.go = true }
+    }
+}
+
+priv fn on_pass_old(mut a: Migrate, r: base.HttpReply, now: base.Now, mut out: base.Out) {
+    let ok = r.status == 200
+    match a.stage {
+        .Hidden => {
+            if !ok { return halt(mut a, "the list of hidden keys ${a.pass.lists[0]} can't be read: ${refusal(r)}", now, mut out) }
+            let keys = try { read_hidden(r.body)? } catch { std.Malformed { at } => return halt(mut a, "line ${at + 1} of the list of hidden keys ${a.pass.lists[0]} isn't a bucket and a key", now, mut out) }
+            a.pass.hidden.append_move(move keys)
+            a.pass.lists.drop_front(1)
+            hidden(mut a, now, mut out)
+        }
+        .Names => {
+            if !ok { return halt(mut a, "the old server doesn't list its buckets: ${refusal(r)}", now, mut out) }
+            a.pass.names = try { read_buckets(r.body)? } catch { std.Malformed { .. } => return halt(mut a, "the old server's list of buckets can't be read", now, mut out) }
+            next_bucket(mut a, now, mut out)
+        }
+        .Locks => {
+            let code = if ok { "" } else { refusal(r) }
+            if code == "NoSuchBucket" { return skip(mut a, "the old server has no such bucket", now, mut out) }
+            if !ok && r.status != 404 && r.status != 501 { return skip(mut a, "the old server doesn't show its settings: $code", now, mut out) }
+            if !bucket.valid_name(a.pass.name) { return skip(mut a, "s0 doesn't allow this name", now, mut out) }
+            a.pass.old_locks = ok
+            a.pass.lock_doc = r.body.clone()
+            if a.pass.kind is .Check {
+                a.pass.b = .Some(base.Bucket { id: 0, name: a.pass.name.clone(), owner: "", created_ms: 0, settings: [], versioning: if ok { .On } else { .Never }, locks: ok })
+                a.pass.sets = []
+                for s in EARLY { if s != "migrate" { a.pass.sets.push(s.clone()) } }
+                for s in LATE { a.pass.sets.push(s.clone()) }
+                for s in LEFT { a.pass.sets.push(s.clone()) }
+                setting_on(mut a)
+            } else { here(mut a, now, mut out) }
+        }
+        .Set => {
+            if !ok && r.status != 404 && r.status != 501 { problem(mut a, "${a.pass.name}: the old server doesn't show its ${a.pass.sets[0]} settings: ${refusal(r)}") }
+            copy_setting(mut a, a.pass.sets[0].clone(), if ok { r.body.clone() } else { [] }, now, mut out)
+        }
+        .Merge => {
+            if !ok { return halt(mut a, "the old server doesn't list ${a.pass.name}: ${refusal(r)}", now, mut out) }
+            let p = try { read_page(r.body)? } catch { std.Malformed { .. } => return halt(mut a, "a listing of ${a.pass.name} on the old server can't be read", now, mut out) }
+            a.pass.old.asked = false
+            a.pass.old.done = !p.more
+            a.pass.old.next = p.next
+            a.pass.old.next_id = p.next_vid
+            a.pass.olds.drop_front(a.pass.old.at)
+            a.pass.old.at = 0
+            for x in p.rows { a.pass.olds.push(x.clone()) }
+            step(mut a, now, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Lines of `bucket/key`, the key percent-encoded, because it may hold anything. The script `hidden.sh` writes them.
+pub fn read_hidden(body: [u8]) -> Vec<(str, Vec<u8>)> fails { std.Malformed } {
+    let text = std.text.from_utf8_slice(body)?
+    let out: Vec<(str, Vec<u8>)> = []
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if !line.is_empty() {
+            let at = line.find("/") ?? (fail std.Malformed { at: n })
+            let key = try { std.enc.percent_decode_bytes(std.bytes.of_str(line[(at + 1)..]))? } catch { std.Malformed { .. } => fail std.Malformed { at: n } }
+            if at == 0 || key.is_empty() || key.len() > base.KEY_MAX { fail std.Malformed { at: n } }
+            out.push((line[..at].clone(), move key))
+        }
+        n += 1
+    }
+    out
+}
+priv fn hidden(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    if a.pass.lists.is_empty() { return names(mut a, now, mut out) }
+    a.stage = .Hidden
+    let l = a.pass.lists[0].clone()
+    let at = l.find("/") ?? 0
+    let _ = ask_old(mut a, PASS, want("GET", l[..at].clone(), std.bytes.of_str(l[(at + 1)..].clone()), []), now)
+}
+
+/// The state is safe, and `pos` is where this pass begins.
+priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
+    a.saved = std.mem.replace(mut a.next, .None)
+    a.pass.pos = pos
+    for w in std.mem.take(mut a.waiting) { out.reply(w.0, w.1, .AdminRsp { r: base.AdminRsp { status: 200, json: status(a) } }) }
+    let .Some(s) = a.saved else { return }
+    if over(s.phase) { return rest(mut a, now, 5 * SECOND) }
+    if a.pass.kind is .Compare { a.pass.lists = s.hidden.clone(); hidden(mut a, now, mut out) } else { names(mut a, now, mut out) }
+}
+
+// ---- Comparing
+
+priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.waiters.is_empty() { n += 1 } }; n }
+
+/// Goes on with what needs no answer from anyone. In a loop, so that it doesn't matter how much there is.
+priv fn drive(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    while a.go {
+        a.go = false
+        if a.stage is .Set { if !waits_for(a, PASS) { set_next(mut a, now, mut out) } } else { step(mut a, now, mut out) }
+    }
+}
+
+/// Starts work on the next keys, as far as there is room. Called whenever something is finished.
+priv fn step(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    while a.stage is .Merge {
+        let busy = pass_tasks(a)
+        if a.pass.name.is_empty() { if busy == 0 { end_pass(mut a, now, mut out) }; return }
+        if busy >= WINDOW { return }
+        let .Some(b) = a.pass.b else { return }
+        let both = a.pass.kind is .Compare
+        let old_dry = a.pass.old.at >= a.pass.olds.len()
+        let here_dry = a.pass.here.at >= a.pass.heres.len()
+        if both && old_dry && !a.pass.old.done { more_old(mut a, now, mut out); if here_dry && !a.pass.here.done { more_here(mut a, now, mut out) }; return }
+        if here_dry && !a.pass.here.done { more_here(mut a, now, mut out); return }
+        if here_dry && (!both || old_dry) {
+            // Now the keys that the listing left out.
+            if both && next_hidden(mut a, b, now, mut out) { continue }
+            next_bucket(mut a, now, mut out)
+            return
+        }
+        if !both { one_row(mut a, b, now, mut out); continue }
+        let key: Vec<u8> = if old_dry { a.pass.heres[a.pass.here.at].key.clone() } else if here_dry { a.pass.olds[a.pass.old.at].key.clone() } else {
+            let x = a.pass.olds[a.pass.old.at].key.clone()
+            let y = a.pass.heres[a.pass.here.at].key.clone()
+            if std.bytes.cmp(x, y) is .Greater { move y } else { move x }
+        }
+        // All versions of the key, on both sides.
+        let i = a.pass.old.at
+        while i < a.pass.olds.len() && a.pass.olds[i].key == key { i += 1 }
+        if i == a.pass.olds.len() && !a.pass.old.done { more_old(mut a, now, mut out); return }
+        let j = a.pass.here.at
+        while j < a.pass.heres.len() && a.pass.heres[j].key == key { j += 1 }
+        if j == a.pass.heres.len() && !a.pass.here.done { more_here(mut a, now, mut out); return }
+        let rows = a.pass.olds.slice(a.pass.old.at, i)
+        let have: Vec<Have> = []
+        for x in a.pass.heres.slice(a.pass.here.at, j) { have.push(have_of(x.obj)) }
+        a.pass.old.at = i
+        a.pass.here.at = j
+        a.pass.keys += 1
+        match plan(rows, have) {
+            .Same => {}
+            .Theirs => a.pass.theirs += 1,
+            .Do { acts } => spawn(mut a, new_task(b, key, acts), now, mut out),
+        }
+    }
+}
+priv fn more_old(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    if a.pass.old.asked { return }
+    let w = try { list_want(a.pass.name, [], a.pass.old.next, a.pass.old.next_id, PAGE.to_u64(), plain(a))? } catch { std.Malformed { .. } => return halt(mut a, "the old server's listing can't be followed", now, mut out) }
+    a.pass.old.asked = true
+    let _ = ask_old(mut a, PASS, move w, now)
+}
+priv fn more_here(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    if a.pass.here.asked { return }
+    a.pass.here.asked = true
+    let q = base.ListReq { kind: .Versions, bucket: a.pass.name.clone(), prefix: [], delimiter: [], after: a.pass.here.next_key.clone(), after_id: a.pass.here.next_id.clone(), max: PAGE }
+    let _ = ask_meta(mut a, PASS, .List { q: move q, docs: 0 }, now, mut out)
+}
+/// Starts on the next hidden key of this bucket, if there is one.
+priv fn next_hidden(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: base.Out) -> bool {
+    while a.pass.hidden_at < a.pass.hidden.len() {
+        let h = a.pass.hidden[a.pass.hidden_at].clone()
+        a.pass.hidden_at += 1
+        if h.0 != a.pass.name { continue }
+        a.pass.keys += 1
+        spawn(mut a, new_task(b, h.1, [.Look]), now, mut out)
+        return true
+    }
+    false
+}
+/// Passes that look at s0 alone.
+priv fn one_row(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: base.Out) {
+    let x = a.pass.heres[a.pass.here.at].clone()
+    a.pass.here.at += 1
+    if !x.latest { return }
+    a.pass.keys += 1
+    let .Some(s) = a.saved else { return }
+    if a.pass.kind is .Cut {
+        if x.obj.deleted && (b.versioning is .Never) { spawn(mut a, new_task(b, x.key, [.Unmark]), now, mut out) }
+    } else if x.obj.owner != IMPORT && x.obj.pos > s.pushed { spawn(mut a, new_task(b, x.key, [.Push]), now, mut out) }
+}
+
+priv fn end_pass(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    a.n.passes += 1
+    let p = a.pass.kind
+    let took = now.mono - a.pass.began
+    let fine = a.pass.faults == 0 && (a.pass.stuck == 0 || accepts(a))
+    let clean = fine && a.pass.acts == 0
+    if a.pass.faults == 0 { a.trouble = "" }
+    let slow = std.num.clamp(9 * took, 60 * SECOND, 3600 * SECOND)
+    if p is .Check {
+        if a.trial is .Some(t) { out.reply(t.1, t.2, .AdminRsp { r: base.AdminRsp { status: 200, json: status(a) } }) }
+        a.trial = .None
+        return rest(mut a, now, 0)
+    }
+    let .Some(s0) = a.saved else { return rest(mut a, now, 0) }
+    let s = s0.clone()
+    let pause: u64 = if fine { 0 } else { 10 * SECOND }
+    match p {
+        .Compare => {
+            if s.phase is .Copy { pause = slow }
+            // Only the last look counts, and only if clients had stopped before it began.
+            else if clean && a.pass.frozen { s.buckets = a.pass.ours.clone(); a.pass.kind = .Late; a.next = .Some(move s) }
+        }
+        .Late => { a.pass.kind = .Compare; if fine { s.phase = .Ready; a.next = .Some(move s) } }
+        .Push => {
+            if fine { s.pushed = a.pass.pos; a.next = .Some(s.clone()) }
+            if s.phase is .Ready { pause = slow }
+            else if clean { s.phase = .WentBack; s.server.secret = ""; a.next = .Some(move s) }
+        }
+        .Cut => if fine { s.phase = .Done; s.server.secret = ""; a.next = .Some(move s) }
+        .Check => {}
+    }
+    rest(mut a, now, pause)
+}
+
+// ---- A client asks for a key
+
+priv fn fetch(mut a: Migrate, from: base.Addr, id: u64, name: str, key: Vec<u8>, now: base.Now, mut out: base.Out) {
+    let p = phase(a) ?? .Done
+    // Before the last look nobody knows what is missing. Clients shouldn't be here yet.
+    if (p is .Copy | .Final) || !a.broken.is_empty() || a.session == 0 { out.reply(from, id, .Fetched { found: false, fault: .Some(.Busy) }); return }
+    if over(p) { out.reply(from, id, .Fetched { found: false, fault: .None }); return }
+    let same: Option<u64> = .None
+    let n: u64 = 0
+    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if !t.waiters.is_empty() { n += 1; if t.key == key && t.bucket.name == name { same = .Some(i) } } }
+    if same is .Some(i) { if a.tasks.remove(i) is .Some(t0) { let t = move t0; t.waiters.push((from, id)); a.tasks.insert(i, move t) }; return }
+    if n >= FETCHES { out.reply(from, id, .Fetched { found: false, fault: .Some(.Busy) }); return }
+    let t = new_task(base.Bucket { id: 0, name: name.clone(), owner: "", created_ms: 0, settings: [], versioning: .Never, locks: false }, key, [.Fetch])
+    t.waiters = [(from, id)]
+    spawn(mut a, move t, now, mut out)
+}
+
+// ---- What the operator orders
+
+pub fn refused(code: u32, why: str) -> base.AdminRsp {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    std.json.push_str(mut b, why)
+    b.push_str("}")
+    base.AdminRsp { status: code, json: std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b)) }
+}
+priv fn arg(r: base.AdminReq, name: str) -> str { for x in r.args { if x.0 == name { return x.1.clone() } }; "" }
+priv fn listed(s: str) -> Vec<str> { let v: Vec<str> = []; for p in s.split(",") { if !p.is_empty() { v.push(p.clone()) } }; v }
+
+priv fn command(mut a: Migrate, from: base.Addr, id: u64, r: base.AdminReq, now: base.Now, mut out: base.Out) {
+    match try { order(mut a, r, now)? } {
+        .Err(x) => out.reply(from, id, .AdminRsp { r: x.clone() }),
+        .Ok(now_known) => {
+            if now_known { out.reply(from, id, .AdminRsp { r: base.AdminRsp { status: 200, json: status(a) } }); return }
+            if a.next.is_some() { a.waiting.push((from, id)) } else if a.trial is .Some(t0) { a.trial = .Some((t0.0.clone(), from, id)) }
+            cancel(mut a, now, mut out)
+        }
+    }
+}
+
+/// `true` if the answer needs nothing more than what is known.
+priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { base.AdminRsp } {
+    if r.name == "migrate.status" { return true }
+    if !a.broken.is_empty() { fail refused(500, a.broken) }
+    if a.trial.is_some() || a.next.is_some() && !(a.stage is .Rest) { fail refused(409, "Another order is being carried out. Try again in a moment.") }
+    let p = phase(a) ?? .Done
+    match r.name {
+        "migrate.check" | "migrate.start" => {
+            if !over(p) { fail refused(409, "A move is already under way. See `s0 migrate status`.") }
+            let s = Server { url: arg(r, "from"), access: arg(r, "access-key"), secret: arg(r, "secret-key"), aws_region: arg(r, "region") }
+            while s.url.ends_with("/") { s.url = s.url[..(s.url.len() - 1)].clone() }
+            if bad_url(s.url) is .Some(why) { fail refused(400, why) }
+            if s.access.is_empty() || s.secret.is_empty() { fail refused(400, "a key of the old server is missing") }
+            if s.aws_region.is_empty() { s.aws_region = "us-east-1" }
+            if r.name == "migrate.check" { a.trial = .Some((move s, a.me, 0)); return false }
+            a.n = Totals { passes: 0, copied: 0, bytes: 0, dropped: 0, unverified: 0, fetched: 0, pushed: 0 }
+            a.next = .Some(Saved { phase: .Copy, server: move s, buckets: listed(arg(r, "bucket")), hidden: [], accept: false, pushed: 0, at_ms: now.wall, who: r.who.clone(), plain: arg(r, "plain") == "yes" })
+        }
+        "migrate.freeze" => {
+            if !(p is .Copy | .Final) { fail refused(409, "There is no copy to finish.") }
+            let h = arg(r, "hidden")
+            if h.is_empty() { fail refused(400, "Say which keys MinIO hides: run hidden.sh on its disks, store the output on it, and give --hidden bucket/key. Or give --hidden none, if the old server isn't MinIO.") }
+            let lists = if h == "none" { [] } else { listed(h) }
+            for l in lists { let at = l.find("/") ?? 0; if at == 0 || at + 1 == l.len() { fail refused(400, "--hidden needs a bucket and a key, such as move/hidden.txt") } }
+            let .Some(s0) = a.saved else { fail refused(409, "There is no copy to finish.") }
+            let s = s0.clone()
+            s.phase = if a.flaw == .NoFinalCompare || (a.flaw == .TrustEarlyCopy && a.n.passes > 0) { .Ready } else { .Final }
+            s.hidden = move lists
+            s.accept = arg(r, "accept") == "yes"
+            a.next = .Some(move s)
+        }
+        "migrate.cutover" => {
+            if !(p is .Ready) { fail refused(409, "s0 doesn't have everything yet. See `s0 migrate status`.") }
+            let .Some(s0) = a.saved else { fail refused(409, "There is no move.") }
+            let s = s0.clone()
+            s.phase = .Cutover
+            a.next = .Some(move s)
+        }
+        "migrate.back" => {
+            let .Some(s0) = a.saved else { fail refused(409, "There is no move.") }
+            let s = s0.clone()
+            if p is .Ready {
+                if arg(r, "frozen") != "yes" { fail refused(400, "First stop all clients of s0. Then add --frozen yes, and the last writes go to the old server.") }
+                s.phase = if a.flaw == .RollBackEarly { .WentBack } else { .Back }
+            } else if p is .Copy | .Final { s.phase = .WentBack; s.server.secret = "" } else { fail refused(409, "The old server is out of use. There is no way back.") }
+            a.next = .Some(move s)
+        }
+        _ => fail refused(404, "There is no such command."),
+    }
+    a.pass.kind = .Compare
+    false
+}
+
+priv fn phase_name(p: Phase) -> str {
+    match p { .Copy => "copying", .Final => "finishing", .Ready => "ready", .Cutover => "cutting over", .Back => "going back", .WentBack => "went back", .Done => "done" }
+}
+/// What to do next, in words.
+priv fn hint(a: Migrate) -> str {
+    if !a.broken.is_empty() { return a.broken.clone() }
+    match phase(a) ?? (return "Nothing moves. Start with `s0 migrate start`.") {
+        .Copy => if a.n.passes == 0 { "The first copy is being made. Clients go on using the old server." } else { "The copy is kept up to date. When you are ready, stop all writes to the old server and run `s0 migrate freeze`." },
+        .Final => if (a.last.stuck > 0 || a.pass.stuck > 0) && !accepts(a) { "Some things can't move, see `problems`. Fix them, or run `s0 migrate freeze` again with --accept yes to go on without them." } else { "Keep the old server free of writes. s0 compares until nothing differs." },
+        .Ready => "Clients can use s0 now. New writes also go to the old server from time to time. End with `s0 migrate cutover`, or return with `s0 migrate back`.",
+        .Cutover => "The old server is being let go.",
+        .Back => "Keep clients of s0 stopped. The last writes go to the old server.",
+        .WentBack => "Clients can use the old server again.",
+        .Done => "The move is complete. The old server isn't needed any more.",
+    }
+}
+priv fn text(mut b: std.bytes.Bytes, k: str, v: str) { b.push_str(",\"$k\":"); std.json.push_str(mut b, v) }
+pub fn status(a: Migrate) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"phase\":")
+    std.json.push_str(mut b, if phase(a) is .Some(p) { phase_name(p) } else { "none" })
+    text(mut b, "next", hint(a))
+    text(mut b, "from", server(a).url)
+    if !a.trouble.is_empty() { text(mut b, "trouble", a.trouble) }
+    let now = if a.stage is .Rest { a.pass.keys } else { a.last.keys }
+    b.push_str(",\"passes\":${a.n.passes},\"keys\":$now,\"keys_this_pass\":${a.pass.keys},\"copied\":${a.n.copied},\"bytes\":${a.n.bytes},\"removed\":${a.n.dropped},\"unverified\":${a.n.unverified},\"kept_from_s0\":${std.num.max(a.pass.theirs, a.last.theirs)},\"fetched\":${a.n.fetched},\"sent_back\":${a.n.pushed}")
+    // A pass that has only begun knows little. Then the one before says more.
+    let same = a.stage is .Rest || a.pass.stuck > 0 || a.pass.kind is .Check
+    b.push_str(",\"problem_count\":${if same { a.pass.stuck } else { a.last.stuck }},\"problems\":[")
+    let list = if same { a.pass.problems.clone() } else { a.last.problems.clone() }
+    for i in 0..list.len() { if i > 0 { b.push_str(",") }; std.json.push_str(mut b, list[i]) }
+    b.push_str("]}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b))
+}
