@@ -110,7 +110,7 @@ priv fn seal(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd) need
     // A start trusts the list, so it must not land before the records.
     sync_log(mut w, log)?
     let i = g.to_u64()
-    let list = put_list(w.streams[s].entries, w.segs[i].no, w.site.key)
+    let list = put_list(w.streams[s].entries, w.segs[i].no, w.site.mark(i))
     put_at(log, (i + 1) * w.site.segment - list.len(), list)?
     w.counts.lists += list.len()
     w.segs[i].state = .Full
@@ -131,7 +131,7 @@ priv fn begin(mut w: Writer, s: u64, v: Shared<Mutex<View>>) fails { NoRoom } {
     w.segs[i] = Seg { no, state: .Open, live: 0, all: 0, dead: 0 }
     let t = Stream.new()
     t.seg = .Some(g)
-    t.buf.push_bytes(put_seg(SegHead { no, free: false, moved: s == 1 }, w.site.key))
+    t.buf.push_bytes(put_seg(SegHead { no, free: false, moved: s == 1 }, w.site.mark(i)))
     t.fill = base.BLOCK / UNIT
     w.streams[s] = move t
     Shared.with_mutex(v) { mut x => x.segs[i] = SegNote { no, open: true } }
@@ -152,7 +152,7 @@ priv fn append(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd, id
     let g = (w.streams[s].seg ?? 0).to_u64()
     let at = w.streams[s].fill.to_u32()
     let no = w.segs[g].no
-    let key = w.site.key
+    let key = w.site.mark(g)
     let r = Rec { batch: w.streams[s].batch, ..what }
     put_rec(mut w.streams[s].buf, r, no, at, key, head, data)
     w.streams[s].fill += units
@@ -297,7 +297,7 @@ priv fn entry_at(site: Site, log: std.os.Fd, g: u64, no: u64, at: u64) -> Option
     // The head may be longer than a block. Then its checksum needs all of it.
     let want = HEAD + std.bytes.load_u32_le(b.view_of(), 36).to_u64()
     if want > base.BLOCK && want <= 131072 { b = try { get_at(log, g * site.segment + at * UNIT, want)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.zeroed(base.BLOCK) } }
-    if get_rec(b.view_of(), no, at.to_u32(), site.key) is .Some(r) {
+    if get_rec(b.view_of(), no, at.to_u32(), site.mark(g)) is .Some(r) {
         if !(r.kind is .Lost) && unpack_head(rec_head(b.view_of(), r)) is .Some(h) {
             return .Some(Entry { id: h.blob.id, order: r.order, ext: r.ext, at: at.to_u32(), units: rec_units(r).to_u32(), len: r.len, kind: r.kind, shard: r.shard })
         }
