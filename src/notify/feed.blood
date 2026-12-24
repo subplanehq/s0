@@ -33,7 +33,7 @@ pub enum News {
     Nothing
     Lost
     Targets { docs: Vec<base.Doc> }
-    Events { events: Vec<base.Event>, buckets: Vec<(str, Option<base.Bucket>)> }
+    Events { events: Vec<base.Event>, buckets: Map<str, Option<base.Bucket>> }
 }
 
 pub struct Feed {
@@ -54,7 +54,9 @@ pub struct Feed {
     pub heard: u64
     pub leads_since: u64
     fresh: Vec<base.Event>
-    buckets: Vec<(str, Option<base.Bucket>)>
+    /// The events before this one have their bucket in `buckets`.
+    next: u64
+    buckets: Map<str, Option<base.Bucket>>
     looked: u64
     order: Line
     left: Map<u64, u32>
@@ -62,7 +64,7 @@ pub struct Feed {
 
 pub fn Feed.new(me: base.Addr, queue: base.Queue) -> Feed {
     Feed { me, flaw: .None, queue, now: base.Now { mono: 0, wall: 0 }, stage: .Rest, due: 0, asked: 0, since: 0, last_id: 0, read: 0, acked: 0, newest: 0, ack_id: 0, ack_since: 0,
-        heard: 0, leads_since: 0, fresh: [], buckets: [], looked: 0, order: Line.new(), left: Map.new() }
+        heard: 0, leads_since: 0, fresh: [], next: 0, buckets: Map.new(), looked: 0, order: Line.new(), left: Map.new() }
 }
 
 pub fn Feed.next_id(mut f: Feed) -> u64 { f.last_id += 1; f.last_id }
@@ -84,7 +86,8 @@ priv fn Feed.rest(mut f: Feed, pause: u64) {
     f.stage = .Rest
     f.asked = 0
     f.fresh = []
-    f.buckets = []
+    f.next = 0
+    f.buckets = Map.new()
     f.due = f.now.mono + pause
 }
 priv fn Feed.give_up(mut f: Feed) -> News {
@@ -113,11 +116,10 @@ pub fn Feed.oldest(f: Feed) -> Option<u64> { f.order.first() }
 pub fn Feed.hurry(mut f: Feed) { f.due = 0; f.looked = 0 }
 
 priv fn Feed.next_bucket(mut f: Feed, mut out: base.Out) -> News {
-    for e in f.fresh {
-        if f.buckets.any({ b => b.0 == e.bucket }) { continue }
-        let name = e.bucket.clone()
-        f.ask(.Buckets, .GetBucket { name }, mut out)
-        return .Nothing
+    while f.next < f.fresh.len() {
+        let name = f.fresh[f.next].bucket.clone()
+        if !f.buckets.contains(name) { f.ask(.Buckets, .GetBucket { name }, mut out); return .Nothing }
+        f.next += 1
     }
     let events = std.mem.take(mut f.fresh)
     let buckets = std.mem.take(mut f.buckets)
@@ -146,14 +148,15 @@ pub fn Feed.hear(mut f: Feed, now: base.Now, id: u64, r: base.MetaRsp, mut out: 
         .Events { events } if f.stage is .Events => {
             f.lead()
             f.fresh = events.clone()
-            f.buckets = []
+            f.next = 0
+            f.buckets = Map.new()
             f.next_bucket(mut out)
         }
-        .Bucket { bucket: b } if f.stage is .Buckets => { f.buckets.push((b.name.clone(), .Some(b.clone()))); f.next_bucket(mut out) }
+        .Bucket { bucket: b } if f.stage is .Buckets => { f.buckets.insert(b.name.clone(), .Some(b.clone())); f.next_bucket(mut out) }
         .Failed { fault } => match fault {
             .NotLeader { .. } => f.give_up(),
             .S3 { code, .. } if code == "NoSuchBucket" && (f.stage is .Buckets) => {
-                for e in f.fresh { if !f.buckets.any({ b => b.0 == e.bucket }) { f.buckets.push((e.bucket.clone(), .None)); break } }
+                f.buckets.insert(f.fresh[f.next].bucket.clone(), .None)
                 f.next_bucket(mut out)
             }
             _ => { f.rest(PAUSE); .Nothing }

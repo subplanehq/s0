@@ -75,9 +75,9 @@ pub fn sessions(from: u64, to: u64) -> Vec<u64> {
     out
 }
 
-priv fn to_meta(mut a: Gc, now: base.Now, r: base.MetaReq, mut out: base.Out) {
+priv fn to_meta(mut a: Gc, now: base.Now, move r: base.MetaReq, mut out: base.Out) {
     let to = meta_at(a)
-    let id = ask(mut a, now, to, .Sweep, .MetaReq { r: r.clone() }, mut out)
+    let id = ask(mut a, now, to, .Sweep, .MetaReq { r: move r }, mut out)
     let _ = a.sweep.open.insert(id)
 }
 
@@ -124,10 +124,11 @@ priv fn save(mut a: Gc, now: base.Now, mut out: base.Out) {
     to_meta(mut a, now, .Commit { req: base.ReqId { session: 0, seq: a.last_id + 1, client: (0, 0) }, docs: 0, change: move change }, mut out)
 }
 
-priv fn on_sweep(mut a: Gc, now: base.Now, m: base.Mail, mut out: base.Out) {
+priv fn on_sweep(mut a: Gc, now: base.Now, move m: base.Mail, mut out: base.Out) {
     let known = a.sweep.open.remove(m.id)
-    match m.msg {
-        .DiskRsp { r } => on_disk(mut a, now, m.id, r, mut out),
+    let id = m.id
+    match move m.msg {
+        .DiskRsp { r } => on_disk(mut a, now, id, move r, mut out),
         .BlobRsp { r } => {
             if !(a.sweep.stage is .Free) { return }
             if !(r is .Freed) { a.sweep.short = true }
@@ -257,22 +258,22 @@ priv fn next_range(mut a: Gc, now: base.Now, mut out: base.Out) {
     save(mut a, now, mut out)
 }
 
-priv fn on_disk(mut a: Gc, now: base.Now, id: u64, r: base.DiskRsp, mut out: base.Out) {
+priv fn on_disk(mut a: Gc, now: base.Now, id: u64, move r: base.DiskRsp, mut out: base.Out) {
     if a.sweep.stage is .Free {
         if !(r is .Ok) { a.sweep.short = true }
         freed(mut a, now)
         return
     }
     if !(a.sweep.stage is .Walk) { return }
-    for i in 0..a.sweep.walkers.len() {
-        if a.sweep.walkers[i].ask != id { continue }
-        match r {
-            .Holds { shards, more } if !(more && shards.is_empty()) => {
-                a.sweep.walkers[i].got = .Some(shards.clone())
-                a.sweep.walkers[i].more = more
-            }
-            _ => { a.sweep.walkers[i].over = true; a.sweep.silent.push(a.sweep.walkers[i].disk); a.sweep.short = a.flaw != .SkipSilent }
+    let i: u64 = 0
+    while i < a.sweep.walkers.len() && a.sweep.walkers[i].ask != id { i += 1 }
+    if i == a.sweep.walkers.len() { return }
+    match move r {
+        .Holds { shards, more } if !(more && shards.is_empty()) => {
+            a.sweep.walkers[i].got = .Some(move shards)
+            a.sweep.walkers[i].more = more
         }
+        _ => { a.sweep.walkers[i].over = true; a.sweep.silent.push(a.sweep.walkers[i].disk); a.sweep.short = a.flaw != .SkipSilent }
     }
     walked(mut a, now, mut out)
 }
@@ -287,14 +288,16 @@ priv fn walked(mut a: Gc, now: base.Now, mut out: base.Out) {
     a.sweep.judged = 0
     a.sweep.keep = Set.new()
     let where: Map<base.BlobId, u64> = Map.new()
-    for w in a.sweep.walkers {
-        let .Some(g) = w.got else { continue }
-        for h in g {
-            if h.blob.id > bound || h.blob.id >= a.sweep.end || h.blob.id <= a.sweep.at { continue }
-            if h.kind is .Piece { a.sweep.piece = std.num.max(a.sweep.piece, h.blob.id.session) }
-            if where.lookup(h.blob.id) is .Some(i) { if !a.sweep.seen[i].disks.contains(w.disk) { a.sweep.seen[i].disks.push(w.disk) }; continue }
-            where.insert(h.blob.id, a.sweep.seen.len())
-            a.sweep.seen.push(Seen { blob: h.blob, kind: h.kind, owner: h.owner.clone(), disks: [w.disk] })
+    for w in move std.mem.take(mut a.sweep.walkers) {
+        let disk = w.disk
+        let .Some(g) = move w.got else { continue }
+        for h in move g {
+            let id = h.blob.id
+            if id > bound || id >= a.sweep.end { break }
+            if h.kind is .Piece { a.sweep.piece = std.num.max(a.sweep.piece, id.session) }
+            if where.lookup(id) is .Some(i) { if !a.sweep.seen[i].disks.contains(disk) { a.sweep.seen[i].disks.push(disk) }; continue }
+            where.insert(id, a.sweep.seen.len())
+            a.sweep.seen.push(Seen { blob: h.blob, kind: h.kind, owner: move h.owner, disks: [disk] })
         }
     }
     judge(mut a, now, mut out)
@@ -310,9 +313,10 @@ priv fn unfinished(a: Gc, s: Seen) -> bool {
 priv fn judge(mut a: Gc, now: base.Now, mut out: base.Out) {
     let blobs: Vec<(base.BlobId, Vec<u8>)> = []
     while a.sweep.judged < a.sweep.seen.len() && blobs.len() < LOOK {
-        let s = a.sweep.seen[a.sweep.judged].clone()
+        let i = a.sweep.judged
+        let id = a.sweep.seen[i].blob.id
         a.sweep.judged += 1
-        if unfinished(a, s) { let _ = a.sweep.keep.insert(s.blob.id) } else { blobs.push((s.blob.id, s.owner.clone())) }
+        if unfinished(a, a.sweep.seen[i]) { let _ = a.sweep.keep.insert(id) } else { blobs.push((id, std.mem.take(mut a.sweep.seen[i].owner))) }
     }
     if blobs.is_empty() { return free(mut a, now, mut out) }
     a.sweep.stage = .Judge
@@ -326,9 +330,11 @@ priv fn free(mut a: Gc, now: base.Now, mut out: base.Out) {
         if a.sweep.keep.contains(s.blob.id) { continue }
         gone.push(s.blob)
         // `Blob` frees where the group says. A shard may also lie where the group used to be.
-        let here: Vec<u32> = []
-        if a.state.group_at(s.blob.group) is .Some(g) { for d in a.state.groups[g].disks { here.push(d) }; for d in a.state.groups[g].from { here.push(d) } }
-        for d in s.disks { if !here.contains(d) { astray.push_entry(d, s.blob.id) } }
+        let g = a.state.group_at(s.blob.group)
+        for d in s.disks {
+            if g is .Some(n) && (a.state.groups[n].disks.contains(d) || a.state.groups[n].from.contains(d)) { continue }
+            astray.push_entry(d, s.blob.id)
+        }
     }
     if gone.is_empty() || held_back(a) { return step_on(mut a, now) }
     a.sweep.stage = .Free

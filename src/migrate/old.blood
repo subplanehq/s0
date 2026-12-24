@@ -23,12 +23,30 @@ pub fn bad_url(url: str) -> Option<str> {
 }
 priv fn host_of(url: str) -> str { url[((url.find("://") ?? 0) + 3)..].clone() }
 
-pub struct Want { pub method: str, pub bucket: str, pub key: Vec<u8>, pub args: Vec<(str, str)>, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+pub struct Want { pub method: str, pub bucket: str, pub key: Vec<u8>, pub args: Vec<(str, str)>, pub headers: Vec<(str, str)>, pub body: Vec<u8>, pub md5: bool, pub lists: bool }
 pub fn want(method: str, bucket: str, key: Vec<u8>, args: Vec<(str, str)>) -> Want {
-    Want { method: method.clone(), bucket: bucket.clone(), key: key.clone(), args: args.clone(), headers: [], body: [] }
+    Want { method: method.clone(), bucket: bucket.clone(), key: key.clone(), args: args.clone(), headers: [], body: [], md5: false, lists: false }
 }
 
-pub fn call(s: Server, w: Want, now: base.Now) -> base.HttpCall {
+/// What needs time for each byte is done by the threads that make the calls: signing, hashing and reading listings.
+pub struct Job { pub id: u64, pub server: Server, pub want: Want, pub now: base.Now, pub inside: bool, pub sums: Option<Sums> }
+pub struct Done { pub id: u64, pub reply: Result<base.HttpReply, base.Unreachable>, pub sums: Option<Sums>, pub page: Option<OldPage> }
+
+pub fn work(move j: Job) -> Done needs { base.Outbound } {
+    let c = call(j.server, j.want, j.now, j.inside)
+    let reply: Result<base.HttpReply, base.Unreachable> = try { base.Outbound.call(c)? }
+    answered(move j, move reply)
+}
+pub fn answered(move j: Job, move reply: Result<base.HttpReply, base.Unreachable>) -> Done {
+    let d = Done { id: j.id, reply: move reply, sums: move j.sums, page: .None }
+    let .Ok(r) = d.reply else { return d }
+    if r.status != 200 && r.status != 206 { return d }
+    if j.want.lists { d.page = (try { read_page(r.body)? }).ok() }
+    if std.mem.replace(mut d.sums, .None) is .Some(s) { s.take(r); d.sums = .Some(move s) }
+    d
+}
+
+pub fn call(s: Server, w: Want, now: base.Now, inside: bool) -> base.HttpCall {
     let path = "/"
     if !w.bucket.is_empty() { path.push(w.bucket) }
     if !w.key.is_empty() { path.push("/"); std.enc.push_percent_bytes(mut path, w.key, .Path) }
@@ -41,7 +59,8 @@ pub fn call(s: Server, w: Want, now: base.Now) -> base.HttpCall {
     }
     let h: Vec<(str, str)> = [("host", host_of(s.url))]
     for x in w.headers { h.push(x.clone()) }
-    let head = base.Head { method: w.method.clone(), path, query, headers: move h, length: .Some(w.body.len()), peer: notify.INSIDE, tls: s.url.starts_with("https://") }
+    if w.md5 { h.push(("content-md5", std.enc.base64_str(std.crypto.md5(w.body), .Standard))) }
+    let head = base.Head { method: w.method.clone(), path, query, headers: move h, length: .Some(w.body.len()), peer: if inside { notify.INSIDE } else { "" }, tls: s.url.starts_with("https://") }
     let keys = auth.Keys { access: s.access.clone(), secret: s.secret.clone(), token: "", aws_region: s.aws_region.clone() }
     auth.sign(mut head, keys, std.enc.hex_str(std.crypto.sha256(w.body)), now)
     let url = s.url.clone()
@@ -83,7 +102,9 @@ pub fn list_want(bucket: str, prefix: Vec<u8>, after: str, after_vid: str, max: 
     if !prefix.is_empty() { args.push(("prefix", std.text.from_utf8(prefix)?)) }
     if !after_vid.is_empty() { args.push(("version-id-marker", after_vid.clone())) }
     args.push(("versions", ""))
-    want("GET", bucket, [], args)
+    let w = want("GET", bucket, [], args)
+    w.lists = true
+    w
 }
 
 priv fn plain_key(n: bucket.Node, name: str, coded: bool) -> Vec<u8> fails { std.Malformed } {
