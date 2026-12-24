@@ -1,0 +1,49 @@
+/// What cleaning costs: bytes written for each byte that was asked for, when a disk stays 75% full and
+/// shards are replaced at random. That is the worst case, real data is not that evenly mixed.
+namespace disk
+
+/// Fills the disk to `percent`, then replaces shards of `len` bytes until twice the disk's size was written.
+/// Hundredths of a byte written for each byte of records.
+priv fn cost(dir: str, cfg: Config, percent: u64, len: u64, per_batch: u64) -> u64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NotOurs } {
+    let c = Cell.of(open_with(dir, 1, cfg)?)
+    let there: Vec<u64> = []
+    let next: u64 = 1
+    let rnd: u64 = 5
+    let refused = false
+    while (Shared.with_mutex(c.v) { mut x => x.used }) * 100 < cfg.capacity * percent {
+        let reqs: Vec<base.DiskReq> = []
+        for _ in 0..per_batch { reqs.push(put(next, len)); there.push(next); next += 1 }
+        if !all_ok(c.write(reqs)) { refused = true; break }
+    }
+    let before: Counts = Shared.with_mutex(c.w) { mut w => w.counts }
+    let asked: u64 = 0
+    while !refused && asked < cfg.capacity * 2 {
+        let reqs: Vec<base.DiskReq> = []
+        for _ in 0..per_batch {
+            rnd = mix(rnd)
+            let i = (rnd >> 8) % there.len()
+            // The new version comes first, as in s0: the old blob is freed after the overwrite is confirmed.
+            reqs.push(put(next, len))
+            reqs.push(.Free { ids: [bid(there[i])] })
+            there[i] = next
+            next += 1
+            asked += len
+        }
+        if !all_ok(c.write(reqs)) { refused = true; break }
+    }
+    let after: Counts = Shared.with_mutex(c.w) { mut w => w.counts }
+    let segs = Shared.with_mutex(c.w) { mut w => w.segs.len() * w.site.segment }
+    let all = after.shards - before.shards + after.moved - before.moved + after.lists - before.lists
+    let _ = dbg("refused $refused, $len bytes, $percent% full, $per_batch at once: ${all * 100 / std.num.max(asked, 1)}% written, ${(after.moved - before.moved) * 100 / std.num.max(asked, 1)}% moved, ${(after.lists - before.lists) * 100 / std.num.max(asked, 1)}% lists, log ${segs * 100 / cfg.capacity}% of the disk, ${after.cleaned - before.cleaned} segments cleaned")
+    Cell.done(move c)
+    if refused { std.u64.MAX } else { all * 100 / std.num.max(asked, 1) }
+}
+
+/// On the real file system, because the simulated one is too slow for this much data.
+priv fn cheap(len: u64, per_batch: u64) -> bool needs { std.sys.Host } fails { std.sys.IoError, NotOurs } {
+    let t = std.test.TempDir.with_prefix("s0-cost")?
+    defer std.test.TempDir.close_quiet(move t)
+    cost(t.join("d")?, Config { capacity: 268435456, segment: 1048576, large: base.LARGE_SHARD }, 75, len, per_batch)? < 300
+}
+test "cleaning writes less than 3 bytes for each new one at 75% full, small shards" { provide { std.sys.Host } { assert cheap(4096, 128)? } }
+test "cleaning writes less than 3 bytes for each new one at 75% full, shards of 24 KB" { provide { std.sys.Host } { assert cheap(24000, 16)? } }
