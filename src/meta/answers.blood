@@ -9,10 +9,11 @@ priv struct Chunk { first: u64, n: u64, data: Vec<u8> }
 
 pub struct Answers {
     chunks: Vec<Chunk>
-    /// By `Asked`, hashed, the number of its newest answer.
-    by: Map<u64, u64>
-    /// Those that share their hash with another request.
-    clash: Vec<(Asked, u64)>
+    /// Where the newest answer to a request is: 32 bits of the request's hash, then 1 and the last 31 bits of the
+    /// answer's number, or 0. Empty until the first `find`, so a start and the followers do without. A `Map` that gains
+    /// and loses one with every change is rebuilt all the time when it is nearly full.
+    seats: Vec<u64>
+    taken: u64
     mask: u64
     last: Seen
     oldest: Option<Seen>
@@ -27,11 +28,74 @@ pub struct Answers {
 priv fn blank() -> Seen { Seen { who: Asked { a: 0, b: 0, client: false }, session: 0, seq: 0, at_ms: 0, answer: [] } }
 
 pub fn Answers.new() -> Answers {
-    Answers { chunks: [], by: Map.new(), clash: [], mask: std.u64.MAX, last: blank(), oldest: .None, at: 0, newest: 0, forgot: 0, bytes: 0 }
+    Answers { chunks: [], seats: [], taken: 0, mask: 0xffffffff, last: blank(), oldest: .None, at: 0, newest: 0, forgot: 0, bytes: 0 }
 }
 
 priv fn hashed(a: Answers, w: Asked) -> u64 {
     std.hash.mix64(w.a ^ std.hash.mix64(w.b ^ std.hash.mix64(if w.client { 1 } else { 2 }))) & a.mask
+}
+priv fn mark(h: u64, n: u64) -> u64 { h << 32 | 0x80000000 | (n & 0x7fffffff) }
+priv fn home(mark: u64, room: u64) -> u64 { ((mark >> 32) * room) >> 32 }
+priv fn after(at: u64, room: u64) -> u64 { if at + 1 == room { 0 } else { at + 1 } }
+
+/// Where `w` is, or else the free seat where it belongs.
+priv fn Answers.seat(a: Answers, w: Asked) -> u64 {
+    let h = hashed(a, w)
+    let at = home(h << 32, a.seats.len())
+    while a.seats[at] != 0 {
+        if a.seats[at] >> 32 == h && a.number(a.whose(at)) is .Some(x) && x.who == w { break }
+        at = after(at, a.seats.len())
+    }
+    at
+}
+priv fn Answers.whose(a: Answers, at: u64) -> u64 { a.newest - ((a.newest - (a.seats[at] & 0x7fffffff)) & 0x7fffffff) }
+
+priv fn Answers.sit(mut a: Answers, w: Asked, n: u64) {
+    if (a.taken + 1) * 4 > a.seats.len() * 3 { let room = a.seats.len(); a.widen(room + room / 2) }
+    let at = a.seat(w)
+    if a.seats[at] == 0 { a.taken += 1 }
+    a.seats[at] = mark(hashed(a, w), n)
+}
+/// Gives all that are here a seat.
+priv fn Answers.seat_all(mut a: Answers) {
+    a.widen((a.newest - a.forgot) * 3 / 2 + 16)
+    for i in 0..a.chunks.len() {
+        let at: u64 = 0
+        let x = blank()
+        for n in a.chunks[i].first..a.chunks[i].first + a.chunks[i].n {
+            x = try { get_seen(a.chunks[i].data, mut at, x)? } catch { std.Malformed { .. } => return }
+            if n > a.forgot { a.sit(x.who, n) }
+        }
+    }
+}
+priv fn Answers.widen(mut a: Answers, room: u64) {
+    let more: Vec<u64> = Vec.filled(room, 0u64)
+    for x in a.seats {
+        if x == 0 { continue }
+        let at = home(x, room)
+        while more[at] != 0 { at = after(at, room) }
+        more[at] = x
+    }
+    a.seats = move more
+}
+
+/// Only if answer `n` is still the newest to `w`.
+priv fn Answers.leave(mut a: Answers, w: Asked, n: u64) {
+    let room = a.seats.len()
+    let m = mark(hashed(a, w), n)
+    let free = home(m, room)
+    while a.seats[free] != m { if a.seats[free] == 0 { return }; free = after(free, room) }
+    let at = after(free, room)
+    while a.seats[at] != 0 {
+        let want = home(a.seats[at], room)
+        if (if at >= want { free >= want && free < at } else { free >= want || free < at }) {
+            a.seats[free] = a.seats[at]
+            free = at
+        }
+        at = after(at, room)
+    }
+    a.seats[free] = 0
+    a.taken -= 1
 }
 priv fn cost(x: Seen) -> u64 { x.answer.len() + SEEN_COST }
 
@@ -47,10 +111,8 @@ pub fn Answers.push(mut a: Answers, move x: Seen) {
     put_seen(mut a.chunks[i].data, a.last, x)
     a.chunks[i].n += 1
     a.bytes += cost(x)
-    let h = hashed(a, x.who)
-    let other = if a.by.get_cloned(h) is .Some(n) { if a.number(n) is .Some(y) { y.who != x.who } else { false } } else { false }
-    if !a.clash.is_empty() { a.clash.retain { c => c.0 != x.who } }
-    if other { a.clash.push((x.who, a.newest)) } else { a.by.insert(h, a.newest) }
+    let n = a.newest
+    if !a.seats.is_empty() { a.sit(x.who, n) }
     if a.oldest.is_none() {
         a.at = a.chunks[0].data.len()
         a.oldest = .Some(x.clone())
@@ -62,9 +124,8 @@ pub fn Answers.pop(mut a: Answers) -> Option<Seen> {
     let .Some(x) = std.mem.replace(mut a.oldest, .None) else { return .None }
     a.forgot += 1
     a.bytes -= cost(x)
-    let h = hashed(a, x.who)
-    if a.by.get_cloned(h) == .Some(a.forgot) { let _ = a.by.remove(h) }
-    if !a.clash.is_empty() { let gone = a.forgot; a.clash.retain { c => c.1 != gone } }
+    let gone = a.forgot
+    if !a.seats.is_empty() { a.leave(x.who, gone) }
     let from = x.clone()
     if a.forgot + 1 == a.chunks[0].first + a.chunks[0].n {
         a.chunks.drop_front(1)
@@ -76,10 +137,10 @@ pub fn Answers.pop(mut a: Answers) -> Option<Seen> {
     .Some(move x)
 }
 
-pub fn Answers.find(a: Answers, w: Asked) -> Option<Seen> {
-    for c in a.clash { if c.0 == w { return a.number(c.1) } }
-    let .Some(x) = a.number(a.by.get_cloned(hashed(a, w))?) else { return .None }
-    if x.who == w { .Some(move x) } else { .None }
+pub fn Answers.find(mut a: Answers, w: Asked) -> Option<Seen> {
+    if a.seats.is_empty() { a.seat_all() }
+    let at = a.seat(w)
+    if a.seats[at] == 0 { .None } else { a.number(a.whose(at)) }
 }
 
 priv fn Answers.number(a: Answers, n: u64) -> Option<Seen> {
@@ -139,17 +200,33 @@ pub fn Answers.load(d: [u8]) -> Answers fails { std.Malformed } {
     let at: u64 = 8
     while at < d.len() {
         if d.len() - at < 8 { fail std.Malformed { at } }
-        let n = std.bytes.load_u32_le(d, at)
+        let n = std.bytes.load_u32_le(d, at).to_u64()
         let len = std.bytes.load_u32_le(d, at + 4).to_u64()
         at += 8
-        if len > d.len() - at { fail std.Malformed { at } }
+        if n == 0 || len > d.len() - at { fail std.Malformed { at } }
+        let run = d[at..at + len]
+        let data = Vec.with_capacity<u8>(len)
+        data.push_bytes(run)
+        a.chunks.push(Chunk { first: a.newest + 1, n, data: move data })
         let from: u64 = 0
-        let x = blank()
-        for _ in 0..n {
-            x = get_seen(d[at..at + len], mut from, x)?
-            if skip > 0 { skip -= 1 } else { a.push(x.clone()) }
+        if a.oldest.is_some() && at + len < d.len() {
+            // Only the oldest and the last have to be spelled out.
+            let size: u64 = 0
+            for _ in 0..n { size = size_after(run, mut from, size)?; a.bytes += size + SEEN_COST }
+            a.newest += n
+        } else {
+            let x = blank()
+            for _ in 0..n {
+                x = get_seen(run, mut from, x)?
+                a.newest += 1
+                if a.newest <= skip { a.forgot = a.newest; continue }
+                a.bytes += cost(x)
+                if a.oldest.is_none() { a.at = from; a.oldest = .Some(x.clone()) }
+            }
+            a.last = move x
         }
         if from != len { fail std.Malformed { at } }
+        if a.forgot == a.newest { a.chunks.clear() }
         at += len
     }
     a
@@ -199,6 +276,18 @@ priv fn put_seen(mut out: Vec<u8>, before: Seen, x: Seen) {
     put_num(mut out, back)
     put_num(mut out, n - front - back)
     out.push_bytes(x.answer.view_of()[front..n - back])
+}
+/// Steps over one, and tells how long its answer is. `size` is that of the one before.
+priv fn size_after(d: [u8], mut at: u64, size: u64) -> u64 fails { std.Malformed } {
+    if at >= d.len() || d[at] > 2 { fail std.Malformed { at } }
+    at += if d[at] > 0 { 17 } else { 1 }
+    for _ in 0..3 { let _ = get_num(d, mut at)? }
+    let front = get_num(d, mut at)?
+    let back = get_num(d, mut at)?
+    let new = get_num(d, mut at)?
+    if front > size || back > size - front || new > d.len() - at { fail std.Malformed { at } }
+    at += new
+    front + new + back
 }
 priv fn get_seen(d: [u8], mut at: u64, before: Seen) -> Seen fails { std.Malformed } {
     if at >= d.len() || d[at] > 2 { fail std.Malformed { at } }

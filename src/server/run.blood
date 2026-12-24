@@ -18,13 +18,15 @@ priv fn wait(p: Post, seat: u64, mut poll: std.sys.Poller, mut events: Vec<std.s
 pub const TURN: u64 = 262144
 priv const ANSWER: u64 = 65536
 
+priv fn bulk(r: base.DiskRsp) -> u64 { if r is .Data { data, .. } { data.len() } else { 0 } }
+
 pub struct Late { queue: std.VecDeque<base.Mail>, held: Map<u64, u64> }
 pub fn Late.new() -> Late { Late { queue: std.VecDeque.new(), held: Map.new() } }
 pub fn Late.is_empty(l: Late) -> bool { l.queue.is_empty() }
 pub fn Late.wants(l: Late, m: base.Mail) -> bool {
     match m.msg {
         .HttpEv { e } => (e is .Body { .. }) || l.held.contains(m.id),
-        .DiskRsp { .. } => m.class is .Upload,
+        .DiskRsp { r } => m.class is .Upload || bulk(r) > ANSWER,
         _ => false,
     }
 }
@@ -46,6 +48,7 @@ pub fn Late.take(mut l: Late, room: u64, mut todo: Vec<base.Mail>) -> u64 {
                 if held > 1 { l.held.insert(m.id, held - 1) } else { let _ = l.held.remove(m.id) }
                 if e is .Body { data } { data.len() } else { 0 }
             }
+            .DiskRsp { r } => std.num.max(bulk(r), ANSWER),
             _ => ANSWER,
         }
         left -= std.num.min(left, n)
@@ -266,22 +269,24 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
     let away: Vec<base.Mail> = []
     // A client's read waits for one of these at most.
     let slow: std.VecDeque<base.Mail> = std.VecDeque.new()
+    let line = Line.new()
     let more = false
     while true {
-        if !p.has_mail(seat) { p.wait(seat, mut poll, mut events, if more || !slow.is_empty() { .Some(0) } else { .None })? }
+        if !p.has_mail(seat) { p.wait(seat, mut poll, mut events, if more || !slow.is_empty() || !line.is_empty() { .Some(0) } else { .None })? }
         // One wake can stand for the last mail and for the end, so this asks for both each time.
         if !p.is_store_open() { return }
         p.collect(seat, mut todo)
-        if todo.is_empty() && slow.is_empty() {
+        line.add(std.mem.take(mut todo))
+        if line.is_empty() && slow.is_empty() {
             if w is .Write { disk } { more = base.Drives.idle(disk) }
             continue
         }
-        let mail = by_class(std.mem.take(mut todo))
         match w {
-            .Log => write_log(move mail, mut away),
-            .Write { disk } => { write_disk(disk, move mail, mut away); more = true }
-            .Load { disk } => { for m in move mail { write_disk(disk, [move m], mut away); p.deliver(mut away) } }
+            .Log => write_log(line.take(std.u64.MAX, std.u64.MAX), mut away),
+            .Write { disk } => { write_disk(disk, line.take(BATCH_BYTES, BATCH_COUNT), mut away); more = true }
+            .Load { disk } => write_disk(disk, line.take(BATCH_BYTES, 1), mut away),
             .Read { disk } => {
+                let mail = line.take(std.u64.MAX, std.u64.MAX)
                 for m in move mail {
                     if m.class is .Background { slow.push_back(move m); continue }
                     read_disk(disk, move m, mut away)
