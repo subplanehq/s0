@@ -22,11 +22,14 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
             let s = parse(args[1..], std.tasks.Tasks.width())?
             check_port(s.listen)?
             let ring = open_keys(s)?
+            // Before any thread, so that all of them inherit the blocked signals.
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer std.sys.Signals.close(move signals)?
             if s.memory {
                 let c = fresh_memory(ring)?
                 c.life.day_ms = s.day_ms
                 std.sys.Stdio.eprintln("s0 $RELEASE: everything is in memory and is lost when the server stops")
-                provide { fake.Drives.Memory, LogStore.None } { run_all(s, "", Seats { node: 0, gates: s.gates, blobs_at_gates: false, disks: [], linked: false }, .Memory { c: move c }, .None, ring)? ?? 0 }
+                provide { fake.Drives.Memory, LogStore.None } { run_all(s, "", Seats { node: 0, gates: s.gates, blobs_at_gates: false, disks: [], linked: false }, .Memory { c: move c }, .None, ring, signals)? ?? 0 }
             } else {
                 let bad: Vec<Bad> = []
                 let locks = lock_all(s.data, mut bad)?
@@ -34,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                 for b in bad { std.sys.Stdio.eprintln(without(b)) }
                 if s.name.is_empty() { s.name = host_name() }
                 let code: Option<u8> = .None
-                while code.is_none() { code = live_on_disks(s, ring, mut bad)? }
+                while code.is_none() { code = live_on_disks(s, ring, signals, mut bad)? }
                 code ?? 1
             }
         }
@@ -118,12 +121,12 @@ priv fn seed_of_life() -> u64 needs { std.sys.Random } fails { std.os.Errno } { 
 
 priv fn without(b: Bad) -> str { "s0: can't use ${b.path}: ${b.why}. If other data folders work, this machine goes on without it" }
 
-priv fn live_on_disks(s: Settings, ring: crypt.Ring, mut bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn live_on_disks(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, mut bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let lost = s.lost.clone()
     for b in bad { lost.push(b.path.clone()) }
     let t = Settings { data: s.data.filter({ d => !bad.any({ b => b.path == d }) }), lost: move lost, ..s.clone() }
     if t.data.is_empty() { fail BadSetting { why: "no data folder works. ${bad[0].path}: ${bad[0].why}" } }
-    try { one_life(t, ring, bad)? } catch {
+    try { one_life(t, ring, signals, bad)? } catch {
         std.sys.IoError { kind, path } => {
             if faulty(kind) && folder_of(t.data, path) is .Some(d) {
                 bad.push(Bad { path: d.clone(), why: "$kind" })
@@ -135,7 +138,7 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring, mut bad: Vec<Bad>) -> Optio
     }
 }
 
-priv fn one_life(s: Settings, ring: crypt.Ring, bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let start = begin(s, bad)?
     let .Again { node, seed, dirs, disks, blank, saved, vote } = start else { fail BadSetting { why: "the data folders changed while s0 started" } }
     if control.may_run(saved.state, RELEASE, control.LEVEL) is .Some(why) { fail BadSetting { why } }
@@ -196,13 +199,13 @@ priv fn one_life(s: Settings, ring: crypt.Ring, bad: Vec<Bad>) -> Option<u8> nee
             store.life.day_ms = s.day_ms
             store.offered = offers.clone()
             store.gone = gone.clone()
-            provide { wal.LogStore.Live(move w) } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
+            provide { wal.LogStore.Live(move w) } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring, signals)? }
         } else {
             let store = DiskStore.new(move m, .None, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, .None, disks)
             store.life.day_ms = s.day_ms
             store.offered = offers.clone()
             store.gone = gone.clone()
-            provide { LogStore.None } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
+            provide { LogStore.None } { run_all(s, own, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring, signals)? }
         }
     }
 }
@@ -317,10 +320,7 @@ priv enum Seat {
 }
 priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
-fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
-    // Before the threads, so that they inherit the blocked signals.
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer std.sys.Signals.close(move signals)?
+fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
     let count = seats.count()
     let jobs = std.sync.Channel.new<Seat>(count + 1)
     defer std.sync.Channel.release(move jobs)
