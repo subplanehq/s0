@@ -41,3 +41,37 @@ test "mail inside a machine keeps its order, mail between machines gets there or
         ok && (near == 6 || !c.is_empty())
     }
 }
+
+test "leaving out reads that say nothing new never changes the verdict" {
+    let x: u64 = 88172645463325252
+    let (fine, wrong): (u64, u64) = (0, 0)
+    for _ in 0..3000 {
+        let h = History.new()
+        for c in 0u16..9 {
+            x = x ^ x << 13; x = x ^ x >> 7; x = x ^ x << 17
+            let from = x % 12
+            let val = 1 + x / 16 % 2
+            let write = x / 64 % 8
+            let what: Do = if write == 0 { .Delete } else if write < 3 { .Put { val, absent: x / 512 % 2 == 0 } } else { .Get }
+            let n = h.begin(c, from, 5, what)
+            if x / 1024 % 8 == 0 { continue }
+            let got: Got = match what {
+                .Get => if x / 8192 % 3 == 0 { .Missing } else { .Saw { val } },
+                .Put { absent, .. } => if absent && x / 8192 % 2 == 0 { .Refused } else { .Ok },
+                .Delete => .Ok,
+            }
+            h.end(n, from + x / 65536 % 10, got)
+        }
+        let a = judged(h, "all", true) is .Proved { .. }
+        assert a == h.check("some") is .Proved { .. }
+        if a { fine += 1 } else { wrong += 1 }
+    }
+    assert fine > 300 && wrong > 300
+}
+
+test "many slow reads at once are still decided" {
+    let h = History.new()
+    for v in 1u64..7 { let n = h.begin(v.to_u16(), v, 5, .Put { val: v, absent: false }); h.end(n, 100 + v, .Ok) }
+    for c in 10u64..60 { let n = h.begin(c.to_u16(), c, 5, .Get); h.end(n, 200 - c, .Saw { val: 1 + c % 6 }) }
+    h.check("slow reads").assert_ok()
+}
