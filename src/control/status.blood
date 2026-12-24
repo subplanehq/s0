@@ -61,6 +61,14 @@ priv fn title(c: base.Cluster, j: base.Job) -> str {
     }
 }
 
+/// Could the others make up for this machine, beside those that are gone already?
+priv fn room_without(a: Control, node: u32) -> bool {
+    let gone = a.gone.clone()
+    if !gone.contains(node) { gone.push(node) }
+    let p = place.plan_with(a.state, place.Options { gone, per_disk: a.per_disk, even: false, ..place.OPTIONS })
+    !p.short && p.stuck == 0
+}
+
 priv fn status(a: Control) -> Status {
     let c = a.state
     let todo: Vec<str> = []
@@ -77,7 +85,7 @@ priv fn status(a: Control) -> Status {
             .Down => {
                 bad = true
                 let quiet = silent(a, n.id) / SECOND
-                todo.push(if a.gone.contains(n.id) && a.last.short { "${n.name} is down. Its data needs a new machine: start one with a join token, then run `s0 machine replace ${n.name} --with NEW`" }
+                todo.push(if !room_without(a, n.id) { "${n.name} ${if a.gone.contains(n.id) { "is down" } else { "hasn't answered for $quiet seconds" }}, and the others can't take over all its data. Bring it back. If it is lost, start a new machine with a join token, then run `s0 machine replace ${n.name} --with NEW`" }
                     else if a.gone.contains(n.id) { "${n.name} is down. The others are rebuilding its data. If it won't come back, run `s0 machine remove ${n.name} --dead`" }
                     else { "${n.name} hasn't answered for $quiet seconds. After 15 minutes its data is rebuilt elsewhere" })
             }
@@ -121,6 +129,8 @@ priv fn machines(a: Control) -> Vec<MachineRow> {
         out.push(MachineRow { id: n.id, name: n.name.clone(), address: n.addr.clone(), zone: n.zone.clone(), state: state.clone(), release: n.release.clone(), disks,
             voter: a.state.voters.any({ v => v.node == n.id }), leader: n.id == a.me.node, silent_seconds: silent(a, n.id) / SECOND })
     }
+    // A change puts a machine at the end of the list.
+    out.sort_by { x, y => x.id.cmp(y.id) }
     out
 }
 
@@ -134,6 +144,7 @@ priv fn disks(a: Control) -> Vec<DiskRow> {
         let state = match d.state { .Empty => "blank", .Up => "up", .Leaving => "leaving", .Out => "out" }
         out.push(DiskRow { id: d.id, machine: name_of(a.state, d.node), path: d.path.clone(), serial: d.serial.clone(), state: state.clone(), size_bytes: d.size, used_bytes: s.used, damaged: s.damaged, slow_ms: s.slow_ms, shards_moving: moving.lookup(d.id) ?? 0 })
     }
+    out.sort_by { x, y => x.id.cmp(y.id) }
     out
 }
 

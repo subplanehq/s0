@@ -129,15 +129,28 @@ priv fn next(mut a: Blob) -> u64 { a.last += 1; a.last }
 /// Takes over a cluster state and works out which groups can be written to.
 priv fn learn(mut a: Blob, move s: base.Cluster) {
     a.state = move s
+    a.voter_disks = []
+    for v in a.state.voters { a.voter_disks.push(v.log_disk); a.voter_disks.push(v.note_disk) }
+    find_homes(mut a, false)
+    if !a.apart.is_empty() || a.state.groups.is_empty() { return }
+    // Without the machines that are marked down no log piece can be stored, not even the one that marks them up
+    // again. So they count too, each as soon as it answers.
+    find_homes(mut a, true)
+    for n in a.state.nodes {
+        if !(n.state is .Down) { continue }
+        let lately = if a.heard.lookup(n.id) is .Some(t) { t + 2 * AGAIN > a.probed } else { false }
+        if !lately { let _ = a.quiet.insert(n.id) }
+    }
+}
+/// Which machine each disk is in and whether shards on it count, and with that the groups for new blobs.
+priv fn find_homes(mut a: Blob, down_too: bool) {
     a.homes = Map.new()
     let up: Map<u32, bool> = Map.new()
-    for n in a.state.nodes { up.insert(n.id, (n.state is .Up) || (n.state is .Leaving)) }
+    for n in a.state.nodes { up.insert(n.id, (n.state is .Up) || (n.state is .Leaving) || (down_too && (n.state is .Down))) }
     for d in a.state.disks {
         let ok = ((d.state is .Up) || (d.state is .Leaving)) && (up.lookup(d.node) ?? false)
         a.homes.insert(d.id, (d.node, ok))
     }
-    a.voter_disks = []
-    for v in a.state.voters { a.voter_disks.push(v.log_disk); a.voter_disks.push(v.note_disk) }
     sort_groups(mut a)
 }
 
@@ -167,6 +180,7 @@ priv fn sort_groups(mut a: Blob) {
         ranks[class * 2 + some].push(i)
         let part: u64 = if far == g.disks.len() { 0 } else { 1 }
         let level: u64 = if far >= g.code.data() { 0 } else if place.avoids(a.state.voters, g).is_empty() { 2 } else { 1 }
+        if !outlives(place.avoids(a.state.voters, g), g.disks, there, g.code.data()) { continue }
         apart[(level * 2 + class) * 4 + part * 2 + some].push(i)
     }
     for k in 0..4 { if !ranks[k].is_empty() { a.ranks.push(Rank { class: k / 2, whole: k % 2 == 0, groups: ranks[k].clone() }) } }
