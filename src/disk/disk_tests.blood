@@ -29,6 +29,16 @@ priv fn whole(c: Cell, n: u64, len: u64) -> bool needs { std.sys.Fs } {
     if r is .Data { off, data } { off == 0 && data == bytes_of(n, len) } else { false }
 }
 
+/// Stands in for giving space back on a simulated disk.
+priv fn zeros(path: str, at: u64, len: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        put_at(fd, at, std.bytes.Bytes.zeroed(len).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
 /// Everything in memory against what the disk says. Returns what is wrong.
 priv fn audit(c: Cell) -> Option<str> needs { std.sys.Fs } { try { audit_files(c)? } catch { std.sys.IoError { .. } => .Some("can't read") } }
 priv fn audit_files(c: Cell) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -54,7 +64,7 @@ priv fn audit_files(c: Cell) -> Option<str> needs { std.sys.Fs } fails { std.sys
         }
         for x in w.coming { if x.ext is .Some((_, k)) { used += k } }
         if live != w.live || n != v.index.len() { return .Some("$n shards and $live units, not ${v.index.len()} and ${w.live}") }
-        if used != w.space.used() { return .Some("$used blocks in use, not ${w.space.used()}") }
+        if used + held(w) != w.space.used() { return .Some("$used blocks in use, not ${w.space.used()}") }
         .None
     } }
 }
@@ -180,8 +190,81 @@ test "a full disk refuses new shards, still frees, and has room again" {
     }
 }
 
+test "large shards can use what the log had, and the other way round, on the real file system" {
+    provide { std.sys.Host, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-share")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = Config { capacity: 67108864, segment: 1048576, large: 65536 }
+        let dir = t.join("d")?
+        provide { Drives.Live([open_with(dir, 1, cfg)?]) } {
+            let n: u64 = 0
+            // Small, large, small, large: each time the disk is filled and emptied.
+            for turn in 0..4 {
+                let len: u64 = if turn % 2 == 0 { 30000 } else { 1310720 }
+                let from = n
+                let refused: u64 = 0
+                // A refusal makes the disk look for space, so the next try may work.
+                while refused < 3 {
+                    let r = base.Drives.write(1, [put(n + 1, len)])
+                    if r[0] is .Full { refused += 1; while base.Drives.idle(1) {} } else { assert r[0] is .Stored; n += 1; refused = 0 }
+                }
+                assert (n - from) * len > cfg.capacity * 70 / 100
+                let took: u64 = 0
+                for name in ["log", "large"] { took += taken_by(std.path.join(dir, name))? }
+                // The file system rounds up a little.
+                assert took <= cfg.capacity * 102 / 100
+                for i in from..n {
+                    assert base.Drives.read(1, .Read { id: bid(i + 1), shard: 0, off: 0, len }) is .Data { data, .. } && data == bytes_of(i + 1, len)
+                    assert base.Drives.write(1, [.Free { ids: [bid(i + 1)] }])[0] is .Ok
+                }
+            }
+        }
+        let c = Cell.of(open_with(dir, 1, cfg)?)
+        let bad = audit(c)
+        Cell.done(move c)
+        assert bad == .None
+    }
+}
+
+test "a power cut while space is given back brings nothing back" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        let c = Cell.of(open_with("/d", 1, SMALL)?)
+        let n: u64 = 0
+        while one(c, put(n + 1, 4000)) is .Stored { n += 1 }
+        let ids: Vec<base.BlobId> = []
+        for i in 0..n { ids.push(bid(i + 1)) }
+        assert one(c, .Free { ids }) is .Ok
+        while c.idle() {}
+        // Now many a shard and the note that it was freed are in different segments.
+        for i in n..n + 40 { assert one(c, put(i + 1, 4000)) is .Stored && one(c, .Free { ids: [bid(i + 1)] }) is .Ok; let _ = c.idle() }
+        assert one(c, put(n + 1, 700000)) is .Full
+        while c.idle() {}
+        // The file system got only halfway with every other piece.
+        c.trim({ path, at, len => zeros(path, at, if at / SMALL.segment % 2 == 0 { len / 2 } else { len }) })
+        assert Shared.with_mutex(c.w) { mut w => w.share.given } > 8
+        Cell.done(move c)
+        c = Cell.of(open_with("/d", 1, SMALL)?)
+        assert listed(c, 7).is_empty() && audit(c) == .None
+        Cell.done(move c)
+    }
+}
+
+test "a disk that gets slow says so, and says when it is better" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let c = Cell.of(open_with("/d", 1, SMALL)?)
+        // 80 ms for 4 MB is 16 ms for each MB begun.
+        for _ in 0..100 { c.took(0, std.sys.Clock.now() - 50000000, 0); c.took(1, std.sys.Clock.now() - 80000000, 4194304) }
+        let high = read(c, .Stat)
+        for _ in 0..100 { c.took(0, std.sys.Clock.now(), 0) }
+        let low = read(c, .Stat)
+        Cell.done(move c)
+        assert high is .Stat { s } && s.slow_ms >= 45 && s.slow_ms < 70
+        assert low is .Stat { s } && s.slow_ms >= 14 && s.slow_ms < 30
+    }
+}
+
 test "the service answers for its disks, on the real file system" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Volume } {
         let t = std.test.TempDir.with_prefix("s0-disk")?
         defer std.test.TempDir.close_quiet(move t)
         let cfg = Config.for_size(268435456)
