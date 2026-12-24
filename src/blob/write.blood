@@ -48,6 +48,8 @@ priv struct Write {
     sums: Sums
     lanes: Vec<Lane>
     tries: u64
+    /// When a better group was last looked for.
+    looked: u64
     full: bool
     moved: u64
 }
@@ -86,7 +88,7 @@ priv enum Push {
 priv fn start_write(mut a: Blob, name: Name, class: base.Class, session: u64, kind: base.BlobKind, owner: Vec<u8>, size: u64, whole: bool, now: base.Now, mut out: base.Out) -> u64 {
     let t = next(mut a)
     let w = Write { name, class, session, kind, owner: owner.clone(), id: base.BlobId { session, seq: 0 }, group: 0, code: .C44, ver: 0, behind: .None, stream: false,
-        size, buf: [], done: 0, len: 0, granted: if whole { std.u64.MAX } else { 0 }, cut: 0, closed: false, told: false, stripes: [], sums: Sums.new(0), lanes: [], tries: 0,
+        size, buf: [], done: 0, len: 0, granted: if whole { std.u64.MAX } else { 0 }, cut: 0, closed: false, told: false, stripes: [], sums: Sums.new(0), lanes: [], tries: 0, looked: 0,
         full: false, moved: now.mono }
     if !place_write(mut a, mut w, now) { say(name, .Failed { fault: .Unprotected }, mut out); a.failed += 1; return 0 }
     a.names.insert(name, t)
@@ -188,16 +190,38 @@ priv fn go_on(mut a: Blob, mut w: Write, t: u64, now: base.Now, mut out: base.Ou
     }
     if !protected(a, w, false) {
         // Everything is still here, so it can go to another group, under another ID.
-        if !w.stream && w.tries < 3 {
-            w.tries += 1
-            clean(mut a, mut w, mut out)
-            w.done = 0
-            if place_write(mut a, mut w, now) { return go_on(mut a, mut w, t, now, mut out) }
-        }
+        if w.tries < 3 && all_here(w) && elsewhere(mut a, w.kind, now) && move_on(mut a, mut w, now, mut out) { return go_on(mut a, mut w, t, now, mut out) }
         let fault: base.Fault = if w.full { .Full } else { .Unprotected }
         return refuse(mut a, mut w, fault, mut out)
     }
     true
+}
+
+/// Whether every byte of a write is still in memory, so that it can start again elsewhere.
+priv fn all_here(w: Write) -> bool { !w.told && (w.buf.len() == w.len || kept(w) == w.len) }
+
+/// Whether some group keeps the promise with only the disks that answer.
+priv fn elsewhere(mut a: Blob, kind: base.BlobKind, now: base.Now) -> bool {
+    let .Some(g) = pick_group(mut a, kind, now) else { return false }
+    let there: Vec<bool> = []
+    for d in g.disks { there.push(!suspected(a, d, now)) }
+    enough(g.code, nodes_of(a.homes, g.disks), there, a.state.promise)
+}
+
+/// Starts a write again in another group, under another ID. False if there is no group for it.
+priv fn move_on(mut a: Blob, mut w: Write, now: base.Now, mut out: base.Out) -> bool
+    requires all_here(w)
+{
+    clean(mut a, mut w, mut out)
+    if w.buf.len() != w.len {
+        let all = Vec.with_capacity<u8>(w.len)
+        for s in w.stripes { all.push_bytes(s.flat.view_of()[0..s.real]) }
+        all.push_bytes(w.buf.view_of()[w.done..])
+        w.buf = move all
+    }
+    w.done = 0
+    w.tries += 1
+    place_write(mut a, mut w, now)
 }
 
 /// Whether the shards keep the promise: those that are synced, or all that aren't lost.
@@ -236,8 +260,8 @@ priv fn code_more(mut w: Write) -> bool {
         w.stripes.push(move s)
         w.done += n
     }
-    // Small blobs stay in `buf` too, in case they have to move to another group.
-    if w.stream && w.done == w.buf.len() { w.buf = []; w.done = 0 }
+    // Small blobs and those that came whole stay in `buf` until they are safe, in case they have to move to another group.
+    if w.stream && w.done == w.buf.len() && w.granted < std.u64.MAX { w.buf = []; w.done = 0 }
     true
 }
 
@@ -330,13 +354,19 @@ priv fn on_late(mut a: Blob, mut w: Write, id: u64, shard: u8, given_up: bool, n
     if i >= w.lanes.len() || w.lanes[i].ask != id { return }
     let step = w.lanes[i].step
     let drop = given_up
-    if !drop && !w.told && w.stream && w.stripes.len() >= 4 {
+    if !drop && !w.told {
         w.lanes[i].step = .Lost
-        drop = protected(a, w, false)
+        let others = protected(a, w, false)
         w.lanes[i].step = step
+        if others { drop = w.stream && w.stripes.len() >= 4 }
+        else if w.tries < 3 && all_here(w) && now.mono - w.looked > LATE {
+            w.looked = now.mono
+            // If all are slow, moving wouldn't help.
+            if elsewhere(mut a, w.kind, now) { let _ = move_on(mut a, mut w, now, mut out) }
+            return
+        }
     }
     if !drop { return }
-    doubt(mut a, w.lanes[i].disk, now)
     lose(mut a, mut w, i, mut out)
 }
 
