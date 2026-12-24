@@ -162,6 +162,20 @@ test "a machine that joins with an empty log waits to be asked" {
     assert o.a.hard.term == 0
 }
 
+/// Which disks Control was told to be at fault.
+priv fn blamed(o: One) -> Vec<Option<u32>> {
+    let told: Vec<Option<u32>> = []
+    for m in o.sent { if m.msg is .LogEv { e: .Broken { voter, disk, .. } } { assert m.to == base.at(1, .Control) && voter == SELF.id; told.push(disk) } }
+    told
+}
+test "Control hears once that the log has stopped, and whether a disk is at fault" {
+    let rsps: Vec<(base.WalRsp, Option<u32>)> = [(.NoteBroken { why: "sync" }, .Some(SELF.note_disk)), (.Stopped { why: "full" }, .None)]
+    for x in rsps {
+        let o = one(first(trio()), state([]), .None)
+        for _ in 0..2 { give(mut o, base.Mail { from: base.at(1, .Wal), to: base.at(1, .Log), id: 99, class: .Read, msg: .WalRsp { r: x.0.clone() } }) }
+        assert o.a.broken && blamed(o) == [x.1]
+    }
+}
 test "a broken log disk silences the voter" {
     let o = one(first(trio()), state([]), .None)
     elect(mut o)
@@ -171,9 +185,7 @@ test "a broken log disk silences the voter" {
     let ev = events(o)
     assert o.a.broken && ev[ev.len() - 1] is .Lost { .. }
     // Only this tells Control, because the disk may still answer in other ways.
-    let told: Vec<u32> = []
-    for m in o.sent { if m.msg is .LogEv { e: .Broken { disk, .. } } { assert m.to == base.at(1, .Control); told.push(disk) } }
-    assert told == [SELF.log_disk]
+    assert blamed(o) == [.Some(SELF.log_disk)]
     // It asked voter 2 to take over.
     assert o.sent.any({ m => m.msg is .Raft { m: x } && x is .LeadNow { .. } })
     o.sent.clear()
