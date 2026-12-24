@@ -223,14 +223,16 @@ priv fn doomed(body: [u8]) -> Option<(Vec<Doomed>, bool)> {
     .Some((out, quiet == "true"))
 }
 
-priv fn may(now: base.Now, r: base.S3Req, b: base.Bucket, d: Doomed, action: str) -> bool {
+priv fn may(mut m: auth.Memo, now: base.Now, r: base.S3Req, b: base.Bucket, d: Doomed, action: str) -> bool {
+    let settings: Option<base.Bucket> = .Some(b.clone())
+    if auth.all_allowed(r.who, settings) { return true }
     let context = auth.context(r, now)
     if d.vid is .Some(v) { context.push(("s3:VersionId", v.clone())) }
-    auth.allow(auth.Directory.empty(), r.who, auth.Ask { action: action.clone(), bucket: r.bucket.clone(), key: std.bytes.of_str(d.key), settings: .Some(b.clone()), context })
+    auth.allow(mut m, r.who, auth.Ask { action: action.clone(), bucket: r.bucket.clone(), key: std.bytes.of_str(d.key), settings: move settings, context })
 }
 
-priv fn barred(now: base.Now, r: base.S3Req, b: base.Bucket, d: Doomed) -> bool {
-    d.key.len() > base.KEY_MAX || !may(now, r, b, d, if d.vid.is_some() { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" })
+priv fn barred(mut m: auth.Memo, now: base.Now, r: base.S3Req, b: base.Bucket, d: Doomed) -> bool {
+    d.key.len() > base.KEY_MAX || !may(mut m, now, r, b, d, if d.vid.is_some() { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" })
 }
 
 priv fn delete_many(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
@@ -240,11 +242,12 @@ priv fn delete_many(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.Met
     if seen.len() == 1 {
         let asks: Vec<base.MetaReq> = []
         let force = says_true(r, "x-amz-bypass-governance-retention")
+        let m = auth.Memo.new()
         for d in want.0 {
             // A key that may not be deleted asks for the bucket instead. That keeps answers and keys in step,
             // and the verdict is given once: a policy with a date could judge differently a moment later.
-            if barred(now, r, b, d) { asks.push(.GetBucket { name: r.bucket.clone() }); continue }
-            let bypass = force && may(now, r, b, d, "s3:BypassGovernanceRetention")
+            if barred(mut m, now, r, b, d) { asks.push(.GetBucket { name: r.bucket.clone() }); continue }
+            let bypass = force && may(mut m, now, r, b, d, "s3:BypassGovernanceRetention")
             asks.push(bucket.change(.Delete { bucket: r.bucket.clone(), key: std.bytes.of_str(d.key), vid: d.vid.clone(), cond: d.cond.clone(), bypass }))
         }
         return .Ask { asks: move asks }

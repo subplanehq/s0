@@ -77,16 +77,19 @@ pub struct Origin {
     pub proxied: bool
 }
 
-priv fn is_token(b: u8) -> bool {
-    match b {
-        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
-        _ => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9',
-    }
-}
+/// One bit for each character a token may have: letters, digits and !#$%&'*+-.^_`|~
+priv const TOKEN_LOW: u64 = 0x3ff6cfa00000000
+priv const TOKEN_HIGH: u64 = 0x57ffffffc7fffffe
+priv fn is_token(b: u8) -> bool { b < 128 && ((if b < 64 { TOKEN_LOW } else { TOKEN_HIGH }) >> (b & 63).to_u32()) & 1 == 1 }
 
 priv fn all_token(d: [u8]) -> bool {
     for b in d { if !is_token(b) { return false } }
     d.len() > 0
+}
+
+priv fn has_upper(d: [u8]) -> bool {
+    for b in d { if b >= 'A' && b <= 'Z' { return true } }
+    false
 }
 
 priv fn value_ok(d: [u8]) -> bool {
@@ -177,7 +180,8 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
         if colon == row.len() || !all_token(row[0..colon]) { fail Refusal.Malformed }
         let raw = trim(row[colon + 1..])
         if !value_ok(raw) { fail Refusal.Malformed }
-        let name = std.text.ascii_lower_str(text(row[0..colon])?)
+        let name = text(row[0..colon])?
+        if has_upper(row[0..colon]) { name = std.text.ascii_lower_str(name) }
         let value = text(raw)?
         if only_once(name) { for h in headers { if h.0 == name { fail Refusal.Malformed } } }
         if headers.len() == HEADERS_MAX { fail Refusal.HeadTooLong }
