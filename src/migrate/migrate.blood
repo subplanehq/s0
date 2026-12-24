@@ -1,6 +1,6 @@
 namespace migrate
 
-priv const WINDOW: u64 = 16
+priv const WINDOW: u64 = 32
 priv const PAGE: u32 = 1000
 priv const SECOND: u64 = 1_000_000
 priv const SILENT: u64 = 60_000_000
@@ -23,11 +23,7 @@ pub enum Flaw {
     TrustListing
 }
 
-pub struct Job { pub id: u64, pub call: base.HttpCall }
-pub struct Done { pub id: u64, pub reply: Result<base.HttpReply, base.Unreachable> }
-pub fn work(j: Job) -> Done needs { base.Outbound } { Done { id: j.id, reply: try { base.Outbound.call(j.call)? } } }
-
-priv enum What { Old { w: Want }, Meta { r: base.MetaReq }, Blob }
+priv enum What { Old { w: Want, sums: Option<Sums> }, Meta { r: base.MetaReq }, Blob }
 priv struct Ask { who: u64, what: What, since: u64, due: Option<u64>, tries: u32 }
 
 priv enum Stop {
@@ -130,7 +126,7 @@ pub fn Migrate.new(me: base.Addr, ring: crypt.Ring, random: [u8; 32]) -> Migrate
 
 pub fn jobs(mut a: Migrate) -> Vec<Job> {
     let out = std.mem.take(mut a.jobs)
-    for j in out { if j.call.head.method != "GET" && j.call.head.method != "HEAD" { let _ = a.writes.insert(j.id) } }
+    for j in out { if j.want.method != "GET" && j.want.method != "HEAD" { let _ = a.writes.insert(j.id) } }
     out
 }
 
@@ -149,10 +145,10 @@ priv fn phase(a: Migrate) -> Option<Phase> { if a.saved is .Some(s) { .Some(s.ph
 priv fn accepts(a: Migrate) -> bool { if a.saved is .Some(s) { s.accept } else { false } }
 priv fn plain(a: Migrate) -> bool { if a.saved is .Some(s) { s.plain } else { false } }
 
-priv fn ask_old(mut a: Migrate, who: u64, move w: Want, now: base.Now) -> u64 {
+priv fn ask_old(mut a: Migrate, who: u64, move w: Want, move sums: Option<Sums>, now: base.Now) -> u64 {
     let id = new_id(mut a)
-    a.jobs.push(Job { id, call: call(server(a), w, now) })
-    a.asks.insert(id, Ask { who, what: .Old { w: move w }, since: now.mono, due: .None, tries: 0 })
+    a.jobs.push(Job { id, server: server(a), want: w.clone(), now, inside: true, sums: move sums })
+    a.asks.insert(id, Ask { who, what: .Old { w: move w, sums: .None }, since: now.mono, due: .None, tries: 0 })
     id
 }
 priv fn ask_meta(mut a: Migrate, who: u64, r: base.MetaReq, now: base.Now, mut out: base.Out) -> u64 {
@@ -173,33 +169,35 @@ priv fn blob_ask(mut a: Migrate, who: u64, now: base.Now) -> u64 {
 priv fn blobs(a: Migrate) -> base.Addr { base.at_lane(a.me.node, .Blob, 0) }
 
 pub fn finished(mut a: Migrate, now: base.Now, move d: Done, mut out: base.Out) {
-    let _ = a.writes.remove(d.id)
-    let .Some(k0) = a.asks.remove(d.id) else { return }
+    let id = d.id
+    let _ = a.writes.remove(id)
+    let .Some(k0) = a.asks.remove(id) else { return }
     let k = move k0
     let bad = match d.reply { .Ok(r) => (r.status >= 500 && r.status != 501) || r.status == 429, .Err(_) => true }
     if bad && k.tries < TRIES {
         k.due = .Some(now.mono + (SECOND / 2 << k.tries.to_u64()))
         k.tries += 1
-        a.asks.insert(d.id, move k)
+        k.what = match move k.what { .Old { w, .. } => What.Old { w: move w, sums: move d.sums }, .Meta { r } => What.Meta { r: move r }, .Blob => What.Blob }
+        a.asks.insert(id, move k)
         return
     }
     let why = match d.reply { .Err(u) => "the old server doesn't answer: ${u.why}", .Ok(r) => "the old server answers ${r.status}: ${refusal(r)}" }
     if bad { a.trouble = why.clone() }
-    let got: Got = match move d.reply { .Ok(r) => if bad { .Lost { why } } else { .Old { r: move r } }, .Err(_) => .Lost { why } }
-    dispatch(mut a, k.who, d.id, got, now, mut out)
+    let got: Got = match move d.reply { .Ok(r) => if bad { .Lost { why } } else { .Old { r: move r, sums: move d.sums, page: move d.page } }, .Err(_) => .Lost { why } }
+    dispatch(mut a, k.who, id, move got, now, mut out)
     drive(mut a, now, mut out)
 }
 
 priv enum Got {
-    Old { r: base.HttpReply }
+    Old { r: base.HttpReply, sums: Option<Sums>, page: Option<OldPage> }
     Lost { why: str }
     Meta { r: base.MetaRsp }
     Blob { r: base.BlobRsp }
 }
 
-priv fn dispatch(mut a: Migrate, who: u64, id: u64, got: Got, now: base.Now, mut out: base.Out) {
+priv fn dispatch(mut a: Migrate, who: u64, id: u64, move got: Got, now: base.Now, mut out: base.Out) {
     match who {
-        PASS => on_pass(mut a, got, now, mut out),
+        PASS => on_pass(mut a, move got, now, mut out),
         LOOK => looked(mut a, got, now),
         SESSION => { if got is .Meta { r } && r is .Session { n } { a.session = n } }
         NOBODY => {}
@@ -207,7 +205,7 @@ priv fn dispatch(mut a: Migrate, who: u64, id: u64, got: Got, now: base.Now, mut
             let .Some(t0) = a.tasks.remove(who) else { return }
             let t = move t0
             if a.asks.get_view(id) is .None { t.asks.retain { x => x != id } }
-            let went: Result<(), Stop> = try { on_task(mut a, who, mut t, id, got, now, mut out)? }
+            let went: Result<(), Stop> = try { on_task(mut a, who, mut t, id, move got, now, mut out)? }
             settle(mut a, who, move t, went, mut out)
         }
     }
@@ -350,10 +348,10 @@ priv fn sweep(mut a: Migrate, now: base.Now, mut out: base.Out) {
         let k = move k0
         k.due = .None
         k.since = now.mono
-        match k.what {
-            .Old { w } => a.jobs.push(Job { id, call: call(server(a), w, now) }),
-            .Meta { r } => out.send(base.at(a.me.node, .Meta), id, .Background, .MetaReq { r: r.clone() }),
-            .Blob => {}
+        match move k.what {
+            .Old { w, sums } => { a.jobs.push(Job { id, server: server(a), want: w.clone(), now, inside: true, sums: move sums }); k.what = .Old { w: move w, sums: .None } }
+            .Meta { r } => { out.send(base.at(a.me.node, .Meta), id, .Background, .MetaReq { r: r.clone() }); k.what = .Meta { r: move r } }
+            .Blob => k.what = .Blob,
         }
         a.asks.insert(id, move k)
     }

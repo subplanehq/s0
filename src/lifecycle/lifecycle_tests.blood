@@ -218,13 +218,34 @@ priv fn withdrawn_rules_stop(flaw: Flaw) -> bool {
     let mail: Vec<base.Mail> = []
     until_delete(mut x, mut mail, 0)
     set(mut x.b, "lifecycle", "")
-    for _ in 0..50 { let _ = turn(mut x, mut mail, 0) }
+    for _ in 0..200 { let _ = turn(mut x, mut mail, 0); x.b.now.mono += 10_000 }
     held(mut x.b) == "b:e c:e d:e"
 }
 test "new data, a wrong clock and withdrawn rules are safe, and each rule that keeps them so is needed" {
     assert new_data_survives(.None) && !new_data_survives(.Blind)
     assert wrong_clock_harmless(.None) && !wrong_clock_harmless(.OwnClock)
     assert withdrawn_rules_stop(.None) && !withdrawn_rules_stop(.OldRules)
+}
+
+test "only the prefixes that rules name are listed, each once, also when the rules change on the way" {
+    let days = "<Expiration><Days>1</Days></Expiration>"
+    let x = box(false, "${one("a", "<Prefix>b/</Prefix>", days)}${one("b", "<Prefix>b/x</Prefix>", days)}${one("c", "<Prefix>d/</Prefix>", days)}${one("d", "<Prefix>f/</Prefix>", "<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>")}")
+    x.a.page = 2
+    for d in ["a/", "b/", "b/x", "c/", "d/", "e/", "f/"] { for i in 0..3 { let _ = put(mut x.b, "$d$i", "e", 1, []) } }
+    x.b.now.wall += 2 * SHORT
+    let mail: Vec<base.Mail> = []
+    let asked: Vec<str> = []
+    for _ in 0..400 {
+        if !mail.is_empty() && mail[0].msg is .MetaReq { r } && r is .List { q, .. } && q.kind is .Versions && q.after.is_empty() {
+            asked.push(std.text.from_utf8_lossy(q.prefix))
+            if asked.len() == 1 { give(mut x.b, "${one("a", "<Prefix>b</Prefix>", days)}${one("c", "<Prefix>e/</Prefix>", days)}") }
+        }
+        let _ = turn(mut x, mut mail, 0)
+        x.b.now.mono += 1000
+        if x.a.passes == 1 { break }
+    }
+    assert asked == ["b/", "e/"]
+    assert held(mut x.b) == "a/0:e a/1:e a/2:e c/0:e c/1:e c/2:e d/0:e d/1:e d/2:e f/0:e f/1:e f/2:e"
 }
 
 priv struct Plain { days: u64, old_days: u64, keep: u64, marks: bool }

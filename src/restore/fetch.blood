@@ -70,11 +70,11 @@ priv fn put_together(mut f: Fetch) -> bool {
         let .Some(h) = s.head.clone() else { continue }
         if tried.contains(h.all) { continue }
         tried.push(h.all.clone())
-        let .Some(shards) = repair.solve(f.blob, 0, have, h.all) else { continue }
+        if !repair.solve(f.blob, 0, mut have, h.all) { continue }
         let out = Vec.with_capacity<u8>(f.blob.len)
         while out.len() < f.blob.len {
             let (shard, at, run) = coding.locate(f.blob, out.len())
-            out.push_bytes(shards[shard.to_u64()].view_of()[at..at + run])
+            out.push_bytes(have[shard.to_u64()].1.view_of()[at..at + run])
         }
         f.result = move out
         return true
@@ -82,22 +82,23 @@ priv fn put_together(mut f: Fetch) -> bool {
     false
 }
 
-priv fn hear(mut f: Fetch, id: u64, disk: u32, r: base.DiskRsp, mut d: Desk, mut out: base.Out) -> bool {
-    let .Some(i) = f.srcs.find_index({ s => s.used && s.ask == id && s.at.disk == disk && !s.bad && !s.whole }) else { return false }
+priv fn waits(f: Fetch, id: u64, disk: u32) -> Option<u64> { f.srcs.find_index({ s => s.used && s.ask == id && s.at.disk == disk && !s.bad && !s.whole }) }
+
+priv fn hear(mut f: Fetch, id: u64, disk: u32, move r: base.DiskRsp, mut d: Desk, mut out: base.Out) {
+    let .Some(i) = waits(f, id, disk) else { return }
     let size = coding.shard_size(f.blob)
-    match r {
+    match move r {
         .Head { head } if f.srcs[i].head.is_none() && head.blob == f.blob && head.shard == f.srcs[i].at.shard => {
-            f.srcs[i].head = .Some(head.clone())
+            f.srcs[i].head = .Some(move head)
             ask_source(mut f, i, true, mut d, mut out)
         }
         .Data { off, data } if f.srcs[i].head.is_some() && off == f.srcs[i].data.len() && !data.is_empty() && data.len() <= size - off => {
-            f.srcs[i].data.push_bytes(data)
+            if off == 0 { f.srcs[i].data = move data } else { f.srcs[i].data.push_bytes(data) }
             if f.srcs[i].data.len() == size { f.srcs[i].whole = true } else { ask_source(mut f, i, true, mut d, mut out) }
         }
         _ => { f.srcs[i].bad = true; f.srcs[i].data = [] }
     }
     go(mut f, mut d, mut out)
-    true
 }
 
 priv fn fetch_time(mut f: Fetch, mut d: Desk, mut out: base.Out) {

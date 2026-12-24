@@ -1,0 +1,123 @@
+/// Time that `Migrate` itself takes on the thread it shares with metadata. The old server and s0 answer at once.
+namespace migrate.speed
+
+priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv struct World { a: migrate.Migrate, now: base.Now, b: base.Bucket, n: u64, body: Vec<u8>, etag: str, puts: u64, open: Map<u64, u32>, spent: u64, worst: u64 }
+
+priv fn old(w: World, c: base.HttpCall) -> base.HttpReply {
+    let q = c.head.query
+    if q.contains("versions=") {
+        let after: u64 = 0
+        for p in q.split("&") { if p.starts_with("key-marker=") { after = (std.num.parse_u64(p[p.len() - 8..]) ?? 0) + 1 } }
+        let end = std.num.min(after + 1000, w.n)
+        let x = "<ListVersionsResult><EncodingType>url</EncodingType>"
+        for i in after..end {
+            x.push("<Version><Key>some/longer/path/to/an/object/${10_000_000 + i}</Key><VersionId>null</VersionId><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;${w.etag}&quot;</ETag><Size>${w.body.len()}</Size><StorageClass>STANDARD</StorageClass><IsLatest>true</IsLatest><Owner><ID>02d6176db174dc93cb1b899f7c6078f08654445fe8cf1b6ce98d8855f66bdbf4</ID><DisplayName>minio</DisplayName></Owner><UserMetadata><content-type>text/plain</content-type><expires>Mon, 01 Jan 0001 00:00:00 GMT</expires></UserMetadata><UserTags></UserTags></Version>")
+        }
+        x.push("<IsTruncated>${end < w.n}</IsTruncated>")
+        if end < w.n { x.push("<NextKeyMarker>some/longer/path/to/an/object/${10_000_000 + end - 1}</NextKeyMarker><NextVersionIdMarker>null</NextVersionIdMarker>") }
+        x.push("</ListVersionsResult>")
+        return base.HttpReply { status: 200, headers: [], body: std.bytes.of_str(x) }
+    }
+    if !q.is_empty() { return base.HttpReply { status: 404, headers: [("x-minio-error-code", "NoSuchConfiguration")], body: [] } }
+    let h: Vec<(str, str)> = [("etag", "\"${w.etag}\""), ("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT"), ("content-type", "text/plain")]
+    let (from, to): (u64, u64) = (0, w.body.len())
+    for x in c.head.headers {
+        if x.0 != "range" { continue }
+        let dash = x.1.find("-") ?? 0
+        from = std.num.parse_u64(x.1[6..dash]) ?? 0
+        to = (std.num.parse_u64(x.1[(dash + 1)..]) ?? 0) + 1
+    }
+    let part = to - from < w.body.len()
+    if part { h.push(("content-range", "bytes $from-${to - 1}/${w.body.len()}")) }
+    h.push(("content-length", "${to - from}"))
+    base.HttpReply { status: if part { 206 } else { 200 }, headers: move h, body: if c.head.method == "HEAD" { [] } else { w.body.view_of()[from..to].to_vec() } }
+}
+
+priv fn meta(mut w: World, r: base.MetaReq) -> base.MetaRsp {
+    match r {
+        .GetDoc { .. } => .Docs { docs: [], ver: 1 },
+        .OpenSession { .. } => .Session { n: 9 },
+        .GetBucket { .. } => .Bucket { bucket: w.b.clone() },
+        .List { .. } => .Page { page: base.Page { rows: [], prefixes: [], more: false, next: [], next_id: "" } },
+        .Commit { change, .. } => {
+            if change is .SetBucket { setting, doc, .. } { w.b.settings.push((setting.clone(), doc.clone())) }
+            if change is .Put { .. } { w.puts += 1 }
+            .Done { vid: "", pos: 1, obj: .None }
+        }
+        _ => .Failed { fault: .Busy },
+    }
+}
+
+priv fn told(mut w: World, t: u64) { w.spent += t; w.worst = std.num.max(w.worst, t) }
+
+priv fn work(mut w: World, move first: Vec<base.Mail>) needs { std.sys.Clock } {
+    let queue: std.VecDeque<base.Mail> = std.VecDeque.new()
+    for m in move first { queue.push_back(move m) }
+    loop {
+        while queue.pop_front() is .Some(m) {
+            let (to, id) = (m.to, m.id)
+            let answer: base.Msg = match move m.msg {
+                .MetaReq { r } => .MetaRsp { r: meta(mut w, r) },
+                .BlobReq { r } => match move r {
+                    .Open { .. } => { w.open.insert(id, 0); .BlobRsp { r: .Room { bytes: 1 << 40 } } }
+                    .Chunk { data } => { w.open.insert(id, coding.crc32(w.open.lookup(id) ?? 0, data)); continue }
+                    .Close => .BlobRsp { r: .Stored { blob: base.BlobRef { id: base.BlobId { session: 9, seq: id }, group: 1, code: .C44, unit: 4096, len: w.body.len() }, crc: w.open.lookup(id) ?? 0 } },
+                    _ => continue,
+                },
+                _ => continue,
+            }
+            let out = base.Out.new(to)
+            let t = clock()
+            base.Actor.on_mail(mut w.a, w.now, base.Mail { from: to, to: base.at(0, .Migrate), id, class: .Background, msg: move answer }, mut out)
+            told(mut w, clock() - t)
+            for x in move out.mail { queue.push_back(move x) }
+        }
+        let t = clock()
+        let jobs = migrate.jobs(mut w.a)
+        told(mut w, clock() - t)
+        if jobs.is_empty() { return }
+        for j in move jobs {
+            let r = old(w, migrate.call(j.server, j.want, j.now, j.inside))
+            let d = migrate.answered(move j, .Ok(move r))
+            let out = base.Out.new(base.at(0, .Migrate))
+            let t = clock()
+            migrate.finished(mut w.a, w.now, move d, mut out)
+            told(mut w, clock() - t)
+            for x in move out.mail { queue.push_back(move x) }
+        }
+    }
+}
+
+priv fn turn(mut w: World) needs { std.sys.Clock } {
+    w.now.mono += 10_000
+    let out = base.Out.new(base.at(0, .Migrate))
+    let t = clock()
+    base.Actor.on_time(mut w.a, w.now, mut out)
+    told(mut w, clock() - t)
+    work(mut w, move out.mail)
+}
+
+priv fn run(name: str, n: u64, size: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let body: Vec<u8> = Vec.zeroed_u8(size)
+    for i in 0..size { body[i] = ((i * 7 + i / 251) & 255).to_u8() }
+    let etag = std.enc.hex_str(std.crypto.md5(body))
+    let w = World { a: migrate.Migrate.new(base.at(0, .Migrate), crypt.Ring.none(), [7; 32]), now: base.Now { mono: 1_000_000, wall: 1_797_000_000_000 },
+        b: base.Bucket { id: 1, name: "box", owner: "root", created_ms: 0, settings: [], versioning: .Never, locks: false }, n, body: move body, etag, puts: 0, open: Map.new(), spent: 0, worst: 0 }
+    for _ in 0..20 { turn(mut w) }
+    let q = base.AdminReq { name: "migrate.start", args: [("from", "http://old:9000"), ("access-key", "k"), ("secret-key", "s"), ("bucket", "box")], who: "ann" }
+    let out = base.Out.new(base.at(0, .Migrate))
+    base.Actor.on_mail(mut w.a, w.now, base.Mail { from: base.at(0, .Control), to: base.at(0, .Migrate), id: 9, class: .Read, msg: .AdminReq { r: move q } }, mut out)
+    work(mut w, move out.mail)
+    let turns: u64 = 0
+    while w.puts < n && turns < 1_000_000 { turn(mut w); turns += 1 }
+    let line = "$name: ${w.spent / n / 1000} us per object, longest ${w.worst / 1000} us, ${w.puts} copied"
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    run("copy 4 KB", 20000, 4096)
+    run("copy 1 MB", 300, 1 << 20)
+    run("copy 64 MB", 5, 64 << 20)
+}
