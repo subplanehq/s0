@@ -143,6 +143,7 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
     let full = false
     let tell: u64 = 0
     let leaving = false
+    let stuck = false
     while p.gates_open() > 0 {
         wait(p, seat, mut poll, mut events, next)?
         let t = read_clock()
@@ -166,35 +167,59 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
         settle(mut c, t, mut todo, mut away)
         p.calls.send(Crew.errands(mut c))
         if Crew.news(mut c) is .Some(x) {
-            let kept: u64 = 0
-            let last: Option<std.sys.IoError> = .None
-            for i in 0..dirs.len() {
-                if broken.any({ b => b.0 == p.seats.disks[i] }) { continue }
-                let done: Result<(), std.sys.IoError> = try put_state(dirs[i], x)
-                match move done {
-                    .Ok(_) => kept += 1,
-                    .Err(e) => {
-                        if faulty(e.kind) {
-                            std.sys.Stdio.eprintln("s0: can't write to ${dirs[i]}: ${e.kind}. This machine goes on without that disk")
-                            broken.push((p.seats.disks[i], "can't write to ${dirs[i]}: ${e.kind}"))
-                        } else if !full { full = true; std.sys.Stdio.eprintln("s0: can't save the cluster state in ${dirs[i]}: ${e.kind}") }
-                        last = .Some(move e)
-                    }
-                }
-            }
-            if kept == 0 && !dirs.is_empty() { match move last { .Some(e) => fail e, .None => fail std.sys.io(.Other { code: 5 }, dirs[0]) } }
+            save_state(p, dirs, x, mut broken, mut full)?
             Crew.kept(mut c)
             if p.seats.links() is .Some(i) {
                 let me = base.at(p.seats.node, .Control)
                 p.put(i, base.Mail { from: me, to: me, id: 0, class: .Read, msg: .State { s: x.state.clone() } })
             }
         }
-        if !p.stopping() && Crew.over(c) is .Some(end) { match end { .Again => p.ask_for_restart(), .Refuse => p.refuse(), .Stop => p.ask_to_stop() } }
+        if !p.stopping() && Crew.over(c) is .Some(end) && !(end == .Again && waits_for_disk(p, dirs, t.mono, mut stuck)) { match end { .Again => p.ask_for_restart(), .Refuse => p.refuse(), .Stop => p.ask_to_stop() } }
         if !p.is_open() && Crew.ready(c) { p.open_doors() }
         let line = Crew.notice(mut c)
         if !line.is_empty() { std.sys.Stdio.eprintln(line) }
         p.deliver(mut away)
     }
+}
+
+/// A new life begins once all threads of this one are done. One that a disk holds up never is, and until then this
+/// machine would serve nobody.
+priv fn waits_for_disk(p: Post, dirs: [str], now: u64, mut said: bool) -> bool needs { std.sys.Stdio } {
+    let at = p.disk_stuck(now)
+    if at is .Some(i) && !said { std.sys.Stdio.eprintln("s0: the disk at ${dirs[i]} hangs. This machine goes on without it, and takes on new duties once the disk answers, fails or is swapped") }
+    said = at.is_some()
+    at.is_some()
+}
+
+/// Fails if no folder has it.
+fn save_state(p: Post, dirs: [str], x: Saved, mut broken: Vec<(u32, str)>, mut full: bool) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let kept: u64 = 0
+    let last: Option<std.sys.IoError> = .None
+    let waits: Vec<(u64, bool)> = []
+    for i in 0..dirs.len() { if !broken.any({ b => b.0 == p.seats.disks[i] }) { waits.push((i, p.give_state(i, dirs[i], x))) } }
+    let since = read_clock().mono
+    while !waits.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(1))
+        // One copy is enough to go on, so a disk that hangs is waited for once and not again until it answers.
+        if kept > 0 && (read_clock().mono > since + STATE_US || !waits.any({ w => w.1 })) { break }
+        let left: Vec<(u64, bool)> = []
+        for w in waits {
+            let .Some(done) = p.state_saved(w.0) else { left.push(w); continue }
+            let i = w.0
+            match move done {
+                .Ok(_) => kept += 1,
+                .Err(e) => {
+                    if faulty(e.kind) {
+                        std.sys.Stdio.eprintln("s0: can't write to ${dirs[i]}: ${e.kind}. This machine goes on without that disk")
+                        broken.push((p.seats.disks[i], "can't write to ${dirs[i]}: ${e.kind}"))
+                    } else if !full { full = true; std.sys.Stdio.eprintln("s0: can't save the cluster state in ${dirs[i]}: ${e.kind}") }
+                    last = .Some(move e)
+                }
+            }
+        }
+        waits = move left
+    }
+    if kept == 0 && !dirs.is_empty() { match move last { .Some(e) => fail e, .None => fail std.sys.io(.Other { code: 5 }, dirs[0]) } }
 }
 
 pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
@@ -226,6 +251,7 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
     w.stop(mut poll)
 }
 
+priv const STATE_US: u64 = 1_000_000
 priv const UNWRITTEN: u64 = 1048576
 
 pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.Observe, move trail: Vec<observe.Trail>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
@@ -260,10 +286,9 @@ pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.O
     }
 }
 
-@derive(Copy)
-pub enum Work { Log, Write { disk: u32 }, Load { disk: u32 }, Read { disk: u32 } }
+pub enum Work { Log, Write { disk: u32, dir: str }, Load { disk: u32 }, Read { disk: u32 } }
 
-pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs { std.sys.Poll, base.Drives, base.LogStore } fails { std.sys.IoError } {
+pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, base.Drives, base.LogStore } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
     let away: Vec<base.Mail> = []
@@ -275,19 +300,24 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
         if !p.has_mail(seat) { p.wait(seat, mut poll, mut events, if more || !slow.is_empty() || !line.is_empty() { .Some(0) } else { .None })? }
         // One wake can stand for the last mail and for the end, so this asks for both each time.
         if !p.is_store_open() { return }
+        let writes: Option<u64> = if w is .Write { disk, .. } { p.seats.disks.find_index({ d => d == disk }) } else { .None }
+        if writes is .Some(i) { p.disk_busy(i, read_clock().mono) }
+        defer { if writes is .Some(i) { p.disk_busy(i, 0) } }
+        if w is .Write { dir, .. } && writes is .Some(i) { p.save_state(i); p.probe_disk(i, dir) }
         p.collect(seat, mut todo)
         line.add(std.mem.take(mut todo))
         if line.is_empty() && slow.is_empty() {
-            if w is .Write { disk } { more = base.Drives.idle(disk) }
+            if w is .Write { disk, .. } { more = base.Drives.idle(disk) }
             continue
         }
         match w {
             .Log => write_log(line.take(std.u64.MAX, std.u64.MAX), mut away),
-            .Write { disk } => { write_disk(disk, line.take(BATCH_BYTES, BATCH_COUNT), mut away); more = true }
+            .Write { disk, .. } => { write_disk(disk, line.take(BATCH_BYTES, BATCH_COUNT), mut away); more = true }
             .Load { disk } => write_disk(disk, line.take(BATCH_BYTES, 1), mut away),
             .Read { disk } => {
                 let mail = line.take(std.u64.MAX, std.u64.MAX)
                 for m in move mail {
+                    if (m.msg is .DiskReq { r }) && (r is .Stat) && p.seats.disks.find_index({ d => d == disk }) is .Some(i) && !p.disk_answers(i, read_clock().mono) { continue }
                     if m.class is .Background { slow.push_back(move m); continue }
                     read_disk(disk, move m, mut away)
                     p.deliver(mut away)

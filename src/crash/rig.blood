@@ -1,0 +1,251 @@
+/// Goes around the simulator's disks: cuts the power at one chosen write, or lets one disk go bad in one chosen way.
+namespace crash
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None
+    LostWrite
+    Misplaced { by: u64, back: bool }
+    Torn
+    Flipped
+    /// Gives the bytes of another place, once.
+    WrongRead { by: u64 }
+    FlippedRead
+    /// These two last until the end of the run.
+    NoReads
+    NoWrites
+    SyncFails
+    /// Every write that would need more room fails, until so many of them have failed.
+    Full { times: u64 }
+}
+fn Fault.reads(f: Fault) -> bool { f is .WrongRead { .. } | .FlippedRead | .NoReads }
+
+pub struct Setup {
+    pub machine: u64 = 0
+    /// 0 for never. Counts what changes the disks, from the first start on.
+    pub cut: u64 = 0
+    pub before: bool = false
+    /// Cuts again, so many changes after the start that follows the first cut.
+    pub again: u64 = 0
+    /// All machines lose their power with this one.
+    pub all: bool = false
+    /// What wasn't synced survives sector by sector, in any mixture, and not only up to some place.
+    pub pieces: bool = true
+    pub fault: Fault = Fault.None
+    /// The fault hits the `nth` read, write or sync of the files whose path begins with `under`.
+    pub under: str = ""
+    pub nth: u64 = 1
+}
+
+pub struct Dirty { on: u64, path: str, at: u64, old: Vec<u8> }
+struct RigState { s: Setup, machines: u64, paths: Map<(u64, i32), str>, dirty: Vec<Dirty>, at: u64, seen: u64, hit: bool, cuts: u64, edges: u64, healed: bool, spread: bool }
+
+pub shareable service Rig {
+    fn set(s: Setup);
+    fn setup() -> Setup;
+    fn reset(machines: u64);
+    fn turn(machine: u64);
+    fn now() -> u64;
+    fn machines() -> u64;
+    fn opened(fd: i32, path: str);
+    fn path_of(fd: i32) -> str;
+    fn renamed(from: str, to: str);
+    fn dirtied(path: str, at: u64, old: Vec<u8>);
+    fn clean(path: str);
+    fn take_dirty() -> Vec<Dirty>;
+    fn strikes(path: str) -> bool;
+    fn hit() -> bool;
+    fn heal();
+    /// True once, for the first machine that lost its power.
+    fn first() -> bool;
+    fn cutting();
+    /// How many cuts there were, and how many changes before the disks were healed.
+    fn count() -> (u64, u64);
+    fn seen() -> u64;
+    fn reached(edges: u64);
+}
+
+priv fn RigState.rename(mut r: RigState, from: str, to: str) {
+    r.forget(to)
+    for d in mut r.dirty { if d.on == r.at && d.path == from { d.path = to.clone() } }
+}
+priv fn RigState.forget(mut r: RigState, path: str) {
+    let n = r.at
+    r.dirty.retain { d => d.on != n || d.path != path }
+}
+priv fn RigState.take(mut r: RigState) -> Vec<Dirty> {
+    let (mine, others): (Vec<Dirty>, Vec<Dirty>) = ([], [])
+    for d in std.mem.take(mut r.dirty) { if d.on == r.at { mine.push(d.clone()) } else { others.push(d.clone()) } }
+    r.dirty = move others
+    mine
+}
+
+pub layer Rig.Live(): Rig {
+    let s: Shared<Mutex<RigState>> = Shared.new_mutex<RigState>(RigState { s: Setup {}, machines: 0, paths: Map.new(), dirty: [], at: 0, seen: 0, hit: false, cuts: 0, edges: 0, healed: false, spread: false })
+    fn set(x: Setup) { Shared.with_mutex(s) { mut r => { r.s = x.clone() } } }
+    fn setup() -> Setup { Shared.with_mutex(s) { mut r => r.s.clone() } }
+    fn reset(machines: u64) { Shared.with_mutex(s) { mut r => { r = RigState { s: r.s.clone(), machines, paths: Map.new(), dirty: [], at: 0, seen: 0, hit: false, cuts: 0, edges: 0, healed: false, spread: false } } } }
+    fn turn(machine: u64) { Shared.with_mutex(s) { mut r => { r.at = machine } } }
+    fn now() -> u64 { Shared.with_mutex(s) { mut r => r.at } }
+    fn machines() -> u64 { Shared.with_mutex(s) { mut r => r.machines } }
+    fn opened(fd: i32, path: str) { Shared.with_mutex(s) { mut r => r.paths.insert((r.at, fd), path.clone()) } }
+    fn path_of(fd: i32) -> str { Shared.with_mutex(s) { mut r => r.paths.lookup((r.at, fd)) ?? "" } }
+    fn renamed(from: str, to: str) { Shared.with_mutex(s) { mut r => r.rename(from, to) } }
+    fn dirtied(path: str, at: u64, old: Vec<u8>) { Shared.with_mutex(s) { mut r => r.dirty.push(Dirty { on: r.at, path: path.clone(), at, old: old.clone() }) } }
+    fn clean(path: str) { Shared.with_mutex(s) { mut r => r.forget(path) } }
+    fn take_dirty() -> Vec<Dirty> { Shared.with_mutex(s) { mut r => r.take() } }
+    fn strikes(path: str) -> bool {
+        Shared.with_mutex(s) { mut r =>
+            if r.healed || r.at != r.s.machine || !path.starts_with(r.s.under) { return false }
+            r.seen += 1
+            let now = match r.s.fault { .NoReads | .NoWrites => r.seen >= r.s.nth, .Full { times } => r.seen >= r.s.nth && r.seen < r.s.nth + times, _ => r.seen == r.s.nth }
+            if now { r.hit = true }
+            now
+        }
+    }
+    fn hit() -> bool { Shared.with_mutex(s) { mut r => r.hit } }
+    fn heal() { Shared.with_mutex(s) { mut r => { r.healed = true } } }
+    fn first() -> bool { Shared.with_mutex(s) { mut r => !std.mem.replace(mut r.spread, true) } }
+    fn cutting() { Shared.with_mutex(s) { mut r => { r.cuts += 1 } } }
+    fn count() -> (u64, u64) { Shared.with_mutex(s) { mut r => (r.cuts, r.edges) } }
+    fn seen() -> u64 { Shared.with_mutex(s) { mut r => r.seen } }
+    fn reached(edges: u64) { Shared.with_mutex(s) { mut r => { if r.at == r.s.machine { r.edges = std.num.max(r.edges, edges) } } } }
+}
+
+priv fn eio(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EIO, path) }
+priv const SECTOR: u64 = 512
+
+priv fn edges() -> u64 needs { sim.Rack } {
+    let r = try sim.Rack.run(.CutState)
+    if r is .Ok(.Cut { edges, .. }) { edges } else { 0 }
+}
+
+priv fn read_all(fd: i32, at: u64, len: u64) -> Vec<u8> needs { sim.Rack } {
+    let r = try sim.Rack.run(.ReadAt { fd, at, len })
+    let b: Vec<u8> = if r is .Ok(.Bytes { bytes }) { bytes.clone() } else { [] }
+    b.resize_u8(len, 0)
+    b
+}
+
+priv fn flip(mut b: Vec<u8>) {
+    let k = b.len() / 3
+    if k < b.len() { b[k] = b[k] ^ 16 }
+}
+
+/// Each sector of what was never synced goes back to what was synced there, or stays.
+priv fn shred(seed: u64) needs { sim.Rack, Rig } {
+    let dirty = Rig.take_dirty()
+    let odds = 1 + seed % 3
+    let i = dirty.len()
+    while i > 0 {
+        i -= 1
+        let .Some(Dirty { path, at, old, .. }) = dirty.get_cloned(i) else { continue }
+        let r = try sim.Rack.run(.Open { path: path.clone(), how: .ReadWrite })
+        let .Ok(.Fd { raw }) = r else { continue }
+        let from: u64 = 0
+        while from < old.len() {
+            let to = std.num.min(old.len(), ((at + from) / SECTOR + 1) * SECTOR - at)
+            let dice = std.hash.mix64(seed ^ std.hash.mix64((at + from) / SECTOR ^ std.hash.crc32c(path).to_u64() << 32))
+            if dice % 4 < odds { let _ = try sim.Rack.run(.WriteAt { fd: raw, at: at + from, bytes: old.slice(from, to) }) }
+            from = to
+        }
+        let _ = try sim.Rack.run(.Sync { fd: raw })
+        let _ = try sim.Rack.run(.Close { fd: raw })
+    }
+}
+
+priv fn write(fd: i32, at: u64, bytes: Vec<u8>) -> std.sim.SimOut needs { sim.Rack, Rig } fails { std.sys.IoError } {
+    let path = Rig.path_of(fd)
+    let s = Rig.setup()
+    let pos = at
+    let data = bytes.clone()
+    if s.fault is .LostWrite | .Misplaced { .. } | .Torn | .Flipped | .NoWrites | .Full { .. } && Rig.strikes(path) {
+        match s.fault {
+            .LostWrite => return .Done,
+            .NoWrites => fail eio(path),
+            .Full { .. } => fail std.sys.io_of(std.os.ENOSPC, path),
+            .Misplaced { by, back } => { if back && by > at { return .Done }; pos = if back { at - by } else { at + by } }
+            .Torn => { data = bytes.slice(0, bytes.len() / 2) }
+            .Flipped => { flip(mut data) }
+            _ => {}
+        }
+    }
+    if s.pieces && !data.is_empty() { Rig.dirtied(path, pos, read_all(fd, pos, data.len())) }
+    sim.Rack.run(.WriteAt { fd, at: pos, bytes: data })?
+}
+
+priv fn read(fd: i32, at: u64, len: u64) -> std.sim.SimOut needs { sim.Rack, Rig } fails { std.sys.IoError } {
+    let s = Rig.setup()
+    if !s.fault.reads() || !Rig.strikes(Rig.path_of(fd)) { return sim.Rack.run(.ReadAt { fd, at, len })? }
+    match s.fault {
+        .NoReads => fail eio(Rig.path_of(fd)),
+        .WrongRead { by } => sim.Rack.run(.ReadAt { fd, at: if at >= by { at - by } else { at + by }, len })?,
+        _ => {
+            let r = sim.Rack.run(.ReadAt { fd, at, len })?
+            let .Bytes { bytes } = r else { return r }
+            let b = bytes.clone()
+            flip(mut b)
+            .Bytes { bytes: move b }
+        }
+    }
+}
+
+pub layer sim.Rack.Rigged: sim.Rack needs { sim.Rack, Rig } {
+    fn reset(machines: u64, seed: u64) {
+        sim.Rack.reset(machines, seed)
+        Rig.reset(machines)
+        let s = Rig.setup()
+        sim.Rack.turn(s.machine)
+        sim.Rack.cut(s.cut, s.before)
+        sim.Rack.turn(0)
+    }
+    fn turn(machine: u64) { sim.Rack.turn(machine); Rig.turn(machine) }
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let was = sim.Rack.is_cut()
+        let out = try {
+            match op {
+                .WriteAt { fd, at, bytes } => write(fd, at, bytes)?,
+                .ReadAt { fd, at, len } => read(fd, at, len)?,
+                .Sync { fd } => {
+                    let path = Rig.path_of(fd)
+                    if Rig.setup().fault is .SyncFails && Rig.strikes(path) { fail eio(path) }
+                    let r = sim.Rack.run(op)?
+                    Rig.clean(path)
+                    r
+                }
+                .Rename { from, to } => { let r = sim.Rack.run(op)?; Rig.renamed(from, to); r }
+                .Remove { path } => { let r = sim.Rack.run(op)?; Rig.clean(path); r }
+                .Open { path, .. } => { let r = sim.Rack.run(op)?; if r is .Fd { raw } { Rig.opened(raw, path) }; r }
+                _ => sim.Rack.run(op)?,
+            }
+        }
+        if !was && Rig.setup().all && sim.Rack.is_cut() && Rig.first() {
+            let me = Rig.now()
+            for m in 0..Rig.machines() { if m != me { sim.Rack.turn(m); sim.Rack.cut(1, true) } }
+            sim.Rack.turn(me)
+        }
+        out?
+    }
+    fn cut(at: u64, before: bool) { Rig.reached(edges()); sim.Rack.cut(at, before) }
+    fn is_cut() -> bool { sim.Rack.is_cut() }
+    fn crash(seed: u64) {
+        let s = Rig.setup()
+        Rig.reached(edges())
+        let mine = sim.Rack.is_cut()
+        if s.pieces { sim.Rack.cut(0, false); shred(seed) }
+        sim.Rack.crash(seed)
+        if mine {
+            Rig.cutting()
+            let (cuts, _) = Rig.count()
+            let first = cuts == 1
+            if s.again > 0 && Rig.now() == s.machine && first { sim.Rack.cut(s.again, seed % 2 == 0) }
+        }
+    }
+    fn arm(lie: sim.Lie, under: str, after: u64) { if lie is .Honest { Rig.heal() }; sim.Rack.arm(lie, under, after) }
+    fn told() -> bool { sim.Rack.told() }
+    fn rot(under: str, pick: u64) -> bool { sim.Rack.rot(under, pick) }
+    fn wipe(under: str) { sim.Rack.wipe(under) }
+    fn sloppy(on: bool) { sim.Rack.sloppy(on) }
+    fn noise(n: u64) -> Vec<u8> { sim.Rack.noise(n) }
+    fn find(all: Vec<Vec<u8>>) -> Option<u64> { sim.Rack.find(all) }
+}

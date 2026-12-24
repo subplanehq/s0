@@ -4,13 +4,19 @@ namespace server
 /// owner sees the mail, or the sender sees that it has to wake the owner.
 @align(128) priv linear struct Letterbox { mail: std.sync.Mutex<Vec<base.Mail>>, callers: std.sync.Mutex<Vec<i32>>, full: std.sync.Atomic<bool>, asleep: std.sync.Atomic<bool> }
 
-pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, crowd: std.sync.Mutex<Vec<u64>>, pub seats: Seats }
+/// What the thread that writes to a disk still has to save there, and since when it has been busy, or 0.
+priv struct Unsaved { want: Option<(str, Saved)>, given: u64, done: u64, error: Option<std.sys.IoError>, busy: u64, probed: u64, probe: bool }
+priv const STUCK_US: u64 = 5_000_000
+priv const PROBE_US: u64 = 10_000_000
+
+pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, crowd: std.sync.Mutex<Vec<u64>>, states: std.sync.Mutex<Vec<Unsaved>>, pub seats: Seats }
 
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<Letterbox>()
     for _ in 0..wakers.len() { boxes.push_linear(Letterbox.new()) }
     let gates = seats.gates
-    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), crowd: std.sync.Mutex.new<Vec<u64>>(Vec.filled(gates, 0)), seats: move seats }
+    let states: Vec<Unsaved> = [Unsaved { want: .None, given: 0, done: 0, error: .None, busy: 0, probed: 0, probe: false } for _ in seats.disks]
+    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), crowd: std.sync.Mutex.new<Vec<u64>>(Vec.filled(gates, 0)), states: std.sync.Mutex.new<Vec<Unsaved>>(move states), seats: move seats }
 }
 
 priv fn Letterbox.new() -> Letterbox { Letterbox { mail: std.sync.Mutex.new<Vec<base.Mail>>([]), callers: std.sync.Mutex.new<Vec<i32>>([]), full: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(false) } }
@@ -171,7 +177,8 @@ pub fn Post.refuse(p: Post) {
 pub fn Post.has_refused(p: Post) -> bool { p.refused.load(.Acquire) }
 
 pub fn Post.close(move p: Post) needs { std.sys.Net } {
-    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, names, ips, crowd, .. } = move p
+    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, names, ips, crowd, states, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move states)
     Calls.close(move calls)
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move open)
@@ -185,4 +192,53 @@ pub fn Post.close(move p: Post) needs { std.sys.Net } {
     let _ = std.sync.Mutex.into_inner(move crowd)
     for b in move boxes { Letterbox.close(move b) }
     for w in move wakers { std.sys.Waker.release(move w) }
+}
+
+/// Hands the cluster state to the disk's own thread, because a disk may hang. False if it hasn't finished an earlier one.
+pub fn Post.give_state(p: Post, i: u64, dir: str, x: Saved) -> bool {
+    let idle = p.states.with { mut s =>
+        let idle = s[i].done == s[i].given
+        s[i].given += 1
+        s[i].want = .Some((dir.clone(), x.clone()))
+        idle
+    }
+    p.wakers[p.seats.writer(i)].wake()
+    idle
+}
+
+pub fn Post.save_state(p: Post, i: u64) needs { std.sys.Fs } {
+    let (given, want) = p.states.with { mut s => (s[i].given, s[i].want.take()) }
+    let .Some((dir, x)) = move want else { return }
+    let r: Result<(), std.sys.IoError> = try put_state(dir, x)
+    p.states.with { mut s => { s[i].done = given; s[i].error = if move r is .Err(e) { .Some(move e) } else { .None } } }
+}
+
+/// Whether it is done, and how it went.
+pub fn Post.state_saved(p: Post, i: u64) -> Option<Result<(), std.sys.IoError>> {
+    p.states.with { mut s => if s[i].done != s[i].given { .None } else if s[i].error is .Some(e) { .Some(.Err(e.clone())) } else { .Some(.Ok(())) } }
+}
+
+/// Numbers about a disk come from memory, so they say nothing about the disk itself. False if it hangs. One without
+/// other work gets a small write now and then.
+pub fn Post.disk_answers(p: Post, i: u64, now: u64) -> bool {
+    let (fine, ask) = p.states.with { mut s =>
+        let fine = s[i].busy == 0 || now < s[i].busy + STUCK_US
+        let ask = fine && now >= s[i].probed + PROBE_US
+        if ask { s[i].probed = now; s[i].probe = true }
+        (fine, ask)
+    }
+    if ask { p.wakers[p.seats.writer(i)].wake() }
+    fine
+}
+pub fn Post.disk_stuck(p: Post, now: u64) -> Option<u64> {
+    p.states.with { mut s =>
+        let at: Option<u64> = .None
+        for i in 0..s.len() { if at.is_none() && s[i].busy != 0 && now >= s[i].busy + STUCK_US { at = .Some(i) } }
+        at
+    }
+}
+pub fn Post.disk_busy(p: Post, i: u64, since: u64) { p.states.with { mut s => s[i].busy = since } }
+pub fn Post.probe_disk(p: Post, i: u64, dir: str) needs { std.sys.Fs } {
+    let ask = p.states.with { mut s => let ask = s[i].probe; s[i].probe = false; ask }
+    if ask { probe(dir) }
 }

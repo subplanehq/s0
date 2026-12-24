@@ -204,6 +204,29 @@ test "a voter that lost its log never votes again, also when files are back in i
     }
 }
 
+test "the only voter gives up a log that lost confirmed entries, so that a restore can start, and one of three doesn't" {
+    let dirs: Vec<str> = ["/a", "/b"]
+    let nil = base.LogPos { term: 0, index: 0 }
+    let v = Vote { voter: VOTER, log: 0, note: 1, blank: false, lost: false }
+    for (voters, doubt) in [(1u32, true), (1, false), (3, true)] {
+        let state = base.Cluster.empty()
+        for i in 0..voters { state.voters.push(base.Voter { id: VOTER.id + i, node: i, ..VOTER }) }
+        provide { std.sys.MemFs } {
+            for d in dirs { std.sys.Fs.make_dir_all(d)? }
+            let _ = settle_in([look("/a")?, look("/b")?], ID.to_vec(), SEED.to_vec(), 0, ID)?
+            for d in dirs { put_state(d, Saved.of(state))? }
+            become_voter(dirs, Vote { blank: true, ..v }, 2)?
+            fill()?
+            make_ready(dirs)?
+            std.sys.Fs.write("/a/log/log-1", [1])?
+            let gives_up = give_up_log(dirs, v, state, base.Found { hard: base.Hard { term: 1, vote: 0 }, start: nil, checkpoint: .None, entries: [], doubt, noted: base.LogPos { term: 1, index: 9 } })?
+            assert gives_up == (voters == 1 && doubt)
+            let .Again { vote: .Some(now), .. } = judge([look("/a")?, look("/b")?], [])? else { assert false; return }
+            assert now.lost == gives_up && std.sys.Fs.exists("/a/log.lost/log-1")? == gives_up
+        }
+    }
+}
+
 test "a promise in one folder counts for the machine" {
     let a = used("/a", 1)
     let promise = restore.Seal.new()
