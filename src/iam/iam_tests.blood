@@ -1,6 +1,5 @@
 namespace iam
 
-/// A cluster in memory whose first documents are set, as the server does it.
 priv fn cluster() -> fake.Bench {
     let b = fake.Bench.new()
     for c in auth.first_docs("rootkey", "rootsecret", b"0123456789abcdef0123456789abcdef").ok() ?? [] { let _ = b.change(c.clone()) }
@@ -13,7 +12,6 @@ priv fn directory(mut b: fake.Bench) -> auth.Directory {
     auth.Directory.load(move all, ver)
 }
 
-/// Signs a call as a client would, lets `auth` judge it, and runs it. `token` is the server's request ID.
 priv fn call(mut b: fake.Bench, access: str, secret: str, session: str, op: base.S3Op, args: Vec<(str, str)>, token: str) -> (u32, str) {
     let body = ""
     for a in args {
@@ -50,7 +48,6 @@ priv fn code(r: (u32, str)) -> str { if r.1.contains("<Code>") { between(r.1, "C
 priv const READ_ALL: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:Get*\",\"Resource\":\"*\"}]}"
 priv const IAM_ALL: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"iam:*\",\"Resource\":\"*\"}]}"
 
-/// Makes a user with a key. Gives the key and its secret.
 priv fn user_with_key(mut b: fake.Bench, name: str) -> (str, str) {
     ok(mut b, [("Action", "CreateUser"), ("UserName", name.clone())], "u-$name")
     let k = ok(mut b, [("Action", "CreateAccessKey"), ("UserName", name.clone())], "k-$name")
@@ -103,7 +100,6 @@ test "groups and shared policies" {
     assert !may_get(mut b, access, secret, "")
     ok(mut b, [("Action", "AttachUserPolicy"), ("UserName", "ann"), ("PolicyArn", arn.clone())], "9")
     assert may_get(mut b, access, secret, "")
-    // A lost policy document denies, because it might have held a denial.
     ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "10")
     let _ = b.change(.DropDoc { space: "policy", name: "read" })
     assert !may_get(mut b, access, secret, "")
@@ -117,12 +113,10 @@ test "temporary credentials run out and can't grow" {
     let a2 = between(t, "AccessKeyId")
     let s2 = between(t, "SecretAccessKey")
     let token = between(t, "SessionToken")
-    // Ann herself may not read yet, so neither may the session.
     assert !may_get(mut b, a2, s2, token)
     ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL.replace("s3:Get*", "*"))], "1")
     assert may_get(mut b, a2, s2, token)
     assert !may_get(mut b, a2, s2, "")
-    // F-PRIVESC-INHERIT: no lasting key, and no longer session, out of a session.
     assert code(call(mut b, a2, s2, token, .Iam, [("Action", "CreateAccessKey"), ("UserName", "ann")], "2")) == "AccessDenied"
     assert code(call(mut b, a2, s2, token, .Sts, assume, "3")) == "AccessDenied"
     assert call(mut b, a2, s2, token, .Sts, [("Action", "GetCallerIdentity")], "4").1.contains("user/ann<")
@@ -133,7 +127,6 @@ test "temporary credentials run out and can't grow" {
     b.now.wall += 900_000
     assert !may_get(mut b, a2, s2, token)
     assert may_get(mut b, access, secret, "")
-    // The next session tidies up the old ones.
     b.now.wall += 4_000_000
     let _ = call(mut b, access, secret, "", .Sts, assume, "s3")
     if b.ask(.ListDocs { space: "session" }) is .Docs { docs, .. } { assert docs.len() == 1 }
@@ -150,10 +143,8 @@ test "whoever manages users still can't reach root" {
     for args in tries { assert code(call(mut b, access, secret, "", .Iam, args, "2")) == "AccessDenied" }
     assert code(call(mut b, access, secret, "", .Iam, [("Action", "PutUserPolicy"), ("UserName", "root"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "3")) == "AccessDenied"
     assert code(by_root(mut b, [("Action", "DeleteUser"), ("UserName", "root")], "4")) == "DeleteConflict"
-    // The key named must belong to the user named, because only the user was judged.
     assert code(by_root(mut b, [("Action", "DeleteAccessKey"), ("UserName", "eve"), ("AccessKeyId", ann_key.clone())], "5")) == "NoSuchEntity"
     assert code(by_root(mut b, [("Action", "DeleteAccessKey"), ("UserName", "root"), ("AccessKeyId", "root")], "6")) == "NoSuchEntity"
-    // Without a permission, only the calls about oneself that need none.
     let (a, s) = user_with_key(mut b, "bob")
     assert code(call(mut b, a, s, "", .Iam, [("Action", "ListUsers")], "7")) == "AccessDenied"
     assert call(mut b, a, s, "", .Sts, [("Action", "GetCallerIdentity")], "8").0 == 200
@@ -162,7 +153,6 @@ test "whoever manages users still can't reach root" {
 test "an old key doesn't come back with a new user of the same name" {
     let b = cluster()
     let (access, secret) = user_with_key(mut b, "ann")
-    // As if the key was made while the user was being deleted.
     let _ = b.change(.DropDoc { space: "user", name: "ann" })
     ok(mut b, [("Action", "CreateUser"), ("UserName", "ann")], "again")
     ok(mut b, [("Action", "PutUserPolicy"), ("UserName", "ann"), ("PolicyName", "p"), ("PolicyDocument", READ_ALL)], "1")

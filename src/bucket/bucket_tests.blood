@@ -5,10 +5,8 @@ priv fn ask(mut b: fake.Bench, op: base.S3Op, name: str, arg: str, body: str) ->
     b.small(fake.request(op, name, "", args), std.bytes.of_str(body), answer)
 }
 priv fn text(a: base.Answer) -> str { std.text.from_utf8_lossy(a.body) }
-/// Whether the answer is this error.
 priv fn is_error(a: base.Answer, status: u32, code: str) -> bool { a.status == status && text(a).contains("<Code>$code</Code>") }
 
-/// Stores a setting, and reads it back.
 priv fn put_get(mut b: fake.Bench, arg: str, body: str) -> str {
     let a = ask(mut b, .PutBucketSetting, "box", arg, body)
     if a.status >= 300 { return text(a) }
@@ -96,7 +94,6 @@ test "versioning, and why locks forbid suspending it" {
     assert !text(ask(mut b, .GetBucketSetting, "box", "versioning", "")).contains("Status")
     assert put_get(mut b, "versioning", ON).contains("<Status>Enabled</Status>")
     assert put_get(mut b, "versioning", OFF).contains("<Status>Suspended</Status>")
-    // The leader looks for the word "Enabled", so this one must never reach it.
     let mfa = "<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>"
     assert is_error(ask(mut b, .PutBucketSetting, "box", "versioning", mfa), 501, "NotImplemented")
     let lock = "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>1</Years></DefaultRetention></Rule></ObjectLockConfiguration>"
@@ -107,7 +104,6 @@ test "versioning, and why locks forbid suspending it" {
     assert is_error(ask(mut b, .PutBucketSetting, "box", "versioning", OFF), 409, "InvalidBucketState")
 }
 
-/// Wraps `inner` in elements, outermost first.
 priv fn wrap(tags: str, inner: str) -> str {
     let names = tags.split(" ")
     let out = inner.clone()
@@ -183,7 +179,6 @@ test "default retention" {
     let b = with_box()
     let _ = ask(mut b, .PutBucketSetting, "box", "versioning", ON)
     let day: u64 = 86_400_000
-    // 29 February 2028, noon.
     let wall = 21243 * day + day / 2
     assert iso(wall) == "2028-02-29T12:00:00.000Z"
     for x in [("<Days>10</Days>", 10u64), ("<Years>1</Years>", 365u64), ("<Years>4</Years>", 1461u64)] {
@@ -207,14 +202,12 @@ test "cross-origin rules" {
     for x in g { assert x.0 != "access-control-allow-credentials" }
 }
 
-/// A random tree with names and texts that need escaping.
 priv fn some_tree(mut t: std.Tape, depth: u64) -> Node {
     let n = leaf(["a", "Rule", "b-c"][t.pick(3)], "")
     if depth > 0 && t.bool() { for _ in 0..t.uint_span(1, 3) { n.kids.push(some_tree(mut t, depth - 1)) } }
     else { for _ in 0..t.pick(6) { n.text.push(["<", "&", "\"", "]]>", "x", " ", "\r", "\u{e9}", "&lt;"][t.pick(9)]) } }
     n
 }
-/// Writes a tree without escaping: the planted mistake.
 priv fn careless(n: Node) -> str {
     let inner = n.text.clone()
     for k in n.kids { inner.push(careless(k)) }
@@ -226,7 +219,6 @@ priv fn survives(mistake: bool) -> verify.Proof<()> {
         let doc = if mistake { std.bytes.of_str(careless(n)) } else { n.write() }
         let same = try { read(doc)? == n } catch { std.Malformed { .. } => false }
         for _ in 0..3 { doc[t.pick(doc.len())] = t.draw<u8>() }
-        // Whatever still reads must also survive being stored.
         let safe = try { let m = read(doc)?; m.kids.len() > 0 || read(m.write())? == m } catch { std.Malformed { .. } => true }
         same && safe
     }

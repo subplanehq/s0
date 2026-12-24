@@ -1,10 +1,8 @@
-/// The body of a request: undoes `aws-chunked`, and checks everything the client claimed about its bytes.
 namespace auth
 
 priv const MAX_LINE: u64 = 1024
 priv const MAX_TRAILERS: u64 = 16
 
-/// One running checksum: only the state its kind needs.
 priv enum Running {
     Crc { crc: u64 }
     Md5 { h: coding.Md5 }
@@ -12,10 +10,8 @@ priv enum Running {
     Sha256 { h: std.crypto.Sha256 }
     Sha512 { h: std.crypto.Sha512 }
     Xxh64 { h: std.hash.Xxh64 }
-    /// Both `Xxh3` and `Xxh128`.
     Xxh3 { h: Xxh3 }
 }
-/// A checksum of bytes as they come. `s3` computes with it what no client claimed.
 pub struct Summer { kind: base.SumKind, run: Running, want: Vec<u8> }
 pub fn Summer.new(kind: base.SumKind) -> Summer { sum_start(kind, []) }
 pub fn Summer.add(mut s: Summer, d: [u8]) { sum_add(mut s, d) }
@@ -55,7 +51,6 @@ priv fn sum_start(kind: base.SumKind, move want: Vec<u8>) -> Summer {
 }
 priv fn sum_add(mut s: Summer, d: [u8]) {
     let kind = s.kind
-    // Taken out and put back: a match can't change a payload in place.
     s.run = match std.mem.replace(mut s.run, .Crc { crc: 0 }) {
         .Crc { crc } => .Crc { crc: match kind { .Crc32 => coding.crc32(crc.to_u32(), d).to_u64(), .Crc32c => coding.crc32c(crc.to_u32(), d).to_u64(), _ => coding.crc64nvme(crc, d) } },
         .Md5 { h } => { let g = move h; g.update(d); Running.Md5 { h: move g } }
@@ -71,7 +66,6 @@ priv fn big_endian(n: u64, len: u64) -> Vec<u8> {
     for i in 0..len { out.push((n >> ((len - 1 - i) * 8)).to_u8()) }
     out
 }
-/// Big-endian, as S3 shows them.
 priv fn sum_finish(move s: Summer) -> Vec<u8> {
     let kind = s.kind
     match move s.run {
@@ -90,7 +84,6 @@ priv fn sum_finish(move s: Summer) -> Vec<u8> {
         }
     }
 }
-/// The checksum of bytes that are all at hand. `listing` makes checksums of part checksums with it.
 pub fn sum_of(kind: base.SumKind, d: [u8]) -> Vec<u8> {
     let s = sum_start(kind, [])
     sum_add(mut s, d)
@@ -105,42 +98,32 @@ priv fn sum_value(k: base.SumKind, text: str) -> Vec<u8> fails { base.Fault } {
 
 priv enum Reading { Plain, Line, Data { left: u64 }, DataEnd, Trailer, Done, Broken }
 
-/// Follows an upload's body: undoes `aws-chunked`, checks chunk signatures, and compares the hash and
-/// checksums the client claimed, in headers or trailers, with what came.
-///
-/// `Content-MD5` is left to the caller, which needs the MD5 for the ETag anyway.
 /// Bytes come out before they are proven. Keep them invisible until `finish` succeeds.
 pub struct Body {
     at: Reading
     line: Vec<u8>
     count: u64
     want_len: Option<u64>
-    /// Hash of the whole body, for a plain body with a claimed hash.
     want_sha: str
     sha: std.crypto.Sha256
     sum: Option<Summer>
-    // Chunk signatures.
     signed: bool
     key: [u8; 32]
     prefix: str
     last: str
     said: str
-    // Trailers.
     trailer: Option<base.SumKind>
     trailer_text: str
     trailer_sig: str
     trailers: u64
 }
 
-/// Whether the checksum headers of this request are about an object that already exists in parts,
-/// instead of about the body: `CompleteMultipartUpload`.
 priv fn sums_are_elsewhere(h: base.Head) -> bool {
     if h.method != "POST" { return false }
     for piece in h.query.split("&") { if piece.starts_with("uploadId=") { return true } }
     false
 }
 
-/// `h` and `who` as they went into and came out of `authenticate`.
 pub fn Body.new(d: Directory, h: base.Head, who: base.Identity) -> Result<Body, base.Fault> { try open_body(d, h, who) }
 
 priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails { base.Fault } {
@@ -169,7 +152,6 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails 
         let .Some(n) = number(h.header("x-amz-decoded-content-length") ?? "") else { fail bad("MissingContentLength", "x-amz-decoded-content-length is missing") }
         b.want_len = .Some(n)
     }
-    // `content-encoding` alone doesn't make a body chunked: it stays as it came, and its hash covers it.
     if b.signed {
         if claim is .Some(c) {
             let holder = find_holder(d, c.access)?
@@ -182,7 +164,6 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails 
     b
 }
 
-/// At most one checksum, either in a header or announced as a trailer.
 priv fn claimed_sums(h: base.Head, trailing: bool, mut b: Body) fails { base.Fault } {
     let elsewhere = sums_are_elsewhere(h)
     for x in h.headers {
@@ -205,7 +186,6 @@ priv fn claimed_sums(h: base.Head, trailing: bool, mut b: Body) fails { base.Fau
     }
 }
 
-/// Adds the clean bytes to `out`. After a fault, every further call fails too.
 pub fn Body.feed(mut b: Body, data: [u8], mut out: Vec<u8>) -> Option<base.Fault> {
     let r: Result<(), base.Fault> = try feed_body(mut b, data, mut out)
     if r is .Err(f) {
@@ -215,7 +195,6 @@ pub fn Body.feed(mut b: Body, data: [u8], mut out: Vec<u8>) -> Option<base.Fault
     .None
 }
 
-/// The same for data that nobody else needs. An unframed body isn't copied then, if `out` is empty.
 pub fn Body.take(mut b: Body, move data: Vec<u8>, mut out: Vec<u8>) -> Option<base.Fault> {
     if !(b.at is .Plain) || !out.is_empty() { return b.feed(data, mut out) }
     let r: Result<(), base.Fault> = try check(mut b, data)
@@ -227,7 +206,6 @@ pub fn Body.take(mut b: Body, move data: Vec<u8>, mut out: Vec<u8>) -> Option<ba
     .None
 }
 
-/// Adds clean bytes to all that is computed over them.
 priv fn check(mut b: Body, d: [u8]) fails { base.Fault } {
     b.count += d.len()
     if b.want_len is .Some(n) && b.count > n { fail bad("IncompleteBody", "The body is longer than announced") }
@@ -303,7 +281,6 @@ priv fn hex_size(s: str) -> Option<u64> {
     .Some(n)
 }
 
-/// Checks the signature of the chunk that just ended. Each one signs the one before.
 priv fn end_chunk(mut b: Body) fails { base.Fault } {
     if !b.signed { return }
     let h = std.mem.replace(mut b.sha, std.crypto.Sha256.new())
@@ -340,7 +317,6 @@ priv fn trailer_line(mut b: Body, text: str) fails { base.Fault } {
     b.sum = .Some(Summer { want: sum_value(k, value)?, ..(std.mem.replace(mut b.sum, .None) ?? sum_start(k, [])) })
 }
 
-/// The checksums to store. Fails unless everything the client claimed was right.
 pub fn Body.finish(move b: Body) -> Result<Vec<base.Sum>, base.Fault> { try finish_body(move b) }
 
 priv fn finish_body(move b: Body) -> Vec<base.Sum> fails { base.Fault } {

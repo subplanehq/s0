@@ -1,9 +1,7 @@
 namespace auth
 
-// Published examples: "Authenticating Requests (AWS Signature Version 4)" in the S3 API reference.
 priv const ACCESS: str = "AKIAIOSFODNN7EXAMPLE"
 priv const SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-/// 24 May 2013, 00:00 UTC.
 priv const THEN: u64 = 1_369_353_600_000
 
 priv fn example_directory() -> Directory {
@@ -52,7 +50,6 @@ test "published header examples: GET, PUT, and queries" {
         let r = authenticate(d, h, at_time(THEN))
         assert code_of(r) == ""
         assert (if r is .Ok(who) { who.root } else { false })
-        // 15 minutes of clock error are fine, more is not.
         assert authenticate(d, h, at_time(THEN + 900_000)) is .Ok(_)
         assert code_of(authenticate(d, h, at_time(THEN + 900_001))) == "RequestTimeTooSkewed"
         assert code_of(authenticate(d, h, at_time(THEN - 900_001))) == "RequestTimeTooSkewed"
@@ -67,17 +64,14 @@ test "published presigned URL" {
     assert code_of(authenticate(d, h, at_time(THEN))) == ""
     assert code_of(authenticate(d, h, at_time(THEN + 86_399_999))) == ""
     assert code_of(authenticate(d, h, at_time(THEN + 86_400_000))) == "AccessDenied"
-    // A lifetime below zero has expired. Any other that isn't 1 second to 7 days is a mistake.
     for t in [("-1", "AccessDenied"), ("-1000", "AccessDenied"), ("0", "AuthorizationQueryParametersError"), ("604801", "AuthorizationQueryParametersError"),
         ("-", "AuthorizationQueryParametersError"), ("--1", "AuthorizationQueryParametersError"), ("-x", "AuthorizationQueryParametersError"), ("", "AuthorizationQueryParametersError")] {
         let odd = request("GET", "/test.txt", std.text.replace(q, "X-Amz-Expires=86400", "X-Amz-Expires=${t.0}"), [("host", "examplebucket.s3.amazonaws.com")], 0)
         assert code_of(authenticate(d, odd, at_time(THEN))) == t.1
     }
-    // F-SIG-UNSIGNED-HEADER: whoever holds the URL can't turn it into a copy.
     let copy = h.clone()
     copy.headers.push(("x-amz-copy-source", "/secret/key"))
     assert code_of(authenticate(d, copy, at_time(THEN))) == "AccessDenied"
-    // Our own `presign` makes the very same one.
     let keys = Keys { access: ACCESS, secret: SECRET, token: "", aws_region: "us-east-1" }
     assert presign(request("GET", "/test.txt", "", [("host", "examplebucket.s3.amazonaws.com")], 0), keys, 86400, at_time(THEN)) == q
 }
@@ -120,7 +114,6 @@ priv fn chunked_example(trailer: bool) -> (base.Head, Vec<u8>) {
     (request("PUT", "/examplebucket/chunkObject.txt", "", move headers, 0), std.bytes.Bytes.into_vec(move body))
 }
 
-/// Feeds the body in pieces of `step` bytes. The fault's code, or how many clean bytes and checksums came out.
 priv fn run_body(d: Directory, h: base.Head, body: [u8], step: u64) -> Result<(Vec<u8>, u64), base.Fault> {
     try {
         let who = judge_head(d, h, "", at_time(THEN))?
@@ -146,7 +139,6 @@ test "published chunked uploads, with and without a trailer, in any pieces" {
             assert code_of(r) == ""
             assert (if r is .Ok(x) { x.0.len() == 66560 && x.1 == (if trailer { 1 } else { 0 }) } else { false })
         }
-        // Any byte of the body is covered.
         for at in [3u64, 40, 5000, 65700, 66000, body.len() - 60, body.len() - 1] {
             let changed = body.clone()
             changed[at] = changed[at] ^ 1
@@ -201,7 +193,6 @@ test "the stand-in refuses everyone but root" {
 test "every checksum kind: right, wrong, and too short" {
     let d = Directory.for_tests()
     let text = b"hello, checksums"
-    // Made with Python's hashlib and xxhash. The CRCs have published examples above.
     let known: Vec<(str, str)> = [
         ("md5", "peQkv8F5MrJbcsQLQfdojg=="),
         ("sha512", "Atu9qzgH8am8C0rbBlt/u74/zXEUvjX3wZliT6n7kgWz3ac/uFFYC0mmwaVAYvLlKRLZ9pk68AkfEXpMrEh1ZQ=="),
@@ -214,7 +205,6 @@ test "every checksum kind: right, wrong, and too short" {
         for step in [1u64, 5, 16] { assert code_of(run_body(d, h, text, step)) == "" }
         assert code_of(run_body(d, h, b"hello, checksumz", 16)) == "BadDigest"
     }
-    // What isn't a checksum at all can't match either.
     for v in ["bad", "YmFk", "", "peQkv8F5MrJbcsQLQfdojg"] {
         assert code_of(run_body(d, request("PUT", "/b/k", "", [("x-amz-checksum-md5", v.clone())], 16), text, 16)) == "BadDigest"
     }

@@ -1,31 +1,18 @@
-/// Users, keys, groups, policies and temporary credentials, over the APIs of AWS IAM and STS.
-/// Pure functions in the pattern of `base/s3.blood`.
-///
-/// - Every call is one change to one document, so there is no half-done state. Names are checked with the
-///   documents' versions: if someone else changed one meanwhile, the caller is told to try again.
-/// - `s3` puts the decoded form into `r.args` and has already judged `Action` and its target. The body isn't
-///   read again here, because it might say something else.
-/// - A parameter that isn't known is refused, never ignored.
-/// - Only root may touch root.
 namespace iam
 
-/// How long temporary credentials last, in seconds.
 priv const SESSION_MIN: u64 = 900
 priv const SESSION_MAX: u64 = 129_600
 priv const SESSION_USUAL: u64 = 3600
 
-/// Everything that is stored, each with its version.
 priv struct World {
     users: Map<str, (auth.User, u64)>
     keys: Map<str, (auth.Key, u64)>
     groups: Map<str, (auth.Group, u64)>
     policies: Map<str, (auth.Policy, u64)>
     sessions: Map<str, (auth.Session, u64)>
-    /// Secrets are made from this.
     seed: Vec<u8>
 }
 
-/// What to do and what to say. `extra` is tidying up whose outcome nobody waits for.
 priv struct Plan { change: Option<base.Change>, extra: Vec<base.Change>, result: str }
 
 pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
@@ -59,11 +46,9 @@ priv fn go_on(now: base.Now, r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Ste
     let x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<${action}Response xmlns=\"$space\">"
     if !p.result.is_empty() { x.push("<${action}Result>${p.result}</${action}Result>") }
     x.push("<ResponseMetadata>${leaf("RequestId", r.token)}</ResponseMetadata></${action}Response>")
-    // The answer can hold a secret.
     base.reply(200, [("content-type", "text/xml"), ("cache-control", "no-store")], std.bytes.of_str(x))
 }
 
-/// The caller fills in the request ID and the version of the documents.
 priv fn commit(c: base.Change) -> base.MetaReq { .Commit { req: base.ReqId { session: 0, seq: 0, client: (0, 0) }, docs: 0, change: c.clone() } }
 
 priv fn changed_meanwhile(f: base.Fault) -> base.Fault {
@@ -81,7 +66,6 @@ priv fn status(code: str) -> u32 {
     }
 }
 
-/// The error document of IAM and STS, which differs from the one of S3.
 pub fn error_answer(f: base.Fault, token: str) -> base.Answer {
     let code = f.code()
     let detail = if f is .S3 { detail, .. } && !detail.is_empty() { detail.clone() } else { code.clone() }
@@ -97,8 +81,6 @@ priv fn leaf(name: str, text: str) -> str {
     xml.escape_text(mut x, text)
     "<$name>${x.to_str() ?? ""}</$name>"
 }
-
-// ---- reading what is stored ----
 
 priv fn read_world(seen: Vec<base.MetaRsp>) -> World fails { base.Fault } {
     let w = World { users: Map.new(), keys: Map.new(), groups: Map.new(), policies: Map.new(), sessions: Map.new(), seed: [] }
@@ -135,8 +117,6 @@ priv fn the_policy(w: World, r: base.S3Req) -> (auth.Policy, u64) fails { base.F
 priv fn policy_arn(p: auth.Policy) -> str { "arn:aws:iam::${auth.ACCOUNT}:policy${p.path}${p.name}" }
 priv fn user_arn(u: auth.User) -> str { if u.root { "arn:aws:iam::${auth.ACCOUNT}:root" } else { "arn:aws:iam::${auth.ACCOUNT}:user${u.path}${u.name}" } }
 
-// ---- parameters ----
-
 priv fn need(r: base.S3Req, name: str) -> str fails { base.Fault } {
     let v = r.arg(name) ?? ""
     if v.is_empty() { fail fault("ValidationError", "The parameter $name is missing") }
@@ -147,7 +127,6 @@ priv fn new_name(r: base.S3Req, param: str) -> str fails { base.Fault } {
     if n.len() > 64 || !auth.plain_name(n) { fail fault("ValidationError", "$param may have up to 64 letters, digits and +=,.@_-") }
     n
 }
-/// `/`, or names between slashes.
 priv fn path_of(r: base.S3Req) -> str fails { base.Fault } {
     let p = r.arg("Path") ?? "/"
     if p == "/" { return p }
@@ -161,7 +140,6 @@ priv fn policy_doc(r: base.S3Req) -> Vec<u8> fails { base.Fault } {
     d
 }
 
-/// The parameters each call understands, besides `Action` and `Version`.
 priv const KNOWN: [(str, str); 41] = [
     ("CreateUser", "UserName Path"), ("GetUser", "UserName"), ("ListUsers", "PathPrefix MaxItems"), ("DeleteUser", "UserName"),
     ("CreateAccessKey", "UserName AccessKeyId SecretAccessKey"), ("ListAccessKeys", "UserName MaxItems"), ("DeleteAccessKey", "UserName AccessKeyId"), ("UpdateAccessKey", "UserName AccessKeyId Status"),
@@ -192,16 +170,12 @@ priv fn check_args(r: base.S3Req, action: str) fails { base.Fault } {
     fail fault("InvalidAction", "s0 doesn't support the action $action")
 }
 
-// ---- making secrets ----
-
 priv const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
-/// 64 bytes that only this request gets. Asking again after a lost answer gives the same ones.
 priv fn fresh(w: World, r: base.S3Req, use_for: str) -> [u8; 64] fails { base.Fault } {
     if w.seed.len() < 32 || r.token.is_empty() { fail fault("ServiceFailure", "The cluster has no seed for secrets") }
     std.crypto.hmac_sha512(w.seed, "s0 iam 1\n$use_for\n${r.token}")
 }
-/// An ID with 80 random bits.
 priv fn fresh_id(w: World, r: base.S3Req, prefix: str) -> str fails { base.Fault } {
     let b = fresh(w, r, "id $prefix")?
     let out = prefix.clone()
@@ -213,8 +187,6 @@ priv fn fresh_secret(w: World, r: base.S3Req, use_for: str, bytes: u64) -> str f
     let b = fresh(w, r, use_for)?
     std.enc.base64_str(b[..bytes], .UrlNoPad)
 }
-
-// ---- changes ----
 
 priv fn put_user(u: auth.User, ver: u64) -> base.Change { .PutDoc { space: "user", name: u.name.clone(), body: u.encode(), if_ver: .Some(ver) } }
 priv fn put_group(g: auth.Group, ver: u64) -> base.Change { .PutDoc { space: "group", name: g.name.clone(), body: g.encode(), if_ver: .Some(ver) } }
@@ -235,9 +207,7 @@ priv fn policy_xml(w: World, p: auth.Policy) -> str {
     "${leaf("PolicyName", p.name)}${leaf("PolicyId", p.id)}${leaf("Arn", policy_arn(p))}${leaf("Path", p.path)}${leaf("DefaultVersionId", "v1")}${leaf("AttachmentCount", "$n")}${leaf("IsAttachable", "true")}${leaf("Description", p.note)}${leaf("CreateDate", auth.iso_text(p.created_ms))}${leaf("UpdateDate", auth.iso_text(p.updated_ms))}"
 }
 priv fn member(x: str) -> str { "<member>$x</member>" }
-/// s0 always sends the whole list, whatever `MaxItems` says.
 priv fn whole_list(name: str, items: str) -> str { "${leaf("IsTruncated", "false")}<$name>$items</$name>" }
-/// IAM sends policy documents percent-encoded.
 priv fn doc_text(d: Vec<u8>) -> str {
     let s = ""
     std.enc.push_percent_bytes(mut s, d, .Component)
@@ -257,7 +227,6 @@ priv fn plan(now: base.Now, r: base.S3Req, w: World) -> Plan fails { base.Fault 
     let action = need(r, "Action")?
     check_args(r, action)?
     if w.sessions.contains(r.who.access) && action != "GetCallerIdentity" { fail fault("AccessDenied", "Temporary credentials can't be used for this") }
-    // The one target that a permission on users doesn't reach.
     let target = r.arg("UserName") ?? r.who.user
     if target == auth.ROOT && !r.who.root && r.op == base.S3Op.Iam && (r.arg("UserName").is_some() || action.contains("User")) { fail fault("AccessDenied", "Only root may do this to root") }
     if r.op == base.S3Op.Sts { return plan_sts(now, r, w, action)? }
@@ -453,7 +422,6 @@ priv fn plan_policies(now: base.Now, r: base.S3Req, w: World, action: str) -> Pl
             for g in w.groups.values_view() { if g.0.attached.contains(p.name) { fail fault("DeleteConflict", "Cannot delete a policy attached to entities.") } }
             does(drop_doc("policy", p.name), "")
         }
-        // s0 keeps one version, the one in force.
         "CreatePolicyVersion" => {
             if (r.arg("SetAsDefault") ?? "false") != "true" { fail fault("ValidationError", "s0 keeps one version of a policy, so SetAsDefault must be true") }
             p.doc = policy_doc(r)?
@@ -480,7 +448,6 @@ priv fn plan_keys(now: base.Now, r: base.S3Req, w: World, action: str, target: s
     let (u, _) = the_user(w, target)?
     match action {
         "CreateAccessKey" => {
-            // An extension: keys that move here from another server keep their ID and secret.
             let own = r.arg("AccessKeyId").is_some() || r.arg("SecretAccessKey").is_some()
             let access = if own { need(r, "AccessKeyId")? } else { fresh_id(w, r, "S0AK")? }
             let secret = if own { need(r, "SecretAccessKey")? } else { fresh_secret(w, r, "secret", 30)? }
@@ -517,7 +484,6 @@ priv fn plan_sts(now: base.Now, r: base.S3Req, w: World, action: str) -> Plan fa
     let text = r.arg("DurationSeconds") ?? "$SESSION_USUAL"
     let seconds = std.num.parse_u64(text) ?? 0
     if seconds < SESSION_MIN || seconds > SESSION_MAX { fail fault("ValidationError", "DurationSeconds must be between $SESSION_MIN and $SESSION_MAX") }
-    // There are no roles. As on MinIO, `AssumeRole` gives the caller's own rights, narrowed by `Policy`.
     let narrow: Vec<u8> = []
     let name = "session"
     if action == "AssumeRole" {
@@ -532,7 +498,6 @@ priv fn plan_sts(now: base.Now, r: base.S3Req, w: World, action: str) -> Plan fa
     let out = "<Credentials>${leaf("AccessKeyId", s.access)}${leaf("SecretAccessKey", s.secret)}${leaf("SessionToken", s.token)}${leaf("Expiration", auth.iso_text(s.until_ms))}</Credentials>"
     if action == "AssumeRole" { out.push("<AssumedRoleUser>${leaf("AssumedRoleId", "${u.id}:$name")}${leaf("Arn", "arn:aws:sts::${auth.ACCOUNT}:assumed-role/${u.name}/$name")}</AssumedRoleUser>") }
     let p = does(.PutDoc { space: "session", name: s.access.clone(), body: s.encode(), if_ver: .Some(0) }, move out)
-    // Every new session clears away two that ran out more than an hour ago, so they never pile up.
     for x in w.sessions.values_view() {
         if p.extra.len() < 2 && x.0.until_ms + 3_600_000 < now.wall { p.extra.push(drop_doc("session", x.0.access)) }
     }

@@ -3,14 +3,12 @@ namespace web
 priv const DATE: str = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
 priv fn local() -> Origin { Origin { ip: .V4(std.sys.Ipv4Addr.LOCALHOST), proxied: false } }
 
-/// What the S3 side sees of one request, with body pieces joined.
 @derive(Eq, Show)
 priv struct Seen { line: str, body: Vec<u8>, ended: bool, gone: bool }
 
 priv struct Rig { f: Flow, seen: Vec<Seen>, wire: std.bytes.Bytes, granted: u64, got: u64, sent: u64, id: u64, over: bool }
 priv fn rig() -> Rig { Rig { f: Flow.new(0, local()), seen: [], wire: std.bytes.Bytes.new(), granted: 0, got: 0, sent: 0, id: 0, over: false } }
 
-/// Takes in the news. `over` if more body came than was granted, or an ID came twice.
 priv fn collect(mut r: Rig) {
     for n in std.mem.take(mut r.f.news) {
         match n.1 {
@@ -34,7 +32,6 @@ priv fn collect(mut r: Rig) {
     }
 }
 
-/// Moves up to `most` bytes from the connection to the wire.
 priv fn pull(mut r: Rig, most: u64) {
     let left = most
     while left > 0 {
@@ -81,7 +78,6 @@ test "the head reaches S3 with lower-case names and the client's address" {
     r.f.feed(std.bytes.of_str("PUT /b/k HTTP/1.1\r\nHOST: s0:9000\r\nX-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Proto: https\r\nContent-Length: 3\r\n\r\n"))
     let .Head { head } = r.f.news[0].1 else { assert false; return }
     assert head.header("host") == .Some("s0:9000") && head.length == .Some(3)
-    // Nobody named that proxy, so its words count for nothing.
     assert head.peer == "127.0.0.1" && !head.tls
 }
 
@@ -167,7 +163,6 @@ test "100-continue is sent with the first grant, and never when the answer comes
     feed(mut r, std.bytes.of_str(head))
     act(mut r, answer(403, "no"))
     let got = wire(mut r)
-    // Nobody can tell whether the body will still come.
     assert got.starts_with("HTTP/1.1 403 ") && got.contains("Connection: close") && r.f.stage == Stage.Linger
 }
 
@@ -259,29 +254,24 @@ test "S3 hears once when the client leaves, and mail for an old request does not
 
 priv const SEC: u64 = 1_000_000
 test "slow clients are cut off, slow answers aren't" {
-    // Idle.
     let r = rig()
     r.f.tick(0)
     r.f.tick(IDLE_US - 1)
     assert r.f.stage == Stage.Head
     r.f.tick(IDLE_US)
     assert r.f.stage == Stage.Dead
-    // A head that comes byte by byte.
     let h = rig()
     for s in 0..40u64 { if h.f.stage == Stage.Head { feed(mut h, b"G"); h.f.tick(s * SEC) } }
     assert wire(mut h).contains("<Code>RequestTimeout</Code>")
-    // S3 takes its time.
     let w = rig()
     feed(mut w, b"PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\n")
     for s in 0..1000u64 { w.f.tick(s * SEC) }
     assert w.f.stage == Stage.Body
-    // Fast enough, then not.
     act(mut w, .Take { bytes: 100000 })
     for s in 1000..1100u64 { feed(mut w, b"0123456789012345678901234567890123456789"); w.f.tick(s * SEC) }
     assert w.f.stage == Stage.Body && !w.seen[0].gone
     for s in 1100..1200u64 { if w.f.stage == Stage.Body && !w.seen[0].gone { feed(mut w, b"0"); w.f.tick(s * SEC); collect(mut w) } }
     assert w.seen[0].gone && wire(mut w).contains("RequestTimeout")
-    // A client that doesn't read.
     let d = rig()
     feed(mut d, b"GET /k HTTP/1.1\r\nHost: a\r\n\r\n")
     act(mut d, .Answer { status: 200, headers: [], length: .Some(9000), body: std.bytes.of_str("abc"), last: false })
@@ -290,13 +280,9 @@ test "slow clients are cut off, slow answers aren't" {
     assert d.f.stage == Stage.Dead && d.seen[0].gone
 }
 
-// ---- Any traffic, cut anywhere
-
 @derive(Copy, Eq)
 priv enum Mistake { None, ForgetsGrant, DropsByte }
 
-/// Random requests, sent in random pieces, with random grants and answers: S3 sees what was sent, never
-/// more than it granted, and the client gets the right answers in the right order.
 priv fn any_traffic(mistake: Mistake) -> verify.Proof<()> {
     verify.check(.{ name: "traffic", seed: 11, trials: 300 }) { mut t =>
         let sent = std.bytes.Bytes.new()
@@ -359,7 +345,6 @@ test "any cut of any traffic reads the same, and the test notices mistakes" {
     verify.breaks("loses a byte", any_traffic(.DropsByte), .{}).assert_caught()
 }
 
-/// Whatever we accept, Blood's own HTTP parser reads the same way.
 priv fn same_reading(mistake: bool) -> verify.Proof<()> {
     let base_heads: Vec<str> = [
         "PUT /b/k?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nConnection: close\r\n\r\n",
@@ -383,9 +368,7 @@ priv fn same_reading(mistake: bool) -> verify.Proof<()> {
         } catch { _ => .None }
         match mine {
             .None => true,
-            // It also wants a Host from HTTP/1.0, which health checks leave out.
             .Some((q, _)) if q.old && q.head.header("host").is_none() => true,
-            // The other parser only knows the common methods.
             .Some((q, _)) if q.head.method != "PUT" && q.head.method != "POST" && q.head.method != "GET" => true,
             .Some((q, end)) => {
                 let scan: u64 = 0
