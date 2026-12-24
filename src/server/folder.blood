@@ -16,19 +16,25 @@
 namespace server
 
 priv const MAGIC: [u8] = b"s0fl"
-priv const VERSION: u8 = 2
+priv const VERSION: u8 = 3
 priv const KIND_LABEL: u8 = 1
 priv const KIND_STATE: u8 = 2
 
 /// `node` is `base.NO_NODE` while the machine waits to be let into a cluster. `voter` is the number under which its Raft
-/// log was written, or 0. `serial` is random, so a folder that was emptied is a new disk. `seed` is the Ed25519 secret
+/// log was written, or 0. `lost` is the number of a voter whose log was here and is gone, or 0: that voter never votes
+/// again, whatever its folder holds by now. `serial` is random, so a folder that was emptied is a new disk. `seed` is the Ed25519 secret
 /// that this machine proves itself with, so nobody else may read the file.
 @derive(Eq, std.Draw, bind.Pack)
-pub struct Label { pub cluster: Vec<u8>, pub node: u32, pub disk: u32, pub ready: bool, pub voter: u32, pub serial: str, pub seed: Vec<u8> }
+pub struct Label { pub cluster: Vec<u8>, pub node: u32, pub disk: u32, pub ready: bool, pub voter: u32, pub lost: u32, pub serial: str, pub seed: Vec<u8> }
 
 /// `at` is the last log entry that `state` contains. Index 0 if the state came from another machine.
+/// `seal` is the promise to a restore. `log` is the number of the voter whose log a restore has just written here, or 0:
+/// it is in the same file as the state, so that no crash makes that log look like an old one.
 @derive(Eq, std.Draw, bind.Pack)
-pub struct Saved { pub at: base.LogPos, pub state: base.Cluster }
+pub struct Saved { pub at: base.LogPos, pub state: base.Cluster, pub seal: restore.Seal, pub log: u32 }
+pub fn Saved.of(state: base.Cluster) -> Saved { Saved { at: NOWHERE, state: state.clone(), seal: restore.Seal.new(), log: 0 } }
+/// A restore has ended this cluster, and this machine hasn't heard of the new one.
+pub fn Saved.sealed(s: Saved) -> bool { !s.seal.allows(s.state.generation) }
 pub const NOWHERE: base.LogPos = base.LogPos { term: 0, index: 0 }
 
 priv fn newer(a: Saved, b: Saved) -> bool {
@@ -71,9 +77,9 @@ pub enum Start {
     Again { node: u32, seed: Vec<u8>, disks: Vec<u32>, saved: Saved, vote: Option<Vote> }
 }
 /// This machine votes. `log` and `note` are places in the list of folders. A `blank` voter has no log yet, and what is
-/// left there belongs to an earlier voter.
+/// left there belongs to an earlier voter. A `lost` one had a log and it is gone, so this machine must not vote.
 @derive(Copy, Eq)
-pub struct Vote { pub voter: base.Voter, pub log: u64, pub note: u64, pub blank: bool }
+pub struct Vote { pub voter: base.Voter, pub log: u64, pub note: u64, pub blank: bool, pub lost: bool }
 
 /// The decision, without I/O.
 pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
@@ -89,6 +95,7 @@ pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
     let first: Option<Label> = .None
     let disks: Vec<u32> = []
     let best: Option<Saved> = .None
+    let seal = restore.Seal.new()
     for l in looks {
         let .Some(x) = l.label else { fail BadSetting { why: "${l.path} is empty, but other folders belong to a cluster. Adding or replacing a disk doesn't work yet" } }
         if first is .Some(f) && (f.cluster != x.cluster || f.node != x.node || f.seed != x.seed) { fail BadSetting { why: "${l.path} belongs to another machine or cluster than the other folders" } }
@@ -97,20 +104,25 @@ pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
         disks.push(x.disk)
         // A crash may have come between two labels. The lower number then means that the new log isn't there yet.
         let voter = if first is .Some(f) { std.num.min(f.voter, x.voter) } else { x.voter }
-        first = .Some(Label { voter, ..x.clone() })
+        let lost = if first is .Some(f) { std.num.max(f.lost, x.lost) } else { x.lost }
+        first = .Some(Label { voter, lost, ..x.clone() })
+        // A promise counts even if the crash came before it was in every folder.
+        if l.state is .Some(s) && s.seal.over > seal.over { seal = s.seal.clone() }
         if l.state is .Some(s) && (if best is .Some(b) { newer(s, b) } else { true }) { best = .Some(s.clone()) }
     }
     let .Some(me) = first else { fail BadSetting { why: "no folder has a label" } }
-    let .Some(saved) = best else { fail BadSetting { why: "no folder holds the cluster state" } }
+    let .Some(found) = best else { fail BadSetting { why: "no folder holds the cluster state" } }
+    let saved = Saved { seal: move seal, ..found }
     let vote: Option<Vote> = .None
     if control.voter_on(saved.state, me.node) is .Some(v) {
         let log = place_of(looks, disks, v.log_disk, "Raft log")?
         let note = place_of(looks, disks, v.note_disk, "voter's note")?
         // Voter numbers only go up, so a lower one means that the saved state is older than the log.
         if v.id < me.voter { fail BadSetting { why: "the cluster state on these folders is older than the Raft log" } }
-        let blank = v.id != me.voter
-        if !blank && (!looks[log].log || !looks[note].note) { fail BadSetting { why: "the Raft log or the voter's note is missing from its folder" } }
-        vote = .Some(Vote { voter: v, log, note, blank })
+        let blank = v.id != me.voter && v.id != saved.log
+        let lost = !blank && (v.id == me.lost || !looks[log].log)
+        if !blank && !lost && !looks[note].note { fail BadSetting { why: "the voter's note is missing from its folder" } }
+        vote = .Some(Vote { voter: v, log, note, blank, lost })
     }
     .Again { node: me.node, seed: me.seed.clone(), disks, saved, vote }
 }
@@ -173,7 +185,7 @@ pub fn settle_in(looks: Vec<Look>, cluster: Vec<u8>, seed: Vec<u8>, node: u32, r
         // `judge` made sure that these are leftovers of ours: there is a label, and it was never ready.
         if l.label.is_some() { for d in ["log", "note", "shards"] { clear(std.path.join(l.path, d))? } }
         let serial = if l.label is .Some(x) { x.serial.clone() } else { std.enc.hex_str(random[8 * i..8 * i + 8]) }
-        put_label(l.path, Label { cluster: cluster.clone(), node, disk: (i + 1).to_u32(), ready: false, voter: 0, serial: serial.clone(), seed: seed.clone() })?
+        put_label(l.path, Label { cluster: cluster.clone(), node, disk: (i + 1).to_u32(), ready: false, voter: 0, lost: 0, serial: serial.clone(), seed: seed.clone() })?
         // The log holds the secret keys of users, so other accounts on this machine may not look inside.
         for d in ["log", "note", "shards"] { std.sys.Fs.create_dir_mode(std.path.join(l.path, d), 0o700)? }
         out.push(base.Disk { id: 0, node: 0, path: l.path.clone(), serial, size: 0, ssd: true, state: .Empty })
@@ -203,6 +215,24 @@ pub fn become_voter(dirs: Vec<str>, v: Vote) needs { std.sys.Fs } fails { std.sy
     for d in dirs {
         let .Some(x) = look(d)?.label else { fail BadSetting { why: "$d has lost its label" } }
         put_label(d, Label { voter: v.voter.id, ..x })?
+    }
+}
+
+/// The log of voter `v` is gone, and a restore needs an empty place for a new one. The labels say so first: without
+/// that, the next start would take the empty log for the real one, and vote against what this voter has confirmed.
+pub fn lose_log(dirs: Vec<str>, v: Vote) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    for d in dirs {
+        let .Some(x) = look(d)?.label else { fail BadSetting { why: "$d has lost its label" } }
+        if x.lost != v.voter.id { put_label(d, Label { lost: v.voter.id, ..x })? }
+    }
+    for d in [std.path.join(dirs[v.log], "log"), std.path.join(dirs[v.note], "note")] { clear(d)?; std.sys.Fs.create_dir_mode(d, 0o700)? }
+}
+
+/// The log that a restore wrote is in use from now on. Call it before `Raft` starts.
+pub fn own_log(dirs: Vec<str>, v: Vote) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    for d in dirs {
+        let .Some(x) = look(d)?.label else { fail BadSetting { why: "$d has lost its label" } }
+        if x.voter != v.voter.id { put_label(d, Label { voter: v.voter.id, ..x })? }
     }
 }
 
