@@ -5,7 +5,7 @@ namespace disk
 struct Blob1 { n: u64, len: u64, sure: bool, maybe: Vec<bool> }
 fn Blob1.last(b: Blob1) -> bool { if b.maybe.is_empty() { b.sure } else { b.maybe[b.maybe.len() - 1] } }
 
-struct Life { rnd: u64, blobs: Vec<Blob1>, next: u64, cleaned: u64, cuts: u64, ops: u64, trims: u64 }
+struct Life { rnd: u64, blobs: Vec<Blob1>, next: u64, cleaned: u64, cuts: u64, ops: u64, trims: u64, pair: bool = false, moved: u64 = 0 }
 fn Life.pick(mut l: Life, n: u64) -> u64 { l.rnd = mix(l.rnd); (l.rnd >> 8) % n }
 
 /// Small enough that the log is cleaned all the time.
@@ -16,7 +16,7 @@ fn Life.new_len(mut l: Life) -> u64 {
 }
 
 /// Sends random batches until the disk breaks or `batches` are done. Returns a broken promise, if any.
-fn Life.work(mut l: Life, c: Cell, batches: u64) -> Option<str> needs { std.sys.Fs } {
+fn Life.work(mut l: Life, c: Place, batches: u64) -> Option<str> needs { std.sys.Fs } {
     for _ in 0..batches {
         if l.pick(4) == 0 { let _ = c.idle(); c.trim(zeros); continue }
         let reqs: Vec<base.DiskReq> = []
@@ -69,52 +69,72 @@ fn Life.work(mut l: Life, c: Cell, batches: u64) -> Option<str> needs { std.sys.
         for b in mut l.blobs { b.maybe.clear() }
         if l.pick(3) == 0 && !l.blobs.is_empty() {
             let b = l.pick(l.blobs.len())
-            if whole(c, l.blobs[b].n, l.blobs[b].len) != l.blobs[b].sure { return .Some("blob ${l.blobs[b].n} isn't what was confirmed") }
+            if c.whole(l.blobs[b].n, l.blobs[b].len) != l.blobs[b].sure { return .Some("blob ${l.blobs[b].n} isn't what was confirmed") }
         }
     }
     .None
 }
 
 /// Whether a restart found everything that was confirmed, and nothing that can't be there.
-fn Life.judge(mut l: Life, c: Cell) -> Option<str> needs { std.sys.Fs } {
+fn Life.judge(mut l: Life, c: Place) -> Option<str> needs { std.sys.Fs } {
     let there: Set<base.BlobId> = Set.new()
-    for x in listed(c, 7) { if !there.insert(x) { return .Some("listed twice") } }
+    for x in c.listed(7) { if !there.insert(x) { return .Some("listed twice") } }
     let n: u64 = 0
     for b in mut l.blobs {
         let has = there.contains(bid(b.n))
-        if has { n += 1; if !whole(c, b.n, b.len) { return .Some("blob ${b.n} is listed but can't be read") } }
-        else if !(read(c, .Head { id: bid(b.n), shard: 0 }) is .Missing) { return .Some("blob ${b.n} is there but not listed") }
+        if has { n += 1; if !c.whole(b.n, b.len) { return .Some("blob ${b.n} is listed but can't be read") } }
+        else if !(c.look(.Head { id: bid(b.n), shard: 0 }) is .Missing) { return .Some("blob ${b.n} is there but not listed") }
         if has != b.sure && !b.maybe.contains(has) { return .Some(if has { "blob ${b.n} is back after it was freed" } else { "blob ${b.n} was confirmed and is gone" }) }
         b.sure = has
         b.maybe.clear()
     }
     if n != there.len() { return .Some("a blob nobody stored") }
-    if read(c, .Stat) is .Stat { s } && s.damaged != 0 { return .Some("${s.damaged} damaged without a cause") }
+    if c.look(.Stat) is .Stat { s } && s.damaged != 0 { return .Some("${s.damaged} damaged without a cause") }
     // Forget what is gone, or the test gets slow. Some stay, to come back.
     if l.blobs.len() > 200 { l.blobs = l.blobs.filter { b => b.sure || b.n % 4 == 0 } }
-    audit(c)
+    let bad = audit(c.main)
+    if bad.is_none() && !c.fast.is_empty() { bad = audit(c.fast[0]) }
+    bad
 }
+
+fn Place.whole(p: Place, n: u64, len: u64) -> bool needs { std.sys.Fs } {
+    p.look(.Read { id: bid(n), shard: 0, off: 0, len }) is .Data { off, data } && off == 0 && data == bytes_of(n, len)
+}
+fn Place.listed(p: Place, page: u32) -> Vec<base.BlobId> needs { std.sys.Fs } {
+    let out: Vec<base.BlobId> = []
+    let after = NO_BLOB
+    loop {
+        let .Holds { shards, more } = p.look(.Holds { after, max: page }) else { return [] }
+        for s in shards { out.push(s.blob.id); after = s.blob.id }
+        if !more { break }
+    }
+    out
+}
+
+/// An SSD part that is smaller than what the hard disk part holds.
+priv const FRONT: Config = Config { capacity: 600000, segment: 32768, large: 8192 }
 
 priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
     let reset = try { std.sim.Disk.run(.Reset)?; true } catch { std.sys.IoError { .. } => false }
     if !reset { return .Some("no disk") }
-    l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: l.cleaned, cuts: l.cuts, ops: 0, trims: l.trims }
+    l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: l.cleaned, cuts: l.cuts, ops: 0, trims: l.trims, pair: l.pair, moved: l.moved }
     for life in 0..count {
         // One life in three is cut while it starts.
         let far: u64 = if l.pick(3) == 0 { 12 } else { 400 }
         let at = 1 + l.pick(far)
         let before = l.pick(2) == 0
         let _ = try { std.sim.Disk.run(.Cut { at, before })?; true } catch { std.sys.IoError { .. } => false }
-        let opened: Option<Disk> = try open_with("/d", 1, TIGHT)
+        let opened: Option<Disk> = if l.pair { try pair_up("/d", "/f", 1, TIGHT, FRONT) } else { try open_with("/d", 1, TIGHT) }
         let bad: Option<str> = .None
         if move opened is .Some(d) {
-            let c = Cell.of(move d)
+            let c = Place.of(move d)
             bad = l.judge(c)
             // A cut makes reads fail too. Then nothing can be said.
             if bad.is_none() { let n = l.pick(150); bad = l.work(c, n) }
-            l.trims += Shared.with_mutex(c.w) { mut w => w.share.given }
-            l.cleaned += Shared.with_mutex(c.w) { mut w => w.counts.cleaned }
-            Cell.done(move c)
+            l.moved += Shared.with_mutex(c.moving) { mut m => m.count }
+            l.trims += Shared.with_mutex(c.main.w) { mut w => w.share.given }
+            l.cleaned += Shared.with_mutex(c.main.w) { mut w => w.counts.cleaned }
+            Place.done(move c)
         } else { l.cuts += 1 }
         if bad is .Some(why) { return .Some("life $life: $why") }
         let cut = l.pick(1000000)
@@ -124,12 +144,13 @@ priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim
     .None
 }
 
-priv fn seeds(from: u64, to: u64) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
+priv fn seeds(from: u64, to: u64) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } { runs(from, to, false) }
+priv fn runs(from: u64, to: u64, pair: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
     let bad: u64 = 0
-    let l = Life { rnd: 0, blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0, trims: 0 }
+    let l = Life { rnd: 0, blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0, trims: 0, pair }
     for seed in from..to { if lives(seed, 25, mut l) is .Some(w) { bad += 1; let _ = dbg("seed $seed: $w") } }
-    let _ = dbg("${l.cleaned} segments cleaned, ${l.cuts} starts cut short, ${l.trims} pieces given back, $bad bad")
-    assert l.cleaned > 0 && l.trims > 0 && l.cuts > 0
+    let _ = dbg("${l.cleaned} segments cleaned, ${l.cuts} starts cut short, ${l.trims} pieces given back, ${l.moved} shards moved on, $bad bad")
+    assert l.cleaned > 0 && l.cuts > 0 && (pair || l.trims > 0) && pair == (l.moved > 0)
     bad
 }
 
@@ -137,3 +158,5 @@ test "power cuts lose nothing confirmed and bring nothing back, part 1" { provid
 test "power cuts lose nothing confirmed and bring nothing back, part 2" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(15, 30) == 0 } }
 test "power cuts lose nothing confirmed and bring nothing back, part 3" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(30, 45) == 0 } }
 test "power cuts lose nothing confirmed and bring nothing back, part 4" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert seeds(45, 60) == 0 } }
+test "power cuts while shards move from the SSD to the hard disk, part 1" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert runs(0, 12, true) == 0 } }
+test "power cuts while shards move from the SSD to the hard disk, part 2" { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } { assert runs(12, 24, true) == 0 } }
