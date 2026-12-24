@@ -214,12 +214,17 @@ priv fn Flow.step_body(mut f: Flow) -> bool {
         }
         if f.left > 0 { return false }
     }
+    // An empty body needs no grant, but the client may still wait. The AWS command line client takes a final
+    // answer that comes first for the answer to its next request, and hangs.
+    if f.expect && f.open && !f.chunked && f.rx.is_empty() { f.go_on() }
     f.tell(.End)
     f.expect = false
     f.stage = .Full
     f.wait = .Nothing
     true
 }
+
+priv fn Flow.go_on(mut f: Flow) { f.put(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), false) }
 
 /// Moves on to the next request, once the answer is out.
 priv fn Flow.step_full(mut f: Flow) -> bool {
@@ -298,7 +303,7 @@ pub fn Flow.act(mut f: Flow, id: u64, move a: base.HttpAct, date: [u8]) {
             f.credit = if std.u64.MAX - f.credit < bytes { std.u64.MAX } else { f.credit + bytes }
             if f.expect && bytes > 0 {
                 f.expect = false
-                if f.rx.is_empty() && !f.answered { f.put(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), false) }
+                if f.rx.is_empty() && !f.answered { f.go_on() }
             }
             f.step()
         }
