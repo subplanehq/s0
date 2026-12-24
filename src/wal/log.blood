@@ -32,6 +32,13 @@ pub fn Log.term_at(l: Log, index: u64) -> Option<u64> {
     .None
 }
 
+/// Whether a log that begins at `now` has to begin at `at` from now on. At the same place, the checkpoint that
+/// was sent last counts: the older one is freed some day.
+priv fn Start.gives_way(now: Start, at: base.LogPos, checkpoint: base.BlobRef) -> bool {
+    if at.index != now.at.index { return at.index > now.at.index }
+    if now.checkpoint is .Some(c) { at == now.at && c != checkpoint } else { false }
+}
+
 /// The caller asked for something that no log can do, such as a gap.
 pub struct Misuse { pub why: str }
 
@@ -102,7 +109,7 @@ pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { 
                 doubt = d
             }
             .Trim { at, checkpoint } => {
-                if at.index > l.start.at.index {
+                if l.start.gives_way(at, checkpoint) {
                     let wipe = l.term_at(at.index) != .Some(at.term)
                     let s = Start { at, checkpoint: .Some(checkpoint) }
                     l.start = s
@@ -241,6 +248,10 @@ pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
             let keeps = if i == r.base.index { r.base == s.start.at }
                 else { i > r.base.index && i <= r.end().index && r.entries[i - r.base.index - 1].pos == s.start.at }
             if !keeps { r.wipe(s.start.at) }
+        } else if s.start.at == r.start.at && s.start != r.start && !r.reached {
+            // The log lost its last writes, and the newer checkpoint with them.
+            moved = true
+            r.start = s.start
         }
     }
     if r.base.index > r.start.at.index {
