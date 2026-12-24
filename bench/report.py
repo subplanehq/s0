@@ -7,7 +7,7 @@ import statistics
 import sys
 
 out = pathlib.Path(sys.argv[1])
-# "s0-before" is an earlier s0. Rename "s0" in its results to that, to see what a change did.
+# To compare two builds, rename "s0" in the older results to "s0-before".
 SYSTEMS = ["s0", "s0-before", "rustfs", "seaweedfs", "c"]
 NAMES = {"s0": "s0", "s0-before": "s0 before", "rustfs": "RustFS strict", "seaweedfs": "SeaweedFS synced", "c": "C upload server"}
 SERVER_CORES = 2

@@ -14,8 +14,8 @@ The first run fetches the Python packages and the Ceph suite into `~/.cache/s0-t
 
 | Part | What it does | Must be |
 |---|---|---|
-| `s3` | The [560 required tests](../docs/spikes/08-s3-compatibility/required-tests.txt) of the Ceph suite, unchanged | No failure that isn't in [known-failures.txt](s3/known-failures.txt) |
-| `security` | Attacks that worked on RustFS, SeaweedFS or MinIO, and a few more. Each has a control that shows the attack would have been seen. See [threat-model.md](../docs/threat-model.md) | No failure |
+| `s3` | The [560 required tests](s3/required-tests.txt) of the Ceph suite, unchanged | No failure that isn't in [known-failures.txt](s3/known-failures.txt) |
+| `security` | Attacks that worked on RustFS, SeaweedFS or MinIO, and a few more. Each has a control that shows the attack would have been seen. | No failure |
 | `planted.py` | Not a part of `run.py`: breaks s0 on purpose and checks that `security` notices | Every mistake caught |
 | `clients` | aws, mc, rclone, restic, s3cmd and boto3 doing their usual work | No failure |
 
