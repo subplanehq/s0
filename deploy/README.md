@@ -51,7 +51,7 @@ sudo ./install.sh --data /mnt/disk1 --data /mnt/disk2 --address s3.example.lan
 - **Upgrade:** run the new package's `install.sh` without options. There is a pause while s0 restarts.
 - **Remove:** `install.sh --remove`. Data, keys and settings stay.
 - **If a disk isn't mounted, s0 doesn't start.** Otherwise it would begin an empty store on the system disk. Mount it, then `systemctl start s0`.
-- **To replace a dead disk,** mount a blank one with a file system at the same path and restart s0. It fills the disk again by itself. Without a new disk at hand, add `--lost-disk DIR` to `S0_ARGS` and take that folder out of `S0_DATA`. Until that is done, `s0 status` still asks for a swap.
+- **To replace a dead disk,** mount a blank one with a file system at the same path and restart s0. It fills the disk again by itself. Without a new disk at hand, add `--lost-disk DIR` to `S0_ARGS`, take that folder out of `S0_DATA` and out of `/etc/systemd/system/s0.service.d/data.conf`, and run `systemctl daemon-reload`. That way isn't tested here.
 
 ## A cluster
 
