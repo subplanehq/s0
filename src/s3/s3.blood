@@ -668,7 +668,6 @@ priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
             let x = answer.clone()
             if x.status == 200 && (o.r.op is .CreateMultipartUpload) { x.headers.append_move(crypt.headers(o.up.envelope)) }
             if x.status == 200 && (o.r.op is .CompleteMultipartUpload) && o.seen[o.seen.len() - 1] is .Done { obj, .. } && obj is .Some(made) {
-                x.headers.append_move(crypt.headers(made.crypt))
                 expiry(o, made, mut x.headers)
             }
             reply(mut a, mut o, x, mut out)
@@ -741,6 +740,10 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
             fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey")
         }
         .Step => {
+            if (o.r.op is .CompleteMultipartUpload) && all[0] is .Upload { obj, .. } {
+                // Whoever completes an upload with a customer's key must have that key.
+                let _ = crypt.begin_part(a.ring, obj.crypt, o.r.head, 1, draw(mut a))?
+            }
             o.seen.append_move(move all)
             step(mut a, mut o, now, mut out)?
         }

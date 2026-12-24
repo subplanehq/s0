@@ -35,7 +35,7 @@ priv fn in_parts(mut r: Rig, key: str, start: Vec<(str, str)>, each: Vec<(str, s
         assert p.status == 200
         list.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${p.header("etag")}</ETag></Part>")
     }
-    let done = call(mut r, "POST", "/box/$key?uploadId=$id", [], bytes("<CompleteMultipartUpload>$list</CompleteMultipartUpload>"))
+    let done = call(mut r, "POST", "/box/$key?uploadId=$id", each, bytes("<CompleteMultipartUpload>$list</CompleteMultipartUpload>"))
     assert done.status == 200
     between(done.text(), "<ETag>&quot;", "&quot;")
 }
@@ -161,7 +161,13 @@ test "parts are encrypted as the upload was started" {
     assert call(mut r, "PUT", part, own_key(1, false), tail).status == 400
     let c = call(mut r, "PUT", part, with(with([("x-amz-copy-source", "box/p"), ("x-amz-copy-source-range", "bytes=5299990-5300009")], own_key(1, true)), own_key(3, false)), [])
     assert c.status == 200
-    let done = call(mut r, "POST", "/box/z?uploadId=$id", [], bytes("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${between(c.text(), "<ETag>&quot;", "&quot;")}</ETag></Part></CompleteMultipartUpload>"))
+    let finish_z = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${between(c.text(), "<ETag>&quot;", "&quot;")}</ETag></Part></CompleteMultipartUpload>"
+    assert call(mut r, "POST", "/box/z?uploadId=$id", own_key(1, false), bytes(finish_z)).status == 400
+    assert call(mut r, "POST", "/box/z?uploadId=$id", [], bytes(finish_z)).status == 400
+    let done = call(mut r, "POST", "/box/z?uploadId=$id", own_key(3, false), bytes(finish_z))
+    let named: u64 = 0
+    for h in done.headers { if h.0 == "x-amz-server-side-encryption-customer-algorithm" { named += 1 } }
+    assert named == 1
     assert done.status == 200
     assert call(mut r, "GET", "/box/z", own_key(3, false), []).body == whole.slice(5_299_990, 5_300_010)
 }
