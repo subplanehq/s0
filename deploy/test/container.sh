@@ -63,7 +63,7 @@ unsealed
 for dies in caddy s0; do
     say "$dies dies: the container ends, and Docker starts it again"
     before="$(docker inspect -f '{{.RestartCount}}' "$(dc ps -q)")"
-    dc exec -T s0 bash -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = '"$dies"' ] && kill -9 "${p#/proc/}"; done; true' || true
+    dc exec -T s0 sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = '"$dies"' ] && kill -9 "${p#/proc/}"; done; true' || true
     for _ in $(seq 100); do [ "$(docker inspect -f '{{.RestartCount}}' "$(dc ps -aq)")" -gt "$before" ] && break; sleep 0.2; done
     [ "$(docker inspect -f '{{.RestartCount}}' "$(dc ps -aq)")" -gt "$before" ]
     healthy
