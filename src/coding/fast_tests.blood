@@ -237,13 +237,16 @@ test "block sums join into the CRC of the whole blob" {
         let len = t.uint_span(0, 100000)
         let d = noise(t.uint_span(0, 99), len)
         let sums = block_sums(d, block)
-        let shift = crc_shift(CRC32, block)
-        let all: u64 = 0
+        let first = noise(t.uint_span(0, 99), t.uint_span(0, 50))
+        let so_far = crc32(0, first)
+        let whole = crc32(so_far, d)
+        if block == 4096 { return crc32_of_blocks(so_far, sums, len) == whole }
+        let all = so_far
         for i in 0..sums.len() {
-            let n = if (i + 1) * block <= len { block } else { len - i * block }
-            all = if n == block { crc_join_by(CRC32, shift, all, sums[i].to_u64()) } else { crc_join(CRC32, all, sums[i].to_u64(), n) }
+            let n = std.num.min(block, len - i * block)
+            all = if n == block { crc32_join_wide(all, sums[i]) } else { crc_join(CRC32, all.to_u64(), sums[i].to_u64(), n).to_u32() }
         }
-        all == crc32(0, d).to_u64()
+        all == whole
     }
 }
 
@@ -275,147 +278,84 @@ test "published MD5 values" {
     assert a.finish() == want
 }
 
-@derive(Copy, Show) priv struct Turns { n: u64, seed: u64, big: bool }
+@derive(Copy, Show) priv struct Pool { seed: u64, steps: u64, streams: u64, big: bool, most: u64 }
 
-priv fn many_seen(x: Turns, mistake: bool) -> Seen {
-    let total: u64 = if x.big { 1200000 } else { 3000 }
-    let streams: Vec<Vec<u8>> = []
-    for l in 0..x.n { streams.push(noise(x.seed + l, total / (l + 1) + l)) }
-    let h = Md5Many.new(x.n)
-    let at: Vec<u64> = []
-    for _ in 0..x.n { at.push(0) }
-    let r = noise(x.seed ^ 77, 4096)
-    let step: u64 = 0
-    let left = true
-    while left {
-        left = false
-        for l in 0..x.n {
-            let piece = r[(step * 7 + l) % 4096].to_u64() * (if x.big { 1000 } else { 3 }) + 1
-            let end = std.num.min(at[l] + piece, streams[l].len())
-            if at[l] < end {
-                h.update(l, streams[l][at[l]..end])
-                at[l] = end
-            }
-            if at[l] < streams[l].len() { left = true }
-        }
-        step += 1
-    }
-    let out = h.finish()
-    let all: Vec<u8> = []
-    for l in 0..out.len() {
-        let i = if mistake && l == out.len() - 1 { 0 } else { l }
-        all.push_bytes(out[i])
-    }
-    seen(all)
-}
+/// What a stream gives, it gets back in order, and only once it is hashed.
+priv struct Stream { lane: u64, md5: Md5, given: Vec<u8>, back: Vec<u8> }
 
-priv fn slow_many_seen(x: Turns) -> Seen {
-    let total: u64 = if x.big { 1200000 } else { 3000 }
-    let all: Vec<u8> = []
-    for l in 0..x.n { all.push_bytes(slow_md5(noise(x.seed + l, total / (l + 1) + l))) }
-    seen(all)
-}
+priv enum Mistake { None, Skip, Swap }
 
-priv fn many_agrees(mistake: bool) -> verify.Proof<()> {
-    verify.check_compare<Turns, Seen>(.{ name: "md5many", seed: 19, trials: 40 },
-        { mut t => Turns { n: t.uint_span(2, 12), seed: t.uint_span(0, 100000), big: t.pick(3) == 0 } },
-        { x => many_seen(x, mistake) }, { x => slow_many_seen(x) })
-}
-
-test "MD5 of several streams agrees with each alone, and the test notices a swapped digest" {
-    many_agrees(false).assert_ok()
-    verify.breaks("swapped digest", many_agrees(true), .{}).assert_caught()
-}
-
-test "one stream, and no streams" {
-    let h = Md5Many.new(1)
-    h.update(0, b"abc")
-    assert h.finish()[0] == std.crypto.md5(b"abc")
-    assert Md5Many.new(0).finish().len() == 0
-}
-
-@derive(Copy, Show) priv struct Pool { seed: u64, steps: u64, limit: u64 }
-
-priv fn pool_run(x: Pool, mistake: bool) -> (Seen, bool) {
-    let h = Md5Many.with_limit(x.limit)
+/// Every digest must be the one of the stream alone.
+priv fn pool_holds(x: Pool, mistake: Mistake) -> bool {
+    let h = Md5Many.new()
     let r = noise(x.seed, x.steps * 4)
-    let open: Vec<u64> = []
-    let digests: Vec<u8> = []
-    let held_ok = true
+    let open: Vec<Stream> = []
     for i in 0..x.steps {
-        let op = r[i * 4].to_u64() % 10
-        if open.is_empty() || op < 2 {
-            open.push(h.start())
-        } else {
-            let j = r[i * 4 + 1].to_u64() % open.len()
-            let lane = open[j]
-            if op < 8 {
-                let big = r[i * 4 + 2] < 20
-                let n = if big { r[i * 4 + 3].to_u64() * 1200 } else { r[i * 4 + 3].to_u64() * 7 }
-                let d = noise(x.seed ^ (lane * 1000003 + h.lanes[lane].total), n)
-                h.update(lane, if mistake && big && n > 0 { d[1..n] } else { d[0..n] })
-                if h.held() > x.limit && h.held() >= 64 * open.len() { held_ok = false }
-            } else if op < 9 {
-                digests.push_bytes(h.end(lane))
-                let _ = open.swap_remove(j) ?? 0
-            } else {
-                h.drop(lane)
-                let _ = open.swap_remove(j) ?? 0
+        let op = r[i * 4].to_u64() % 16
+        if open.is_empty() || (op < 3 && open.len() < x.streams) {
+            open.push(Stream { lane: h.start(), md5: Md5.new(), given: [], back: [] })
+            continue
+        }
+        let j = r[i * 4 + 1].to_u64() % open.len()
+        let lane = open[j].lane
+        if op < 11 {
+            let n = r[i * 4 + 3].to_u64() * if !x.big { 3 } else if r[i * 4 + 2] < 128 { 64 } else { 517 }
+            let d = noise(x.seed ^ (i * 1000003), n)
+            open[j].md5.update(d)
+            open[j].given.push_bytes(d)
+            if (mistake is .Skip) && n > 64 { d[n / 2] ^= 1 }
+            h.give(lane, move d)
+        } else if op < 13 {
+            // Also what was hashed together with a stream that ended is told here.
+            let ready = h.hash(if op == 11 { x.most } else { std.u64.MAX })
+            for o in mut open {
+                if !ready.contains(o.lane) { if op == 12 && h.held(o.lane) != 0 { return false }; continue }
+                let held = h.held(o.lane)
+                let got: u64 = 0
+                for p in move h.back(o.lane) { got += p.len(); o.back.push_bytes(p) }
+                if got == 0 || h.held(o.lane) != held - got || o.back.len() + h.held(o.lane) != o.given.len() { return false }
             }
+        } else if op < 15 {
+            let digest = h.end(if (mistake is .Swap) && open.len() > 1 { open[(j + 1) % open.len()].lane } else { lane })
+            for p in move h.back(lane) { open[j].back.push_bytes(p) }
+            if digest != open[j].md5.finish() || open[j].back != open[j].given || h.held(lane) != 0 { return false }
+            h.drop(lane)
+            let _ = try open.swap_remove(j)
+        } else {
+            h.drop(lane)
+            let _ = try open.swap_remove(j)
         }
     }
-    for lane in open { digests.push_bytes(h.end(lane)) }
-    (seen(digests), held_ok)
+    for o in open { if h.end(o.lane) != o.md5.finish() { return false } }
+    for o in open { h.drop(o.lane) }
+    h.hash(1).is_empty() && h.is_idle()
 }
 
-priv fn pool_slow(x: Pool) -> (Seen, bool) {
-    let r = noise(x.seed, x.steps * 4)
-    let places: Vec<Option<Md5>> = []
-    let sizes: Vec<u64> = []
-    let free: Vec<u64> = []
-    let open: Vec<u64> = []
-    let digests: Vec<u8> = []
-    for i in 0..x.steps {
-        let op = r[i * 4].to_u64() % 10
-        if open.is_empty() || op < 2 {
-            let lane = if (try free.pop()).ok() is .Some(f) { f } else { places.push(.None); sizes.push(0); places.len() - 1 }
-            places[lane] = .Some(Md5.new())
-            sizes[lane] = 0
-            open.push(lane)
-        } else {
-            let j = r[i * 4 + 1].to_u64() % open.len()
-            let lane = open[j]
-            if op < 8 {
-                let big = r[i * 4 + 2] < 20
-                let n = if big { r[i * 4 + 3].to_u64() * 1200 } else { r[i * 4 + 3].to_u64() * 7 }
-                let d = noise(x.seed ^ (lane * 1000003 + sizes[lane]), n)
-                if places[lane] is .Some(m) {
-                    let m2 = m
-                    m2.update(d)
-                    places[lane] = .Some(m2)
-                }
-                sizes[lane] += n
-            } else {
-                if op < 9 { if places[lane] is .Some(m) { digests.push_bytes(m.finish()) } }
-                places[lane] = .None
-                free.push(lane)
-                let _ = open.swap_remove(j) ?? 0
-            }
+priv fn draw_pool(mut t: std.Tape) -> Pool {
+    Pool { seed: t.uint_span(0, 100000), steps: t.uint_span(1, 400), streams: t.uint_span(1, 40), big: t.pick(3) == 0, most: if t.bool() { 1 } else { t.uint_span(1, 100000) } }
+}
+
+test "MD5 of many streams that start, end and break off agrees with one MD5 each, and all pieces come back" {
+    verify.property(seed: 20, trials: 300) { mut t => pool_holds(draw_pool(mut t), .None) }
+}
+
+test "the test of many streams notices a changed byte and a swapped digest" {
+    let x = Pool { seed: 5, steps: 300, streams: 12, big: true, most: 100 }
+    assert pool_holds(x, .None) && !pool_holds(x, .Skip) && !pool_holds(x, .Swap)
+}
+
+test "each number of streams up to twenty agrees, with whole and odd pieces" {
+    for n in 1..21 { for size in [64u64, 4096, 4097, 63] {
+        let h = Md5Many.new()
+        let lanes: Vec<u64> = []
+        for i in 0..n { lanes.push(h.start()); for k in 0..3 { h.give(lanes[i], noise(i * 10 + k, size + i % 3 * 64)) } }
+        let _ = h.hash(1)
+        for i in 0..n {
+            let m = Md5.new()
+            for k in 0..3 { m.update(noise(i * 10 + k, size + i % 3 * 64)) }
+            assert h.end(lanes[i]) == m.finish()
         }
-    }
-    for lane in open { if places[lane] is .Some(m) { digests.push_bytes(m.finish()) } }
-    (seen(digests), true)
-}
-
-priv fn pool_agrees(mistake: bool) -> verify.Proof<()> {
-    verify.check_compare<Pool, (Seen, bool)>(.{ name: "md5pool", seed: 20, trials: 40 },
-        { mut t => Pool { seed: t.uint_span(0, 100000), steps: t.uint_span(1, 300), limit: if t.bool() { t.uint_span(64, 5000) } else { MD5_MANY_LIMIT } } },
-        { x => pool_run(x, mistake) }, { x => pool_slow(x) })
-}
-
-test "a pool of streams that start, end and break off agrees with one MD5 each, and stays under its limit" {
-    pool_agrees(false).assert_ok()
-    verify.breaks("lost first byte", pool_agrees(true), .{}).assert_caught()
+    } }
 }
 
 test "the first data shard comes back from right parity, and any changed byte shows" {

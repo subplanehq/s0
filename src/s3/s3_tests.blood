@@ -237,12 +237,64 @@ test "uploads that run at once get their own ETags, and broken ones leave no pla
             r.b.send(mut r.a, ME, WEB, ids[i], .HttpEv { e: .Body { data: data.slice(350_000, n) } })
             r.b.send(mut r.a, ME, WEB, ids[i], .HttpEv { e: .End })
         }
-        assert r.a.ops.is_empty() && r.a.md5.held() == 0 && r.a.md5.len() == 5 && !r.b.taken(.Http).is_empty()
+        assert r.a.ops.is_empty() && r.a.md5.open() == 0 && r.a.hashers.len() == 5 && !r.b.taken(.Http).is_empty()
         for i in 0u64..4 {
             let data = noise(n, i + round)
             let g = call(mut r, "GET", "/box/k$i", [], [])
             assert g.body == data && g.header("etag") == "\"${std.enc.hex_str(std.crypto.md5(data))}\""
         }
+    }
+}
+
+/// Hashes only now and then, as the server does.
+priv struct Slow { a: S3, wants: u64, turns: u64 }
+impl base.Actor for Slow {
+    fn on_mail(mut s: Slow, now: base.Now, move m: base.Mail, mut out: base.Out) { s.a.on_mail(now, move m, mut out) }
+    fn on_time(mut s: Slow, now: base.Now, mut out: base.Out) {
+        s.a.on_time(now, mut out)
+        s.turns += 1
+        if s.turns % s.wants == 0 { s.a.hash(now, mut out) }
+    }
+}
+
+test "uploads whose hashing waits are stored whole, also when some end before it or break off" {
+    let r = rig_with_bucket(false)
+    let other = rig()
+    let s = Slow { a: std.mem.replace(mut r.a, move other.a), wants: 3, turns: 0 }
+    s.a.patient = true
+    let sizes: Vec<u64> = [0, 1, 4096, 70_001, 262_144, 700_000, 1_500_003, 2_097_152]
+    let sent: Vec<u64> = []
+    let granted: Vec<u64> = []
+    let ended: Vec<bool> = []
+    let status: Vec<u32> = []
+    let tags: Vec<str> = []
+    for i in 0..sizes.len() {
+        r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .Head { head: head_of("PUT", "/box/s$i", [], .Some(sizes[i]), true) } })
+        sent.push(0); granted.push(0); ended.push(false); status.push(0); tags.push("")
+    }
+    for step in 0u64..400 {
+        for m in r.b.mail(.Http) {
+            let i = m.id - 1000
+            if m.msg is .HttpAct { a: .Take { bytes } } { granted[i] += bytes }
+            if m.msg is .HttpAct { a: .Answer { status: x, headers, .. } } { status[i] = x; for h in headers { if h.0 == "etag" { tags[i] = h.1.clone() } } }
+        }
+        for i in 0..sizes.len() {
+            if ended[i] { continue }
+            let data = noise(sizes[i], i)
+            let n = std.num.min(std.num.min(sizes[i], granted[i]) - sent[i], [1u64, 64, 65_536, 100_000][(step + i) % 4])
+            if n > 0 { r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .Body { data: data.slice(sent[i], sent[i] + n) } }); sent[i] += n }
+            if i == 6 && sent[i] > 800_000 { r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .Gone }); ended[i] = true }
+            else if sent[i] == sizes[i] { r.b.send(mut s, ME, WEB, i + 1000, .HttpEv { e: .End }); ended[i] = true }
+        }
+        r.b.wait(mut s, ME, 10)
+    }
+    r.a = move s.a
+    assert r.a.md5.open() == 0 && r.a.ops.is_empty() && r.a.blobs.is_empty()
+    for i in 0..sizes.len() {
+        if i == 6 { assert status[i] == 0; continue }
+        let data = noise(sizes[i], i)
+        assert status[i] == 200 && tags[i] == "\"${std.enc.hex_str(std.crypto.md5(data))}\""
+        assert call(mut r, "GET", "/box/s$i", [], []).body == data
     }
 }
 
