@@ -36,13 +36,16 @@ priv struct Net {
     /// News of the map reaches the uploader only after this time.
     held: Vec<(u64, base.Mail)>
     lag: u64
+    /// What metadata names, and whether it answers.
+    named: Vec<base.BlobId>
+    meta_off: bool
 }
 
 priv fn net_of(c: base.Cluster, lose: u64, repeat: u64) -> Net {
     let nodes: Vec<Repair> = []
     for n in c.nodes { nodes.push(Repair.new(base.at(n.id, .Repair), c.clone(), n.id.to_u64() + 1)) }
     Net { c: c.clone(), nodes: move nodes, writer: blob.Blob.new(WRITER, c.clone(), 3), disks: fake.Disks.new(), net: proof.Chaos.new(lose, repeat),
-        now: base.Now { mono: 1_000_000, wall: 0 }, off: [], got: [], want: [], uploads: Map.new(), mistake: .None, held: [], lag: 0 }
+        now: base.Now { mono: 1_000_000, wall: 0 }, off: [], got: [], want: [], uploads: Map.new(), mistake: .None, held: [], lag: 0, named: [], meta_off: false }
 }
 
 @overflow(wrap) priv fn noise(n: u64, seed: u64) -> Vec<u8> {
@@ -127,6 +130,11 @@ priv fn hand(mut w: Net, move m: base.Mail) {
         }
         .S3 => { stored(mut w, m.id, m.msg); return }
         .Observe => return,
+        .Meta => if m.msg is .MetaReq { r: .Named { blobs } } && !w.meta_off {
+            let keep: Vec<base.BlobId> = []
+            for b in blobs { if w.named.contains(b.0) { keep.push(b.0) } }
+            o.reply(m.from, m.id, .MetaRsp { r: .Named { keep: move keep } })
+        },
         _ => { w.got.push(move m); return }
     }
     w.net.add(move o.mail)
