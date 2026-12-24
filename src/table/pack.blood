@@ -3,31 +3,39 @@ namespace table
 pub const PACK_UNIT: u64 = 131072
 const PACK_MAGIC: u64 = 0x016b6361702d3073
 
-pub struct PackBuilder { out: std.bytes.Bytes, total: u64 }
+pub struct PackBuilder { out: std.bytes.Bytes, gone: u64, total: u64 }
 pub fn PackBuilder.new() -> PackBuilder {
     let out = std.bytes.Bytes.new()
     out.push_u64_le(PACK_MAGIC)
-    PackBuilder { out: move out, total: 0 }
+    PackBuilder { out: move out, gone: 0, total: 0 }
 }
 
 priv fn place_for(at: u64, len: u64) -> u64 {
     if len > 0 && (at + len - 1) / PACK_UNIT != at / PACK_UNIT { (at / PACK_UNIT + 1) * PACK_UNIT } else { at }
 }
 
-pub fn PackBuilder.fits(b: PackBuilder, len: u64) -> bool { len <= base.BLOB_MAX && place_for(b.out.len(), len) + len <= base.BLOB_MAX }
+pub fn PackBuilder.fits(b: PackBuilder, len: u64) -> bool { len <= base.BLOB_MAX && place_for(b.size(), len) + len <= base.BLOB_MAX }
 
 pub fn PackBuilder.add(mut b: PackBuilder, body: [u8]) -> (u64, u32)
     requires body.len() <= base.INLINE_MAX && b.fits(body.len())
     ensures { r => body.is_empty() || r.0 / PACK_UNIT == (r.0 + body.len() - 1) / PACK_UNIT }
 {
-    let at = place_for(b.out.len(), body.len())
-    b.out.resize(at, 0)
+    let at = place_for(b.size(), body.len())
+    b.out.resize(at - b.gone, 0)
     b.out.push_bytes(body)
     b.total += body.len()
     (at, std.hash.crc32(body))
 }
 pub fn PackBuilder.total(b: PackBuilder) -> u64 { b.total }
-pub fn PackBuilder.size(b: PackBuilder) -> u64 { b.out.len() }
+pub fn PackBuilder.size(b: PackBuilder) -> u64 { b.gone + b.out.len() }
+/// Like `Builder.take`.
+pub fn PackBuilder.take(mut b: PackBuilder, n: u64) -> Option<Vec<u8>>
+    ensures { r => match r { .Some(d) => d.len() == n, .None => true } }
+{
+    if b.out.len() < n { return .None }
+    b.gone += n
+    .Some(cut_front(mut b.out, n))
+}
 pub fn PackBuilder.finish(move b: PackBuilder) -> Vec<u8> { std.bytes.Bytes.into_vec(move b.out) }
 
 pub fn body_ok(body: [u8], len: u64, crc: u32) -> bool { body.len() == len && std.hash.crc32(body) == crc }

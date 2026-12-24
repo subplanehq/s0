@@ -96,7 +96,7 @@ impl base.Actor for Meta {
                 if busy { wait_for_state(mut a, move e) } else { on_log(mut a, id, move e, now, mut out) }
             }
             .BlobRsp { r } => {
-                if on_work(mut a, id, r, now) { work(mut a, a.tune.steps, now, mut out) } else {
+                if on_work(mut a, id, r, now, mut out) { work(mut a, a.tune.steps, now, mut out) } else {
                     on_blob(mut a, id, r, now, mut out)
                     if a.job.is_some() { work(mut a, a.tune.steps, now, mut out) }
                 }
@@ -227,7 +227,7 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.fetches = Map.new()
     a.fetching = Map.new()
     a.waiting = Map.new()
-    a.job = .None
+    if std.mem.replace(mut a.job, .None) is .Some(j) { give_up(a, j, mut out) }
     a.fresh = []
     a.own = 0
     a.missing = 0
@@ -237,7 +237,15 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
 }
 
 /// Small objects never reach a disk's own limit, because they come with the log. Deletes, and what only sets something, go on.
-priv fn takes_room(c: base.Change) -> bool { c is .Put { .. } | .PutPart { .. } | .StartUpload { .. } | .CreateBucket { .. } }
+/// What already has its blobs may go on too: refusing it would only leave them behind.
+priv fn takes_room(c: base.Change) -> bool {
+    match c {
+        .Put { obj, .. } => !obj.body.any({ x => x is .Whole { .. } }),
+        .PutPart { part, .. } => !part.body.any({ x => x is .Whole { .. } }),
+        .StartUpload { .. } | .CreateBucket { .. } => true,
+        _ => false,
+    }
+}
 
 priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut out: base.Out) {
     let .Some(term) = a.term else { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
@@ -415,7 +423,7 @@ priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
 
 priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
     let .Some(term) = a.term else { return }
-    let full = a.s.frozen.is_some() && a.s.mem.bytes / a.tune.most > a.tune.flush_bytes
+    let full = a.s.frozen.is_some() && a.s.mem.bytes / a.tune.most > flush_at(a)
     if !full { for id in std.mem.take(mut a.held) { a.ready.push_back(id) } }
     while a.ready.pop_front() is .Some(id) {
         if full && (if a.tasks.get_view(id) is .Some(t) { t.q is .Commit { .. } } else { false }) { a.held.push(id) } else { run(mut a, id, now, mut out) }
