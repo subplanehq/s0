@@ -54,107 +54,133 @@ priv fn id_pos(id: str) -> u64 {
     std.num.parse_u64(id[1..]) ?? std.u64.MAX
 }
 
-priv fn list(r: base.S3Req, form: Form, all_seen: Vec<base.MetaRsp>) -> base.Step {
+/// The pages so far, which are `seen` from `at` on.
+priv struct Got { at: u64, rows: u64, groups: u64, more: bool, next: Vec<u8>, next_id: str }
+
+priv fn list(r: base.S3Req, form: Form, seen: Vec<base.MetaRsp>) -> base.Step {
     let w = match wanted(r, form) { .Ok(w) => w.clone(), .Err(f) => return bucket.refuse(r, f) }
-    let seen: Vec<base.MetaRsp> = []
-    for s in all_seen { if !(s is .Early { .. }) { seen.push(s.clone()) } }
-    let from_id = w.after_id.clone()
-    if (form is .Versions) && w.max > 0 && !from_id.is_empty() && !from_id.contains("@") {
-        if seen.is_empty() { return .Ask { asks: [base.MetaReq.Lookup { bucket: r.bucket.clone(), key: w.after.clone(), vid: .Some(from_id), docs: 0 }] } }
-        let .Some(id) = placed(from_id, seen[0]) else { return bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")) }
-        from_id = id
-        seen = seen.slice(1, seen.len())
+    let g = Got { at: 0, rows: 0, groups: 0, more: false, next: w.after.clone(), next_id: w.after_id.clone() }
+    if (form is .Versions) && w.max > 0 && !w.after_id.is_empty() && !w.after_id.contains("@") {
+        while g.at < seen.len() && seen[g.at] is .Early { .. } { g.at += 1 }
+        if g.at == seen.len() { return .Ask { asks: [base.MetaReq.Lookup { bucket: r.bucket.clone(), key: w.after.clone(), vid: .Some(w.after_id.clone()), docs: 0 }] } }
+        let .Some(id) = placed(w.after_id, seen[g.at]) else { return bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")) }
+        g.next_id = id
+        g.at += 1
     }
-    if bucket.failed(r, seen) is .Some(s) { return s }
-    let all = base.Page { rows: [], prefixes: [], more: false, next: w.after.clone(), next_id: move from_id }
-    if w.max == 0 {
-        if seen.is_empty() { return bucket.find(r) }
-        return show(r, form, w, all)
+    for i in g.at..seen.len() { if seen[i] is .Failed { fault } { return bucket.refuse(r, fault) } }
+    if w.max == 0 { return if g.at == seen.len() { bucket.find(r) } else { g.at = seen.len(); show(r, form, w, seen, g) } }
+    for i in g.at..seen.len() {
+        let .Page { page } = seen[i] else { return bucket.refuse(r, base.s3("InternalError")) }
+        g.rows += page.rows.len()
+        g.groups += page.prefixes.len() - again(seen, i)
+        g.more = page.more
+        g.next = page.next.clone()
+        g.next_id = page.next_id.clone()
     }
-    for s in seen {
-        let .Page { page } = s else { return bucket.refuse(r, base.s3("InternalError")) }
-        for x in page.rows { all.rows.push(x.clone()) }
-        for p in page.prefixes { if !all.prefixes.contains(p) { all.prefixes.push(p.clone()) } }
-        all.more = page.more
-        all.next = page.next.clone()
-        all.next_id = page.next_id.clone()
-    }
-    let have = all.rows.len() + all.prefixes.len()
-    if seen.is_empty() || (all.more && have < w.max && seen.len() < ROUNDS) {
+    let have = g.rows + g.groups
+    let asked = seen.len() - g.at
+    if asked == 0 || (g.more && have < w.max && asked < ROUNDS) {
         let kind: base.ListKind = match form { .V1 | .V2 => .Keys, .Versions => .Versions, .Uploads => .Uploads }
         let q = base.ListReq { kind, bucket: r.bucket.clone(), prefix: std.bytes.of_str(w.prefix), delimiter: std.bytes.of_str(w.delimiter),
-            after: all.next.clone(), after_id: all.next_id.clone(), max: (w.max - have).to_u32() }
+            after: g.next.clone(), after_id: g.next_id.clone(), max: (w.max - have).to_u32() }
         return .Ask { asks: [base.MetaReq.List { q: move q, docs: 0 }] }
     }
-    show(r, form, w, all)
+    show(r, form, w, seen, g)
 }
 
-priv fn shown(w: Want, k: [u8]) -> str {
-    if !w.url { return std.text.from_utf8_lossy(k) }
-    let out = std.bytes.Bytes.new()
-    for c in k {
-        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/'
-        if plain { out.push_byte(c) } else {
-            out.push_byte('%')
-            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
-            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
-        }
+/// 1 if page `i` begins with the group that the pages before it ended with. Groups come in order, so no other one can be there twice.
+priv fn again(seen: Vec<base.MetaRsp>, i: u64) -> u64 {
+    let .Page { page } = seen[i] else { return 0 }
+    if page.prefixes.is_empty() { return 0 }
+    let k = i
+    while k > 0 {
+        k -= 1
+        let .Page { page: old } = seen[k] else { return 0 }
+        if !old.prefixes.is_empty() { return if old.prefixes[old.prefixes.len() - 1] == page.prefixes[0] { 1 } else { 0 } }
     }
-    out.to_str() ?? ""
+    0
 }
 
-priv fn show(r: base.S3Req, form: Form, w: Want, p: base.Page) -> base.Step {
+priv fn put_key(mut x: base.Xml, w: Want, k: [u8]) {
+    if !w.url { return x.bytes(k) }
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for i in 0..k.len() {
+        let c = k[i]
+        if (c >= 'a' && c <= 'z') || (c >= '-' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' || c == '~' { continue }
+        out.push_bytes(k[done..i])
+        out.push_byte('%')
+        out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        done = i + 1
+    }
+    if done == 0 { return x.bytes(k) }
+    out.push_bytes(k[done..])
+    x.bytes(out.view_of())
+}
+priv fn key_leaf(mut x: base.Xml, w: Want, tag: str, k: [u8]) {
+    x.open(tag)
+    put_key(mut x, w, k)
+    x.close(tag)
+}
+
+priv fn show(r: base.S3Req, form: Form, w: Want, seen: Vec<base.MetaRsp>, g: Got) -> base.Step {
     let x = base.Xml.new()
     let root = match form { .V1 | .V2 => "ListBucketResult", .Versions => "ListVersionsResult", .Uploads => "ListMultipartUploadsResult" }
     let max = if form is .Uploads { "MaxUploads" } else { "MaxKeys" }
     x.open("$root ${bucket.XMLNS}")
     x.leaf(if form is .Uploads { "Bucket" } else { "Name" }, r.bucket)
-    x.leaf("Prefix", if form is .V1 { w.prefix } else { shown(w, std.bytes.of_str(w.prefix)) })
-    if !w.delimiter.is_empty() { x.leaf("Delimiter", shown(w, std.bytes.of_str(w.delimiter))) }
+    if form is .V1 { x.leaf("Prefix", w.prefix) } else { key_leaf(mut x, w, "Prefix", w.prefix) }
+    if !w.delimiter.is_empty() { key_leaf(mut x, w, "Delimiter", w.delimiter) }
     x.leaf(max, "${w.max}")
     if w.url { x.leaf("EncodingType", "url") }
-    x.leaf("IsTruncated", if p.more { "true" } else { "false" })
+    x.leaf("IsTruncated", flag(g.more))
     match form {
         .V1 => {
-            x.leaf("Marker", shown(w, w.after))
-            if p.more && (!w.delimiter.is_empty() || p.rows.is_empty()) { x.leaf("NextMarker", shown(w, p.next)) }
+            key_leaf(mut x, w, "Marker", w.after)
+            if g.more && (!w.delimiter.is_empty() || g.rows == 0) { key_leaf(mut x, w, "NextMarker", g.next) }
         }
         .V2 => {
-            x.leaf("KeyCount", "${p.rows.len() + p.prefixes.len()}")
+            x.leaf("KeyCount", "${g.rows + g.groups}")
             if r.arg("continuation-token") is .Some(t) { x.leaf("ContinuationToken", t) }
-            if r.arg("start-after") is .Some(t) { x.leaf("StartAfter", shown(w, std.bytes.of_str(t))) }
-            if p.more { x.leaf("NextContinuationToken", bucket.to_token(p.next)) }
+            if r.arg("start-after") is .Some(t) { key_leaf(mut x, w, "StartAfter", t) }
+            if g.more { x.leaf("NextContinuationToken", bucket.to_token(g.next)) }
         }
         .Versions | .Uploads => {
             let id = if form is .Versions { "VersionIdMarker" } else { "UploadIdMarker" }
-            x.leaf("KeyMarker", shown(w, w.after))
+            key_leaf(mut x, w, "KeyMarker", w.after)
             x.leaf(id, w.after_id)
-            if p.more {
-                x.leaf("NextKeyMarker", shown(w, p.next))
-                let at = p.next_id.find("@") ?? p.next_id.len()
-                let next = if at == 0 { p.next_id.clone() } else { p.next_id[..at].clone() }
+            if g.more {
+                key_leaf(mut x, w, "NextKeyMarker", g.next)
+                let at = g.next_id.find("@") ?? g.next_id.len()
+                let next = if at == 0 { g.next_id.clone() } else { g.next_id[..at].clone() }
                 if !next.is_empty() { x.leaf("Next$id", next) }
             }
         }
     }
-    for row in p.rows { one(mut x, r, form, w, row) }
-    for c in p.prefixes {
-        x.open("CommonPrefixes")
-        x.leaf("Prefix", shown(w, c))
-        x.close("CommonPrefixes")
+    let owners = !(form is .V2) || r.arg("fetch-owner") == .Some("true")
+    for i in g.at..seen.len() { if seen[i] is .Page { page } { for row in page.rows { one(mut x, form, w, row, owners) } } }
+    for i in g.at..seen.len() {
+        if seen[i] is .Page { page } {
+            for k in again(seen, i)..page.prefixes.len() {
+                x.raw("<CommonPrefixes><Prefix>")
+                put_key(mut x, w, page.prefixes[k])
+                x.raw("</Prefix></CommonPrefixes>")
+            }
+        }
     }
     x.close(root)
     bucket.xml_reply(move x)
 }
 
-priv fn one(mut x: base.Xml, r: base.S3Req, form: Form, w: Want, row: base.ListRow) {
-    let o = row.obj.clone()
+priv fn one(mut x: base.Xml, form: Form, w: Want, row: base.ListRow, owners: bool) {
+    let o = row.obj
     let tag = match form { .V1 | .V2 => "Contents", .Versions => if o.deleted { "DeleteMarker" } else { "Version" }, .Uploads => "Upload" }
     x.open(tag)
-    x.leaf("Key", shown(w, row.key))
+    key_leaf(mut x, w, "Key", row.key)
     if form is .Versions {
         x.leaf("VersionId", row.id)
-        x.leaf("IsLatest", if row.latest { "true" } else { "false" })
+        x.leaf("IsLatest", flag(row.latest))
     }
     if form is .Uploads {
         x.leaf("UploadId", row.id)
@@ -162,13 +188,15 @@ priv fn one(mut x: base.Xml, r: base.S3Req, form: Form, w: Want, row: base.ListR
     }
     x.leaf(if form is .Uploads { "Initiated" } else { "LastModified" }, bucket.iso(o.modified_ms))
     if !(form is .Uploads) && !o.deleted {
-        x.leaf("ETag", "\"${o.etag}\"")
+        x.raw("<ETag>&quot;")
+        x.text(o.etag)
+        x.raw("&quot;</ETag>")
         for s in o.sums { x.leaf("ChecksumAlgorithm", kind_name(s.kind)) }
         if !o.sums.is_empty() { x.leaf("ChecksumType", if o.sums[0].full { "FULL_OBJECT" } else { "COMPOSITE" }) }
         x.leaf("Size", "${o.size}")
     }
-    if !(form is .V2) || r.arg("fetch-owner") == .Some("true") { bucket.owner(mut x, "Owner", o.owner) }
-    if !o.deleted { x.leaf("StorageClass", "STANDARD") }
+    if owners { bucket.owner(mut x, "Owner", o.owner) }
+    if !o.deleted { x.raw("<StorageClass>STANDARD</StorageClass>") }
     x.close(tag)
 }
 

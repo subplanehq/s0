@@ -1,8 +1,43 @@
 namespace table
 
+@derive(Eq, bind.Pack)
+priv struct Row { key: Vec<u8>, pos: u64, dead: bool, val: Vec<u8> }
+priv fn before(a: Row, b: Row) -> bool {
+    match std.bytes.cmp(a.key, b.key) { .Less => true, .Greater => false, .Equal => a.pos > b.pos }
+}
+priv fn add(mut b: Builder, r: Row) { b.add(r.key, r.pos, r.dead, r.val) }
+priv fn may_have(x: Index, key: [u8]) -> bool { x.may_have(hash(key)) }
+priv fn rows(block: [u8]) -> Vec<Row> fails { std.Malformed } {
+    let out: Vec<Row> = []
+    let c = Cursor.new()
+    c.open(block)?
+    while c.next(block)? { out.push(Row { key: c.key.clone(), pos: c.pos, dead: c.dead, val: block[c.from..c.to].to_vec() }) }
+    out
+}
+
+priv fn check(t: [u8]) fails { std.Malformed } {
+    if t.len() < HEAD + INDEX_HEAD + FOOTER || std.bytes.load_u64_le(t, 0) != MAGIC { fail std.Malformed { at: 0 } }
+    let (off, n) = index_at(t[t.len() - FOOTER..], t.len())?
+    let x = Index.open(t[off..off + n])?
+    if x.offs[x.blocks()].to_u64() != off { fail std.Malformed { at: off } }
+    let seen: u64 = 0
+    let last = Row { key: [], pos: 0, dead: false, val: [] }
+    for i in 0..x.blocks() {
+        let (at, len) = x.block(i)
+        for r in rows(t[at..at + len])? {
+            if (seen > 0 && !before(last, r)) || !may_have(x, r.key) { fail std.Malformed { at } }
+            seen += 1
+            last = Row { key: r.key.clone(), pos: r.pos, dead: false, val: [] }
+        }
+        if !std.bytes.eq(last.key, x.last(i)) { fail std.Malformed { at } }
+    }
+    if seen != x.rows { fail std.Malformed { at: off } }
+}
+
+
 test "a table reads back in order" {
     let b = Builder.new()
-    for i in 0..100 { b.add(Row { key: [1, i.to_u8()], pos: i, dead: i % 7 == 0, val: [i.to_u8()] }) }
+    for i in 0..100 { add(mut b, Row { key: [1, i.to_u8()], pos: i, dead: i % 7 == 0, val: [i.to_u8()] }) }
     let t = b.finish()
     let (off, len) = index_at(t.view_of()[t.len() - FOOTER..], t.len())?
     let x = Index.open(t.view_of()[off..off + len])?
@@ -16,7 +51,7 @@ test "a table without rows" {
     let t = Builder.new().finish()
     check(t)?
     let x = open(t)?
-    assert x.blocks() == 0 && x.rows() == 0 && x.seek([]).is_none() && !x.may_have([1])
+    assert x.blocks() == 0 && x.rows() == 0 && x.seek([]).is_none() && !may_have(x, [1])
 }
 
 priv fn open(t: Vec<u8>) -> Index fails { std.Malformed } {
@@ -46,7 +81,7 @@ priv fn sorted(xs: Vec<u64>) -> Vec<Row> {
 }
 priv fn built(xs: Vec<u64>) -> Vec<u8> {
     let b = Builder.new()
-    for r in sorted(xs) { b.add(r.clone()) }
+    for r in sorted(xs) { add(mut b, r) }
     b.finish()
 }
 priv fn say(r: Row) -> str { "${std.hash.xxh64(r.key, 0)} ${r.pos} ${r.dead} ${std.hash.xxh64(r.val, 0)}" }
@@ -93,8 +128,11 @@ priv fn from_table(xs: Vec<u64>, slip: Slip) -> Vec<str> {
                     let j = if slip is .NextBlock && i + 1 < x.blocks() { i + 1 } else { i }
                     let (at, n) = x.block(j)
                     let block = t.view_of()[at..at + n]
-                    let hash_seen = if slip is .Filter { x.may_have(want.view_of()[1..]) } else { x.may_have(want) }
-                    if hash_seen { if Block.open(block.to_vec())?.find(want)? is .Some(r) { got = say(r) } }
+                    let hash_seen = if slip is .Filter { may_have(x, want.view_of()[1..]) } else { may_have(x, want) }
+                    if hash_seen {
+                        let d = Block.open(block.to_vec())?
+                        if d.find(want)? is .Some(f) { got = say(at_found(d, want, f)) }
+                    }
                     for r in rows(block)? { if from == "end" && !(std.bytes.cmp(r.key, want) is .Less) { from = say(r) } }
                 }
                 out.push(move got)
@@ -119,6 +157,8 @@ test "random tables agree with a sorted list, and the test notices a wrong block
     verify.breaks("filter asked about another key", agrees(.Filter), .{}).assert_caught()
 }
 
+priv fn at_found(d: Block, key: Vec<u8>, f: Found) -> Row { Row { key: key.clone(), pos: f.pos, dead: f.dead, val: d.bytes()[f.from..f.to].to_vec() } }
+
 priv fn searches(cut_off: bool) -> verify.Proof<()> {
     verify.check(.{ name: "block", seed: 13, trials: 400 }) { mut t =>
         let all: Vec<Row> = []
@@ -129,7 +169,7 @@ priv fn searches(cut_off: bool) -> verify.Proof<()> {
         all.sort_by { a, b => if before(a, b) { .Less } else if before(b, a) { .Greater } else { .Equal } }
         let b = Builder.new()
         let kept: Vec<Row> = []
-        for r in all { if kept.is_empty() || before(kept[kept.len() - 1], r) { kept.push(r.clone()); b.add(r.clone()) } }
+        for r in all { if kept.is_empty() || before(kept[kept.len() - 1], r) { kept.push(r.clone()); add(mut b, r) } }
         let bytes = b.finish()
         let Ok(x) = try open(bytes) else { return false }
         let (at, n) = x.block(0)
@@ -139,7 +179,15 @@ priv fn searches(cut_off: bool) -> verify.Proof<()> {
             let want = t.vec<u8>(7) { mut t => t.pick(4).to_u8() }
             let first: Option<Row> = .None
             for r in kept { if first.is_none() && r.key == want { first = .Some(r.clone()) } }
-            if !((try d.find(want)) is .Ok(got) && got == first) { return false }
+            let Ok(f) = try d.find(want) else { return false }
+            let r: Option<Row> = if f is .Some(y) { .Some(at_found(d, want, y)) } else { .None }
+            if r != first { return false }
+            let next: Option<Row> = .None
+            for r in kept { if next.is_none() && !(std.bytes.cmp(r.key, want) is .Less) { next = .Some(r.clone()) } }
+            let c = Cursor.new()
+            let Ok(on) = try d.seek(want, mut c) else { return false }
+            let r: Option<Row> = if on { .Some(Row { key: c.key.clone(), pos: c.pos, dead: c.dead, val: d.bytes()[c.from..c.to].to_vec() }) } else { .None }
+            if r != next { return false }
         }
         true
     }
@@ -158,7 +206,7 @@ test "blocks stay inside a cell, and the size is known before finishing" {
             let val: Vec<u8> = []
             for _ in 0..t.uint_span(0, top) { val.push(7) }
             if val.len() + 40 > CELL / 4 { big += 1 }
-            b.add(Row { key: [(i / 256).to_u8(), (i % 256).to_u8()], pos: i, dead: false, val: move val })
+            add(mut b, Row { key: [(i / 256).to_u8(), (i % 256).to_u8()], pos: i, dead: false, val: move val })
         }
         let said = b.size()
         let made = b.finish()
@@ -183,12 +231,12 @@ test "a cell is what blobs check, and stripes hold whole cells" {
 
 test "the filter lets few absent keys through, and never stops a present one" {
     let b = Builder.new()
-    for i in 0..20000 { b.add(Row { key: be(i * 2), pos: 1, dead: false, val: [] }) }
+    for i in 0..20000 { add(mut b, Row { key: be(i * 2), pos: 1, dead: false, val: [] }) }
     let x = open(b.finish())?
     let wrong: u64 = 0
     for i in 0..20000 {
-        assert x.may_have(be(i * 2))
-        if x.may_have(be(i * 2 + 1)) { wrong += 1 }
+        assert may_have(x, be(i * 2))
+        if may_have(x, be(i * 2 + 1)) { wrong += 1 }
     }
     assert wrong < 200
 }
@@ -200,12 +248,12 @@ priv fn be(x: u64) -> Vec<u8> {
 
 test "asking the index allocates nothing" {
     let b = Builder.new()
-    for i in 0..3000 { b.add(Row { key: be(i), pos: 1, dead: false, val: [1, 2, 3] }) }
+    for i in 0..3000 { add(mut b, Row { key: be(i), pos: 1, dead: false, val: [1, 2, 3] }) }
     let x = open(b.finish())?
     assert ask(x, be(1500))
 }
 @budget(max_heap_allocs: 0)
-priv fn ask(x: Index, key: Vec<u8>) -> bool { x.may_have(key) && x.seek(key).is_some() }
+priv fn ask(x: Index, key: Vec<u8>) -> bool { may_have(x, key) && x.seek(key).is_some() }
 
 priv fn read_all(t: Vec<u8>) -> u64 fails { std.Malformed } {
     let x = open(t)?
@@ -219,11 +267,11 @@ priv fn read_all(t: Vec<u8>) -> u64 fails { std.Malformed } {
 }
 priv fn small() -> Vec<u8> {
     let b = Builder.new()
-    for i in 0..12 { b.add(Row { key: be(i / 2), pos: 100 - i, dead: i % 3 == 0, val: be(i * 77) }) }
-    b.add(Row { key: [1], pos: 1, dead: false, val: Vec.filled(4090, 9) })
-    b.add(Row { key: [2], pos: 1, dead: false, val: Vec.filled(4090, 9) })
-    b.add(Row { key: [3], pos: 1, dead: false, val: Vec.filled(4090, 9) })
-    b.add(Row { key: [4], pos: 1, dead: false, val: Vec.filled(4000, 9) })
+    for i in 0..12 { add(mut b, Row { key: be(i / 2), pos: 100 - i, dead: i % 3 == 0, val: be(i * 77) }) }
+    add(mut b, Row { key: [1], pos: 1, dead: false, val: Vec.filled(4090, 9) })
+    add(mut b, Row { key: [2], pos: 1, dead: false, val: Vec.filled(4090, 9) })
+    add(mut b, Row { key: [3], pos: 1, dead: false, val: Vec.filled(4090, 9) })
+    add(mut b, Row { key: [4], pos: 1, dead: false, val: Vec.filled(4000, 9) })
     b.finish()
 }
 
@@ -273,7 +321,7 @@ test "hostile bytes with right checksums never trap" {
             for i in 0..4 { d[i] = (sum >> (8 * i).to_u32() & 255).to_u8() }
         }
         if (try Index.open(d)) is .Ok(y) {
-            let _ = (y.seek([3]), y.may_have([3]))
+            let _ = (y.seek([3]), may_have(y, [3]))
             for i in 0..y.blocks() { let _ = (y.block(i), y.last(i).len()) }
         }
         let a = try rows(d)
@@ -281,7 +329,7 @@ test "hostile bytes with right checksums never trap" {
         let Ok(all) = a else { return false }
         for i in 0..all.len() {
             let first = i == 0 || all[i - 1].key != all[i].key
-            if (i > 0 && !before(all[i - 1], all[i])) || !((try b.find(all[i].key)) is .Ok(.Some(r)) && (!first || r == all[i])) { return false }
+            if (i > 0 && !before(all[i - 1], all[i])) || !((try b.find(all[i].key)) is .Ok(.Some(r)) && (!first || at_found(b, all[i].key, r) == all[i])) { return false }
         }
         b.size() <= d.len() * 2 && (try b.find([2])).is_ok()
     }
@@ -302,25 +350,38 @@ priv fn history(mut t: std.Tape, tables: u64) -> Vec<Vec<Row>> {
     move out
 }
 
+priv fn loose(rows: [Row]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for r in rows { push_row(mut b, 0, r.key, r.pos, r.dead, r.val) }
+    std.bytes.Bytes.into_vec(move b)
+}
 priv fn merged(from: Vec<Vec<Row>>, forget: bool, chunk: u64) -> (Vec<Row>, Vec<Row>) {
     let m = Merge.new(from.len(), forget)
     let at: Vec<u64> = Vec.filled(from.len(), 0)
+    let held: Vec<Vec<u8>> = Vec.filled(from.len(), [])
     let kept: Vec<Row> = []
     let dropped: Vec<Row> = []
     loop {
-        match m.pull() {
+        let (src, keep, drop) = match m.pull() {
             .Need { src } => {
                 let i = at[src]
-                let left = from[src].len() - i
-                if left == 0 { m.end(src); continue }
-                let n = if left < chunk { left } else { chunk }
-                m.feed(src, from[src].slice(i, i + n))
+                let n = std.num.min(from[src].len() - i, chunk)
+                if n == 0 { m.end(src); continue }
+                held[src] = loose(from[src].view_of()[i..i + n])
                 at[src] = i + n
+                m.ready(src) { c => c.over(n); c.next(held[src]) ?? false }
+                continue
             }
-            .Keep { row } => kept.push(row.clone())
-            .Drop { row } => dropped.push(row.clone())
-            .Done => break
+            .Keep { src } => (src, true, false),
+            .Drop { src } => (src, false, true),
+            .Again { src } => (src, false, false),
+            .Done => break,
         }
+        let h = m.head(src)
+        let r = Row { key: h.key.clone(), pos: h.pos, dead: h.dead, val: held[src].slice(h.from, h.to) }
+        if keep { kept.push(r.clone()) }
+        if drop { dropped.push(r.clone()) }
+        let _ = try m.step(src, held[src])
     }
     (move kept, move dropped)
 }
@@ -400,4 +461,26 @@ test "a pack says when it is full" {
     let body: Vec<u8> = Vec.filled(base.INLINE_MAX, 1)
     while b.fits(body.len()) { let _ = b.add(body) }
     assert b.size() <= base.BLOB_MAX && b.size() + 2 * base.INLINE_MAX > base.BLOB_MAX - PACK_UNIT
+}
+
+test "skipping ahead in a merge finds what walking there finds" {
+    verify.property(seed: 43, trials: 1000) { mut t =>
+        let all = history(mut t, 4)
+        let held: Vec<Vec<u8>> = []
+        for x in all { held.push(loose(x)) }
+        let m = Merge.new(4, false)
+        for i in 0..4 { if all[i].is_empty() { m.end(i) } else { m.ready(i) { c => c.over(all[i].len()); c.next(held[i]) ?? false } } }
+        let to: Vec<u8> = [t.pick(7).to_u8()]
+        for i in m.skip(to) {
+            m.ready(i) { c =>
+                let on = true
+                while on && (std.bytes.cmp(c.key, to) is .Less) { on = c.next(held[i]) ?? false }
+                on
+            }
+            m.end(i)
+        }
+        let want: Option<Vec<u8>> = .None
+        for x in all { for r in x { if !(std.bytes.cmp(r.key, to) is .Less) && (want is .None || (want is .Some(w) && (std.bytes.cmp(r.key, w) is .Less))) { want = .Some(r.key.clone()) } } }
+        match m.pull() { .Keep { src } => want == .Some(m.head(src).key.clone()), .Done => want.is_none(), _ => false }
+    }
 }

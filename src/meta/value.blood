@@ -1,0 +1,166 @@
+/// Reads and changes encoded objects and parts in place, without decoding all of them. This follows the order of the
+/// fields in `base.Object` and `base.Part`, and `value_tests.blood` checks that against the derived code.
+namespace meta
+
+@derive(Copy)
+pub enum What {
+    Inline { from: u64, to: u64 }
+    Packed { pack: base.BlobRef, off: u64, len: u64, crc: u32 }
+    Whole { blob: base.BlobRef }
+}
+/// One extent. `from` and `to` are around its encoded form.
+@derive(Copy)
+pub struct Piece { pub from: u64, pub to: u64, pub what: What }
+
+priv fn reader(v: [u8]) -> bind.Reader fails { std.Malformed } { bind.reader(v) catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } } }
+@inline
+priv fn number(v: [u8], mut r: bind.Reader) -> u64 fails { std.Malformed } {
+    if r.at < v.len() && v[r.at] < 128 {
+        r.at += 1
+        return v[r.at - 1].to_u64()
+    }
+    let n: u64 = bind.Pack.unpack(v, mut r)?
+    n
+}
+priv fn hop(v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let n = number(v, mut r)?
+    if n > v.len() - r.at { fail std.Malformed { at: r.at } }
+    r.at += n
+}
+
+@derive(Copy)
+pub struct Head { pub size: u64, pub deleted: bool }
+
+/// Of an object.
+pub fn head(v: [u8]) -> Head fails { std.Malformed } {
+    let r = reader(v)?
+    hop(v, mut r)?
+    let _ = number(v, mut r)?
+    let deleted = number(v, mut r)? != 0
+    Head { deleted, size: number(v, mut r)? }
+}
+
+pub fn has_body(kind: u8) -> bool { kind == CURRENT || kind == HISTORY || kind == PART }
+
+priv fn to_body(kind: u8, v: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    if kind != PART { hop(v, mut r)? }
+    let _ = number(v, mut r)?
+    let _ = number(v, mut r)?
+    if kind != PART { let _ = number(v, mut r)? }
+    hop(v, mut r)?
+    let _ = number(v, mut r)?
+    if kind != PART { hop(v, mut r)? }
+}
+
+priv fn piece(v: [u8], mut r: bind.Reader) -> Piece fails { std.Malformed } {
+    let from = r.at
+    let what: What = if number(v, mut r)? == 0 {
+        let n = number(v, mut r)?
+        if n > v.len() - r.at { fail std.Malformed { at: r.at } }
+        r.at += n
+        .Inline { from: r.at - n, to: r.at }
+    } else {
+        r.at = from
+        let e: base.Extent = bind.Pack.unpack(v, mut r)?
+        match e {
+            .Packed { pack: p, off, len, crc } => .Packed { pack: p, off, len, crc },
+            .Whole { blob } => .Whole { blob },
+            .Inline { .. } => fail std.Malformed { at: from },
+        }
+    }
+    Piece { from, to: r.at, what }
+}
+
+/// The body of an object or part. Empty for other rows.
+pub fn pieces(kind: u8, v: [u8]) -> Vec<Piece> fails { std.Malformed } {
+    let out: Vec<Piece> = []
+    if !has_body(kind) { return out }
+    let r = reader(v)?
+    to_body(kind, v, mut r)?
+    for _ in 0..number(v, mut r)? { out.push(piece(v, mut r)?) }
+    out
+}
+
+/// The same value with some extents replaced: `new[i]` goes in the place of extent `i`.
+pub fn with_body(v: [u8], old: Vec<Piece>, new: Vec<Option<base.Extent>>) -> Vec<u8> {
+    let grow: u64 = 0
+    for e in new { if e is .Some(x) { grow += here(x) } }
+    let out: buf<u8> = std.buf.new<u8>()
+    out.reserve(v.len() + grow)
+    let at: u64 = 0
+    for i in 0..old.len() {
+        let .Some(e) = new[i] else { continue }
+        push(mut out, v[at..old[i].from])
+        bind.Pack.pack(e, mut out)
+        at = old[i].to
+    }
+    push(mut out, v[at..])
+    bind.derive.vec_from_buf(move out)
+}
+priv fn push(mut out: buf<u8>, v: [u8]) {
+    if v.is_empty() { return }
+    out.reserve(v.len())
+    let at = out.len()
+    out.copy_from_slice(at, v, 0, v.len())
+}
+
+pub fn object(v: [u8]) -> Option<base.Object> { try { .Some(base.decode<base.Object>(v)?) } catch { std.Malformed { .. } => .None } }
+
+/// An object without its body, which is all that most callers want.
+pub fn bare_object(v: [u8]) -> base.Object fails { std.Malformed } {
+    let r = reader(v)?
+    let vid: str = bind.Pack.unpack(v, mut r)?
+    let pos = number(v, mut r)?
+    let deleted = number(v, mut r)? != 0
+    let size = number(v, mut r)?
+    let etag: str = bind.Pack.unpack(v, mut r)?
+    let modified_ms = number(v, mut r)?
+    let owner: str = bind.Pack.unpack(v, mut r)?
+    for _ in 0..number(v, mut r)? { let _ = piece(v, mut r)? }
+    let headers: Vec<(str, str)> = bind.Pack.unpack(v, mut r)?
+    let tags: Vec<(str, str)> = bind.Pack.unpack(v, mut r)?
+    let sums: Vec<base.Sum> = bind.Pack.unpack(v, mut r)?
+    let lock: base.Lock = bind.Pack.unpack(v, mut r)?
+    let parts: Vec<base.Part> = bind.Pack.unpack(v, mut r)?
+    let crypt: Vec<u8> = bind.Pack.unpack(v, mut r)?
+    bind.finished(v, r)?
+    base.Object { vid: move vid, pos, deleted, size, etag: move etag, modified_ms, owner: move owner, body: [], headers: move headers, tags: move tags, sums: move sums, lock, parts: move parts, crypt: move crypt }
+}
+
+/// `base.encode` of `o` with these three fields changed, without a copy of the body in between.
+pub fn encode_as(o: base.Object, vid: str, pos: u64, modified_ms: u64) -> Vec<u8> {
+    let room: u64 = 256
+    for e in o.body { room += here(e) }
+    let out: buf<u8> = std.buf.new<u8>()
+    out.reserve(room)
+    bind.Pack.pack(vid, mut out)
+    bind.Pack.pack(pos, mut out)
+    bind.Pack.pack(o.deleted, mut out)
+    bind.Pack.pack(o.size, mut out)
+    bind.Pack.pack(o.etag, mut out)
+    bind.Pack.pack(modified_ms, mut out)
+    bind.Pack.pack(o.owner, mut out)
+    bind.Pack.pack(o.body, mut out)
+    bind.Pack.pack(o.headers, mut out)
+    bind.Pack.pack(o.tags, mut out)
+    bind.Pack.pack(o.sums, mut out)
+    bind.Pack.pack(o.lock, mut out)
+    bind.Pack.pack(o.parts, mut out)
+    bind.Pack.pack(o.crypt, mut out)
+    bind.derive.vec_from_buf(move out)
+}
+priv fn here(e: base.Extent) -> u64 { match e { .Inline { data } => data.len() + 8, _ => 80 } }
+
+/// The value of an object with an empty body.
+pub fn without_body(kind: u8, v: [u8]) -> Vec<u8> {
+    if kind != CURRENT && kind != HISTORY { return v.to_vec() }
+    try {
+        let r = reader(v)?
+        to_body(kind, v, mut r)?
+        let out = v[..r.at].to_vec()
+        out.push(0)
+        for _ in 0..number(v, mut r)? { let _ = piece(v, mut r)? }
+        out.push_bytes(v[r.at..])
+        out
+    } catch { std.Malformed { .. } => v.to_vec() }
+}
