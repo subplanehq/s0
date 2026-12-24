@@ -4,6 +4,8 @@ const RETRY: u64 = 100_000
 const TRIES: u64 = 30
 const SILENT: u64 = 5_000_000
 const WASTE: u64 = 2000
+/// More would only make more and smaller rounds under load.
+const ROUNDS: u64 = 4
 
 priv struct Task {
     id: u64
@@ -43,7 +45,7 @@ pub struct Meta {
     repeats: Map<Asked, u64>
     fencing: Set<u64>
     asking: Vec<u64>
-    round: Option<(u64, Vec<u64>)>
+    rounds: Vec<(u64, Vec<u64>)>
     fetches: Map<u64, Fetch>
     fetching: Map<Want, u64>
     waiting: Map<Want, Vec<u64>>
@@ -67,7 +69,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
     let _ = seed
     Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
-        gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], round: .None,
+        gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], rounds: [],
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
         tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
     }
@@ -213,7 +215,7 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.repeats = Map.new()
     a.fencing = Set.new()
     a.asking = []
-    a.round = .None
+    a.rounds = []
     a.fetches = Map.new()
     a.fetching = Map.new()
     a.waiting = Map.new()
@@ -370,9 +372,10 @@ priv fn packed(effects: Vec<Effect>) -> Vec<u8> {
 }
 
 priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
-    let mine = if a.round is .Some(r) { r.0 == id } else { false }
-    if !mine { return }
-    let .Some(r) = std.mem.replace(mut a.round, .None) else { return }
+    let i: u64 = 0
+    while i < a.rounds.len() && a.rounds[i].0 != id { i += 1 }
+    if i == a.rounds.len() { return }
+    let r = a.rounds.remove(i) catch { _ => return }
     for w in r.1 {
         let .Some(t0) = a.tasks.remove(w) else { continue }
         let t = move t0
@@ -392,9 +395,9 @@ priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
     let .Some(term) = a.term else { return }
     while a.ready.pop_front() is .Some(id) { run(mut a, id, now, mut out) }
     if !a.ops.is_empty() { out.send(log_at(a), term, .Read, .LogReq { r: .Propose { ops: std.mem.take(mut a.ops) } }) }
-    if a.round.is_none() && !a.asking.is_empty() {
+    if a.rounds.len() < ROUNDS && !a.asking.is_empty() {
         let id = new_id(mut a)
-        a.round = .Some((id, std.mem.take(mut a.asking)))
+        a.rounds.push((id, std.mem.take(mut a.asking)))
         out.send(log_at(a), id, .Read, .LogReq { r: .Confirm })
     }
 }
