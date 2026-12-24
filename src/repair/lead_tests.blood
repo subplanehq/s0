@@ -1,0 +1,205 @@
+namespace repair
+
+/// Which blobs are stored: some of each layout, in different groups.
+priv fn fill(mut w: Net, mut t: std.Tape, n: u64) {
+    for i in 0..n {
+        let len = match t.pick(4) { 0 => 1 + t.pick(9000), 1 => 1 + t.pick(200000), 2 => 1 + t.pick(1048576), _ => 1048577 + t.pick(900000) }
+        let g = t.pick(w.c.groups.len())
+        let _ = store(mut w, i + 1, g, len)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Blow { WipedDisk, DeadDisk, DeadMachine, NewMachine, Drain }
+
+priv fn recovers(mut t: std.Tape, blow: Blow, mistake: Mistake) -> bool {
+    let shape = [(4u32, 4u32), (7u32, 3u32), (3u32, 5u32)][t.pick(3)]
+    let w = net_of(place.example(shape.0, shape.1), [0u64, 20][t.pick(2)], [0u64, 15][t.pick(2)])
+    fill(mut w, mut t, 12)
+    w.mistake = mistake
+    elect(mut w, LEADER, true)
+    let disk = w.c.disks[t.pick(w.c.disks.len())].id
+    // Not the leader's machine: another one would lead.
+    let node = 1 + t.pick(shape.0.to_u64() - 1).to_u32()
+    match blow {
+        // The same disk number, but empty.
+        .WipedDisk => w.disks.wipe(disk),
+        .DeadDisk => { w.disks.wipe(disk); w.disks.dead.push(disk); set_disk(mut w, disk, .Out); replan(mut w) }
+        .DeadMachine => {
+            w.off.push(node)
+            set_node(mut w, node, .Down)
+            for d in 0..shape.1 { set_disk(mut w, node * 100 + d, .Out) }
+            replan(mut w)
+        }
+        .NewMachine => {
+            let id = shape.0
+            change(mut w, .SetNode { node: base.Node { id, name: "new", addr: "", key: [], zone: "", release: "test", state: .Up } })
+            for d in 0..shape.1 { change(mut w, .SetDisk { disk: base.Disk { id: id * 100 + d, node: id, path: "", serial: "", size: 1 << 40, ssd: true, state: .Up } }) }
+            w.nodes.push(Repair.new(base.at(id, .Repair), w.c.clone(), 77))
+            replan(mut w)
+        }
+        .Drain => { set_disk(mut w, disk, .Leaving); replan(mut w) }
+    }
+    if blow is .Drain | .NewMachine {
+        for _ in 0..400 { tick(mut w, mut t, 40); steer(mut w); if !covered_all(w) { return false } }
+    }
+    if !heal(mut w, mut t, 4000) { let _ = dbg("not healed after ${std.text.show(blow)} on ${std.text.show(shape)}"); return false }
+    // Old copies go once their group is settled.
+    for _ in 0..1500 { if astray(mut w) == 0 { break }; for _ in 0..20 { tick(mut w, mut t, 400); steer(mut w) } }
+    if astray(mut w) != 0 { let _ = dbg("old copies stay"); return false }
+    whole(mut w)
+}
+test "a wiped disk fills up again" { verify.property(.{ name: "wiped disk", trials: 6, shrink_replays: 0 }) { mut t => recovers(mut t, .WipedDisk, .None) } }
+test "a dead disk's shards return on others" { verify.property(.{ name: "dead disk", trials: 6, shrink_replays: 0 }) { mut t => recovers(mut t, .DeadDisk, .None) } }
+test "a dead machine's shards return on others" { verify.property(.{ name: "dead machine", trials: 6, shrink_replays: 0 }) { mut t => recovers(mut t, .DeadMachine, .None) } }
+test "a new machine gets its share, and a disk that leaves is emptied" {
+    verify.property(.{ name: "new machine", trials: 4, shrink_replays: 0 }) { mut t => recovers(mut t, .NewMachine, .None) }
+    verify.property(.{ name: "drain", trials: 4, shrink_replays: 0 }) { mut t => recovers(mut t, .Drain, .None) }
+}
+
+/// Machines die, come back, join and leave in a row, while objects are uploaded by a writer that learns late
+/// of each new map, over a bad network, and the lead changes. Never more is lost at once than was promised.
+priv fn storm(mut t: std.Tape, mistake: Mistake) -> bool {
+    let shape = [(4u32, 4u32), (7u32, 3u32)][t.pick(2)]
+    let w = net_of(place.example(shape.0, shape.1), 30, 15)
+    fill(mut w, mut t, 8)
+    w.mistake = mistake
+    w.lag = [0u64, 200_000, 1_500_000][t.pick(3)]
+    elect(mut w, LEADER, true)
+    let id: u64 = 100
+    let leader = LEADER
+    for _ in 0..3 {
+        for _ in 0..t.pick(3) { id += 1; upload(mut w, id, 1 + t.pick(1500000)) }
+        for _ in 0..t.pick(20) { tick(mut w, mut t, 30); steer(mut w) }
+        let node = 1 + t.pick(shape.0.to_u64() - 1).to_u32()
+        let back = false
+        match t.pick(4) {
+            // Away for a while, with everything still there when it returns.
+            0 => { w.off.push(node); set_node(mut w, node, .Down); back = true }
+            1 => {
+                let d = node * 100 + t.pick(shape.1.to_u64()).to_u32()
+                w.disks.wipe(d)
+                w.disks.dead.push(d)
+                set_disk(mut w, d, .Out)
+                replan(mut w)
+            }
+            2 => { let d = node * 100 + t.pick(shape.1.to_u64()).to_u32(); set_disk(mut w, d, .Leaving); replan(mut w) }
+            // Another machine leads. The old one may think for a moment that it still does.
+            _ => { let next = (leader + 1) % shape.0; elect(mut w, next, true); for _ in 0..t.pick(30) { tick(mut w, mut t, 50); steer(mut w) }; elect(mut w, leader, false); leader = next }
+        }
+        for _ in 0..t.pick(3) { id += 1; upload(mut w, id, 1 + t.pick(1500000)) }
+        for _ in 0..t.pick(60) { tick(mut w, mut t, 60); steer(mut w) }
+        if back { w.off = []; set_node(mut w, node, .Up) }
+        // The next blow comes once this one is healed.
+        for _ in 0..600 { if w.uploads.is_empty() && w.writer.busy() == 0 { break }; tick(mut w, mut t, 200); steer(mut w) }
+        if !heal(mut w, mut t, if mistake is .None { 4000 } else { 1200 }) {
+            if mistake is .None { let _ = dbg("not healed, ${w.uploads.len()} uploads open") }
+            return false
+        }
+    }
+    true
+}
+test "everything confirmed stays whole while machines come and go, uploads run and the lead changes" {
+    verify.property(.{ name: "storm", trials: 16, shrink_replays: 0 }) { mut t => storm(mut t, .None) }
+}
+test "the storm notices planted mistakes" {
+    verify.breaks("early free", verify.check(.{ name: "drain", seed: 4, trials: 6, shrink_replays: 0 }) { mut t => recovers(mut t, .Drain, .EarlyFree) }, .{}).assert_caught()
+    for x in [Mistake.FalseSync, Mistake.NoSweep] {
+        verify.breaks(std.text.show(x), verify.check(.{ name: "storm", seed: 4, trials: 12, shrink_replays: 0 }) { mut t => storm(mut t, x) }, .{}).assert_caught()
+    }
+}
+
+test "the blob closest to being lost is fixed first, and those with room to spare wait" {
+    verify.property(.{ name: "order", trials: 6, shrink_replays: 0 }) { mut t =>
+        let w = net_of(place.example(12, 2), 0, 0)
+        // 8+4 with one shard on each machine. Blob 20 can lose none more, blob 1 three.
+        let g = w.c.groups[0].clone()
+        let blobs: Vec<base.BlobRef> = []
+        for i in 1u64..21u64 { blobs.push(store(mut w, i, 0, 100000)) }
+        for i in 0u64..20u64 {
+            let gone: u64 = if i == 19 { 4 } else if i % 2 == 0 { 2 } else { 1 }
+            for s in 0..gone { let _ = tell_disk(mut w, g.disks[s], .Free { ids: [blobs[i].id] }) }
+        }
+        elect(mut w, LEADER, true)
+        for _ in 0..3000 {
+            tick(mut w, mut t, 15)
+            let first = w.disks.has(g.disks[3], blobs[19].id, 3) && w.disks.has(g.disks[2], blobs[19].id, 2)
+            for i in 0..19 { if i % 2 == 1 && w.disks.has(g.disks[0], blobs[i].id, 0) { return first && w.disks.has(g.disks[1], blobs[0].id, 1) } }
+        }
+        false
+    }
+}
+
+test "a pause holds back moves, but not repairs" {
+    verify.property(.{ name: "pause", trials: 4, shrink_replays: 0 }) { mut t =>
+        let w = net_of(place.example(4, 4), 0, 0)
+        fill(mut w, mut t, 10)
+        change(mut w, .Setting { name: "rebalance-paused", value: "1" })
+        set_disk(mut w, 101, .Leaving)
+        replan(mut w)
+        w.disks.wipe(200)
+        elect(mut w, LEADER, true)
+        for _ in 0..600 { tick(mut w, mut t, 100); steer(mut w) }
+        let moving = false
+        for g in w.c.groups { if !place.settled(g) { moving = true } }
+        for x in w.want {
+            let g = w.c.groups[w.c.group_at(x.0.group) ?? 0].clone()
+            for s in 0..g.disks.len() { if g.disks[s] == 200 && !right_at(w, x.0, s, 200) { return false } }
+        }
+        change(mut w, .Setting { name: "rebalance-paused", value: "" })
+        moving && heal(mut w, mut t, 3000)
+    }
+}
+
+/// A scrub job, with a new leader halfway. Every wrong shard is found and built again.
+priv fn cleans(mut t: std.Tape, run_job: bool) -> bool {
+    let w = net_of(place.example(4, 4), 30, 0)
+    fill(mut w, mut t, 14)
+    elect(mut w, LEADER, true)
+    for _ in 0..200 { tick(mut w, mut t, 100); steer(mut w) }
+    let all = w.want.clone()
+    for x in all {
+        if t.bool() { continue }
+        let g = w.c.groups[w.c.group_at(x.0.group) ?? 0].clone()
+        let s = t.pick(g.disks.len())
+        if t.bool() { let _ = w.disks.damage(g.disks[s], x.0.id, s.to_u8(), 0) }
+        else {
+            let .Head { head } = tell_disk(mut w, g.disks[s], .Head { id: x.0.id, shard: s.to_u8() }) else { return false }
+            let bad = noise(coding.shard_size(x.0), 5)
+            let _ = tell_disk(mut w, g.disks[s], .Free { ids: [x.0.id] })
+            let _ = tell_disk(mut w, g.disks[s], .Put { head: base.ShardHead { own: coding.block_sums(bad, base.BLOCK), ..head }, data: move bad })
+        }
+    }
+    let hurt = !whole(mut w)
+    if run_job { change(mut w, .SetJob { job: base.Job { id: 9, kind: "scrub", target: "", done: 0, total: 0, paused: false, note: "" } }) }
+    for _ in 0..t.pick(500) { tick(mut w, mut t, 10); steer(mut w) }
+    elect(mut w, 1, true)
+    elect(mut w, LEADER, false)
+    for _ in 0..3000 { tick(mut w, mut t, 200); steer(mut w); if run_job && w.c.jobs.is_empty() { break } }
+    if run_job && !w.c.jobs.is_empty() { return false }
+    whole(mut w) || (!hurt && !run_job)
+}
+test "a scrub job finds and fixes what is wrong, also across a change of leader" {
+    verify.property(.{ name: "scrub job", trials: 8, shrink_replays: 0 }) { mut t => cleans(mut t, true) }
+    verify.breaks("no scrub", verify.check(.{ name: "no scrub", seed: 2, trials: 4, shrink_replays: 0 }) { mut t => cleans(mut t, false) }, .{}).assert_caught()
+}
+
+test "plain copies spread when one machine grows to three, and a disk that hangs is waited for" {
+    verify.property(.{ name: "grow", trials: 4, shrink_replays: 0 }) { mut t =>
+        let w = net_of(place.example(1, 1), 0, 0)
+        fill(mut w, mut t, 10)
+        elect(mut w, LEADER, true)
+        for id in 1u32..3u32 {
+            change(mut w, .SetNode { node: base.Node { id, name: "new", addr: "", key: [], zone: "", release: "test", state: .Up } })
+            change(mut w, .SetDisk { disk: base.Disk { id: id * 100, node: id, path: "", serial: "", size: 1 << 40, ssd: true, state: .Up } })
+            w.nodes.push(Repair.new(base.at(id, .Repair), w.c.clone(), 77))
+        }
+        replan(mut w)
+        w.disks.hung.push(200)
+        for _ in 0..1000 { tick(mut w, mut t, 100); steer(mut w) }
+        // Nothing with a place on the disk that hangs may count as settled.
+        for g in w.c.groups { if g.disks.contains(200) && place.settled(g) { return false } }
+        w.disks.hung = []
+        heal(mut w, mut t, 8000) && w.c.groups[0].disks.len() >= 2
+    }
+}
