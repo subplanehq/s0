@@ -39,7 +39,7 @@ If no group could take new blobs without the lost machines, they lose their data
 |---|---|
 | With 5 voters and one lost for good, a gateway could ask every second voter for ever and miss the leader | Fixed in `s3`, #71 |
 | With one of three machines down, no group could take a log piece. So nothing was confirmed or read, and `control` couldn't change that either | Fixed in `place`, #81 |
-| Voters that once led keep old hints. When those form a circle, a gateway follows them for ever | Reported to `s3`. Seen with leaders frozen for up to 6 s, 5 machines, 3 disks each, about 1 run in 40 |
+| Voters that once led keep old hints. When those form a circle, a gateway follows them for ever | Fixed in `s3`, #94 |
 
 ## Limits
 
