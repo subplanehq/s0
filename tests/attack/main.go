@@ -1,6 +1,7 @@
 // Attacks a real s0 cluster from outside, as Jepsen does, and checks every answer that its clients got. Needs root.
 //
 //	go run . -binary PATH [-machines 3] [-time 60s] [-moves] [-faults kill,split]
+//	go run . -binary PATH -from OLDER -faults none      upgrades machine by machine
 //	go run . -check FOLDER      checks the history of an earlier run again
 //
 // All machines are processes on this computer, each in a network namespace of its own. So it can't show what real
@@ -34,6 +35,7 @@ func main() {
 	kinds := flag.String("faults", "", "only these, or none (default: all)")
 	clients := flag.Int("clients", 8, "clients that overwrite the same few keys")
 	single := flag.Bool("single", false, "never two faults at once")
+	from := flag.String("from", "", "an older s0 program: upgrade from it, back, and up again, instead of -time")
 	check := flag.String("check", "", "only check the history in this folder")
 	keep := flag.Bool("keep", false, "keep the data of a run without findings")
 	flag.Parse()
@@ -108,6 +110,14 @@ func main() {
 			c.report("WRONG: %s", s)
 		}
 	}
+	if *from != "" {
+		*long = 15 * time.Minute
+		for _, m := range c.machines {
+			if m.binary, err = filepath.Abs(*from); err != nil {
+				fatal(err)
+			}
+		}
+	}
 	for _, m := range c.machines[:c.first] {
 		if err := c.Start(m); err != nil {
 			fatal(err)
@@ -126,6 +136,9 @@ func main() {
 	defer stop()
 	ended := make(chan struct{})
 	go func() { w.Run(ctx, *clients); close(ended) }()
+	if *from != "" {
+		go func() { w.Upgrade(ctx, w.machines[0].binary); stop() }()
+	}
 	c.Attack(ctx, chosen, *moves, *single)
 	<-ended
 	c.report("attack over after %d requests, %d locks ended", w.count.Load(), w.unlocked.Load())

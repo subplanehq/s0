@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,8 +25,11 @@ type Machine struct {
 	dir    string
 	client *http.Client
 	shift  []byte // the file that clock.so reads
+	passed *atomic.Int64
 
 	mu     sync.Mutex
+	binary string
+	leaves bool // it may end by itself
 	cmd    *exec.Cmd
 	ended  chan struct{}
 	wanted bool // it should run, so an end is a crash
@@ -41,26 +45,32 @@ type Cluster struct {
 	secret            string
 	disks             int
 	machines          []*Machine
-	first             int // how many the cluster starts with
+	first             int           // how many the cluster starts with
+	passed            *atomic.Int64 // how far all clocks were moved on together
 	encrypt           bool
 	ahead             map[int]bool // the machines whose clocks are ahead now
 	report            func(string, ...any)
 	fail              func(string, ...any)
 }
 
-func (m *Machine) Shift() time.Duration     { return time.Duration(binary.LittleEndian.Uint64(m.shift)) }
-func (m *Machine) SetShift(d time.Duration) { binary.LittleEndian.PutUint64(m.shift, uint64(d)) }
-func (m *Machine) Now() time.Time           { return time.Now().Add(m.Shift()) }
+// Shift is how far the clock is ahead of all others.
+func (m *Machine) Shift() time.Duration { return m.clock() - time.Duration(m.passed.Load()) }
+func (m *Machine) SetShift(d time.Duration) {
+	binary.LittleEndian.PutUint64(m.shift, uint64(d)+uint64(m.passed.Load()))
+}
+func (m *Machine) Now() time.Time       { return time.Now().Add(m.clock()) }
+func (m *Machine) clock() time.Duration { return time.Duration(binary.LittleEndian.Uint64(m.shift)) }
+func (c *Cluster) Now() time.Time       { return time.Now().Add(time.Duration(c.passed.Load())) }
 
 func NewCluster(binary, shim, dir string, first, spare, disks int) (*Cluster, error) {
 	s, err := NewSwitch(first + spare)
 	if err != nil {
 		return nil, err
 	}
-	c := &Cluster{Switch: s, binary: binary, shim: shim, dir: dir, first: first, disks: disks, ahead: map[int]bool{},
+	c := &Cluster{Switch: s, binary: binary, shim: shim, dir: dir, first: first, disks: disks, ahead: map[int]bool{}, passed: &atomic.Int64{},
 		root: Key{"attackroot", "attack-root-secret"}, secret: "attack-bootstrap-secret"}
 	for i, p := range s.ports {
-		m := &Machine{Port: p, Name: fmt.Sprintf("m%d", i+1), dir: filepath.Join(dir, fmt.Sprintf("m%d", i+1)), client: newClient(p), serves: i < first}
+		m := &Machine{Port: p, Name: fmt.Sprintf("m%d", i+1), dir: filepath.Join(dir, fmt.Sprintf("m%d", i+1)), client: newClient(p), serves: i < first, passed: c.passed, binary: binary}
 		if err := os.MkdirAll(m.dir, 0o755); err != nil {
 			return nil, err
 		}
@@ -119,7 +129,7 @@ func (c *Cluster) Start(m *Machine) error {
 	}
 	defer log.Close()
 	fmt.Fprintf(log, "--- start %s\n", time.Now().Format("15:04:05.000"))
-	cmd := exec.Command(c.binary, args...)
+	cmd := exec.Command(m.binary, args...)
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.Env = append(os.Environ(), "MINIO_ROOT_USER="+c.root.Access, "MINIO_ROOT_PASSWORD="+c.root.Secret, "S0_BOOTSTRAP_SECRET="+c.secret,
 		"LD_PRELOAD="+c.shim, "ATTACK_CLOCK="+filepath.Join(m.dir, "clock"))
@@ -139,7 +149,9 @@ func (c *Cluster) Start(m *Machine) error {
 		cmd.Wait()
 		m.mu.Lock()
 		if m.wanted && m.cmd == cmd {
-			c.fail("%s ended by itself: %s", m.Name, cmd.ProcessState)
+			if !m.leaves {
+				c.fail("%s ended by itself: %s", m.Name, cmd.ProcessState)
+			}
 			m.wanted = false
 		}
 		m.mu.Unlock()
