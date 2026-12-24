@@ -31,6 +31,7 @@ priv fn Letterbox.empty(b: Letterbox, mut todo: Vec<base.Mail>) {
 }
 
 priv fn Letterbox.is_full(b: Letterbox) -> bool { b.full.load(.SeqCst) }
+priv fn Letterbox.is_free(b: Letterbox) -> bool { b.asleep.load(.Relaxed) && !b.full.load(.Relaxed) }
 priv fn Letterbox.sleeps(b: Letterbox, yes: bool) { b.asleep.store(yes, .SeqCst) }
 
 priv fn Letterbox.close(move b: Letterbox) {
@@ -40,14 +41,25 @@ priv fn Letterbox.close(move b: Letterbox) {
     let _ = std.sync.Atomic.into_inner(move asleep)
 }
 
+fn Post.sleeps(p: Post, seat: u64, yes: bool) { p.boxes[seat].sleeps(yes) }
 priv fn Post.drop_in(p: Post, seat: u64, mut bag: Vec<base.Mail>) { if p.boxes[seat].add(mut bag) { p.wakers[seat].wake() } }
+
+/// Every reader of a disk can take every read, so one that sleeps goes before the one whose turn it is.
+priv fn Post.free_one(p: Post, seat: u64, sorted: Vec<Vec<base.Mail>>) -> u64 {
+    let .Some(first) = p.seats.readers_of(seat) else { return seat }
+    for k in 0..READERS {
+        let i = first + (seat - first + k) % READERS
+        if sorted[i].is_empty() && p.boxes[i].is_free() { return i }
+    }
+    seat
+}
 
 pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
     if away.is_empty() { return }
     let sorted: Vec<Vec<base.Mail>> = Vec.with_capacity(p.boxes.len())
     for _ in 0..p.boxes.len() { sorted.push([]) }
     let all = std.mem.take(mut away)
-    for m in move all { if p.seats.of(m) is .Some(i) { sorted[i].push(move m) } }
+    for m in move all { if p.seats.of(m) is .Some(i) { sorted[p.free_one(i, sorted)].push(move m) } }
     for i in 0..sorted.len() { if !sorted[i].is_empty() { p.drop_in(i, mut sorted[i]) } }
 }
 
@@ -56,8 +68,8 @@ pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) { p.boxes[seat
 
 /// Returns at once if there is mail.
 pub fn Post.wait(p: Post, seat: u64, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, for_ns: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
-    p.boxes[seat].sleeps(true)
-    defer p.boxes[seat].sleeps(false)
+    p.sleeps(seat, true)
+    defer p.sleeps(seat, false)
     let _ = std.sys.Poll.wait(mut poll, mut events, if p.has_mail(seat) { .Some(0) } else { for_ns })?
 }
 
