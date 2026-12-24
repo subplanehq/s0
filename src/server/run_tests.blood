@@ -91,3 +91,35 @@ test "the ends of uploads come after the data of all others that is there" {
     for m in todo { order.push((m.id, size_of(m))) }
     assert order == [(1u64, 1u64), (2, 1), (3, 1), (1, ENDED), (2, ENDED), (3, ENDED), (1, 5)]
 }
+
+priv fn first_gate(post: Post, polls: std.sync.Channel<std.sys.Poller>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, web.Peers, base.Drives } fails { std.sys.IoError, std.Malformed } {
+    let .Ok(poll) = polls.try_recv() else { return false }
+    defer std.sys.Poll.close(mut poll)?
+    let w = web.Web.new(web.Config { addr: std.sys.SocketAddr.localhost(0) })?
+    let dice: Vec<u8> = Vec.zeroed_u8(32)
+    let c = Gateway.new(0, 0, "", dice, crypt.Ring.none(), .Some(base.Cluster.empty()), .None)
+    run_gateway(post, 0, mut poll, mut w, mut c, std.sys.SocketAddr.localhost(0))?
+    post.gates_open() == 0
+}
+
+test "a gateway that is done goes on until the others are, because Raft stores its log through the first one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, web.Peers.Local, fake.Drives.Memory } {
+        let polls = std.sync.Channel.new<std.sys.Poller>(1)
+        let post = open_post(Seats { node: 0, gates: 2, blobs_at_gates: true, disks: [], linked: false }, 0, polls)
+        post.open_doors()
+        post.ask_to_stop()
+        let good = std.sync.Atomic.new<u64>(0)
+        std.tasks.parallel_for(2) { i =>
+            if i == 0 {
+                try { if first_gate(post, polls)? { let _ = good.fetch_add(1, .AcqRel) } } catch { _ => {} }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(100))
+                if post.gates_open() == 1 { let _ = good.fetch_add(1, .AcqRel) }
+                post.gate_closed()
+            }
+        }
+        assert std.sync.Atomic.into_inner(move good) == 2
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+    }
+}

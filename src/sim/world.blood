@@ -270,7 +270,7 @@ priv fn settle(mut w: World, n: u32, move todo: Vec<base.Mail>, mut t: std.Tape)
                 _ => {}
             }
             let o = base.Out.new(m.to)
-            if w.plan.bug == .EarlyFree && m.msg is .MetaReq { r: .Commit { change: .Put { obj, .. }, .. } } {
+            if w.plan.bug == .EarlyFree && m.msg is .MetaReq { r: .Commit { change: .Put { obj, .. }, .. } | .CommitIn { change: .Put { obj, .. }, .. } } {
                 for e in obj.body { if e is .Whole { blob } { list.push(base.Mail { from: base.at(n, .Gc), to: base.at(n, .Blob), id: 1, class: .Background, msg: .BlobReq { r: .Free { blobs: [blob] } } }) } }
             }
             let mm = own(mut w, twist(w, now, move m))
@@ -292,9 +292,9 @@ priv fn told(id: u64, a: base.HttpAct) -> str {
 }
 
 priv fn own(mut w: World, move m: base.Mail) -> base.Mail {
-    if m.msg is .MetaReq { r: .Commit { req, docs, change, term } } && req.session == 0 {
+    if m.msg is .MetaReq { r: .Commit { req, docs, change } } && req.session == 0 {
         w.owned += 1
-        m.msg = .MetaReq { r: .Commit { req: base.ReqId { seq: w.owned, ..req }, docs, change: change.clone(), term } }
+        m.msg = .MetaReq { r: .Commit { req: base.ReqId { seq: w.owned, ..req }, docs, change: change.clone() } }
     }
     m
 }
@@ -304,19 +304,22 @@ priv fn twist(w: World, now: base.Now, move m: base.Mail) -> base.Mail {
     let q = move m
     if q.msg is .MetaReq { r } {
         let r2 = r.clone()
-        if r is .Commit { req, docs, change, term } && req.session != 0 {
-            if w.plan.bug == .NewIds { r2 = .Commit { req: base.ReqId { session: req.session, seq: w.seq + 1_000_000, client: (0, 0) }, docs, change: change.clone(), term } }
-            if w.plan.bug == .NoCond && change is .Put { bucket, key, obj, import, .. } {
-                r2 = .Commit { req, docs, change: .Put { bucket: bucket.clone(), key: key.clone(), obj: obj.clone(), cond: base.Cond.none(), import }, term }
+        let asked: Option<(base.ReqId, u64, base.Change, u64)> = match r {
+            .Commit { req, docs, change } => .Some((req, docs, change.clone(), 0)),
+            .CommitIn { req, docs, change, term } => .Some((req, docs, change.clone(), term)),
+            _ => .None,
+        }
+        if move asked is .Some((req, docs, c, term)) {
+            if w.plan.bug == .NewIds && req.session != 0 { req = base.ReqId { session: req.session, seq: w.seq + 1_000_000, client: (0, 0) } }
+            if w.plan.bug == .NoCond && req.session != 0 && c is .Put { bucket, key, obj, import, .. } {
+                c = .Put { bucket: bucket.clone(), key: key.clone(), obj: obj.clone(), cond: base.Cond.none(), import }
             }
+            if w.plan.bug == .OldUsers { docs = 0 }
+            r2 = if term != 0 { .CommitIn { req, docs, change: move c, term } } else { .Commit { req, docs, change: move c } }
         }
         if w.plan.bug == .OldUsers {
-            r2 = match r {
-                .Commit { req, change, term, .. } => .Commit { req, docs: 0, change: change.clone(), term },
-                .Lookup { bucket, key, vid, .. } => .Lookup { bucket: bucket.clone(), key: key.clone(), vid: vid.clone(), docs: 0 },
-                .List { q: l, .. } => .List { q: l.clone(), docs: 0 },
-                _ => r.clone(),
-            }
+            if r is .Lookup { bucket, key, vid, .. } { r2 = .Lookup { bucket: bucket.clone(), key: key.clone(), vid: vid.clone(), docs: 0 } }
+            if r is .List { q: l, .. } { r2 = .List { q: l.clone(), docs: 0 } }
         }
         q.msg = .MetaReq { r: move r2 }
     }
@@ -807,7 +810,7 @@ priv fn told_of(entries: Vec<base.Entry>) -> str {
 }
 priv fn kind(m: base.Msg) -> str {
     match m {
-        .MetaReq { r } => match r { .Commit { change, .. } => "Commit ${name_of(change)}", .OpenSession { .. } => "OpenSession", .Lookup { .. } => "Lookup", .ListDocs { space } => "ListDocs $space", _ => "ask" },
+        .MetaReq { r } => match r { .Commit { change, .. } | .CommitIn { change, .. } => "Commit ${name_of(change)}", .OpenSession { .. } => "OpenSession", .Lookup { .. } => "Lookup", .ListDocs { space } => "ListDocs $space", _ => "ask" },
         .MetaRsp { r } => say(r),
         .LogEv { e } => match e { .Committed { entries } => "Committed ${entries.len()}${told_of(entries)}", .Led { .. } => "Led", .ReadOk { .. } => "ReadOk", .Start { checkpoint, at } => "Start at $at from ${if checkpoint is .Some(c) { "${c.id}" } else { "nothing" }}", _ => "no" },
         .Raft { m } => match m { .Vote { term, last, pre } => "Vote $term $last pre $pre", .VoteRsp { term, pre, yes } => "VoteRsp $term pre $pre $yes", .Append { term, prev, entries, .. } => "Append $term after $prev${told_of(entries)}", .AppendRsp { term, ok, upto, doubt, .. } => "AppendRsp $term $ok $upto doubt $doubt", .Install { at, checkpoint, .. } => "Install at $at from ${checkpoint.id}", _ => "raft" },
