@@ -1,38 +1,69 @@
 namespace server
 
-pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
+/// `full` is set after mail went in, and `asleep` before the owner looks at `full` for the last time. So either the
+/// owner sees the mail, or the sender sees that it has to wake the owner.
+@align(128) priv linear struct Letterbox { mail: std.sync.Mutex<Vec<base.Mail>>, full: std.sync.Atomic<bool>, asleep: std.sync.Atomic<bool> }
+
+pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
 
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
-    let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
-    for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
+    let boxes = Vec.new_linear<Letterbox>()
+    for _ in 0..wakers.len() { boxes.push_linear(Letterbox.new()) }
     let gates = seats.gates
     Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), seats: move seats }
 }
 
+priv fn Letterbox.new() -> Letterbox { Letterbox { mail: std.sync.Mutex.new<Vec<base.Mail>>([]), full: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(false) } }
+
+/// Whether the owner has to be woken.
+priv fn Letterbox.add(b: Letterbox, mut bag: Vec<base.Mail>) -> bool {
+    b.mail.with { mut m => m.append_move(std.mem.take(mut bag)) }
+    b.full.store(true, .SeqCst)
+    b.asleep.load(.SeqCst)
+}
+
+priv fn Letterbox.empty(b: Letterbox, mut todo: Vec<base.Mail>) {
+    if !b.full.load(.Acquire) { return }
+    b.full.store(false, .SeqCst)
+    let got: Vec<base.Mail> = []
+    b.mail.with { mut m => std.mem.swap(mut m, mut got) }
+    todo.append_move(move got)
+}
+
+priv fn Letterbox.is_full(b: Letterbox) -> bool { b.full.load(.SeqCst) }
+priv fn Letterbox.sleeps(b: Letterbox, yes: bool) { b.asleep.store(yes, .SeqCst) }
+
+priv fn Letterbox.close(move b: Letterbox) {
+    let Letterbox { mail, full, asleep } = move b
+    let _ = std.sync.Mutex.into_inner(move mail)
+    let _ = std.sync.Atomic.into_inner(move full)
+    let _ = std.sync.Atomic.into_inner(move asleep)
+}
+
+priv fn Post.drop_in(p: Post, seat: u64, mut bag: Vec<base.Mail>) { if p.boxes[seat].add(mut bag) { p.wakers[seat].wake() } }
+
 pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
     if away.is_empty() { return }
-    let sorted: Vec<Vec<base.Mail>> = []
+    let sorted: Vec<Vec<base.Mail>> = Vec.with_capacity(p.boxes.len())
     for _ in 0..p.boxes.len() { sorted.push([]) }
     let all = std.mem.take(mut away)
     for m in move all { if p.seats.of(m) is .Some(i) { sorted[i].push(move m) } }
-    for i in 0..sorted.len() {
-        if sorted[i].is_empty() { continue }
-        let bag = std.mem.take(mut sorted[i])
-        p.boxes[i].with { mut b => b.append_move(std.mem.take(mut bag)) }
-        p.wakers[i].wake()
-    }
+    for i in 0..sorted.len() { if !sorted[i].is_empty() { p.drop_in(i, mut sorted[i]) } }
 }
 
-pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) {
-    let got: Vec<base.Mail> = []
-    p.boxes[seat].with { mut b => std.mem.swap(mut b, mut got) }
-    todo.append_move(move got)
+pub fn Post.has_mail(p: Post, seat: u64) -> bool { p.boxes[seat].is_full() }
+pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) { p.boxes[seat].empty(mut todo) }
+
+/// Returns at once if there is mail.
+pub fn Post.wait(p: Post, seat: u64, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, for_ns: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    p.boxes[seat].sleeps(true)
+    defer p.boxes[seat].sleeps(false)
+    let _ = std.sys.Poll.wait(mut poll, mut events, if p.has_mail(seat) { .Some(0) } else { for_ns })?
 }
 
 pub fn Post.put(p: Post, seat: u64, m: base.Mail) {
     let bag: Vec<base.Mail> = [m.clone()]
-    p.boxes[seat].with { mut b => b.append_move(std.mem.take(mut bag)) }
-    p.wakers[seat].wake()
+    p.drop_in(seat, mut bag)
 }
 
 pub fn Post.run_calls(p: Post) needs { std.tasks.Tasks, base.Outbound } { p.calls.run(p.wakers[p.seats.store()]) }
@@ -114,6 +145,6 @@ pub fn Post.close(move p: Post) {
     let _ = std.sync.Atomic.into_inner(move ready)
     let _ = std.sync.Mutex.into_inner(move names)
     let _ = std.sync.Mutex.into_inner(move ips)
-    for b in move boxes { let _ = std.sync.Mutex.into_inner(move b) }
+    for b in move boxes { Letterbox.close(move b) }
     for w in move wakers { std.sys.Waker.release(move w) }
 }

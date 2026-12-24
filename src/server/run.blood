@@ -10,9 +10,9 @@ pub fn read_clock() -> base.Now needs { std.sys.Clock } {
     base.Now { mono: std.sys.Clock.now() / 1000, wall: (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 }
 
-priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, next: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let mono = read_clock().mono
-    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(if mono >= next { 0 } else { (next - mono) * 1000 }))?
+priv fn wait(p: Post, seat: u64, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, next: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let mono = if next == 0 { 0 } else { read_clock().mono }
+    p.wait(seat, mut poll, mut events, .Some(if mono >= next { 0 } else { (next - mono) * 1000 }))?
 }
 
 priv const TURN: u64 = 262144
@@ -60,7 +60,7 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
     let late = Late.new()
     let listening = false
     while true {
-        wait(mut poll, mut events, if late.is_empty() { next } else { 0 })?
+        wait(p, seat, mut poll, mut events, if late.is_empty() { next } else { 0 })?
         let t = read_clock()
         if !listening && p.is_open() && !p.stopping() {
             web.Web.start(mut w, mut poll)?
@@ -115,7 +115,7 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
     let full = false
     let tell: u64 = 0
     while p.gates_open() > 0 {
-        wait(mut poll, mut events, next)?
+        wait(p, seat, mut poll, mut events, next)?
         let t = read_clock()
         for e in events { if e.token == SIGNALS { p.stop_for_good() } }
         p.collect(seat, mut todo)
@@ -168,7 +168,7 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
     let todo: Vec<base.Mail> = []
     let next: u64 = 0
     while p.is_store_open() {
-        wait(mut poll, mut events, next)?
+        wait(p, seat, mut poll, mut events, next)?
         let t = read_clock()
         let came = base.Out.new(base.at(p.seats.node, .Observe))
         for e in events { if w.owns(e.token) { w.ready(mut poll, e, t, mut came) } }
@@ -203,7 +203,7 @@ pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.O
     let failing = false
     let dropped = false
     while p.is_store_open() {
-        wait(mut poll, mut events, next)?
+        wait(p, seat, mut poll, mut events, next)?
         let t = read_clock()
         for h in p.take_names() { p.name_found(h, wire.look_up(h)) }
         p.collect(seat, mut todo)
@@ -233,13 +233,15 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
     let away: Vec<base.Mail> = []
+    // A client's read waits for one of these at most.
+    let slow: std.VecDeque<base.Mail> = std.VecDeque.new()
     let more = false
     while true {
-        let _ = std.sys.Poll.wait(mut poll, mut events, if more { .Some(0) } else { .None })?
+        if !p.has_mail(seat) { p.wait(seat, mut poll, mut events, if more || !slow.is_empty() { .Some(0) } else { .None })? }
         // One wake can stand for the last mail and for the end, so this asks for both each time.
         if !p.is_store_open() { return }
         p.collect(seat, mut todo)
-        if todo.is_empty() {
+        if todo.is_empty() && slow.is_empty() {
             if w is .Write { disk } { more = base.Drives.idle(disk) }
             continue
         }
@@ -247,9 +249,13 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
         match w {
             .Log => write_log(move mail, mut away),
             .Write { disk } => { write_disk(disk, move mail, mut away); more = true }
-            .Read { disk } => for m in move mail {
-                read_disk(disk, move m, mut away)
-                p.deliver(mut away)
+            .Read { disk } => {
+                for m in move mail {
+                    if m.class is .Background { slow.push_back(move m); continue }
+                    read_disk(disk, move m, mut away)
+                    p.deliver(mut away)
+                }
+                if !p.has_mail(seat) && slow.pop_front() is .Some(m) { read_disk(disk, move m, mut away) }
             }
         }
         p.deliver(mut away)
