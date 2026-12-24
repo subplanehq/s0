@@ -271,6 +271,26 @@ test "the promise waits until everything older keeps it, and new writes keep it 
     calm(mut t)
     assert t.state().promise == 1 && t.state().jobs.is_empty()
 }
+test "a disk whose log fails is out and its voter is replaced, although the disk still answers" {
+    for note in [false, true] {
+        let t = Town.new(31, 3, [], .None)
+        t.wait(3000)
+        grow(mut t, 3, 3)
+        calm(mut t)
+        let i = ((t.leader ?? 0) + 1) % 3
+        let node = t.boxes[i].node
+        let old = t.state().voters.filter { v => v.node == node }
+        assert old.len() == 1
+        let d = if note { old[0].note_disk } else { old[0].log_disk }
+        t.hand(i, local(node, .Log, .LogEv { e: .Broken { disk: d, why: "can't write" } }))
+        t.wait(5000)
+        assert t.run("status", []).json.contains("Disk $d on ${t.boxes[i].name} failed")
+        calm(mut t)
+        let c = t.state()
+        assert c.voters.len() == 3 && !c.voters.any({ v => v.id == old[0].id || v.log_disk == d || v.note_disk == d })
+        assert c.disks.any({ x => x.id == d && (x.state is .Out) })
+    }
+}
 test "a dead machine that should become a voter again doesn't stand in the way" {
     let t = Town.new(29, 3, [], .None)
     t.wait(3000)

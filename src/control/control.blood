@@ -98,6 +98,8 @@ pub struct Control {
     beats: u64
     stats: Map<u32, (u64, base.DiskStat)>
     broken: Vec<(u32, str)>
+    /// The disk that made this machine's voter silent. It counts as broken even if it answers.
+    failed: Option<(u32, str)>
     offers: Vec<base.Disk>
     wish: Option<Wish>
     joined: Option<u32>
@@ -157,7 +159,7 @@ pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Contro
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
         log: base.Cluster.empty(), at: NIL, state: move state, load: .None, ahead: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, unlogged: .None, mine: .None, told: false, say: [], stop: false,
-        beat: 0, beats: 0, stats: Map.new(), broken: [], offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
+        beat: 0, beats: 0, stats: Map.new(), broken: [], failed: .None, offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
         settle_due: 0, news: [], beyond: .None, woke: 0, gone: [], plan_due: 0, planned: .None, whole: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, lost: [], rested: [], hand_over: false,
         founding: [], expect: [],
@@ -393,6 +395,7 @@ priv fn on_log(mut a: Control, e: base.LogEv, mut out: base.Out) {
             yield_lead(mut a, hint, mut out)
             for r in LEADERS { out.send(base.at(a.me.node, r), 0, .Read, .LogEv { e: .Lost { term, hint } }) }
         }
+        .Broken { disk, why } => a.failed = .Some((disk, why.clone())),
         _ => {}
     }
 }
@@ -416,7 +419,7 @@ priv fn report(mut a: Control, mut out: base.Out) {
     for d in a.state.disks {
         if d.node != a.me.node || !((d.state is .Up) || (d.state is .Leaving)) { continue }
         out.send(base.at_lane(a.me.node, .Disk, d.id), a.beats, .Read, .DiskReq { r: .Stat })
-        if a.broken.any({ b => b.0 == d.id }) { continue }
+        if a.broken.any({ b => b.0 == d.id }) || (a.failed is .Some(f) && f.0 == d.id) { continue }
         if a.stats.lookup(d.id) is .Some(s) && a.now.mono <= s.0 + 5 * SECOND { disks.push((d.id, s.1)) }
     }
     let m = base.ControlMsg.Report { node: a.me.node, release: move release, have: mark(a.state), disks: move disks }
@@ -430,7 +433,9 @@ priv fn report(mut a: Control, mut out: base.Out) {
     if a.unlogged is .Some(v) && a.state.voters.any({ x => x.id == v && x.node == a.me.node }) {
         for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: .LogLost { node: a.me.node, voter: v } }) }
     }
-    for b in a.broken { for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: .DiskOut { node: a.me.node, disk: b.0, why: b.1.clone() } }) } }
+    let bad = a.broken.clone()
+    if a.failed is .Some(f) { bad.push(f.clone()) }
+    for b in bad { for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: .DiskOut { node: a.me.node, disk: b.0, why: b.1.clone() } }) } }
     for x in a.state.nodes {
         if x.id != a.me.node { continue }
         let y = x.clone()
