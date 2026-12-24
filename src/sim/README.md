@@ -45,4 +45,5 @@ If no group could take new blobs without the lost machines, they lose their data
 
 - **Not in it yet:** the real `control`, so no joining, leaving, voter changes, growth or replaced disks. Cleanup, restore, checkpoints, encryption, uploads in parts and lifecycle rules.
 - **Not `server`'s own loop.** `machine.blood` passes mail by itself, so mistakes in how the server connects parts don't show here. `wire` isn't in it either: mail arrives whole or not at all.
+- **Last long run,** 2026-12-24: seeds 1 to 10,000 on main `85cc314`, no broken promise.
 - **Runs are samples, not a proof.** A mistake in the parts that needs a rare order of events can stay unseen. Of the mistakes that can be planted in Raft (`raft.Flaw`), `ForgetVote`, `IgnoreDoubt` and `CountOldTerms` weren't noticed in 400 seeds. The model and the runs in `src/raft` cover those.
