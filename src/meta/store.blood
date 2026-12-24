@@ -175,13 +175,16 @@ pub struct Scan {
     pub bare: bool
     /// How many rows will be asked for, if that is known.
     pub hope: u64
+    /// If set, all rows that are the same up to the first `mark` from byte `cut` on count as one, and the asker skips them.
+    pub mark: Vec<u8>
+    pub cut: u64
 }
 
 pub fn Scan.new(s: State, from: Vec<u8>, to: Vec<u8>, limit: u64) -> Scan {
     let src: Vec<Source> = []
     for w in [From.Mem, From.Frozen] { src.push(Source { what: w, tab: 0, end: 0, block: 0, next: from.clone(), passed: false, some: 4, rows: std.bytes.Bytes.new() }) }
     for r in s.runs { src.push(Source { what: .Run, tab: r.0, end: r.1, block: INDEX, next: [], passed: false, some: 0, rows: std.bytes.Bytes.new() }) }
-    Scan { m: table.Merge.new(src.len(), true), src: move src, from: from.clone(), to: to.clone(), here: .None, done: false, work: 0, limit, tired: false, old: false, bare: false, hope: 0 }
+    Scan { m: table.Merge.new(src.len(), true), src: move src, from: from.clone(), to: to.clone(), here: .None, done: false, work: 0, limit, tired: false, old: false, bare: false, hope: 0, mark: [], cut: 0 }
 }
 
 /// The key of the last row. Empty before the first one.
@@ -245,11 +248,13 @@ priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broke
     if tab == end || beyond(s.tables[tab].lo, sc.to) { sc.m.end(i); return }
     let blocks: u64 = 0
     let ahead = AHEAD
+    let jumps: Vec<u64> = []
     if c.tabs[tab].index is .Some(x) {
         blocks = x.blocks()
         if seeks { block = x.seek(sc.from) ?? blocks }
         if sc.hope > 0 { ahead = std.num.clamp(sc.hope * blocks / std.num.max(x.rows(), 1) + 1, 1, AHEAD_MAX) }
         for k in 1..ahead { if block + k < blocks && beyond(x.last(block + k - 1), sc.to) { ahead = k; break } }
+        if !sc.mark.is_empty() && block < blocks { ahead = 1; jumps = leaps(sc, x, block) }
     } else {
         want(mut c, s.tables[tab].blob.id, INDEX)
         fail Wait {}
@@ -257,6 +262,7 @@ priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broke
     if block >= blocks { fail Broken {} }
     if !touch(mut c, tab, block)? {
         for k in 1..ahead { if block + k < blocks { let _ = touch(mut c, tab, block + k)? } }
+        for b in jumps { let _ = touch(mut c, tab, b)? }
         fail Wait {}
     }
     sc.src[i].tab = tab
@@ -265,6 +271,29 @@ priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broke
     let from = std.mem.take(mut sc.from)
     sc.m.ready(i) { h => if seeks { b.seek(from, mut h)? } else { b.start(mut h); h.next(b.bytes())? } } catch { std.Malformed { .. } => fail Broken {} }
     sc.from = move from
+}
+
+/// The blocks after `block` that a scan with a `mark` will need. The question starts again from its beginning after each
+/// wait, so one by one a page of many groups took a number of steps that grew with their square.
+priv fn leaps(sc: Scan, x: table.Index, block: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let b = block
+    let rows = std.num.max(x.rows() / std.num.max(x.blocks(), 1), 1)
+    let hope = sc.hope
+    while out.len() < AHEAD_MAX && hope > 0 {
+        let last = x.last(b)
+        if beyond(last, sc.to) { break }
+        let at = std.bytes.find(last, std.num.min(sc.cut, last.len()), last.len(), sc.mark)
+        if at == last.len() { hope -= std.num.min(hope, rows); b += 1 } else {
+            hope -= 1
+            let next = past(last[..at + sc.mark.len()].to_vec())
+            if next.is_empty() || beyond(next, sc.to) { break }
+            b = x.seek(next) ?? x.blocks()
+        }
+        if b >= x.blocks() { break }
+        out.push(b)
+    }
+    out
 }
 
 priv fn walk(mut sc: Scan, c: Cache, i: u64) fails { Broken } {

@@ -6,6 +6,10 @@ const SILENT: u64 = 5_000_000
 const WASTE: u64 = 2000
 /// More would only make more and smaller rounds under load.
 const ROUNDS: u64 = 4
+/// Listings answered in one turn. Hundreds at once kept the leader from saying that it is alive.
+const LISTS: u64 = 16
+/// Listings that may wait for tables at the same time. Others mostly want the same, and each starts again after a wait.
+const LOADS: u64 = 4
 
 priv struct Task {
     id: u64
@@ -19,6 +23,7 @@ priv struct Task {
     answer: Option<base.MetaRsp> = .None
     logged: bool = false
     moves: bool = false
+    loads: bool = false
 }
 
 priv struct Fetch { what: Want, off: u64, len: u64, data: Vec<u8>, at: u64, tries: u64, idle: bool }
@@ -37,6 +42,10 @@ pub struct Meta {
     tasks: Map<u64, Task>
     open: Map<(base.Addr, u64), u64>
     ready: std.VecDeque<u64>
+    lists: std.VecDeque<u64>
+    lists_at: u64
+    lists_left: u64
+    loads: u64
     gates: Gates
     next_pos: u64
     next_session: u64
@@ -74,6 +83,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
     let _ = seed
     Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
+        lists: std.VecDeque.new(), lists_at: 0, lists_left: LISTS, loads: 0,
         gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], rounds: [],
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
         tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, worked: 0, held: [], look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None, full: false,
@@ -216,6 +226,8 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.tasks = Map.new()
     a.open = Map.new()
     a.ready = std.VecDeque.new()
+    a.lists = std.VecDeque.new()
+    a.loads = 0
     a.held = []
     a.gates = Gates.new()
     a.ops = []
@@ -317,6 +329,7 @@ priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
 }
 
 priv fn finish(mut a: Meta, move t: Task, move rsp: base.MetaRsp, mut out: base.Out) {
+    if t.loads { a.loads -= 1 }
     if t.moves { a.moving -= std.num.min(a.moving, 1) }
     for w in t.who { let _ = a.open.remove(w) }
     for i in 1..t.who.len() { out.reply(t.who[i].0, t.who[i].1, .MetaRsp { r: rsp.clone() }) }
@@ -345,7 +358,7 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         if a.s.fenced(req.session) || a.fencing.contains(req.session) { return failed(mut a, move t, .Fenced, mut out) }
         if docs != 0 && docs < a.s.docs_ver { let ver = a.s.docs_ver; return failed(mut a, move t, .StaleDocs { ver }, mut out) }
         let who = req
-        let v: Verdict = try { judge(a.s, mut a.c, Case { pos, wall: now.wall, clock: t.clock }, change)? } catch {
+        let v: Verdict = try { judge(a.s, mut a.c, Case { pos, wall: now.wall, clock: t.clock, part_min: a.tune.part_min }, change)? } catch {
             Wait { .. } => return hold(mut a, move t, now, mut out)
             NoClock { .. } => {
                 a.asking.push(id)
@@ -373,9 +386,17 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
         return log_change(mut a, move t, OWN, base.encode(base.MetaRsp.Ok), effects, now)
     }
     let rsp: base.MetaRsp = try { query(a.s, mut a.c, t.q, a.list_work)? } catch {
-        Wait { .. } => return hold(mut a, move t, now, mut out)
+        Wait { .. } => {
+            if (t.q is .List { .. }) && !t.loads {
+                if a.loads >= LOADS { a.tasks.insert(id, move t); a.lists.push_back(id); return }
+                a.loads += 1
+                t.loads = true
+            }
+            return hold(mut a, move t, now, mut out)
+        }
         Broken { .. } => .Failed { fault: .Damaged }
     }
+    if t.loads { a.loads -= 1; t.loads = false }
     if t.clock.is_some() { return finish(mut a, move t, move rsp, mut out) }
     if rsp is .Found { obj, .. } && !(obj.body.is_empty() || (obj.body[0] is .Inline { .. })) {
         for w in t.who { out.reply(w.0, w.1, .MetaRsp { r: .Early { obj: obj.clone() } }) }
@@ -425,7 +446,15 @@ priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
     let .Some(term) = a.term else { return }
     let full = a.s.frozen.is_some() && a.s.mem.bytes / a.tune.most > flush_at(a)
     if !full { for id in std.mem.take(mut a.held) { a.ready.push_back(id) } }
-    while a.ready.pop_front() is .Some(id) {
+    if a.lists_at != now.mono { a.lists_at = now.mono; a.lists_left = LISTS }
+    while true {
+        let next = a.ready.pop_front()
+        if next.is_none() && a.lists_left > 0 && a.loads < LOADS { next = a.lists.pop_front() }
+        let .Some(id) = next else { break }
+        if (if a.tasks.get_view(id) is .Some(t) { (t.q is .List { .. }) && !t.loads } else { false }) {
+            if a.lists_left == 0 { a.lists.push_back(id); continue }
+            a.lists_left -= 1
+        }
         if full && (if a.tasks.get_view(id) is .Some(t) { t.q is .Commit { .. } } else { false }) { a.held.push(id) } else { run(mut a, id, now, mut out) }
     }
     if !a.ops.is_empty() { out.send(log_at(a), term, .Read, .LogReq { r: .Propose { ops: std.mem.take(mut a.ops) } }) }

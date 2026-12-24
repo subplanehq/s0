@@ -14,12 +14,45 @@ pub enum Want {
     See { n: u64 }
     Shut
     Sneak { key: u64, who: u64 }
+    /// Without the customer's key, or with another one.
+    Peek { key: u64, other: bool }
+    Parts { n: u64 }
+    /// Something in the bucket whose objects expire.
+    Store { n: u64, val: u64 }
+    Check { n: u64 }
+}
+
+@derive(Eq, Show)
+priv enum Step { Bucket { name: str, locks: bool }, User, Key, Policy, Expiry, Versions, Seal }
+priv fn setup_of(p: Plan) -> Vec<Step> {
+    let all: Vec<Step> = [Step.Bucket { name: "box", locks: false }, .Bucket { name: "safe", locks: true }, .User, .Key, .Policy]
+    if p.sealed && p.keys % 2 == 0 { all.push(.Seal) }
+    if p.aging { all.push(.Bucket { name: "old", locks: false }); if p.clients % 2 == 0 { all.push(.Versions) }; all.push(.Expiry) }
+    all
+}
+
+@derive(Copy, Eq, Show)
+priv enum Turn { Begin, Part { k: u64, decoy: bool }, Look, Finish, Abort, Late }
+priv struct Upload { key: u64, val: u64, absent: bool, id: str, cuts: Vec<u64>, tags: Vec<str>, turns: Vec<Turn>, at: u64, murky: bool }
+
+@derive(Copy, Eq, Show)
+priv enum Aged { Gone, Kept, Older, Upload }
+/// Several that go, so that one page of deletes takes a while.
+priv const AGED: [Aged; 8] = [.Gone, .Kept, .Older, .Upload, .Gone, .Gone, .Gone, .Gone]
+/// One client writes each. `maybe` are writes without an answer, which can still come through. `vid` is a version or an
+/// upload, and `since` is when its time began at the earliest.
+priv struct Slot { what: Aged, val: u64, vid: str, since: Option<u64>, over: Option<u64>, maybe: Vec<u64>, last: (u64, str), gone: bool }
+
+@derive(Copy, Eq, Show)
+priv enum Guard { Plain, Usual, Server, Named, Customer }
+priv fn guard_of(p: Plan, key: u64, val: u64) -> Guard {
+    if !p.sealed { .Plain } else if p.keys > 1 && key + 1 == p.keys { .Customer } else { [Guard.Usual, .Server, .Named][val % 3] }
 }
 
 @derive(Copy)
 priv struct Job { n: u64, want: Want, began: u64, tries: u64, conn: u64, again: u64 }
 
-priv struct Conn { client: u64, node: u32, until: u64, body: Vec<u8>, sent: u64, granted: u64, ended: bool, status: u32, headers: Vec<(str, str)>, got: Vec<u8> }
+priv struct Conn { client: u64, node: u32, lane: u32, until: u64, body: Vec<u8>, sent: u64, granted: u64, ended: bool, status: u32, headers: Vec<(str, str)>, got: Vec<u8> }
 
 priv struct Vault { vid: str, until: u64, val: u64, gone: bool }
 
@@ -34,24 +67,37 @@ pub struct Desk {
     ann: (str, str)
     shut: Option<u64>
     vaults: Vec<Vault>
+    setup: Vec<Step>
+    ups: Vec<Upload>
+    slots: Vec<Slot>
+    /// Values in the bucket whose objects expire.
+    plain: Vec<u64>
     pub history: proof.History
     pub told: Vec<str>
     marks: Map<u64, Vec<u64>>
     pub stop: bool
     pub last_reads: Vec<Want>
     pub wrong: str
-    pub ok: u64, pub unknown: u64, pub retries: u64, pub refused: u64, pub locks: u64, pub lists: u64, pub reads: u64
+    pub ok: u64, pub unknown: u64, pub retries: u64, pub refused: u64, pub locks: u64, pub lists: u64, pub reads: u64, pub parts: u64, pub aged: u64
 }
 
 pub fn Desk.new(plan: Plan) -> Desk {
     Desk {
-        plan, jobs: [.None for _ in 0..plan.clients], conns: Map.new(), last: 0, val: 0, etags: [], step: 0, ann: ("", ""), shut: .None, vaults: [], history: proof.History.new(), told: [], marks: Map.new(), stop: false, last_reads: [], wrong: "",
-        ok: 0, unknown: 0, retries: 0, refused: 0, locks: 0, lists: 0, reads: 0,
+        plan, jobs: [.None for _ in 0..plan.clients], conns: Map.new(), last: 0, val: 0, etags: [], step: 0, ann: ("", ""), shut: .None, vaults: [], setup: setup_of(plan), ups: [], slots: [Slot { what: AGED[i % AGED.len()], val: 0, vid: "", since: .None, over: .None, maybe: [], last: (0, ""), gone: false } for i in 0..AGED.len() * plan.clients], plain: [], history: proof.History.new(), told: [], marks: Map.new(), stop: false, last_reads: [], wrong: "",
+        ok: 0, unknown: 0, retries: 0, refused: 0, locks: 0, lists: 0, reads: 0, parts: 0, aged: 0,
     }
 }
-priv const STEPS: u64 = 5
-pub fn Desk.ready(d: Desk) -> bool { d.step >= STEPS }
+pub fn Desk.ready(d: Desk) -> bool { d.step >= d.setup.len() }
 pub fn Desk.idle(d: Desk) -> bool { for j in d.jobs { if j.is_some() { return false } }; d.last_reads.is_empty() }
+pub fn Desk.waits(d: Desk) -> str {
+    let all = ""
+    for i in 0..d.jobs.len() {
+        let .Some(j) = d.jobs[i] else { continue }
+        all = "$all client $i, try ${j.tries}: ${j.want}"
+        if (try d.conns.get(j.conn)).ok() is .Some(c) { all = "$all over ${j.conn}, sent ${c.sent} of ${c.body.len()}, may send ${c.granted}, status ${c.status};" }
+    }
+    all
+}
 priv fn blame(mut d: Desk, why: str) { if d.wrong.is_empty() { d.wrong = why.clone() } }
 
 pub fn body_of(val: u64, big: bool) -> Vec<u8> {
@@ -72,9 +118,9 @@ priv fn etag_of(val: u64, big: bool) -> str { std.enc.hex_str(std.crypto.md5(bod
 pub fn Desk.next(mut d: Desk, i: u64, gate: u32, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
     let j0 = std.mem.replace(mut d.jobs[i], .None)
     let j = if j0 is .Some(x) { x } else {
-        let want: Want = if d.step < STEPS { if i > 0 { return [] } else { .Setup { n: d.step } } }
+        let want: Want = if !d.ready() { if i > 0 { return [] } else { .Setup { n: d.step } } }
             else if !d.last_reads.is_empty() { d.last_reads.pop() ?? .List }
-            else if d.stop { return [] } else { pick_job(mut d, now, mut t) }
+            else if d.stop { return [] } else { pick_job(mut d, i, now, mut t) }
         d.last += 1
         let j = Job { n: d.last, want, began: now, tries: 0, conn: 0, again: 0 }
         begin(mut d, j)
@@ -84,7 +130,7 @@ pub fn Desk.next(mut d: Desk, i: u64, gate: u32, now: u64, mut t: std.Tape) -> V
         let .Some(c) = d.conns.get_cloned(j.conn) else { d.jobs[i] = .Some(j); return [] }
         if now < c.until { d.jobs[i] = .Some(j); return [] }
         let _ = d.conns.remove(j.conn)
-        let m = base.Mail { from: base.at(c.node, .Http), to: base.at(c.node, .S3), id: j.conn, class: .Read, msg: .HttpEv { e: .Gone } }
+        let m = to_gate(c, j.conn, .Gone)
         d.jobs[i] = .Some(j)
         failed(mut d, i, now)
         return if c.node == gate { [move m] } else { [] }
@@ -99,16 +145,18 @@ priv fn connect(mut d: Desk, i: u64, j0: Job, gate: u32, now: u64, mut t: std.Ta
     d.last += 1
     j.conn = d.last
     j.tries += 1
-    let patience: u64 = if d.stop || d.step < STEPS || t.pick(2) == 0 { 25_000_000 } else { 500_000 + t.pick(3_000_000) }
+    let patience: u64 = if d.stop || !d.ready() || t.pick(2) == 0 { 25_000_000 } else { 500_000 + t.pick(3_000_000) }
     let (head, body) = request(d, j, now)
-    d.conns.insert(j.conn, Conn { client: i, node: gate, until: now + patience, body: move body, sent: 0, granted: 0, ended: false, status: 0, headers: [], got: [] })
+    let c = Conn { client: i, node: gate, lane: t.pick(GATES).to_u32(), until: now + patience, body: move body, sent: 0, granted: 0, ended: false, status: 0, headers: [], got: [] }
+    let m = to_gate(c, j.conn, .Head { head: move head })
+    d.conns.insert(j.conn, move c)
     d.jobs[i] = .Some(j)
-    [base.Mail { from: base.at(gate, .Http), to: base.at(gate, .S3), id: j.conn, class: .Read, msg: .HttpEv { e: .Head { head: move head } } }]
+    [move m]
 }
 
 pub fn Desk.visit(mut d: Desk, gate: u32, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
     let out: Vec<base.Mail> = []
-    if d.step < STEPS || d.stop { return out }
+    if !d.ready() || d.stop { return out }
     for key in 0..d.plan.keys {
         d.last += 1
         let j = Job { n: d.last, want: .Get { key }, began: now, tries: 0, conn: 0, again: 0 }
@@ -118,18 +166,59 @@ pub fn Desk.visit(mut d: Desk, gate: u32, now: u64, mut t: std.Tape) -> Vec<base
     out
 }
 
-priv fn new_val(mut d: Desk) -> u64 { d.val += 1; d.etags.push(etag_of(d.val, d.plan.big)); d.val }
+priv fn new_val(mut d: Desk, plain: bool) -> u64 { d.val += 1; d.etags.push(if plain { etag_of(d.val, d.plan.big) } else { "" }); d.val }
+priv fn put_val(mut d: Desk, key: u64) -> u64 { let plain = guard_of(d.plan, key, d.val + 1) is .Plain | .Usual | .Server; new_val(mut d, plain) }
 
-priv fn pick_job(mut d: Desk, now: u64, mut t: std.Tape) -> Want {
+priv fn new_upload(mut d: Desk, key: u64, mut t: std.Tape) -> Want {
+    let val = new_val(mut d, false)
+    let size = body_of(val, d.plan.big).len()
+    let cuts: Vec<u64> = [0, size]
+    for _ in 0..t.pick(4) { let c = 1 + t.pick(size - 1); if !cuts.contains(c) { cuts.push(c) } }
+    cuts.sort()
+    let turns: Vec<Turn> = [.Begin]
+    let n = cuts.len() - 1
+    for k in 0..n {
+        if t.pick(4) == 0 { turns.push(.Part { k, decoy: true }) }
+        turns.push(.Part { k, decoy: false })
+    }
+    if t.pick(4) == 0 { turns.push(.Part { k: n, decoy: true }) }
+    if t.pick(3) == 0 { turns.push(.Look) }
+    if t.pick(5) == 0 { turns.push(.Abort); turns.push(.Late) } else { turns.push(.Finish) }
+    d.ups.push(Upload { key, val, absent: t.pick(3) == 0, id: "", tags: ["" for _ in 0..cuts.len()], cuts: move cuts, turns: move turns, at: 0, murky: false })
+    .Parts { n: d.ups.len() - 1 }
+}
+
+priv const DAY: u64 = 6_000_000
+/// A leader whose clock is behind makes what it stores look older by this much.
+priv const BEHIND: u64 = 2_100_000
+priv fn slot_name(d: Desk, n: u64) -> str { match d.slots[n].what { .Gone => "tmp/$n", .Kept => "keep/$n", .Older => "over/$n", .Upload => "up/$n" } }
+
+priv fn age(mut d: Desk, i: u64, now: u64, mut t: std.Tape) -> Want {
+    let first = i * AGED.len()
+    let n = first + t.pick(AGED.len())
+    // What expires about now is stored again, so that a delete can meet a new object.
+    for k in first..first + AGED.len() { if (d.slots[k].what is .Gone) && !d.slots[k].gone && d.slots[k].since is .Some(x) && now + 200_000 >= x + DAY { n = k } }
+    if (d.slots[n].what is .Older) && d.plan.clients % 2 == 1 { n -= 1 }
+    let due = d.slots[n].since is .Some(x) && now + 200_000 >= x + DAY
+    if d.slots[n].val != 0 && !d.slots[n].gone && !(due && t.pick(3) > 0) && t.pick(4) > 0 { return .Check { n } }
+    let val = new_val(mut d, !d.plan.sealed)
+    d.plain.push(val)
+    .Store { n, val }
+}
+
+priv fn pick_job(mut d: Desk, i: u64, now: u64, mut t: std.Tape) -> Want {
     let key = t.pick(d.plan.keys)
+    if d.plan.aging && t.pick(3) == 0 { return age(mut d, i, now, mut t) }
+    if t.pick(8) == 0 { return new_upload(mut d, key, mut t) }
+    if (guard_of(d.plan, key, 0) is .Customer) && t.pick(12) == 0 { return .Peek { key, other: t.pick(2) == 0 } }
     if d.shut is .Some(x) && now - x < 2_000_000 && t.pick(2) == 0 { return .Sneak { key, who: 0 } }
     match t.pick(24) {
-        0 | 1 | 2 | 3 | 4 | 5 | 6 => .Put { key, val: new_val(mut d), absent: false },
-        7 | 8 | 9 => .Put { key, val: new_val(mut d), absent: true },
+        0 | 1 | 2 | 3 | 4 | 5 | 6 => .Put { key, val: put_val(mut d, key), absent: false },
+        7 | 8 | 9 => .Put { key, val: put_val(mut d, key), absent: true },
         10 | 11 => .Delete { key },
         12 | 13 => .List,
         14 => {
-            let val = new_val(mut d)
+            let val = new_val(mut d, true)
             let until = (EPOCH + now / 1000) + 3000 + t.pick(60_000)
             until = until / 1000 * 1000
             d.vaults.push(Vault { vid: "", until, val, gone: false })
@@ -149,37 +238,107 @@ priv fn pick_job(mut d: Desk, now: u64, mut t: std.Tape) -> Want {
 priv fn head(method: str, path: str, query: str, move headers: Vec<(str, str)>, len: u64) -> base.Head {
     let h = move headers
     h.push(("host", "s0"))
-    base.Head { method: method.clone(), path: path.clone(), query: query.clone(), headers: move h, length: .Some(len), peer: "127.0.0.1", tls: false }
+    base.Head { method: method.clone(), path: path.clone(), query: query.clone(), headers: move h, length: .Some(len), peer: "127.0.0.1", tls: true }
+}
+
+priv const CUSTOMER: str = "x-amz-server-side-encryption-customer"
+priv fn customer_key(other: bool, mut h: Vec<(str, str)>) {
+    let k = Vec.filled(32, if other { 78u8 } else { 77u8 })
+    h.push(("$CUSTOMER-algorithm", "AES256"))
+    h.push(("$CUSTOMER-key", std.enc.base64_str(k, .Standard)))
+    h.push(("$CUSTOMER-key-MD5".replace("MD5", "md5"), std.enc.base64_str(std.crypto.md5(k), .Standard)))
+}
+priv fn seal(g: Guard, mut h: Vec<(str, str)>) {
+    match g {
+        .Plain | .Usual => {}
+        .Server => h.push(("x-amz-server-side-encryption", "AES256")),
+        .Named => { h.push(("x-amz-server-side-encryption", "aws:kms")); h.push(("x-amz-server-side-encryption-aws-kms-key-id", "payroll")) }
+        .Customer => customer_key(false, mut h),
+    }
+}
+priv fn unlock(d: Desk, key: u64, mut h: Vec<(str, str)>) { if guard_of(d.plan, key, 0) is .Customer { customer_key(false, mut h) } }
+priv fn sealed_as(g: Guard, h: Vec<(str, str)>) -> bool {
+    let (name, value) = match g { .Plain => return true, .Usual | .Server => ("x-amz-server-side-encryption", "AES256"), .Named => ("x-amz-server-side-encryption", "aws:kms"), .Customer => ("$CUSTOMER-algorithm", "AES256") }
+    h.any({ x => x.0 == name && x.1 == value })
+}
+
+priv const EXPIRY: str = "<LifecycleConfiguration><Rule><ID>a</ID><Status>Enabled</Status><Filter><Prefix>tmp/</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule><Rule><ID>b</ID><Status>Enabled</Status><Filter><Prefix>up/</Prefix></Filter><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule><Rule><ID>c</ID><Status>Enabled</Status><Filter><Prefix>over/</Prefix></Filter><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>"
+
+priv fn part_of(u: Upload, k: u64, decoy: bool, big: bool) -> Vec<u8> {
+    if decoy { std.rand.stream_bytes(u.val * 1000 + k, 50 + k * 9000) } else { body_of(u.val, big).slice(u.cuts[k], u.cuts[k + 1]) }
+}
+priv fn turn_request(d: Desk, u: Upload, move extra: Vec<(str, str)>) -> (base.Head, Vec<u8>) {
+    let path = "/box/k${u.key}"
+    let g = guard_of(d.plan, u.key, u.val)
+    match u.turns[u.at] {
+        .Begin => { seal(g, mut extra); (head("POST", path, "uploads=", move extra, 0), []) }
+        .Part { k, decoy } => {
+            if g is .Customer { customer_key(false, mut extra) }
+            let b = part_of(u, k, decoy, d.plan.big)
+            (head("PUT", path, "partNumber=${k * 3 + 1}&uploadId=${u.id}", move extra, b.len()), move b)
+        }
+        .Look => (head("GET", path, "uploadId=${u.id}", move extra, 0), []),
+        .Abort => (head("DELETE", path, "uploadId=${u.id}", move extra, 0), []),
+        .Finish | .Late => {
+            if g is .Customer { customer_key(false, mut extra) }
+            if u.absent { extra.push(("if-none-match", "*")) }
+            let x = "<CompleteMultipartUpload>"
+            for k in 0..u.cuts.len() - 1 { x = "$x<Part><PartNumber>${k * 3 + 1}</PartNumber><ETag>${u.tags[k]}</ETag></Part>" }
+            let b = std.bytes.of_str("$x</CompleteMultipartUpload>")
+            (head("POST", path, "uploadId=${u.id}", move extra, b.len()), move b)
+        }
+    }
 }
 
 priv fn request(d: Desk, j: Job, now: u64) -> (base.Head, Vec<u8>) {
     let big = d.plan.big
     let who = ROOT
-    let extra: Vec<(str, str)> = [("amz-sdk-invocation-id", "job-${j.n}")]
+    let extra: Vec<(str, str)> = [("amz-sdk-invocation-id", if j.want is .Parts { n } { "job-${j.n}-${d.ups[n].at}" } else { "job-${j.n}" })]
     let form: (str, str) = ("content-type", "application/x-www-form-urlencoded")
     let sign = true
     let (h, body): (base.Head, Vec<u8>) = match j.want {
         .Setup { n } => {
-            if n < 2 {
-                if n == 1 { extra.push(("x-amz-bucket-object-lock-enabled", "true")) }
-                (head("PUT", if n == 0 { "/box" } else { "/safe" }, "", move extra, 0), [])
+            let step = d.setup[n].clone()
+            if step is .Bucket { name, locks } {
+                if locks { extra.push(("x-amz-bucket-object-lock-enabled", "true")) }
+                (head("PUT", "/$name", "", move extra, 0), [])
+            } else if step is .Expiry | .Versions | .Seal {
+                let (path, what, text): (str, str, str) = match step {
+                    .Expiry => ("/old", "lifecycle=", EXPIRY),
+                    .Versions => ("/old", "versioning=", "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"),
+                    _ => ("/box", "encryption=", "<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"),
+                }
+                let b = std.bytes.of_str(text)
+                extra.push(("content-md5", std.enc.base64_str(std.crypto.md5(b), .Standard)))
+                (head("PUT", path, what, move extra, b.len()), move b)
             } else {
                 extra.push(form)
                 let policy = ""
                 std.enc.push_percent(mut policy, "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\"],\"Resource\":\"*\"}]}", .Component)
-                let what: str = match n { 2 => "Action=CreateUser&UserName=ann", 3 => "Action=CreateAccessKey&UserName=ann", _ => "Action=PutUserPolicy&UserName=ann&PolicyName=p&PolicyDocument=$policy" }
+                let what: str = match step { .User => "Action=CreateUser&UserName=ann", .Key => "Action=CreateAccessKey&UserName=ann", _ => "Action=PutUserPolicy&UserName=ann&PolicyName=p&PolicyDocument=$policy" }
                 let b = std.bytes.of_str("$what&Version=2010-05-08")
                 (head("POST", "/", "", move extra, b.len()), move b)
             }
         }
         .Put { key, val, absent } => {
             if absent { extra.push(("if-none-match", "*")) }
+            seal(guard_of(d.plan, key, val), mut extra)
             let b = body_of(val, big)
             (head("PUT", "/box/k$key", "", move extra, b.len()), move b)
         }
-        .Get { key } => (head("GET", "/box/k$key", "", move extra, 0), []),
+        .Get { key } => { unlock(d, key, mut extra); (head("GET", "/box/k$key", "", move extra, 0), []) }
+        .Peek { key, other } => { if other { customer_key(true, mut extra) }; (head("GET", "/box/k$key", "", move extra, 0), []) }
+        .Parts { n } => turn_request(d, d.ups[n], move extra),
+        .Store { n, val } => {
+            if d.slots[n].what is .Upload { (head("POST", "/old/${slot_name(d, n)}", "uploads=", move extra, 0), []) } else {
+                let b = body_of(val, big)
+                (head("PUT", "/old/${slot_name(d, n)}", "", move extra, b.len()), move b)
+            }
+        }
+        .Check { n } => (head("GET", "/old/${slot_name(d, n)}", match d.slots[n].what { .Upload => "uploadId=${d.slots[n].vid}", .Older => "versionId=${d.slots[n].vid}", _ => "" }, move extra, 0), []),
         .Sneak { key, who: w } => {
             if w == 0 { who = d.ann.clone() } else if w == 1 { who = (ROOT.0, "not the secret, not the secret") } else { sign = false }
+            unlock(d, key, mut extra)
             (head("GET", "/box/k$key", "", move extra, 0), [])
         }
         .Delete { key } => (head("DELETE", "/box/k$key", "", move extra, 0), []),
@@ -205,7 +364,7 @@ priv fn request(d: Desk, j: Job, now: u64) -> (base.Head, Vec<u8>) {
     (move h, move body)
 }
 
-pub fn Desk.on_act(mut d: Desk, node: u32, id: u64, a: base.HttpAct, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
+pub fn Desk.on_act(mut d: Desk, id: u64, a: base.HttpAct, now: u64, mut t: std.Tape) -> Vec<base.Mail> {
     let .Some(c) = d.conns.remove(id) else { return [] }
     let out: Vec<base.Mail> = []
     let done = false
@@ -215,10 +374,10 @@ pub fn Desk.on_act(mut d: Desk, node: u32, id: u64, a: base.HttpAct, now: u64, m
             c.granted += bytes
             while c.sent < c.body.len() && c.sent < c.granted {
                 let n = std.num.min(std.num.min(c.granted, c.body.len()) - c.sent, 1 + t.pick(200_000))
-                out.push(to_gate(node, id, .Body { data: c.body.slice(c.sent, c.sent + n) }))
+                out.push(to_gate(c, id, .Body { data: c.body.slice(c.sent, c.sent + n) }))
                 c.sent += n
             }
-            if c.sent == c.body.len() && !c.ended { c.ended = true; out.push(to_gate(node, id, .End)) }
+            if c.sent == c.body.len() && !c.ended { c.ended = true; out.push(to_gate(c, id, .End)) }
         }
         .Answer { status, headers, body, last, .. } => {
             if c.status != 0 { blame(mut d, "two answers to one request") }
@@ -232,12 +391,12 @@ pub fn Desk.on_act(mut d: Desk, node: u32, id: u64, a: base.HttpAct, now: u64, m
         .Abort => { failed(mut d, c.client, now); return [] }
     }
     if done { answered(mut d, c, now) } else {
-        if taken > 0 { out.push(to_gate(node, id, .Sent { bytes: taken })) }
+        if taken > 0 { out.push(to_gate(c, id, .Sent { bytes: taken })) }
         d.conns.insert(id, move c)
     }
     out
 }
-priv fn to_gate(node: u32, id: u64, move e: base.HttpEv) -> base.Mail { base.Mail { from: base.at(node, .Http), to: base.at(node, .S3), id, class: .Read, msg: .HttpEv { e: move e } } }
+priv fn to_gate(c: Conn, id: u64, move e: base.HttpEv) -> base.Mail { base.Mail { from: base.at_lane(c.node, .Http, c.lane), to: base.at_lane(c.node, .S3, c.lane), id, class: .Read, msg: .HttpEv { e: move e } } }
 
 pub fn Desk.lost_gate(d: Desk, node: u32) -> Vec<u64> {
     let ids: Vec<u64> = []
@@ -252,7 +411,8 @@ priv fn failed(mut d: Desk, i: u64, now: u64) {
     let j = j0
     j.conn = 0
     if i >= d.plan.clients { return }
-    let stay = d.step < STEPS || d.stop
+    if j.want is .Parts { n } { d.ups[n].murky = true }
+    let stay = !d.ready() || d.stop
     if j.tries < 4 || stay {
         d.retries += 1
         j.again = now + 100_000 * std.num.min(j.tries, 10)
@@ -260,12 +420,16 @@ priv fn failed(mut d: Desk, i: u64, now: u64) {
         return
     }
     d.unknown += 1
+    if j.want is .Store { n, val } { d.slots[n].maybe.push(val) }
 }
 
 priv fn begin(mut d: Desk, j: Job) {
     match j.want {
         .Put { key, val, absent } => d.marks.insert(j.n, [d.history.begin(j.n.to_u16(), j.began, key, .Put { val, absent })]),
         .Delete { key } => d.marks.insert(j.n, [d.history.begin(j.n.to_u16(), j.began, key, .Delete)]),
+        .Parts { n } if d.ups[n].turns[d.ups[n].at] is .Finish => d.marks.insert(j.n, [d.history.begin(j.n.to_u16(), j.began, d.ups[n].key, .Put { val: d.ups[n].val, absent: d.ups[n].absent })]),
+        // Its time begins when it is stored, and a version's when the next one is.
+        .Store { n, .. } if (d.slots[n].what is .Older) && d.slots[n].over.is_none() => { d.slots[n].over = .Some(j.began) }
         _ => {}
     }
 }
@@ -296,13 +460,14 @@ priv fn answered(mut d: Desk, c: Conn, now: u64) {
         .Setup { n } => {
             let text = std.text.from_utf8_lossy(c.got)
             if s != 200 && s != 409 { blame(mut d, "step $n of the setup got $s: $text"); return }
-            if n == 3 { d.ann = (between(text, "<AccessKeyId>", "<"), between(text, "<SecretAccessKey>", "<")); if d.ann.0.is_empty() { blame(mut d, "no key for ann: $text") } }
+            if d.setup[n] is .Key { d.ann = (between(text, "<AccessKeyId>", "<"), between(text, "<SecretAccessKey>", "<")); if d.ann.0.is_empty() { blame(mut d, "no key for ann: $text") } }
             d.step += 1
         }
         .Put { key, val, absent } => {
             let _ = (key, val)
             let got: proof.Got = if s == 200 { .Ok } else if s == 412 && absent { .Refused } else { return blame(mut d, "PUT got $s") }
             if d.marks.get_cloned(j.n) is .Some(m) { d.history.end(m[0], now, got) }
+            if s == 200 { stored(mut d, c, key, val) }
         }
         .Delete { .. } => {
             if s != 204 { return blame(mut d, "DELETE got $s") }
@@ -313,6 +478,7 @@ priv fn answered(mut d: Desk, c: Conn, now: u64) {
             if s != 200 { return blame(mut d, "GET got $s") }
             let v = val_of(c.got, d.plan.big)
             if v == 0 || v > d.val { return blame(mut d, "GET returned ${c.got.len()} bytes that nobody wrote") }
+            stored(mut d, c, key, v)
             saw(mut d, j, key, v, now)
         }
         .List => {
@@ -323,7 +489,9 @@ priv fn answered(mut d: Desk, c: Conn, now: u64) {
                 let at = between(text, "<Key>k$key</Key>", "</Contents>")
                 if at.is_empty() { saw(mut d, j, key, 0, now); continue }
                 let found: u64 = 0
-                for v in 1..=d.val { if at.contains(d.etags[v - 1]) { found = v; break } }
+                for v in 1..=d.val { if !d.etags[v - 1].is_empty() && at.contains("&quot;${d.etags[v - 1]}&quot;") { found = v; break } }
+                // With some keys the ETag is random, and the client that got it may be gone.
+                if found == 0 && d.etags.contains("") { continue }
                 if found == 0 { return blame(mut d, "the listing shows an ETag that nobody wrote") }
                 saw(mut d, j, key, found, now)
             }
@@ -351,12 +519,123 @@ priv fn answered(mut d: Desk, c: Conn, now: u64) {
             if s == 403 { d.refused += 1 }
             if (who > 0 || late) && s != 403 { blame(mut d, "someone without the right got $s") }
         }
+        .Peek { .. } => { if s == 403 || s == 400 { d.refused += 1 } else if s != 404 { blame(mut d, "without the customer's key someone got $s") } }
+        .Parts { n } => turned(mut d, j, c, n, now),
+        .Store { n, val } => {
+            if s != 200 { return blame(mut d, "storing ${slot_name(d, n)} got $s") }
+            d.aged += 1
+            let vid = if d.slots[n].what is .Upload { between(std.text.from_utf8_lossy(c.got), "<UploadId>", "<") } else { header(c, "x-amz-version-id") }
+            let next = Slot { what: d.slots[n].what, val, vid, since: .Some(j.began), over: .None, maybe: d.slots[n].maybe.clone(), last: (0, ""), gone: false }
+            let w = std.mem.replace(mut d.slots[n], move next)
+            if (w.what is .Older) && w.val != 0 && !w.gone && w.over is .Some(x) && now < x + DAY {
+                // The one that was just replaced is the more interesting one to watch.
+                d.slots[n] = Slot { what: .Older, val: w.val, vid: w.vid.clone(), since: .Some(x), over: .Some(x), maybe: [], last: (val, d.slots[n].vid.clone()), gone: false }
+            }
+        }
+        .Check { n } => checked(mut d, c, n, now),
     }
+}
+
+priv fn header(c: Conn, name: str) -> str { for h in c.headers { if h.0 == name { return h.1.clone() } }; "" }
+
+priv fn stored(mut d: Desk, c: Conn, key: u64, val: u64) {
+    if !sealed_as(guard_of(d.plan, key, val), c.headers) { blame(mut d, "an object isn't encrypted as its writer asked") }
+    let tag = header(c, "etag").replace("\"", "")
+    if d.etags[val - 1].is_empty() { d.etags[val - 1] = tag } else if d.etags[val - 1] != tag { blame(mut d, "the ETag of value $val changed from ${d.etags[val - 1]} to $tag") }
+}
+
+/// A turn of an upload has its answer.
+priv fn turned(mut d: Desk, j0: Job, c: Conn, n: u64, now: u64) {
+    let j = j0
+    let s = c.status
+    let text = std.text.from_utf8_lossy(c.got)
+    let turn = d.ups[n].turns[d.ups[n].at]
+    let murky = d.ups[n].murky
+    let on = s == 200
+    match turn {
+        .Begin => { d.ups[n].id = between(text, "<UploadId>", "<"); if !on || d.ups[n].id.is_empty() { return blame(mut d, "an upload began with $s") } }
+        .Part { k, .. } => {
+            if !on { return blame(mut d, "part $k got $s: $text") }
+            d.parts += 1
+            d.ups[n].tags[k] = header(c, "etag").replace("\"", "")
+        }
+        .Look => {
+            if !on { return blame(mut d, "the list of parts got $s") }
+            if !murky { for k in 0..d.ups[n].cuts.len() - 1 { if !text.contains("<PartNumber>${k * 3 + 1}</PartNumber>") || !text.contains(d.ups[n].tags[k]) { return blame(mut d, "part $k is missing in the list") } } }
+        }
+        .Finish => {
+            let mark = if d.marks.get_cloned(j.n) is .Some(m) { m[0] } else { return }
+            if on {
+                d.history.end(mark, now, .Ok)
+                d.parts += 100
+                let tag = between(text, "<ETag>", "</ETag>").replace("&quot;", "").replace("\"", "")
+                let val = d.ups[n].val
+                if tag != listing.etag_of(d.ups[n].tags.slice(0, d.ups[n].cuts.len() - 1)) { return blame(mut d, "a finished upload has the ETag $tag") }
+                if d.etags[val - 1].is_empty() { d.etags[val - 1] = tag }
+            } else if s == 412 && d.ups[n].absent { d.history.end(mark, now, .Refused) }
+            else if !(murky && (s == 404 || s == 400)) { return blame(mut d, "finishing an upload got $s: $text") }
+        }
+        .Abort => if s != 204 && !(murky && s == 404) { return blame(mut d, "ending an upload got $s") },
+        .Late => { if on { blame(mut d, "an upload that was ended got finished") }; return }
+    }
+    d.ups[n].at += 1
+    if d.ups[n].at >= d.ups[n].turns.len() || d.stop { return }
+    d.last += 1
+    j.n = d.last
+    j.began = now
+    j.tries = 0
+    j.conn = 0
+    j.again = now
+    d.jobs[c.client] = .Some(j)
+    begin(mut d, j)
+}
+
+priv fn checked(mut d: Desk, c: Conn, n: u64, now: u64) {
+    let what = d.slots[n].what
+    let name = slot_name(d, n)
+    if c.status == 404 {
+        let since = if what is .Older { d.slots[n].over } else { d.slots[n].since }
+        let fine = !(what is .Kept) && since is .Some(x) && now + BEHIND >= x + DAY
+        if !fine { return blame(mut d, "$name is gone too early, stored at ${d.slots[n].since}") }
+        d.slots[n].gone = true
+        return
+    }
+    if c.status != 200 { return blame(mut d, "$name got ${c.status}") }
+    if what is .Upload { if d.slots[n].gone { blame(mut d, "the upload $name came back") }; return }
+    let v = val_of(c.got, d.plan.big)
+    if v == d.slots[n].val && !d.slots[n].gone { return }
+    if (what is .Older) || !d.slots[n].maybe.contains(v) { blame(mut d, "$name holds value $v and not ${d.slots[n].val}, gone ${d.slots[n].gone}") }
+}
+
+pub fn Desk.leftover(d: Desk) -> str {
+    let s = ""
+    for n in 0..d.slots.len() { if d.slots[n].val != 0 && !d.slots[n].gone && !(d.slots[n].what is .Kept) { s = "$s ${slot_name(d, n)} value ${d.slots[n].val} since ${d.slots[n].since} over ${d.slots[n].over}" } }
+    s
+}
+/// Asks once more for what has to go. True once all of it is gone.
+pub fn Desk.all_aged(mut d: Desk) -> bool {
+    let left = false
+    for n in 0..d.slots.len() {
+        if d.slots[n].val == 0 || d.slots[n].gone { continue }
+        if (d.slots[n].what is .Gone | .Upload) || ((d.slots[n].what is .Older) && d.slots[n].over.is_some() && d.slots[n].last.0 != 0) { left = true; d.last_reads.push(.Check { n }) }
+    }
+    !left
+}
+
+/// What mustn't be found on any disk.
+pub fn Desk.secrets(d: Desk) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = [std.bytes.of_str(ROOT.1)]
+    if !d.ann.1.is_empty() { all.push(std.bytes.of_str(d.ann.1)) }
+    let open: Set<u64> = Set.new()
+    if d.plan.keys % 2 == 0 { for x in d.vaults { let _ = open.insert(x.val) }; for n in d.plain { let _ = open.insert(n) } }
+    for v in 1..=d.val { if open.contains(v) { continue }; let b = body_of(v, d.plan.big); if b.len() > 100 { all.push(b.slice(8, 40)) } }
+    all
 }
 
 pub fn Desk.read_all(mut d: Desk, times: u64) {
     for _ in 0..times {
         for key in 0..d.plan.keys { d.last_reads.push(.Get { key }) }
+        for n in 0..d.slots.len() { if (d.slots[n].what is .Kept) && d.slots[n].val != 0 { d.last_reads.push(.Check { n }) } }
         d.last_reads.push(.List)
     }
     for n in 0..d.vaults.len() { if !d.vaults[n].vid.is_empty() && !d.vaults[n].gone { d.last_reads.push(.See { n }) } }

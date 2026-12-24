@@ -26,6 +26,8 @@ pub shareable service Rack {
     fn wipe(under: str);
     fn sloppy(on: bool);
     fn noise(n: u64) -> Vec<u8>;
+    /// The first of these that is on a disk as it is.
+    fn find(all: Vec<Vec<u8>>) -> Option<u64>;
 }
 
 priv fn rack_run(mut r: RackState, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
@@ -119,6 +121,30 @@ pub layer Rack.Live(): Rack {
     fn wipe(under: str) { Shared.with_mutex(s) { mut r => { let n = r.at; let _ = try r.shelves[n].fs.run(.RemoveTree { path: under.clone() }); r.shelves[n].fs.crash(1) } } }
     fn sloppy(on: bool) { Shared.with_mutex(s) { mut r => { r.sloppy = on } } }
     fn noise(n: u64) -> Vec<u8> { Shared.with_mutex(s) { mut r => { r.dice = mix(r.dice); std.rand.stream_bytes(r.dice, n) } } }
+    fn find(all: Vec<Vec<u8>>) -> Option<u64> { Shared.with_mutex(s) { mut r => rack_find(r, all) } }
+}
+
+priv fn rack_find(r: RackState, all: Vec<Vec<u8>>) -> Option<u64> {
+    let first: Map<u64, Vec<u64>> = Map.new()
+    let marked = Vec.filled(65536, false)
+    for i in 0..all.len() {
+        let k = std.bytes.load_u64_le(all[i], 0)
+        marked[k & 65535] = true
+        let same = first.lookup(k) ?? []
+        same.push(i)
+        first.insert(k, move same)
+    }
+    for s in r.shelves {
+        for path in s.fs.fs.disk.files.keys_view() {
+            let .Some(b) = s.fs.fs.disk.files.get_view(path) else { continue }
+            for at in 0..b.len().saturating_sub(7) {
+                if !marked[b[at].to_u64() | b[at + 1].to_u64() << 8] { continue }
+                let .Some(some) = first.get_view(std.bytes.load_u64_le(b.view_of(), at)) else { continue }
+                for k in 0..some.len() { let i = some[k]; if at + all[i].len() <= b.len() && std.bytes.eq(b.view_of()[at..at + all[i].len()], all[i]) { return .Some(i) } }
+            }
+        }
+    }
+    .None
 }
 
 priv fn mix(x: u64) -> u64 { std.hash.mix64(x.wrapping_add(0x9e3779b97f4a7c15)) }

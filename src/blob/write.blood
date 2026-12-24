@@ -58,9 +58,10 @@ priv fn head_of(w: Write, shard: u8) -> base.ShardHead {
     base.ShardHead { blob: ref_of(w), shard, kind: w.kind, owner: w.owner.clone(), map_ver: w.ver, own: w.sums.own[shard.to_u64()].clone(), all: w.sums.all.clone() }
 }
 priv const WHOLE: u64 = 1048576
-/// Up to this size a blob goes out in one go, once all of it is here.
+/// Up to this size a blob goes out in one go, once all of it is here. Every write of the cluster waits for log pieces,
+/// and one that is streamed takes several round trips.
 priv fn whole_max(w: Write, share: u64) -> u64 {
-    if w.code.data() == 1 { if w.kind is .Data { std.num.clamp(share, WIDE, PIECE) } else { PIECE } }
+    if w.code.data() == 1 { match w.kind { .Data => std.num.clamp(share, WIDE, PIECE), .Piece => WHOLE, _ => PIECE } }
     else if w.kind is .Data { std.num.clamp(share, stripe_len(w.code, w.unit), WHOLE) } else { stripe_len(w.code, UNIT) }
 }
 /// Only for what clients send: packs count on `UNIT`.
@@ -289,7 +290,8 @@ priv fn grant(a: Blob, mut w: Write, mut out: base.Out) {
     let most = std.num.min(w.len - kept(w) + window, base.BLOB_MAX)
     if w.granted >= most { return }
     let n = most - w.granted
-    if n < window / 8 && most < base.BLOB_MAX { return }
+    // If nothing is on its way, nobody would come back to this.
+    if n < window / 8 && most < base.BLOB_MAX && w.granted > w.len { return }
     w.granted = most
     say(w.name, .Room { bytes: n }, mut out)
 }
