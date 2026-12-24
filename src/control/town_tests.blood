@@ -49,6 +49,14 @@ pub struct Town {
     pub used: u64
     used_voters: Vec<u32>
     pub voters_reused: bool
+    /// What `SetVoters` asked for last, until it is reached or taken back, or the leader changes.
+    target: Vec<base.Voter>
+    /// A new voter takes about this many looks to catch up. 0 is at once.
+    pub slow: u64
+    /// The jobs as the whole log has them, also what nobody has heard yet.
+    book: base.Cluster
+    /// A voter was let in that the log no longer wanted. Its machine may have stopped being one.
+    pub voter_late: bool
 }
 
 @overflow(wrap) pub fn Town.roll(mut t: Town, n: u64) -> u64 { t.dice += 11400714819323198485; std.hash.mix64(t.dice) % std.num.max(n, 1) }
@@ -73,7 +81,7 @@ pub fn Town.new(seed: u64, disks: u32, expect: Vec<str>, flaw: Flaw) -> Town {
     let key: Vec<u8> = Vec.filled(32, 1u8)
     let (ops, v) = found([7u8; 16], person("m1", key, "1.0.0"), blanks("m1", disks, 1 << 40))
     let c = Control.new(base.at(0, .Control), base.Cluster.empty(), seed)
-    let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, used_voters: [1], voters_reused: false }
+    let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, used_voters: [1], voters_reused: false, target: [], slow: 0, book: base.Cluster.empty(), voter_late: false }
     dress(mut c, t, "1.0.0", 1)
     c.create(move ops, expect.clone())
     t.boxes.push(Box { name: "m1", key: move key, node: 0, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [], seal: restore.Seal.new(), addr: "" })
@@ -88,7 +96,10 @@ pub fn Town.state(t: Town) -> base.Cluster {
     best
 }
 
-pub fn Town.append(mut t: Town, move op: base.Op) { t.log.push(base.Entry { pos: base.LogPos { term: t.term, index: t.log.len() + 1 }, tag: base.FIRST_TAG, op: move op }) }
+pub fn Town.append(mut t: Town, move op: base.Op) {
+    if op is .Cluster { op: x } && x is .SetJob { .. } | .DropJob { .. } { place.apply(mut t.book, x) }
+    t.log.push(base.Entry { pos: base.LogPos { term: t.term, index: t.log.len() + 1 }, tag: base.FIRST_TAG, op: move op })
+}
 
 priv fn local(node: u32, role: base.Role, move msg: base.Msg) -> base.Mail { base.Mail { from: base.at(node, role), to: base.at(node, .Control), id: 0, class: .Read, msg: move msg } }
 
@@ -97,6 +108,7 @@ pub fn Town.elect(mut t: Town, i: u64) {
     if t.leader is .Some(o) && t.boxes[o].up { t.hand(o, local(t.boxes[o].node, .Log, .LogEv { e: .Lost { term: t.term, hint: base.NO_NODE } })) }
     t.term += 1
     t.leader = .Some(i)
+    t.target = []
     t.append(.Noop)
     if t.log.len() == 1 { t.append(.Voters { voters: t.voters.clone() }) }
     t.feed()
@@ -117,6 +129,7 @@ pub fn Town.restored(mut t: Town, i: u64, generation: u64) {
         match e.op { .Cluster { op } => place.apply(mut c, op), .Voters { voters } => place.set_voters(mut c, voters), _ => {} }
         t.log.push(e.clone())
     }
+    t.book = c.clone()
     t.boxes[i].saved = (move c, t.log[t.log.len() - 1].pos)
     t.leader = .None
     t.restart(i)
@@ -142,14 +155,17 @@ pub fn Town.hand(mut t: Town, i: u64, move m: base.Mail) {
 }
 
 /// Raft's part of `SetVoters`: one voter at a time, new ones first.
-priv fn Town.set_voters(mut t: Town, want: Vec<base.Voter>) {
+priv fn Town.step_voters(mut t: Town) {
+    if t.target.is_empty() || t.leader.is_none() { return }
+    let want = t.target.clone()
     let now = t.voters.clone()
     for v in want { if !now.contains(v) {
         let there = false
         for b in t.boxes { if b.up && b.node == v.node && voter_on(b.ctl.state, b.node) == .Some(v) { there = true } }
         // It joins once its machine knows about it.
-        if !there { return }
+        if !there || (t.slow > 0 && t.roll(t.slow) > 0) { return }
         if t.used_voters.contains(v.id) { t.voters_reused = true }
+        if !(wanted_voters(t.book) ?? []).contains(v) { t.voter_late = true }
         t.used_voters.push(v.id)
         for b in mut t.boxes { if b.node == v.node { b.fed = 0 } }
         now.push(v)
@@ -196,8 +212,8 @@ priv fn Town.take(mut t: Town, i: u64, move out: base.Out) {
                 let .LogReq { r } = m.msg else { continue }
                 if t.leader != .Some(i) { continue }
                 match r {
-                    .Propose { ops } => { if m.id == t.term { for op in ops { t.append(op.clone()) } } }
-                    .SetVoters { voters } => t.set_voters(voters),
+                    .Propose { ops } => { if m.id == t.term { for op in ops { t.append(op.clone()) }; t.step_voters() } }
+                    .SetVoters { voters } => { t.target = voters.clone(); t.step_voters() }
                     .Handoff => t.any_leader(),
                     _ => {}
                 }
@@ -245,6 +261,7 @@ pub fn Town.wait(mut t: Town, ms: u64) {
             for m in move batch { if t.who(m.to.node) is .Some(i) && t.boxes[i].up { t.hand(i, move m) } }
         }
         t.repair()
+        t.step_voters()
     }
 }
 

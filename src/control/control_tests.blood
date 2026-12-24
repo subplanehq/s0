@@ -195,6 +195,31 @@ test "a new leader tells Blob what its log leads to, and nobody else" {
     }
 }
 
+test "a voter doesn't come in any more once the log wants others" {
+    let changed: u64 = 0
+    for seed in 0u64..30u64 {
+        let t = Town.new(100 + seed, 3, [], .None)
+        t.wait(3000)
+        grow(mut t, 3, 3)
+        t.wait(5000)
+        t.slow = 12
+        let a = ((t.leader ?? 0) + 1) % 3
+        for v in t.voters.clone() { if v.node == t.boxes[a].node { t.boxes[a].ctl.log_lost(v) } }
+        // While its new voter catches up, the disk for that one's log fails, so another new voter is wanted.
+        for _ in 0..40 { t.wait(500); if wanted_voters(t.state()).is_some() { break } }
+        for v in wanted_voters(t.state()) ?? [] {
+            if v.node != t.boxes[a].node || t.voters.contains(v) { continue }
+            t.dead.push(v.log_disk)
+            t.lose_disk(v.log_disk)
+            for _ in 0..20 { t.wait(500); if !(wanted_voters(t.state()) ?? t.voters.clone()).contains(v) { changed += 1; break } }
+        }
+        t.slow = 0
+        calm(mut t)
+        assert !t.voter_late && t.state().voters.len() == 3
+    }
+    assert changed > 5
+}
+
 test "status says ok only once new machines hold data and the promise is there" {
     let t = Town.new(24, 3, [], .None)
     t.wait(3000)
