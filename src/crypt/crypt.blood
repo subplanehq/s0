@@ -62,10 +62,9 @@ priv fn sealer(move envelope: Vec<u8>, key: [u8; 32]) -> Sealer {
 }
 
 priv fn Sealer.seal(mut s: Sealer, plain: [u8], last: bool, mut out: Vec<u8>) requires plain.len() <= CHUNK {
-    let at = out.len()
-    let end = at + plain.len() + TAG
-    out.resize_u8(end, 0)
-    try { s.key.seal_into(nonce(s.next, last), [], plain, mut out.slice_mut(at, end))? } catch { _ => assert false }
+    let b = std.bytes.Bytes.from_vec(std.mem.take(mut out))
+    try { s.key.seal(nonce(s.next, last), [], plain, mut b)? } catch { _ => assert false }
+    out = std.bytes.Bytes.into_vec(move b)
     s.next += 1
 }
 
@@ -199,13 +198,21 @@ priv fn Opener.unseal(mut o: Opener, data: [u8], last: bool, mut out: Vec<u8>) -
 priv fn Opener.chunk(mut o: Opener, sealed: [u8], mut out: Vec<u8>) -> bool {
     let start = o.next * CHUNK
     let n = sealed.len() - TAG
-    o.clear.clear()
-    let ok = try { o.keys[0].open(nonce(o.next, start + n == o.size), [], sealed, mut o.clear)?; true } catch { _ => false }
-    if !ok || o.clear.len() != n { return false }
     let lo = std.num.max(o.off, start) - start
     let hi = std.num.min(o.end, start + n) - start
-    out.push_bytes(o.clear.view_of()[lo..hi])
+    let nonce = nonce(o.next, start + n == o.size)
     o.next += 1
+    if lo == 0 && hi == n {
+        let b = std.bytes.Bytes.from_vec(std.mem.take(mut out))
+        let at = b.len()
+        let ok = try { o.keys[0].open(nonce, [], sealed, mut b)?; true } catch { _ => false }
+        out = std.bytes.Bytes.into_vec(move b)
+        return ok && out.len() == at + n
+    }
+    o.clear.clear()
+    let ok = try { o.keys[0].open(nonce, [], sealed, mut o.clear)?; true } catch { _ => false }
+    if !ok || o.clear.len() != n { return false }
+    out.push_bytes(o.clear.view_of()[lo..hi])
     true
 }
 
