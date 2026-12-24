@@ -1,0 +1,189 @@
+/// Whoever holds a signed request must not be able to turn it into another one.
+namespace fuzz
+
+priv fn head_of(d: [u8]) -> Option<base.Head> {
+    let scan = web.Scan {}
+    try {
+        let end = web.head_end(d, mut scan)? ?? (fail web.Refusal.Malformed)
+        Option.Some(web.read_head(d[..end], web.Origin { ip: .V4(std.sys.Ipv4Addr.from_bits(0x0a000001)), proxied: false })?.head)
+    } catch { _ => .None }
+}
+priv fn text_of(h: base.Head) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${h.method} ${h.path}${if h.query.is_empty() { "" } else { "?" }}${h.query} HTTP/1.1\r\n")
+    for x in h.headers { out.push_str("${x.0}: ${x.1}\r\n") }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+/// Changes at places that the input names: some bytes go, others come.
+priv fn edited(mut f: Feed, d: Vec<u8>) -> Vec<u8> {
+    let out = d.clone()
+    while !f.done() {
+        let at = f.pair() % (out.len() + 1)
+        let x = f.byte()
+        let gone = std.num.min((x & 15).to_u64(), out.len() - at)
+        let next = out.slice(0, at)
+        for _ in 0..(x >> 4).to_u64() { if !f.done() { next.push(f.byte()) } }
+        next.push_bytes(out.view_of()[at + gone..])
+        out = move next
+    }
+    out
+}
+
+/// Everything about a request that its meaning depends on. Headers that no client signs, such as `range`, aren't here.
+priv fn meaning(r: base.S3Req) -> Vec<str> {
+    let out: Vec<str> = ["${r.op}", r.bucket.clone(), "${r.key}", "${r.vid}"]
+    let rest: Vec<str> = []
+    for a in r.args { if a.0 != "X-Amz-Signature" { rest.push("${a.0}=${a.1}") } }
+    for x in r.head.headers { if x.0.starts_with("x-amz-") { rest.push("${x.0}: ${std.text.join(x.1.replace("\t", " ").split(" ").filter { w => !w.is_empty() }, " ")}") } }
+    rest.sort()
+    for x in rest { out.push(x.clone()) }
+    out
+}
+
+pub fn binding(d: [u8]) {
+    if d.len() < 4 { return }
+    let f = Feed.of(d)
+    let mode = f.byte()
+    let n = std.num.min(f.pair(), d.len() - 3)
+    let .Some(h) = head_of(d[3..3 + n]) else { return }
+    f.at += n
+    let dir = directory()
+    let k = auth.Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }
+    let now = base.Now { mono: 0, wall: WALL }
+    h.headers.retain { x => x.0 != "authorization" }
+    if mode & 1 == 0 { auth.sign(mut h, k, h.header("x-amz-content-sha256") ?? "UNSIGNED-PAYLOAD", now) }
+    else {
+        // Nobody signs headers into a link here, so a request with one more than `host` isn't what the signer made.
+        h.headers.retain { x => !x.0.starts_with("x-amz-") }
+        h.query = auth.presign(h, k, 600, now)
+    }
+    let domain = if mode & 2 == 0 { "" } else { "x" }
+    if !(auth.authenticate(dir, h, now) is .Ok(_)) { return }
+    let more = h.clone()
+    if mode & 4 != 0 { more.headers.push(("x-amz-${["copy-source", "acl", "meta-a", "tagging"][(f.byte() & 3).to_u64()]}", "/box/k")) }
+    let .Some(other) = head_of(edited(mut f, text_of(more))) else { return }
+    let who = auth.authenticate(dir, other, now)
+    if !(who is .Ok(w) && w.user == "ann") { return }
+    let was = s3.route(h, domain)
+    let is = s3.route(other, domain)
+    if is is .Ok(b) {
+        assert was is .Ok(a) && meaning(a) == meaning(b)
+        assert h.method == other.method
+    }
+}
+
+priv fn hmac_text(key: [u8; 32], text: str) -> str { std.enc.hex_str(std.crypto.hmac_sha256(key, text)) }
+priv fn day_key(secret: str, day: str) -> [u8; 32] {
+    let k = std.crypto.hmac_sha256("AWS4$secret", day)
+    let r = std.crypto.hmac_sha256(k, "r")
+    let s = std.crypto.hmac_sha256(r, "s3")
+    std.crypto.hmac_sha256(s, "aws4_request")
+}
+
+/// Up to two digits.
+priv fn hex_of(n: u64) -> str { std.enc.hex_str([n.to_u8()]) }
+
+/// A body in signed chunks, then changed. What comes out is what was signed, or it fails.
+pub fn chunked(d: [u8]) {
+    if d.len() < 8 { return }
+    let f = Feed.of(d)
+    let mode = f.byte()
+    let plain: Vec<u8> = []
+    let lens: Vec<u64> = []
+    for _ in 0..(mode >> 4 & 3).to_u64() + 1 { let n = (f.byte() % 40).to_u64() + 1; lens.push(n); for _ in 0..n { plain.push('a' + (plain.len() % 26).to_u8()) } }
+    let with_sum = mode & 1 == 1
+    let h = base.Head { method: "PUT", path: "/box/ann/k", query: "", headers: [("host", "x"), ("x-amz-decoded-content-length", "${plain.len()}")], length: .None, peer: "", tls: false }
+    if with_sum { h.headers.push(("x-amz-trailer", "x-amz-checksum-crc32")) }
+    let k = auth.Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }
+    let now = base.Now { mono: 0, wall: WALL }
+    auth.sign(mut h, k, if with_sum { "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" } else { "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" }, now)
+    let stamp = h.header("x-amz-date") ?? ""
+    let key = day_key("annsecret", stamp[..8].clone())
+    let auth_text = h.header("authorization") ?? ""
+    let last = auth_text[auth_text.len() - 64..].clone()
+    let prefix = "$stamp\n${stamp[..8]}/r/s3/aws4_request\n"
+    let empty = std.enc.hex_str(std.crypto.sha256(b""))
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    lens.push(0)
+    for n in lens {
+        let piece = plain.slice(at, at + n)
+        at += n
+        last = hmac_text(key, "AWS4-HMAC-SHA256-PAYLOAD\n$prefix$last\n$empty\n${std.enc.hex_str(std.crypto.sha256(piece))}")
+        out.push_str("${hex_of(n)};chunk-signature=$last\r\n")
+        out.push_bytes(piece)
+        if n > 0 { out.push_str("\r\n") }
+    }
+    if with_sum {
+        let line = "x-amz-checksum-crc32:${std.enc.base64_str(auth.sum_of(.Crc32, plain), .Standard)}"
+        let sum = std.enc.hex_str(std.crypto.sha256("$line\n"))
+        out.push_str("$line\r\nx-amz-trailer-signature:${hmac_text(key, "AWS4-HMAC-SHA256-TRAILER\n$prefix$last\n$sum")}\r\n")
+    }
+    out.push_str("\r\n")
+    let step = (f.byte() % 64).to_u64() + 1
+    let good = std.bytes.Bytes.into_vec(move out)
+    let dir = directory()
+    assert taken(dir, h, good, step) == .Some(plain.clone())
+    if taken(dir, h, edited(mut f, good), step) is .Some(got) { assert got == plain }
+}
+priv fn taken(dir: auth.Directory, h: base.Head, d: Vec<u8>, step: u64) -> Option<Vec<u8>> {
+    let now = base.Now { mono: 0, wall: WALL }
+    let .Ok(who) = auth.authenticate(dir, h, now) else { return .None }
+    let .Ok(b) = auth.Body.new(dir, h, who) else { return .None }
+    let body = move b
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let n = std.num.min(step, d.len() - at)
+        if body.feed(d.view_of()[at..at + n], mut out).is_some() { return .None }
+        at += n
+    }
+    if body.finish().is_err() { return .None }
+    .Some(move out)
+}
+
+/// A browser form with a signed policy, then changed. A form that is taken still keeps to the policy.
+pub fn form(d: [u8]) {
+    if d.len() < 4 { return }
+    let f = Feed.of(d)
+    let step = (f.byte() % 100).to_u64() + 1
+    let rule = std.enc.base64_str(b"{\"expiration\":\"2027-12-30T12:00:00.000Z\",\"conditions\":[{\"bucket\":\"box\"},[\"starts-with\",\"$key\",\"ann/\"],{\"acl\":\"private\"},[\"starts-with\",\"$x-amz-meta-n\",\"q\"],[\"content-length-range\",2,9],{\"x-amz-algorithm\":\"AWS4-HMAC-SHA256\"},[\"starts-with\",\"$x-amz-credential\",\"ANNKEY/\"],{\"x-amz-date\":\"20261223T000000Z\"}]}", .Standard)
+    let sig = std.enc.hex_str(std.crypto.hmac_sha256(day_key("annsecret", "20261223"), rule))
+    let out = std.bytes.Bytes.new()
+    for x in [("key", "ann/$${filename}"), ("acl", "private"), ("x-amz-meta-n", "quick"), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", "ANNKEY/20261223/r/s3/aws4_request"), ("x-amz-date", "20261223T000000Z"), ("policy", rule.clone()), ("x-amz-signature", sig)] {
+        out.push_str("--edge\r\nContent-Disposition: form-data; name=\"${x.0}\"\r\n\r\n${x.1}\r\n")
+    }
+    out.push_str("--edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--edge--\r\n")
+    let good = std.bytes.Bytes.into_vec(move out)
+    assert posted(good, step)
+    let _ = posted(edited(mut f, good), step)
+}
+priv fn posted(d: Vec<u8>, step: u64) -> bool {
+    let h = base.Head { method: "POST", path: "/box", query: "", headers: [("host", "x"), ("content-type", "multipart/form-data; boundary=edge")], length: .Some(d.len()), peer: "", tls: false }
+    let .Ok(f0) = auth.Form.new(h) else { return false }
+    let f = move f0
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let who = base.Identity.nobody()
+    let judged = false
+    while at < d.len() {
+        let n = std.num.min(step, d.len() - at)
+        if f.feed(d.view_of()[at..at + n], mut out).is_some() { return false }
+        at += n
+        if f.ready() && !judged {
+            let .Ok(w) = f.sign_in(directory(), "box", base.Now { mono: 0, wall: WALL }) else { return false }
+            who = w.clone()
+            judged = true
+        }
+    }
+    if !judged { return false }
+    let key = f.key().ok() ?? []
+    let note = f.field("x-amz-meta-n") ?? ""
+    let extra = false
+    for x in f.fields { if !(x.0 is "key" | "acl" | "x-amz-meta-n" | "x-amz-algorithm" | "x-amz-credential" | "x-amz-date" | "policy" | "x-amz-signature" | "content-type") && !x.0.starts_with("x-ignore-") { extra = true } }
+    if !(f.finish() is .Ok(_)) { return false }
+    if who.user.is_empty() { return false }
+    assert who.user == "ann" && std.bytes.starts_with(key, "ann/") && note.starts_with("q") && out.len() >= 2 && out.len() <= 9 && !extra
+    true
+}

@@ -58,11 +58,21 @@ priv fn load_once(site: Site, log: std.os.Fd, g: u64) -> Loaded needs { std.sys.
     if tail is .Some((n, sum)) && said == no && list_bytes(n) <= site.segment {
         let size = list_bytes(n)
         let b = read_some(log, at + site.segment - size, size - base.BLOCK)
-        if get_list(b.view_of(), n, sum) is .Some(es) {
+        if get_list(b.view_of(), n, sum) is .Some(es) && possible(es, site.units()) {
             return Loaded { head: h, listed: true, entries: es.clone(), end: site.units(), batch: 0, holes, again: std.bytes.Bytes.new(), stuck: false }
         }
     }
     scan(site, log, g, h, holes)
+}
+
+/// A right checksum doesn't make the numbers right, and the rest of the disk counts on them.
+priv fn possible(es: Vec<Entry>, units: u64) -> bool {
+    let last: u32 = 0
+    for e in es {
+        if e.at < last || e.at.to_u64() + e.units.to_u64() > units || e.units == 0 || e.units > UNITS_MAX && !(e.kind is .Freed) { return false }
+        last = e.at
+    }
+    true
 }
 
 priv fn scan(site: Site, log: std.os.Fd, g: u64, h: SegHead, holes: u64) -> Loaded needs { std.sys.Fs } {
@@ -77,7 +87,7 @@ priv fn scan(site: Site, log: std.os.Fd, g: u64, h: SegHead, holes: u64) -> Load
     let lost: Option<u64> = .None
     while i < site.units() {
         let from = b.view_of()[i * UNIT..]
-        let .Some(r) = get_rec(from, h.no, i.to_u32(), site.mark(g)) else {
+        let .Some(r) = get_rec(from, h.no, i.to_u32(), site.mark(g)).filter({ r => i + rec_units(r) <= site.units() && (rec_units(r) <= UNITS_MAX.to_u64() || r.kind is .Freed) }) else {
             if i % block != 0 && lost.is_none() && blank(from[0..UNIT]) { i = up(i, block) } else { lost = .Some(lost ?? i); i += 1 }
             continue
         }
@@ -128,6 +138,8 @@ priv fn blank(b: [u8]) -> bool {
     true
 }
 
+priv const SEGMENT_MAX: u64 = 1073741824
+
 pub fn open_with(dir: str, id: u32, cfg: Config) -> Disk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NotOurs } {
     if mate(dir)? != "" { fail NotOurs { why: "$dir belongs to a pair of a hard disk and an SSD, and only one of them was named" } }
     open_part(dir, id, cfg)?
@@ -145,7 +157,7 @@ fn open_part(dir: str, id: u32, cfg: Config) -> Disk needs { std.sys.Fs, std.sys
     }
     let .Some(sup) = sup else { fail NotOurs { why: "no disk in $dir" } }
     if sup.disk != id { fail NotOurs { why: "$dir holds disk ${sup.disk}, not disk $id" } }
-    if sup.segment == 0 || sup.segment % base.BLOCK != 0 { fail NotOurs { why: "${paths.sup} names an impossible segment size" } }
+    if sup.segment == 0 || sup.segment % base.BLOCK != 0 || sup.segment > SEGMENT_MAX || sup.life == std.u32.MAX { fail NotOurs { why: "${paths.sup} holds impossible numbers" } }
     let site = Site { id, key: sup.key, segment: sup.segment }
     sup.life += 1
     let life = sup.life.to_u64()
