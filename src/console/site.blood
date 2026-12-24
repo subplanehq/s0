@@ -1,0 +1,1553 @@
+/// Made by embed.sh from the files in site/. Change those instead.
+namespace console
+
+priv const API_JS: str = r##"// Calls to s0: the S3 API, the user API and the admin commands. Every request is signed here.
+import { bytes, encode, hex, presign, sha256, sign, sorted } from "./sign.js"
+
+export class Refused extends Error {
+  constructor(status, code, message) {
+    super(message || code || `The server answered ${status}`)
+    this.status = status
+    this.code = code
+  }
+}
+
+// Keys live in this variable only. Browsers share every kind of storage between pages of one address, and stored
+// objects are served from the same address, so an HTML file in a bucket could read them there.
+let keys = null
+let skew = 0
+export const signedIn = () => keys !== null
+export const signIn = (access, secret) => { keys = { access, secret } }
+export const signOut = () => { keys = null }
+export const accessKey = () => keys?.access ?? ""
+export const now = () => Date.now() + skew
+
+// Object names are bytes, not text. The console keeps them percent-encoded, with plain slashes, and decodes them only to show.
+export const nameBytes = (enc) => {
+  const out = []
+  for (let i = 0; i < enc.length; i++) {
+    if (enc[i] === "%") { out.push(parseInt(enc.slice(i + 1, i + 3), 16)); i += 2 } else out.push(...bytes(enc[i]))
+  }
+  return new Uint8Array(out)
+}
+export const nameText = (enc) => new TextDecoder().decode(nameBytes(enc))
+export const nameOf = (text) => encode(text, "/")
+// Listings come with encoding-type=url, where a space is a plus.
+export const nameOfListed = (s) => encode(nameBytes(s.replace(/\+/g, "%20")), "/")
+// Browsers resolve `.` and `..` in addresses, whatever the encoding, so such names can't be asked for.
+export const reachable = (enc) => !enc.split("/").some((p) => p === "." || p === "..")
+
+export const objectPath = (bucket, enc = "") => `/${encode(bucket)}${enc ? "/" + enc : ""}`
+
+function checkPath(path) {
+  if (!reachable(path)) throw new Refused(0, "BrowserLimit", "Browsers can't ask for names with “.” or “..” between slashes. Use the command line for this object.")
+}
+
+// `query` is an object of plain values, or of { enc } for ones that are encoded already.
+const pairs = (query) => Object.entries(query).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [encode(k), typeof v === "object" ? v.enc.replace(/\//g, "%2F") : encode(String(v))])
+
+export function prepare(method, path, { query = {}, headers = {}, body, service } = {}) {
+  checkPath(path)
+  if (!keys) throw new Refused(403, "SignedOut", "Sign in first.")
+  const q = pairs(query)
+  const hash = body === undefined ? hex(sha256("")) : body instanceof Uint8Array || typeof body === "string" ? hex(sha256(body)) : "UNSIGNED-PAYLOAD"
+  const all = sign(keys, { method, host: location.host, path, query: q, headers, hash: headers["x-amz-content-sha256"] ?? hash, service, now: now() })
+  return { url: path + (q.length ? "?" + sorted(q) : ""), headers: all }
+}
+
+export const link = (bucket, enc, seconds, query) => {
+  const path = objectPath(bucket, enc)
+  checkPath(path)
+  return location.origin + presign(keys, { host: location.host, path, query: pairs(query), seconds, now: now() })
+}
+
+export function refusal(status, body) {
+  let code = ""
+  let message = ""
+  if (body.startsWith("{")) {
+    try { message = JSON.parse(body).error ?? "" } catch { /* not JSON after all */ }
+  } else if (body) {
+    const x = new DOMParser().parseFromString(body, "application/xml")
+    code = x.querySelector("Code")?.textContent ?? ""
+    message = x.querySelector("Message")?.textContent ?? ""
+  }
+  if (code === "AccessDenied" && (!message || message === "Access Denied")) message = "Your key isn't allowed to do this."
+  if (status === 503 && !message) message = "The cluster is busy or has no leader right now. Try again in a moment."
+  return new Refused(status, code, message)
+}
+
+export async function call(method, path, options = {}) {
+  for (let again = false; ; again = true) {
+    const r = prepare(method, path, options)
+    let answer
+    try {
+      answer = await fetch(r.url, { method, headers: r.headers, body: options.body, signal: options.signal, cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" })
+    } catch (e) {
+      if (e.name === "AbortError") throw e
+      throw new Refused(0, "Unreachable", "The server didn't answer. Check that it is running.")
+    }
+    if (answer.ok) return answer
+    const bad = refusal(answer.status, method === "HEAD" ? "" : await answer.text())
+    // This computer's clock is wrong. The server's own is what counts.
+    const date = Date.parse(answer.headers.get("date") ?? "")
+    if (!again && bad.code === "RequestTimeTooSkewed" && date) { skew = date - Date.now(); continue }
+    if (method === "HEAD" && !bad.code) bad.message = answer.status === 404 ? "It isn't there any more." : answer.status === 403 ? "Your key isn't allowed to do this." : bad.message
+    throw bad
+  }
+}
+
+export async function xml(method, path, options) {
+  const x = new DOMParser().parseFromString(await (await call(method, path, options)).text(), "application/xml")
+  if (x.querySelector("parsererror")) throw new Refused(0, "BadAnswer", "The server's answer can't be read.")
+  return x
+}
+export const leaf = (node, name) => {
+  for (const k of node?.children ?? []) if (k.localName === name) return k.textContent
+  return ""
+}
+export const all = (node, name) => Array.from(node.getElementsByTagNameNS("*", name))
+export const escape = (s) => String(s).replace(/[<>&"\r]/g, (c) => `&#${c.charCodeAt(0)};`)
+
+// ---- users
+
+async function form(service, version, action, args, signal) {
+  const body = new URLSearchParams({ Action: action, Version: version, ...args }).toString()
+  return xml("POST", "/", { service, body, signal, headers: { "content-type": "application/x-www-form-urlencoded" } })
+}
+export const iam = (action, args = {}, signal) => form("iam", "2010-05-08", action, args, signal)
+export const sts = (action, args = {}, signal) => form("sts", "2011-06-15", action, args, signal)
+
+// ---- commands
+
+export async function admin(name, args = {}, signal) {
+  const answer = await call("POST", `/s0/admin/v1/${name}`, { body: JSON.stringify(args), signal, headers: { "content-type": "application/json" } })
+  return answer.json()
+}
+
+// ---- buckets and objects
+
+export async function buckets(signal) {
+  const out = []
+  let token
+  do {
+    const x = await xml("GET", "/", { signal, query: { "max-buckets": 1000, "continuation-token": token } })
+    for (const b of all(x, "Bucket")) out.push({ name: leaf(b, "Name"), created: leaf(b, "CreationDate") })
+    token = leaf(x.documentElement, "ContinuationToken") || undefined
+  } while (token)
+  return out
+}
+
+export async function list(bucket, { prefix = "", token, delimiter = "/", max = 200 }, signal) {
+  const x = await xml("GET", objectPath(bucket), { signal, query: { "list-type": 2, "encoding-type": "url", prefix: { enc: prefix }, delimiter: delimiter || undefined, "max-keys": max, "continuation-token": token } })
+  return {
+    folders: all(x, "CommonPrefixes").map((p) => nameOfListed(leaf(p, "Prefix"))),
+    objects: all(x, "Contents").map((o) => ({ name: nameOfListed(leaf(o, "Key")), size: Number(leaf(o, "Size")), modified: leaf(o, "LastModified") })),
+    next: leaf(x.documentElement, "IsTruncated") === "true" ? leaf(x.documentElement, "NextContinuationToken") : "",
+  }
+}
+
+export async function versions(bucket, { prefix = "", from, delimiter = "/", max = 200 }, signal) {
+  const x = await xml("GET", objectPath(bucket), { signal, query: { versions: "", "encoding-type": "url", prefix: { enc: prefix }, delimiter: delimiter || undefined, "max-keys": max, "key-marker": from?.key === undefined ? undefined : { enc: from.key }, "version-id-marker": from?.id || undefined } })
+  const top = x.documentElement
+  return {
+    folders: all(x, "CommonPrefixes").map((p) => nameOfListed(leaf(p, "Prefix"))),
+    objects: Array.from(top.children).filter((o) => o.localName === "Version" || o.localName === "DeleteMarker").map((o) => ({
+      name: nameOfListed(leaf(o, "Key")), size: Number(leaf(o, "Size") || 0), modified: leaf(o, "LastModified"), version: leaf(o, "VersionId"), latest: leaf(o, "IsLatest") === "true", deleted: o.localName === "DeleteMarker",
+    })),
+    next: leaf(top, "IsTruncated") === "true" ? { key: nameOfListed(leaf(top, "NextKeyMarker")), id: leaf(top, "NextVersionIdMarker") } : null,
+  }
+}
+
+// Deletes one by one, a few at a time. Unlike a bulk request in XML this works for every name a browser can ask for.
+export async function removeAll(bucket, items, onDone, signal) {
+  const failed = []
+  let at = 0
+  const worker = async () => {
+    while (at < items.length) {
+      const o = items[at++]
+      try { await call("DELETE", objectPath(bucket, o.name), { signal, query: { versionId: o.version } }) } catch (e) {
+        if (e.name === "AbortError") throw e
+        failed.push([o, e])
+      }
+      onDone?.()
+    }
+  }
+  await Promise.all(Array.from({ length: 6 }, worker))
+  return failed
+}
+
+// A bucket setting as text, or null if there is none.
+export async function setting(bucket, name, signal) {
+  try { return await (await call("GET", objectPath(bucket), { signal, query: { [name]: "" } })).text() } catch (e) {
+    if (e.status === 404 && e.code !== "NoSuchBucket") return null
+    throw e
+  }
+}
+export const putSetting = (bucket, name, body) => call("PUT", objectPath(bucket), { query: { [name]: "" }, body, headers: { "content-type": name === "policy" ? "application/json" : "application/xml", "x-amz-checksum-sha256": btoa(String.fromCharCode(...sha256(body))) } })
+export const dropSetting = (bucket, name) => call("DELETE", objectPath(bucket), { query: { [name]: "" } })
+"##
+
+priv const APP_CSS: str = r##":root {
+  color-scheme: light dark;
+  --ground: light-dark(#f3f5f8, #11151b);
+  --card: light-dark(#ffffff, #1a2029);
+  --line: light-dark(#d9dfe7, #2e3743);
+  --ink: light-dark(#17202b, #e6ebf1);
+  --soft: light-dark(#566375, #9ba8b8);
+  --main: light-dark(#1d5fd1, #7aaaff);
+  --on-main: light-dark(#ffffff, #0d1726);
+  --good: light-dark(#18703c, #72d298);
+  --busy: light-dark(#8a5300, #f0b95a);
+  --bad: light-dark(#b3261e, #ff9a90);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--ink);
+  background: var(--ground);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+h1, h2, p, dl, ul, pre { margin: 0; }
+h1 { font-size: 1.5rem; line-height: 1.25; overflow-wrap: anywhere; }
+h2 { font-size: 1.05rem; line-height: 1.35; overflow-wrap: anywhere; }
+a { color: var(--main); }
+:focus-visible { outline: 2px solid var(--main); outline-offset: 2px; }
+main:focus { outline: none; }
+.skip { position: absolute; left: -99rem; }
+.skip:focus { left: 1rem; top: .5rem; z-index: 9; background: var(--card); padding: .5rem; }
+
+#app:has(aside) { display: grid; grid-template-columns: 13.5rem minmax(0, 1fr); min-height: 100vh; }
+aside { background: var(--card); border-right: 1px solid var(--line); padding: 1.25rem .75rem; display: flex; flex-direction: column; gap: 1.25rem; position: sticky; top: 0; height: 100vh; }
+.brand { display: flex; align-items: center; gap: .6rem; font-size: 1.2rem; font-weight: 650; color: inherit; text-decoration: none; padding: 0 .5rem; }
+aside nav { display: grid; gap: 2px; }
+aside nav a { color: inherit; text-decoration: none; padding: .45rem .6rem; border-radius: 6px; }
+aside nav a:hover { background: var(--ground); }
+aside nav a[aria-current] { background: color-mix(in srgb, var(--main) 14%, transparent); color: var(--main); font-weight: 600; }
+.who { margin-top: auto; display: grid; gap: .5rem; padding: 0 .5rem; }
+.who span { overflow: hidden; text-overflow: ellipsis; color: var(--soft); }
+main { padding: 1.75rem 2rem 6rem; max-width: 76rem; width: 100%; }
+main > * + *, .card > * + *, .body > * + *, .drop > * + *, main > div > * + *, .card > div > * + *, main > div > div > * + * { margin-top: 1rem; }
+.card > h2 + .hint { margin-top: .15rem; }
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+main .row > * + * { margin-top: 0; }
+.tags + .row { margin-top: .75rem; }
+.row.end { justify-content: flex-end; }
+.gap, .grow { flex: 1; min-width: 0; }
+.head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1.1rem 1.25rem; }
+.failed { border-color: var(--bad); }
+.hint, .empty { color: var(--soft); font-size: .9rem; }
+.empty { padding: 1.5rem 0; }
+.wrong { color: var(--bad); overflow-wrap: anywhere; }
+.code, pre, textarea { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .86rem; overflow-wrap: anywhere; }
+pre { background: var(--ground); border-radius: 6px; padding: .75rem; overflow: auto; max-height: 24rem; white-space: pre-wrap; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .8rem; min-height: 2.1rem; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--soft); }
+button:disabled { opacity: .55; cursor: default; }
+button.main { background: var(--main); border-color: var(--main); color: var(--on-main); font-weight: 600; }
+button.danger { color: var(--bad); border-color: currentColor; }
+button.plain { border: 0; background: none; padding: 0 .5rem; min-height: 1.75rem; font-size: 1.2rem; line-height: 1; }
+button.link { border: 0; background: none; padding: 0; min-height: 0; color: var(--main); text-align: left; white-space: normal; overflow-wrap: anywhere; text-decoration: underline; }
+input:not([type=checkbox], [type=file]), select, textarea { background: var(--card); border: 1px solid color-mix(in srgb, var(--soft) 60%, var(--line)); border-radius: 6px; padding: .4rem .6rem; min-height: 2.1rem; min-width: 0; }
+input[type=checkbox] { width: 1.05rem; height: 1.05rem; accent-color: var(--main); }
+textarea { width: 100%; resize: vertical; }
+textarea.code { font: .86rem/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.field { display: grid; gap: .3rem; }
+.field > input, .field > select { width: 100%; }
+.field .row input { flex: 1; }
+.label { font-weight: 600; font-size: .9rem; }
+.check { display: flex; gap: .6rem; align-items: flex-start; }
+.check input { margin: .2rem 0 0; flex: none; }
+.check .hint { display: block; }
+.tags { display: grid; gap: .5rem; }
+.tags input { flex: 1; }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 1.25rem; border-bottom: 1px solid var(--line); }
+.tabs a { color: var(--soft); text-decoration: none; padding: .4rem 0; margin-bottom: -1px; border-bottom: 2px solid transparent; }
+.tabs a[aria-current] { color: var(--ink); border-color: var(--main); font-weight: 600; }
+.trail { display: flex; flex-wrap: wrap; gap: .4rem; overflow-wrap: anywhere; }
+
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: .85rem; font-weight: 600; color: var(--soft); white-space: nowrap; }
+th, td { padding: .5rem .75rem .5rem 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
+td { overflow-wrap: anywhere; min-width: 5rem; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.num + td, .num + th { padding-left: .75rem; }
+.pick, td:has(> input[type=checkbox]) { width: 2rem; min-width: 0; }
+time { white-space: nowrap; }
+td.end { text-align: right; white-space: nowrap; padding-right: 0; }
+td.end button + button { margin-left: .4rem; }
+.folder::before { content: ""; display: inline-block; width: .95rem; height: .7rem; margin-right: .5rem; border-radius: 2px; background: color-mix(in srgb, var(--main) 55%, var(--card)); }
+
+.tag { display: inline-flex; align-items: center; font-size: .82rem; font-weight: 600; padding: .05rem .5rem; border-radius: 5px; color: var(--soft); background: color-mix(in srgb, currentColor 12%, transparent); white-space: nowrap; }
+.tag.good { color: var(--good); }
+.tag.busy { color: var(--busy); }
+.tag.bad { color: var(--bad); }
+.tag + .tag, .tag + .code { margin-left: .4rem; }
+.state.bad { border-color: var(--bad); }
+.state.busy { border-color: var(--busy); }
+.state ul { padding-left: 1.2rem; }
+.state li { overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1rem; }
+.fact { display: grid; align-content: start; gap: .15rem; }
+.fact > * + * { margin: 0; }
+.fact strong { font-size: 1.15rem; }
+.fact .label { color: var(--soft); }
+.meter { height: .55rem; min-width: 6rem; border-radius: 4px; background: var(--line); overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--main); }
+.meter.high span { background: var(--bad); }
+progress { width: 100%; height: .5rem; accent-color: var(--main); }
+
+dl { display: grid; grid-template-columns: minmax(7rem, auto) minmax(0, 1fr); gap: .35rem 1rem; }
+dt { color: var(--soft); }
+dd { margin: 0; overflow-wrap: anywhere; }
+
+dialog { color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.4rem 1.5rem; width: min(30rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow: auto; }
+dialog.wide { width: min(48rem, calc(100vw - 2rem)); }
+dialog::backdrop { background: rgb(10 15 22 / .45); }
+dialog form > * + *, dialog.side > * + * { margin-top: 1rem; }
+dialog.side { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width: min(34rem, 100vw); border-radius: 0; border-width: 0 0 0 1px; }
+.names { padding-left: 1.2rem; overflow-wrap: anywhere; }
+.view img { max-width: 100%; max-height: 24rem; border-radius: 6px; }
+summary { cursor: pointer; font-weight: 600; }
+details > * + * { margin-top: .75rem; }
+
+.drop.over { outline: 2px dashed var(--main); outline-offset: 10px; border-radius: 4px; }
+.uploads { position: fixed; right: 1.25rem; bottom: 1.25rem; width: min(24rem, calc(100vw - 2.5rem)); max-height: 60vh; overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; box-shadow: 0 8px 30px rgb(10 15 22 / .2); }
+.uploads ul { list-style: none; padding: 0; }
+.uploads li { padding: .6rem 0; border-top: 1px solid var(--line); }
+.uploads li .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uploads li.done progress { display: none; }
+
+#notes { position: fixed; inset: auto 0 1.25rem; margin: 0 auto; padding: 0; border: 0; background: none; width: min(30rem, calc(100vw - 2rem)); overflow: visible; }
+#notes:popover-open { display: grid; gap: .5rem; }
+.note { display: flex; justify-content: space-between; align-items: center; gap: .5rem; background: var(--ink); color: var(--ground); border-radius: 8px; padding: .6rem .5rem .6rem 1rem; overflow-wrap: anywhere; }
+.note.bad { background: light-dark(#8f1d17, #ffb4ab); }
+
+.signin { display: grid; place-items: center; min-height: 100vh; max-width: none; padding: 1rem; }
+.signin form { width: min(23rem, 100%); padding: 1.75rem; }
+.signin button { width: 100%; }
+
+@media (max-width: 48rem) {
+  #app:has(aside) { display: block; }
+  aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); gap: .75rem; padding: .75rem 1rem; }
+  aside nav { display: flex; overflow-x: auto; }
+  aside nav a { white-space: nowrap; }
+  .who { margin: 0; display: flex; align-items: center; justify-content: space-between; }
+  main { padding: 1.25rem 1rem 6rem; }
+}
+"##
+
+priv const BUCKETS_JS: str = r##"// The list of buckets, and what belongs to one bucket as a whole.
+import * as api from "./api.js"
+import { button, check, confirm, dialog, field, h, head, later, note, row, table, tabs, tag, time } from "./ui.js"
+
+const at = (page, bucket) => `#/${page}/${encodeURIComponent(bucket)}`
+
+export function bucketsPage(c) {
+  const open = h("input", { type: "text", placeholder: "Bucket name", "aria-label": "Bucket name", spellcheck: "false" })
+  const list = later(async (signal) => {
+    let all
+    try { all = await api.buckets(signal) } catch (e) {
+      if (e.code !== "AccessDenied") throw e
+      // A key for one bucket often can't list them all.
+      return h("form.card", { onsubmit: (x) => { x.preventDefault(); if (open.value.trim()) location.hash = at("b", open.value.trim()) } },
+        h("p", null, "Your key isn't allowed to list all buckets. You can still open one by its name."), h("div.row", null, open, h("button.main", { type: "submit" }, "Open")))
+    }
+    return table(["Name", "Created", ""], all.map((b) => row(h("a", { href: at("b", b.name) }, b.name), time(b.created),
+      h("td.end", null, button("Delete", () => drop(b.name, list.reload), { "aria-label": `Delete ${b.name}` })))), "There are no buckets yet. Create one to store your first object.")
+  }, c.signal)
+  return [head("Buckets", button("Create bucket", () => create(list.reload), { kind: "main" })), list]
+}
+
+async function create(done) {
+  const name = h("input", { required: true, minlength: "3", maxlength: "63", pattern: "[a-z0-9][a-z0-9.\\-]*[a-z0-9]", spellcheck: "false", autocapitalize: "none", title: "Small letters, digits, dots and hyphens" })
+  const versioned = h("input", { type: "checkbox" })
+  const locks = h("input", { type: "checkbox", onchange: () => { if (locks.checked) versioned.checked = true; versioned.disabled = locks.checked } })
+  const made = await dialog("Create a bucket", [
+    field("Name", name, "3 to 63 small letters, digits, dots and hyphens"),
+    check("Keep old versions", versioned, "Deleted and replaced objects can be brought back. They keep using space."),
+    check("Allow locking objects", locks, "Needed for retention and legal holds. Can only be chosen now."),
+  ], {
+    yes: "Create bucket",
+    act: async () => {
+      await api.call("PUT", api.objectPath(name.value), { headers: locks.checked ? { "x-amz-bucket-object-lock-enabled": "true" } : {} })
+      if (versioned.checked && !locks.checked) {
+        try { await api.putSetting(name.value, "versioning", versioningXml("Enabled")) } catch (e) { throw new Error(`The bucket is there, but old versions aren't kept: ${e.message}`) }
+      }
+    },
+  })
+  if (made) note(`Created ${name.value}`)
+  done()
+}
+const versioningXml = (status) => `<VersioningConfiguration><Status>${status}</Status></VersioningConfiguration>`
+
+async function drop(name, done) {
+  const typed = h("input", { required: true, spellcheck: "false", autocapitalize: "none" })
+  const gone = await confirm(`Delete ${name}?`, [h("p", null, "Only an empty bucket can be deleted. Its settings go with it."), field("Type the bucket's name to confirm", typed)], "Delete bucket", async () => {
+    if (typed.value !== name) throw new Error("That isn't the bucket's name.")
+    try { await api.call("DELETE", api.objectPath(name)) } catch (e) {
+      throw e.code === "BucketNotEmpty" ? new Error("The bucket isn't empty. Delete its objects first, old versions and unfinished uploads included.") : e
+    }
+  })
+  if (gone) { note(`Deleted ${name}`); done() }
+}
+
+export function bucketPage(c, bucket, view, content) {
+  return [h("nav.trail", { "aria-label": "Where you are" }, h("a", { href: "#/buckets" }, "Buckets")), head(bucket),
+    tabs([["Objects", at("b", bucket), view === "objects"], ["Versions", at("v", bucket), view === "versions"], ["Unfinished uploads", at("p", bucket), view === "unfinished"], ["Settings", at("s", bucket), view === "settings"]]), content]
+}
+
+export function unfinishedPage(c, bucket) {
+  const list = later(async (signal) => {
+    const all = []
+    let more = {}
+    while (more) {
+      const x = await api.xml("GET", api.objectPath(bucket), { signal, query: { uploads: "", "encoding-type": "url", ...more } })
+      for (const u of api.all(x, "Upload")) all.push({ name: api.nameOfListed(api.leaf(u, "Key")), id: api.leaf(u, "UploadId"), begun: api.leaf(u, "Initiated") })
+      more = api.leaf(x.documentElement, "IsTruncated") === "true" && all.length < 5000 ? { "key-marker": { enc: api.nameOfListed(api.leaf(x.documentElement, "NextKeyMarker")) }, "upload-id-marker": api.leaf(x.documentElement, "NextUploadIdMarker") } : null
+    }
+    const stop = (u) => api.call("DELETE", api.objectPath(bucket, u.name), { query: { uploadId: u.id } })
+    return [h("p.hint", null, "Large files arrive in parts. Uploads that never ended keep using space until they are removed."),
+      all.length > 1 && button(`Remove all ${all.length}`, () => confirm("Remove all unfinished uploads?", "Uploads that are still running will fail.", "Remove all", async () => { for (const u of all) await stop(u) }).then(list.reload)),
+      table(["Object", "Begun", ""], all.map((u) => row(api.nameText(u.name), time(u.begun), h("td.end", null, button("Remove", () => stop(u).then(list.reload))))), "No uploads are unfinished.")]
+  }, c.signal)
+  return list
+}
+
+// ---- settings
+
+const RULES = {
+  lifecycle: ["Lifecycle rules", "Delete objects, old versions and unfinished uploads by age.", `<LifecycleConfiguration>
+  <Rule>
+    <ID>clean-up</ID>
+    <Status>Enabled</Status>
+    <Filter><Prefix>tmp/</Prefix></Filter>
+    <Expiration><Days>30</Days></Expiration>
+    <AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+  </Rule>
+</LifecycleConfiguration>`],
+  cors: ["Access from web pages (CORS)", "Which other sites may read or write this bucket from a browser.", `<CORSConfiguration>
+  <CORSRule>
+    <AllowedOrigin>https://app.example.com</AllowedOrigin>
+    <AllowedMethod>GET</AllowedMethod>
+    <AllowedHeader>*</AllowedHeader>
+    <MaxAgeSeconds>3600</MaxAgeSeconds>
+  </CORSRule>
+</CORSConfiguration>`],
+  encryption: ["Encryption", "Encrypt new objects, even if the client doesn't ask for it. The server needs a key file for this.", `<ServerSideEncryptionConfiguration>
+  <Rule>
+    <ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault>
+  </Rule>
+</ServerSideEncryptionConfiguration>`],
+  "object-lock": ["Default retention", "How long new objects can't be deleted. Only for buckets that were created with locking.", `<ObjectLockConfiguration>
+  <ObjectLockEnabled>Enabled</ObjectLockEnabled>
+  <Rule>
+    <DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention>
+  </Rule>
+</ObjectLockConfiguration>`],
+}
+
+export function settingsPage(c, bucket) {
+  return [versioning(c, bucket), access(c, bucket), tagsCard(c, bucket), Object.entries(RULES).map(([name, [title, about, sample]]) => ruleCard(c, bucket, name, title, about, sample))]
+}
+const card = (title, about, ...rest) => h("section.card", null, h("h2", null, title), h("p.hint", null, about), rest)
+
+function versioning(c, bucket) {
+  const box = later(async (signal) => {
+    const x = await api.setting(bucket, "versioning", signal)
+    const now = /<Status>Enabled</.test(x) ? "on" : /<Status>Suspended</.test(x) ? "paused" : "off"
+    const set = (status) => api.putSetting(bucket, "versioning", versioningXml(status)).then(box.reload)
+    return h("div.row", null, tag(now === "on" ? "On" : now === "paused" ? "Paused" : "Off", now === "on" ? "good" : ""),
+      now === "on" ? button("Pause", () => confirm("Stop keeping old versions?", "Versions that exist already stay. From now on, replaced and deleted objects are gone.", "Pause", () => api.putSetting(bucket, "versioning", versioningXml("Suspended"))).then(box.reload)) : button("Turn on", () => set("Enabled")))
+  }, c.signal)
+  return card("Old versions", "While this is on, deleted and replaced objects can be brought back.", box)
+}
+
+const BLOCKS = ["BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"]
+function access(c, bucket) {
+  const box = later(async (signal) => {
+    const [policy, block] = await Promise.all([api.setting(bucket, "policy", signal), api.setting(bucket, "publicAccessBlock", signal)])
+    const open = policy !== null && /<IsPublic>true</.test((await api.setting(bucket, "policyStatus", signal)) ?? "")
+    const blocked = BLOCKS.slice(2).every((b) => new RegExp(`<${b}>true<`).test(block ?? ""))
+    const setBlock = async (on) => {
+      if (on) await api.putSetting(bucket, "publicAccessBlock", `<PublicAccessBlockConfiguration>${BLOCKS.map((b) => `<${b}>true</${b}>`).join("")}</PublicAccessBlockConfiguration>`)
+      else await api.dropSetting(bucket, "publicAccessBlock")
+      box.reload()
+    }
+    const sample = JSON.stringify({ Version: "2012-10-17", Statement: [{ Effect: "Allow", Principal: "*", Action: ["s3:GetObject"], Resource: [`arn:aws:s3:::${bucket}/public/*`] }] }, null, 2)
+    return [h("div.row", null, tag(open && !blocked ? "Public" : "Not public", open && !blocked ? "bad" : "good"), blocked && tag("Public access blocked", "good")),
+      h("div.row", null, button(policy === null ? "Add a policy" : "Edit policy", () => edit(`Policy of ${bucket}`, policy === null ? sample : pretty(policy), (x) => api.putSetting(bucket, "policy", x), policy === null).then(box.reload)),
+        policy !== null && button("Remove policy", () => confirm("Remove the policy?", "Access that only this policy gives ends at once.", "Remove", () => api.dropSetting(bucket, "policy")).then(box.reload)),
+        blocked ? button("Allow public policies", () => confirm("Allow public policies?", "A policy may then open this bucket to everyone.", "Allow", () => setBlock(false))) : button("Block public access", () => setBlock(true)))]
+  }, c.signal)
+  return card("Who may use it", "Users have their own policies. A bucket policy can let in others, or keep some out.", box)
+}
+export const pretty = (json) => { try { return JSON.stringify(JSON.parse(json), null, 2) } catch { return json } }
+
+export function edit(title, text, act, isNew, hint) {
+  const area = h("textarea.code", { rows: "16", spellcheck: "false", "aria-label": title })
+  area.value = text
+  return dialog(title, [isNew && h("p.hint", null, "This is an example. Change it before you save."), hint && h("p.hint", null, hint), area], { wide: true, act: async () => { await act(area.value.trim()); note("Saved") } })
+}
+
+function ruleCard(c, bucket, name, title, about, sample) {
+  const box = later(async (signal) => {
+    const now = await api.setting(bucket, name, signal)
+    const set = now !== null && now.trim() !== ""
+    return [set && h("pre", null, indent(now)), h("div.row", null, button(set ? "Edit" : "Set up", () => edit(title, set ? indent(now) : sample, (x) => api.putSetting(bucket, name, x), !set).then(box.reload)),
+      set && name !== "object-lock" && button("Remove", () => confirm(`Remove: ${title}?`, "This takes effect at once.", "Remove", () => api.dropSetting(bucket, name)).then(box.reload)))]
+  }, c.signal)
+  return card(title, about, box)
+}
+function indent(xml) {
+  const x = new DOMParser().parseFromString(xml, "application/xml")
+  if (x.querySelector("parsererror")) return xml
+  const line = (e, deep) => {
+    const pad = "  ".repeat(deep)
+    if (!e.children.length) return `${pad}<${e.localName}>${api.escape(e.textContent)}</${e.localName}>`
+    return `${pad}<${e.localName}>\n${Array.from(e.children, (k) => line(k, deep + 1)).join("\n")}\n${pad}</${e.localName}>`
+  }
+  return line(x.documentElement, 0)
+}
+
+// ---- tags, of buckets and of objects
+
+function tagsCard(c, bucket) {
+  const box = later(async (signal) => {
+    const now = readTags(await api.setting(bucket, "tagging", signal))
+    return tagEditor(now, async (tags) => {
+      if (tags.length) await api.putSetting(bucket, "tagging", tagsXml(tags))
+      else await api.dropSetting(bucket, "tagging")
+      box.reload()
+    })
+  }, c.signal)
+  return card("Tags", "Names and values of your own, for example to sort costs.", box)
+}
+export const readTags = (xml) => (xml ? api.all(new DOMParser().parseFromString(xml, "application/xml"), "Tag").map((t) => [api.leaf(t, "Key"), api.leaf(t, "Value")]) : [])
+export const tagsXml = (tags) => `<Tagging><TagSet>${tags.map(([k, v]) => `<Tag><Key>${api.escape(k)}</Key><Value>${api.escape(v)}</Value></Tag>`).join("")}</TagSet></Tagging>`
+
+export function tagEditor(tags, save) {
+  const rows = h("div.tags")
+  const add = (k = "", v = "") => {
+    const line = h("div.row", null, h("input", { type: "text", value: k, placeholder: "Name", "aria-label": "Tag name", maxlength: "128" }), h("input", { type: "text", value: v, placeholder: "Value", "aria-label": "Tag value", maxlength: "256" }), h("button.plain", { type: "button", "aria-label": "Remove tag", onclick: () => line.remove() }, "×"))
+    rows.append(line)
+  }
+  tags.forEach(([k, v]) => add(k, v))
+  return [rows, h("div.row", null, button("Add tag", () => add()), button("Save tags", async () => {
+    await save(Array.from(rows.children, (l) => Array.from(l.querySelectorAll("input"), (i) => i.value)).filter(([k]) => k))
+    note("Tags saved")
+  }))]
+}
+"##
+
+priv const CLUSTER_JS: str = r##"// Health, machines, disks, jobs and settings of the cluster, over the admin commands of docs/build-plan.md.
+import * as api from "./api.js"
+import { button, confirm, count, dialog, field, fill, h, head, later, meter, note, num, pick, row, secret, size, span, table, tag, time } from "./ui.js"
+
+const EVERY = 5000
+
+// Like `later`, and then again every few seconds while somebody looks at the page. A failure later on leaves the last
+// answer on the page and says how old it is, because "all is well" from ten minutes ago must not look current.
+function live(c, load) {
+  const box = later(async (signal) => {
+    let good = Date.now()
+    const inner = h("div", null, await load(signal))
+    const stale = h("p.wrong", { role: "alert", hidden: true })
+    const again = async () => {
+      if (signal.aborted) return
+      const typing = inner.contains(document.activeElement) && document.activeElement.matches("input, select, textarea")
+      if (!document.hidden && !document.querySelector("dialog") && !typing) {
+        try {
+          const now = await load(signal)
+          if (signal.aborted) return
+          // The page changes only if something did, so that focus and marked text stay.
+          const next = h("div", null, now)
+          if (next.innerHTML !== inner.innerHTML) fill(inner, ...next.childNodes)
+          good = Date.now()
+          stale.hidden = true
+        } catch (e) {
+          if (signal.aborted) return
+          stale.textContent = `This is ${span((Date.now() - good) / 1000)} old. ${e.message}`
+          stale.hidden = false
+        }
+      }
+      setTimeout(again, EVERY)
+    }
+    setTimeout(again, EVERY)
+    return [stale, inner]
+  }, c.signal)
+  return box
+}
+
+const missing = (what) => (e) => {
+  if (e.status === 501) throw new Error(`This server can't show ${what} yet.`)
+  throw e
+}
+
+// Every job is tried first. The server says what it would do, or why not, and only then can it be started.
+async function job(title, command, args, yes, done, kind = "main") {
+  const plan = await api.admin(command, { ...args, "dry-run": "true" })
+  const facts = plan.move_bytes === undefined ? null : h("dl", null, h("dt", null, "Data to move"), h("dd", null, size(plan.move_bytes)), h("dt", null, "Takes about"), h("dd", null, span(plan.seconds)),
+    h("dt", null, "Lost machines that cost nothing"), h("dd", null, `${plan.promise_before} now, ${plan.promise_during} during the job, ${plan.promise_after} after it`))
+  const ok = await confirm(title, [h("p", null, plan.note), facts, plan.promise_during < plan.promise_before && h("p.wrong", null, "Protection is lower until the job ends.")], yes, () => api.admin(command, args), kind)
+  if (ok) { note("Started"); done?.() }
+}
+
+const HEALTH = { ok: ["Healthy", "good"], working: ["Working", "busy"], trouble: ["Needs you", "bad"] }
+
+export function overviewPage(c) {
+  return [head("Overview"), live(c, async (signal) => {
+    const s = await api.admin("status", {}, signal).catch(missing("its health"))
+    const [label, kind] = HEALTH[s.health] ?? [s.health, "bad"]
+    const fact = (name, value, more) => h("div.card.fact", null, h("span.label", null, name), h("strong", null, value), more && h("span.hint", null, more))
+    return [h(`section.card.state.${kind}`, null, h("div.row", null, tag(label, kind), h("strong", null, s.line)), s.todo.length > 0 && h("ul", null, s.todo.map((t) => h("li", null, t)))),
+      h("div.facts", null,
+        fact("Machines", `${s.up} of ${s.machines} up`, s.machines > 1 && `${s.leader} leads`),
+        fact("Protection", s.promise === 0 ? "No lost machine" : `${count(s.promise, "lost machine")}`, s.promise === 0 ? "Losing a machine can cost objects" : "can't cost a confirmed object"),
+        fact("How data is kept", s.code, s.can_heal ? "Can make up for a lost machine by itself" : "A lost machine must be replaced"),
+        fact("Data on the move", s.groups_moving === 0 ? "None" : `${s.groups_moving} of ${count(s.groups, "group")}`)),
+      h("section.card", null, h("h2", null, "Space"), meter(s.used_bytes, s.size_bytes, "Space used"), h("p", null, `${size(s.used_bytes)} of ${size(s.size_bytes)} on disks used`), h("p.hint", null, `Room for ${size(s.usable_bytes)} of objects in all. Protection takes the rest. New data is refused at 80%.`))]
+  })]
+}
+
+const STATE = { up: "good", down: "bad", out: "bad", leaving: "busy", waiting: "busy", blank: "" }
+
+export function machinesPage(c) {
+  const box = live(c, async (signal) => {
+    const [machines, disks, tokens] = await Promise.all([api.admin("machine.list", {}, signal), api.admin("disk.list", {}, signal), api.admin("token.list", {}, signal).catch((e) => { if (e.name === "AbortError") throw e; return [] })]).catch(missing("its machines"))
+    const again = () => box.reload()
+    return [h("section.card", null, h("h2", null, "Machines"), table(["Name", "State", "Address", "Zone", "Release", ">Disks", ""], machines.map((m) => row([m.name, m.leader && [" ", tag("Leader")], m.voter && !m.leader && [" ", tag("Voter")]],
+      [tag(m.state, STATE[m.state]), m.state === "down" && h("div.hint", null, `Silent for ${span(m.silent_seconds)}`)], h("span.code", null, m.address), m.zone, m.release, num(m.disks),
+      h("td.end", null, m.state === "up" && button("Stop", () => job(`Stop ${m.name}?`, "machine.stop", { machine: m.name }, "Stop machine", again, "danger")),
+        m.state !== "leaving" && machines.length > 1 && [button("Replace", () => replace(m, machines, again)),
+          m.state === "down" ? button("Remove for good", () => job(`Remove ${m.name} for good?`, "machine.remove", { machine: m.name, dead: "true" }, "Remove machine", again, "danger")) : button("Remove", () => job(`Remove ${m.name}?`, "machine.remove", { machine: m.name }, "Remove machine", again, "danger"))]))))),
+    h("section.card", null, h("h2", null, "Disks"), table(["Disk", "Machine", "State", "Used", ">Damaged parts", ">Delay", ""], disks.map((d) => row([h("span.code", null, d.path), h("div.hint", null, `Number ${d.id}`, d.serial && `, serial ${d.serial}`)], d.machine,
+      [tag(d.state, STATE[d.state]), d.shards_moving > 0 && h("div.hint", null, `${d.shards_moving} parts still to move away`)], [meter(d.used_bytes, d.size_bytes, `Space used on disk ${d.id}`), h("div.hint", null, `${size(d.used_bytes)} of ${size(d.size_bytes)}`)], num(d.damaged), num(`${d.slow_ms} ms`),
+      h("td.end", null, d.state === "up" && button("Empty and swap", () => job(`Empty disk ${d.id} on ${d.machine}?`, "disk.replace", { disk: String(d.id) }, "Empty disk", again)),
+        d.state === "out" && button("Erase and reuse", () => job(`Erase ${d.path} on ${d.machine}?`, "disk.wipe", { disk: String(d.id) }, "Erase disk", again, "danger"))))))),
+    h("section.card", null, h("h2", null, "Join tokens"), h("p.hint", null, "A new machine needs a token to join. It works for one hour."), table(["Token", ">Machines left", "Works until", ""], tokens.map((t) => row(h("span.code", null, t.token), num(t.left), time(t.until_ms), h("td.end", null, button("Drop", () => api.admin("token.drop", { token: t.token }).then(again))))), "No token is open."),
+      button("Add a machine", () => addMachine().then(again)))]
+  })
+  return [head("Machines and disks"), box]
+}
+
+async function addMachine() {
+  const n = h("input", { type: "number", min: "1", max: "1000", value: "1", required: true })
+  let made
+  await dialog("Add machines", field("How many", n, "One token can let in several machines."), { yes: "Create token", act: async () => { made = await api.admin("token.create", { count: n.value }) } })
+  if (made) await dialog("Start the new machine with this token", [h("p", null, h("strong", null, "Copy it now."), " It is never shown again, and whoever has it can join."), secret("Token", made.token), h("pre", null, "s0 server --data /mnt/disk1 --join TOKEN")], { yes: "", no: "I have copied it" })
+}
+
+async function replace(m, machines, done) {
+  const free = machines.filter((x) => x.id !== m.id && x.state === "up")
+  if (!free.length) throw new Error("There is no other machine that is up. Add the new one first.")
+  const other = pick(free.map((x) => [x.name, x.name]), free[free.length - 1].name)
+  if (await dialog(`Replace ${m.name}`, field("With", other, "The new machine must have joined already."), { yes: "Look what happens" })) await job(`Replace ${m.name} with ${other.value}?`, "machine.replace", { machine: m.name, with: other.value }, "Replace machine", done, "danger")
+}
+
+export function jobsPage(c) {
+  const box = live(c, async (signal) => {
+    const jobs = await api.admin("job.list", {}, signal).catch(missing("its jobs"))
+    return table(["Job", "Progress", ""], jobs.map((j) => row([j.what, j.paused && [" ", tag("Paused")], j.note && h("div.hint", null, j.note)], j.total > 0 ? progress(j) : "Running",
+      h("td.end", null, button("Cancel", () => job(`Cancel: ${j.what}?`, "job.cancel", { job: String(j.id) }, "Cancel job", () => box.reload(), "danger"))))), "No jobs are running.")
+  })
+  return [head("Jobs", button("Check all data", () => job("Read and compare all stored data?", "scrub.start", {}, "Start", () => box.reload()))), box]
+}
+const progress = (j) => { const share = Math.floor((j.done / j.total) * 100); return [h("progress", { max: 100, value: share, "aria-label": `Progress of ${j.what}` }), h("div.hint", null, `${share}%`)] }
+
+const ABOUT = {
+  promise: "How many machines may be lost at once without losing an object. Empty: as many as the number of machines allows.",
+  code: "How new data is spread: 4+4 or 8+4. Empty: chosen by the number of machines.",
+  "repair-limit": "Most bytes per second and machine for rebuilding lost data.",
+  "rebalance-limit": "Most bytes per second and machine for spreading data evenly.",
+  "rebalance-paused": "1 stops spreading data evenly. Repairs go on.",
+  "upgrade-hold": "1 keeps new formats off after an upgrade, so that you can still go back.",
+}
+
+export function settingsOfCluster(c) {
+  const box = later(async (signal) => {
+    const [all, up] = await Promise.all([api.admin("config.get", {}, signal), api.admin("upgrade.status", {}, signal)]).catch(missing("its settings"))
+    return [h("section.card", null, table(["Setting", "Value", ""], all.map((s) => row([h("span.code", null, s.name), h("div.hint", null, ABOUT[s.name] ?? "")], s.value || h("span.hint", null, "not set"), h("td.end", null, button("Change", async () => {
+      const value = h("input", { type: "text", value: s.value, spellcheck: "false" })
+      if (await dialog(s.name, field("Value", value, ABOUT[s.name]), { yes: "Look what happens" })) await job(`Change ${s.name}?`, "config.set", { name: s.name, value: value.value.trim() }, "Change", () => box.reload())
+    })))))),
+    h("section.card", null, h("h2", null, "Release"), h("p", null, up.note + "."), up.new_formats_at_ms > 0 && !up.held && h("p", null, "New formats go on at ", time(up.new_formats_at_ms), "."), table(["Machine", "Release"], up.releases.map((r) => row(r.name, r.value))))]
+  }, c.signal)
+  return [head("Cluster settings"), box]
+}
+"##
+
+priv const ICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1d5fd1"/><g fill="none" stroke="#fff" stroke-width="2.6"><ellipse cx="16" cy="9.5" rx="8" ry="3"/><path d="M8 9.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M8 16c0 1.7 3.6 3 8 3s8-1.3 8-3"/></g></svg>
+"##
+
+priv const INDEX_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>s0 console</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<div id="app"><noscript>The console needs JavaScript.</noscript></div>
+<div id="notes" popover="manual" role="status" aria-live="polite"></div>
+</body>
+</html>
+"##
+
+priv const MAIN_JS: str = r##"// Signing in, the frame around every page, and which page an address shows.
+import * as api from "./api.js"
+import { button, field, fill, h, note } from "./ui.js"
+import { bucketPage, bucketsPage, settingsPage, unfinishedPage } from "./buckets.js"
+import { busyUploads, objectsPage } from "./objects.js"
+import { groupsPage, policiesPage, userPage, usersPage } from "./users.js"
+import { jobsPage, machinesPage, overviewPage, settingsOfCluster } from "./cluster.js"
+
+const app = document.getElementById("app")
+let who = ""
+let leaving = new AbortController()
+
+// First part of the address after `#/`, the page, and its place in the menu.
+const PAGES = {
+  "": [overviewPage, ""],
+  machines: [machinesPage, "machines"],
+  jobs: [jobsPage, "jobs"],
+  cluster: [settingsOfCluster, "cluster"],
+  buckets: [bucketsPage, "buckets"],
+  b: [(c, bucket, name) => bucketPage(c, bucket, "objects", objectsPage(c, bucket, name, false)), "buckets"],
+  v: [(c, bucket, name) => bucketPage(c, bucket, "versions", objectsPage(c, bucket, name, true)), "buckets"],
+  p: [(c, bucket) => bucketPage(c, bucket, "unfinished", unfinishedPage(c, bucket)), "buckets"],
+  s: [(c, bucket) => bucketPage(c, bucket, "settings", settingsPage(c, bucket)), "buckets"],
+  users: [(c, name) => (name ? userPage(c, name) : usersPage(c)), "users"],
+  groups: [groupsPage, "users"],
+  policies: [policiesPage, "users"],
+}
+const MENU = [["", "Overview"], ["buckets", "Buckets"], ["users", "Users"], ["machines", "Machines and disks"], ["jobs", "Jobs"], ["cluster", "Cluster settings"]]
+
+function show() {
+  leaving.abort()
+  if (!api.signedIn()) return showSignIn()
+  leaving = new AbortController()
+  const [page = "", first = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/")
+  const [make, place] = PAGES[page] ?? PAGES[""]
+  const main = h("main", { id: "main", tabindex: "-1" })
+  fill(app, h("a.skip", { href: "#main", onclick: (e) => { e.preventDefault(); main.focus() } }, "Skip to content"),
+    h("aside", null, h("a.brand", { href: "#/" }, h("img", { src: "icon.svg", alt: "", width: "26", height: "26" }), "s0"),
+      h("nav", { "aria-label": "Main" }, MENU.map(([to, label]) => h("a", { href: `#/${to}`, "aria-current": to === place ? "page" : undefined }, label))),
+      h("div.who", null, h("span", { title: who }, who), button("Sign out", () => leave()))),
+    main)
+  let name = first
+  try { name = decodeURIComponent(first) } catch { /* shown as it is */ }
+  fill(main, make({ signal: leaving.signal, refresh: show, who }, name, rest.join("/")))
+  document.title = `${main.querySelector("h1")?.textContent ?? "s0"} · s0 console`
+}
+
+function leave(why) {
+  if (busyUploads() && !window.confirm("Files are still uploading. Sign out and stop them?")) return
+  api.signOut()
+  who = ""
+  // The reload clears whatever the pages still hold in memory, such as a new user's secret.
+  if (why) { showSignIn(why) } else location.reload()
+}
+
+function showSignIn(why) {
+  const access = h("input", { name: "username", autocomplete: "username", required: true, spellcheck: "false", autocapitalize: "none" })
+  const secret = h("input", { name: "password", type: "password", autocomplete: "current-password", required: true })
+  const wrong = h("p.wrong", { role: "alert", hidden: !why }, why)
+  const go = h("button.main", { type: "submit" }, "Sign in")
+  const form = h("form.card", null, h("img", { src: "icon.svg", alt: "", width: "44", height: "44" }), h("h1", null, "Sign in to s0"),
+    field("Access key", access), field("Secret key", secret), wrong, go,
+    h("p.hint", null, "Your secret key stays in this tab. Reloading the page signs you out."))
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault()
+    go.disabled = true
+    wrong.hidden = true
+    api.signIn(access.value.trim(), secret.value)
+    try {
+      const me = await api.sts("GetCallerIdentity")
+      const arn = api.all(me, "Arn")[0]?.textContent ?? ""
+      who = arn.endsWith(":root") ? "root" : arn.split("/").pop() || access.value
+      show()
+    } catch (x) {
+      api.signOut()
+      wrong.textContent = ["InvalidClientTokenId", "InvalidAccessKeyId", "SignatureDoesNotMatch"].includes(x.code) ? "This access key and secret key don't fit together." : x.message
+      wrong.hidden = false
+      go.disabled = false
+    }
+  })
+  fill(app, h("main.signin", null, form))
+  document.title = "Sign in · s0 console"
+  access.focus()
+}
+
+window.addEventListener("hashchange", show)
+window.addEventListener("beforeunload", (e) => { if (busyUploads()) e.preventDefault() })
+window.addEventListener("unhandledrejection", (e) => { if (e.reason?.name !== "AbortError") note(e.reason?.message ?? "Something went wrong", true) })
+show()
+"##
+
+priv const OBJECTS_JS: str = r##"// The objects of a bucket: looking around, uploading, and everything about one object.
+import * as api from "./api.js"
+import { crc32 } from "./sign.js"
+import { button, confirm, count, dialog, field, fill, h, later, note, num, pick, problem, row, secret, size, span, table, tag, time } from "./ui.js"
+import { readTags, tagEditor, tagsXml } from "./buckets.js"
+
+export function objectsPage(c, bucket, prefix, old) {
+  const here = (p) => `#/${old ? "v" : "b"}/${encodeURIComponent(bucket)}/${p}`
+  const steps = prefix.split("/")
+  const last = steps.pop()
+  const trail = h("nav.trail", { "aria-label": "Folder" }, h("a", { href: here("") }, "All objects"), steps.map((s, i) => [h("span", null, "/"), h("a", { href: here(steps.slice(0, i + 1).join("/") + "/") }, api.nameText(s) || "(no name)")]))
+  const folder = steps.length ? steps.join("/") + "/" : ""
+
+  const find = h("input", { type: "search", placeholder: "Name begins with…", "aria-label": "Name begins with", value: api.nameText(last), spellcheck: "false" })
+  const search = h("form.row", { onsubmit: (e) => { e.preventDefault(); location.hash = here(folder + api.nameOf(find.value)) } }, find, h("button", { type: "submit" }, "Find"))
+
+  const chosen = new Map()
+  const bar = h("div.row")
+  const body = h("tbody")
+  const more = h("div.row")
+  const empty = h("p.empty", { hidden: true }, prefix ? "Nothing here begins with this name." : old ? "This bucket has no versions." : "This bucket is empty. Drop files here to upload them.")
+  const every = h("input", { type: "checkbox", "aria-label": "Choose all shown", onchange: () => { body.querySelectorAll("input[type=checkbox]").forEach((b) => { if (b.checked !== every.checked) b.click() }) } })
+  const showBar = () => fill(bar, chosen.size > 0 && [button(`Delete ${count(chosen.size, "item")}`, () => dropMany(c, bucket, [...chosen.values()], old, reload), { kind: "danger" })])
+
+  const choose = (id, item, label) => h("input", { type: "checkbox", "aria-label": `Choose ${label}`, onchange: (e) => { if (e.target.checked) chosen.set(id, item); else chosen.delete(id); showBar() } })
+  const lines = (page) => [
+    ...page.folders.map((p) => {
+      const label = api.nameText(p.slice(folder.length))
+      return row(choose("/" + p, { folder: p }, label), h("a.folder", { href: here(p) }, label), old && "", num("–"), "")
+    }),
+    ...page.objects.map((o) => {
+      const label = api.nameText(o.name.slice(folder.length)) || "(this folder)"
+      return row(choose(o.name + "\n" + (o.version ?? ""), o, label), h("button.link", { type: "button", onclick: () => about(c, bucket, o, reload) }, label),
+        old && [o.latest && tag("Current", "good"), o.deleted && tag("Deleted here", "bad"), h("span.code", null, o.version === "null" ? "no version" : o.version)], num(o.deleted ? "–" : size(o.size)), time(o.modified))
+    }),
+  ]
+  async function load(token) {
+    const page = old ? await api.versions(bucket, { prefix, from: token }, c.signal) : await api.list(bucket, { prefix, token }, c.signal)
+    if (c.signal.aborted) return
+    body.append(...lines(page))
+    empty.hidden = body.children.length > 0
+    fill(more, page.next && button("Show more", () => load(page.next)))
+  }
+  async function reload() {
+    chosen.clear()
+    showBar()
+    every.checked = false
+    body.replaceChildren()
+    await load()
+  }
+  const box = later(async () => {
+    body.replaceChildren()
+    await load()
+    return [h("div.scroll", null, h("table", null, h("thead", null, h("tr", null, h("th.pick", null, every), h("th", null, "Name"), old && h("th", null, "Version"), h("th.num", null, "Size"), h("th", null, "Changed"))), body)), empty, more]
+  }, c.signal)
+
+  const files = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { uploadAll(bucket, folder, [...files.files].map((f) => [f.name, f]), done); files.value = "" } })
+  const whole = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: () => { uploadAll(bucket, folder, [...whole.files].map((f) => [f.webkitRelativePath || f.name, f]), done); whole.value = "" } })
+  const done = () => { if (!c.signal.aborted) reload().catch(problem) }
+  const area = h("div.drop", null, trail, h("div.row.tools", null, search, bar, h("span.gap"), !old && [button("Upload files", () => files.click(), { kind: "main" }), button("Upload folder", () => whole.click())]), files, whole, box)
+  if (!old) {
+    area.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); area.classList.add("over") } })
+    area.addEventListener("dragleave", (e) => { if (!area.contains(e.relatedTarget)) area.classList.remove("over") })
+    area.addEventListener("drop", async (e) => {
+      e.preventDefault()
+      area.classList.remove("over")
+      // Entries are gone after the first wait, so all are taken at once.
+      const entries = [...e.dataTransfer.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean)
+      try { uploadAll(bucket, folder, (await Promise.all(entries.map(walk))).flat(), done) } catch (x) { problem(x) }
+    })
+  }
+  return area
+}
+
+async function walk(entry) {
+  if (entry.isFile) return [[entry.fullPath.slice(1), await new Promise((ok, no) => entry.file(ok, no))]]
+  const reader = entry.createReader()
+  const out = []
+  // One call gives at most 100 entries.
+  for (;;) {
+    const some = await new Promise((ok, no) => reader.readEntries(ok, no))
+    if (!some.length) return out
+    for (const e of some) out.push(...(await walk(e)))
+  }
+}
+
+// ---- deleting
+
+async function dropMany(c, bucket, items, old, done) {
+  const objects = items.filter((i) => !i.folder)
+  for (const f of items.filter((i) => i.folder)) {
+    let token
+    do {
+      const page = old ? await api.versions(bucket, { prefix: f.folder, delimiter: "", from: token, max: 1000 }, c.signal) : await api.list(bucket, { prefix: f.folder, delimiter: "", token, max: 1000 }, c.signal)
+      objects.push(...page.objects)
+      token = page.next
+      if (objects.length > 100000) throw new Error("That is more than 100,000 objects. Use a lifecycle rule or the command line for so many.")
+    } while (token)
+  }
+  const kept = !old && /<Status>Enabled</.test((await api.setting(bucket, "versioning").catch(() => "")) ?? "")
+  const total = objects.reduce((n, o) => n + (o.size || 0), 0)
+  const bar = h("p.hint", { role: "status" })
+  let ended = 0
+  let failed = []
+  await confirm(`Delete ${count(objects.length, old ? "version" : "object")}?`, [
+    h("p", null, `${size(total)} in all. `, old ? "Versions can't be brought back." : kept ? "Their versions stay, so you can bring them back." : "They can't be brought back."),
+    h("ul.names", null, objects.slice(0, 5).map((o) => h("li", null, api.nameText(o.name))), objects.length > 5 && h("li", null, `and ${count(objects.length - 5, "other")}`)), bar,
+  ], old || !kept ? "Delete for good" : "Delete", async () => {
+    failed = await api.removeAll(bucket, objects, () => { bar.textContent = `${++ended} of ${objects.length}` })
+  })
+  if (failed.length) note(`${count(failed.length, "item")} couldn't be deleted. ${api.nameText(failed[0][0].name)}: ${failed[0][1].message}`, true)
+  else if (ended) note(`Deleted ${count(ended, old ? "version" : "object")}`)
+  if (ended) await done()
+}
+
+// ---- one object
+
+const PREVIEW = 2 * 1024 * 1024
+function about(c, bucket, o, done) {
+  const path = api.objectPath(bucket, o.name)
+  const query = { versionId: o.version }
+  const stop = new AbortController()
+  const name = api.nameText(o.name)
+  const file = name.split("/").pop() || "object"
+  // As a download only: shown in a tab, an HTML file would run with this address.
+  const saved = { "response-content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file).replace(/['()*]/g, (x) => "%" + x.charCodeAt(0).toString(16).toUpperCase())}` }
+  const close = () => d.close()
+
+  const facts = o.deleted ? h("p", null, "This marker hides the older versions. Remove it to bring the object back.") : later(async (signal) => {
+    const x = (await api.call("HEAD", path, { query, signal, headers: { "x-amz-checksum-mode": "ENABLED" } })).headers
+    const own = [...x].filter(([k]) => k.startsWith("x-amz-meta-"))
+    const sums = [...x].filter(([k]) => /^x-amz-checksum-(?!type)/.test(k))
+    const lines = [["Size", size(Number(x.get("content-length") ?? o.size))], ["Changed", time(x.get("last-modified"))], ["Type", x.get("content-type")], ["ETag", x.get("etag")?.replace(/"/g, "")],
+      ["Version", x.get("x-amz-version-id")], ["Encrypted", x.get("x-amz-server-side-encryption")], ["Expires", x.get("x-amz-expiration")],
+      ["Locked until", x.get("x-amz-object-lock-retain-until-date") && [time(x.get("x-amz-object-lock-retain-until-date")), ` (${x.get("x-amz-object-lock-mode").toLowerCase()})`]], ["Legal hold", x.get("x-amz-object-lock-legal-hold") === "ON" && "On"],
+      ...sums.map(([k, v]) => [k.slice(15).toUpperCase(), v]), ...own.map(([k, v]) => [k.slice(11), v])]
+    return h("dl", null, lines.filter(([, v]) => v).map(([k, v]) => [h("dt", null, k), h("dd", null, v)]))
+  }, stop.signal)
+
+  const view = h("div.view")
+  const kind = /\.(png|jpe?g|gif|webp|avif|svg|ico)$/i.exec(name) ? "picture" : /\.(txt|md|json|jsonl|csv|tsv|xml|ya?ml|toml|log|html?|css|js|ts|py|sh|sql|ini|conf|blood)$/i.exec(name) ? "text" : ""
+  const preview = async () => {
+    const whole = o.size <= PREVIEW
+    if (kind === "picture" && o.size > 8 * PREVIEW) throw new Error("The picture is too large to show here. Download it instead.")
+    const r = await api.call("GET", path, { query, signal: stop.signal, headers: kind === "text" && !whole ? { range: `bytes=0-${PREVIEW - 1}` } : {} })
+    if (kind === "text") return fill(view, h("pre", null, await r.text()), !whole && h("p.hint", null, `Only the first ${size(PREVIEW)} are shown.`))
+    const data = new Blob([await r.arrayBuffer()], { type: /\.svg$/i.test(name) ? "image/svg+xml" : (r.headers.get("content-type") ?? "") })
+    const url = URL.createObjectURL(data)
+    stop.signal.addEventListener("abort", () => URL.revokeObjectURL(url))
+    fill(view, h("img", { src: url, alt: file, onerror: () => fill(view, h("p.hint", null, "This isn't a picture that browsers can show.")) }))
+  }
+  const tagBox = !o.deleted && h("details", null, h("summary", null, "Tags"))
+  tagBox && tagBox.addEventListener("toggle", () => {
+    if (tagBox.open && tagBox.children.length === 1) tagBox.append(later(async (signal) => tagEditor(readTags(await (await api.call("GET", path, { signal, query: { tagging: "", ...query } })).text()), async (tags) => {
+      const xml = tagsXml(tags)
+      await api.call("PUT", path, { query: { tagging: "", ...query }, body: xml, headers: { "content-type": "application/xml" } })
+    }), stop.signal))
+  }, { once: false })
+
+  const makeCurrent = async () => {
+    await api.call("PUT", path, { headers: { "x-amz-copy-source": `${path}?versionId=${encodeURIComponent(o.version)}` } })
+    note(`${file} is current again`)
+    close()
+    await done()
+  }
+  const d = h("dialog.side", { "aria-labelledby": "object-title" }, h("header.head", null, h("h2", { id: "object-title" }, file), h("button.plain", { type: "button", "aria-label": "Close", onclick: close }, "×")),
+    h("p.hint.code", null, `${bucket}/${name}`),
+    h("div.row", null, !o.deleted && [
+      button("Download", () => h("a", { href: api.link(bucket, o.name, 300, { ...query, ...saved }), rel: "noopener noreferrer", download: file }).click(), { kind: "main" }),
+      button("Share", () => share(bucket, o, { ...query, ...saved })),
+      kind && button("Preview", preview)],
+    o.version && !o.latest && !o.deleted && button("Make current", makeCurrent),
+    button(o.deleted ? "Remove marker" : "Delete", async () => {
+      close()
+      if (!o.deleted) return dropMany(c, bucket, [o], Boolean(o.version), done)
+      await api.call("DELETE", path, { query })
+      note(o.latest ? `${file} is back` : "Marker removed")
+      await done()
+    }, { kind: o.deleted ? "main" : "danger" })), facts, view, tagBox)
+  d.addEventListener("close", () => { stop.abort(); d.remove() })
+  document.body.append(d)
+  d.showModal()
+}
+
+const TIMES = [["900", "15 minutes"], ["3600", "1 hour"], ["86400", "1 day"], ["604800", "7 days"]]
+async function share(bucket, o, query) {
+  const life = pick(TIMES, "3600", { onchange: () => make() })
+  const out = h("div")
+  const make = () => fill(out, secret("Link", api.link(bucket, o.name, Number(life.value), query)), h("p.hint", null, `Everyone with this link can download the object for ${span(Number(life.value))}. It ends sooner if you delete the key you are signed in with.`))
+  make()
+  await dialog("Share a download link", [field("Works for", life), out], { yes: "", no: "Close" })
+}
+
+// ---- uploading
+
+const PART = 16 * 1024 * 1024
+const queue = []
+let running = 0
+let panel = null
+export const busyUploads = () => queue.length > 0 || running > 0
+
+function uploadAll(bucket, folder, files, done) {
+  if (!files.length) return
+  if (!panel) {
+    panel = h("section.uploads", { "aria-label": "Uploads" }, h("header.head", null, h("h2", null, "Uploads"), h("button.plain", { type: "button", "aria-label": "Close", onclick: () => { if (busyUploads()) return note("Files are still uploading"); panel.remove(); panel = null } }, "×")), h("ul"))
+    document.body.append(panel)
+  }
+  for (const [path, file] of files) {
+    const u = { bucket, name: folder + api.nameOf(path.normalize("NFC")), file, stop: new AbortController(), replace: false, done, state: h("span.hint", null, "Waiting"), bar: h("progress", { max: 1, value: 0, "aria-label": path }), act: h("span") }
+    fill(u.act, button("Stop", () => { u.stop.abort(); const i = queue.indexOf(u); if (i >= 0) { queue.splice(i, 1); u.state.textContent = "Stopped"; fill(u.act) } }))
+    u.line = h("li", null, h("div.row", null, h("span.grow", { title: path }, path), u.act), u.bar, u.state)
+    panel.querySelector("ul").append(u.line)
+    queue.push(u)
+  }
+  next()
+}
+
+function next() {
+  while (running < 3 && queue.length) {
+    const u = queue.shift()
+    running++
+    send(u).then(() => { u.state.textContent = size(u.file.size); u.bar.value = 1; u.line.classList.add("done"); fill(u.act) }, (e) => {
+      const again = (label, replace) => fill(u.act, button(label, () => { u.replace ||= replace; u.stop = new AbortController(); fill(u.act); u.state.textContent = "Waiting"; queue.push(u); next() }))
+      if (e.name === "AbortError") { u.state.textContent = "Stopped"; again("Start again", false) }
+      else if (e.code === "PreconditionFailed" || e.code === "Exists") { u.state.textContent = "There is an object with this name already."; again("Replace it", true) }
+      else { u.state.textContent = e.message; u.state.classList.add("wrong"); again("Try again", false) }
+    }).finally(() => {
+      running--
+      next()
+      if (!busyUploads()) u.done()
+    })
+  }
+}
+
+// fetch can't tell how much was sent, so bodies go by XMLHttpRequest.
+function push(method, path, options, data, signal, sent) {
+  return new Promise((ok, no) => {
+    const r = api.prepare(method, path, { ...options, body: undefined, headers: { ...options.headers, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" } })
+    const x = new XMLHttpRequest()
+    x.open(method, r.url)
+    for (const [k, v] of Object.entries(r.headers)) x.setRequestHeader(k, v)
+    x.upload.onprogress = (e) => sent(e.loaded)
+    const stop = () => x.abort()
+    signal.addEventListener("abort", stop)
+    x.onloadend = () => {
+      signal.removeEventListener("abort", stop)
+      if (signal.aborted) return no(new DOMException("Stopped", "AbortError"))
+      if (x.status >= 200 && x.status < 300) return ok(x)
+      no(x.status ? api.refusal(x.status, x.responseText) : new api.Refused(0, "Unreachable", "The connection broke."))
+    }
+    x.send(data)
+  })
+}
+
+async function patiently(signal, work) {
+  for (let turn = 0; ; turn++) {
+    try { return await work() } catch (e) {
+      if (signal.aborted || turn === 4 || !(e.status === 0 || e.status >= 500) || e.code === "BrowserLimit") throw e
+      await new Promise((ok) => setTimeout(ok, 500 * 2 ** turn))
+    }
+  }
+}
+
+async function send(u) {
+  const { file, bucket, stop: { signal } } = u
+  const path = api.objectPath(bucket, u.name)
+  const type = file.type || "application/octet-stream"
+  const only = u.replace ? {} : { "if-none-match": "*" }
+  const show = (n) => { u.bar.value = file.size ? n / file.size : 1; u.state.textContent = `${size(n)} of ${size(file.size)}` }
+  const read = async (from, to) => {
+    try { return new Uint8Array(await file.slice(from, to).arrayBuffer()) } catch { throw new Error("The file can't be read. Was it changed or moved?") }
+  }
+  show(0)
+  if (file.size <= PART) {
+    const data = await read(0, file.size)
+    if (data.length !== file.size) throw new Error("The file changed while it was read.")
+    let retried = false
+    await patiently(signal, async () => {
+      try { await push("PUT", path, { headers: { "content-type": type, "x-amz-checksum-crc32": crc32(data), ...only } }, data, signal, show) } catch (e) {
+        // The first try may have arrived although its answer didn't. Then the object is ours.
+        if (retried && e.code === "PreconditionFailed" && (await sameObject(path, data, signal))) return
+        retried = true
+        throw e
+      }
+    })
+    return
+  }
+  if (!u.replace) {
+    const there = await api.call("HEAD", path, { signal }).then(() => true, (e) => { if (e.name === "AbortError") throw e; return false })
+    if (there) throw new api.Refused(412, "Exists", "")
+  }
+  const part = Math.max(PART, Math.ceil(file.size / 10000 / 1048576) * 1048576)
+  const parts = new Array(Math.ceil(file.size / part))
+  const made = await api.xml("POST", path, { signal, query: { uploads: "" }, headers: { "content-type": type, "x-amz-checksum-algorithm": "CRC32" } })
+  const id = api.leaf(made.documentElement, "UploadId")
+  try {
+    const gone = new Array(parts.length).fill(0)
+    let at = 0
+    const worker = async () => {
+      while (at < parts.length) {
+        const i = at++
+        const data = await read(i * part, Math.min(file.size, (i + 1) * part))
+        if (data.length !== Math.min(part, file.size - i * part)) throw new Error("The file changed while it was read.")
+        const sum = crc32(data)
+        const x = await patiently(signal, () => push("PUT", path, { query: { partNumber: i + 1, uploadId: id }, headers: { "x-amz-checksum-crc32": sum } }, data, signal, (n) => { gone[i] = n; show(gone.reduce((a, b) => a + b, 0)) }))
+        parts[i] = `<Part><PartNumber>${i + 1}</PartNumber><ETag>${api.escape(x.getResponseHeader("etag") ?? "")}</ETag><ChecksumCRC32>${sum}</ChecksumCRC32></Part>`
+      }
+    }
+    await Promise.all([worker(), worker(), worker()])
+    u.state.textContent = "Finishing"
+    // This one can answer 200 and still carry an error.
+    const end = await patiently(signal, () => api.xml("POST", path, { signal, query: { uploadId: id }, body: `<CompleteMultipartUpload>${parts.join("")}</CompleteMultipartUpload>`, headers: { "content-type": "application/xml", ...only } }))
+    if (end.documentElement.localName === "Error") throw new api.Refused(500, api.leaf(end.documentElement, "Code"), api.leaf(end.documentElement, "Message"))
+  } catch (e) {
+    u.stop.abort()
+    api.call("DELETE", path, { query: { uploadId: id } }).catch(() => {})
+    throw e
+  }
+}
+
+async function sameObject(path, data, signal) {
+  const x = (await api.call("HEAD", path, { signal, headers: { "x-amz-checksum-mode": "ENABLED" } })).headers
+  return x.get("x-amz-checksum-crc32") === crc32(data) && Number(x.get("content-length")) === data.length
+}
+"##
+
+priv const SIGN_JS: str = r##"// AWS Signature V4 and the checksums it needs. In plain JavaScript, because browsers offer crypto.subtle only over
+// HTTPS and on localhost, and s0 may also run on a private network without TLS.
+
+const text = new TextEncoder()
+export const bytes = (x) => (typeof x === "string" ? text.encode(x) : x)
+export const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("")
+export const base64 = (b) => btoa(String.fromCharCode(...b))
+
+const K = new Uint32Array(64)
+const START = new Uint32Array(8)
+{
+  // The first bits of the cube and square roots of the first primes.
+  const part = (x) => ((x - Math.floor(x)) * 4294967296) | 0
+  let n = 0
+  for (let p = 2; n < 64; p++) {
+    let prime = true
+    for (let d = 2; d * d <= p; d++) if (p % d === 0) prime = false
+    if (!prime) continue
+    if (n < 8) START[n] = part(Math.sqrt(p))
+    K[n++] = part(Math.cbrt(p))
+  }
+}
+
+export function sha256(input) {
+  const data = bytes(input)
+  const size = ((data.length + 8) >> 6) * 64 + 64
+  const all = new Uint8Array(size)
+  all.set(data)
+  all[data.length] = 128
+  const view = new DataView(all.buffer)
+  view.setUint32(size - 8, Math.floor(data.length / 536870912))
+  view.setUint32(size - 4, (data.length << 3) >>> 0)
+  const h = new Uint32Array(START)
+  const w = new Uint32Array(64)
+  const turn = (x, n) => (x >>> n) | (x << (32 - n))
+  for (let at = 0; at < size; at += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(at + i * 4)
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15]
+      const b = w[i - 2]
+      w[i] = w[i - 16] + (turn(a, 7) ^ turn(a, 18) ^ (a >>> 3)) + w[i - 7] + (turn(b, 17) ^ turn(b, 19) ^ (b >>> 10))
+    }
+    let [a, b, c, d, e, f, g, k] = h
+    for (let i = 0; i < 64; i++) {
+      const t = (k + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0
+      const u = ((turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0
+      k = g; g = f; f = e; e = (d + t) | 0; d = c; c = b; b = a; a = (t + u) | 0
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k
+  }
+  const out = new Uint8Array(32)
+  const o = new DataView(out.buffer)
+  h.forEach((x, i) => o.setUint32(i * 4, x))
+  return out
+}
+
+export function hmac(key, message) {
+  let k = bytes(key)
+  if (k.length > 64) k = sha256(k)
+  const m = bytes(message)
+  const inner = new Uint8Array(64 + m.length).fill(0x36, 0, 64)
+  const outer = new Uint8Array(96).fill(0x5c, 0, 64)
+  k.forEach((x, i) => { inner[i] ^= x; outer[i] ^= x })
+  inner.set(m, 64)
+  outer.set(sha256(inner), 64)
+  return sha256(outer)
+}
+
+const CRC = Array.from({ length: 8 }, () => new Uint32Array(256))
+for (let i = 0; i < 256; i++) {
+  let c = i
+  for (let j = 0; j < 8; j++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1
+  CRC[0][i] = c
+}
+for (let i = 0; i < 256; i++) for (let t = 1; t < 8; t++) CRC[t][i] = (CRC[t - 1][i] >>> 8) ^ CRC[0][CRC[t - 1][i] & 255]
+
+// CRC32 as S3 sends it: four bytes in base64.
+export function crc32(b) {
+  const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC
+  let c = -1
+  let i = 0
+  for (; i + 8 <= b.length; i += 8) {
+    c ^= b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)
+    c = t7[c & 255] ^ t6[(c >>> 8) & 255] ^ t5[(c >>> 16) & 255] ^ t4[c >>> 24] ^ t3[b[i + 4]] ^ t2[b[i + 5]] ^ t1[b[i + 6]] ^ t0[b[i + 7]]
+  }
+  for (; i < b.length; i++) c = (c >>> 8) ^ t0[(c ^ b[i]) & 255]
+  c = ~c
+  return base64(new Uint8Array([c >>> 24, c >>> 16, c >>> 8, c]))
+}
+
+// Percent-encodes everything but A-Z a-z 0-9 - . _ ~, and the bytes in `keep`.
+export function encode(x, keep = "") {
+  let out = ""
+  for (const b of bytes(x)) {
+    const c = String.fromCharCode(b)
+    out += /[A-Za-z0-9\-._~]/.test(c) || keep.includes(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0")
+  }
+  return out
+}
+
+const stampOf = (ms) => new Date(ms).toISOString().replace(/[-:]|\.\d+/g, "")
+const REGION = "us-east-1"
+
+
+function signature(secret, stamp, service, canonical) {
+  const day = stamp.slice(0, 8)
+  const scope = `${day}/${REGION}/${service}/aws4_request`
+  const key = [day, REGION, service, "aws4_request"].reduce((k, part) => hmac(k, part), bytes("AWS4" + secret))
+  return hex(hmac(key, `AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${hex(sha256(canonical))}`))
+}
+// `query` holds [name, value] pairs that are already percent-encoded.
+export const sorted = (query) => query.map(([k, v]) => [k, v]).sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : 1) : a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join("&")
+
+// Returns the headers to send. `headers` have lower-case names. `hash` is the body's SHA-256 in hex, or UNSIGNED-PAYLOAD.
+export function sign(keys, { method, host, path, query = [], headers = {}, hash, service = "s3", now }) {
+  const stamp = stampOf(now)
+  const all = { ...headers, "x-amz-date": stamp, "x-amz-content-sha256": hash }
+  const covered = { host, ...all }
+  const names = Object.keys(covered).sort()
+  const canonical = [method, path, sorted(query), ...names.map((n) => `${n}:${String(covered[n]).trim().replace(/ +/g, " ")}`), "", names.join(";"), hash].join("\n")
+  const sig = signature(keys.secret, stamp, service, canonical)
+  all.authorization = `AWS4-HMAC-SHA256 Credential=${keys.access}/${stamp.slice(0, 8)}/${REGION}/${service}/aws4_request, SignedHeaders=${names.join(";")}, Signature=${sig}`
+  return all
+}
+
+// A link that works without a key for `seconds`.
+export function presign(keys, { host, path, query = [], seconds, now }) {
+  const stamp = stampOf(now)
+  const all = [...query,
+    ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+    ["X-Amz-Credential", encode(`${keys.access}/${stamp.slice(0, 8)}/${REGION}/s3/aws4_request`)],
+    ["X-Amz-Date", stamp], ["X-Amz-Expires", String(seconds)], ["X-Amz-SignedHeaders", "host"]]
+  const canonical = ["GET", path, sorted(all), `host:${host}`, "", "host", "UNSIGNED-PAYLOAD"].join("\n")
+  return `${path}?${sorted(all)}&X-Amz-Signature=${signature(keys.secret, stamp, "s3", canonical)}`
+}
+"##
+
+priv const UI_JS: str = r##"// The few things every page is made of. Text goes in as text nodes, never as HTML.
+
+export function h(tag, props, ...kids) {
+  const [name, ...classes] = tag.split(".")
+  const e = document.createElement(name || "div")
+  if (classes.length) e.className = classes.join(" ")
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v === undefined || v === null || v === false) continue
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v)
+    else if (k in e && k !== "list" && typeof v !== "string") e[k] = v
+    else e.setAttribute(k, v === true ? "" : v)
+  }
+  put(e, kids)
+  return e
+}
+function put(e, kids) {
+  for (const k of kids.flat(Infinity)) if (k !== undefined && k !== null && k !== false && k !== "") e.append(k instanceof Node ? k : String(k))
+}
+export function fill(e, ...kids) { e.replaceChildren(); put(e, kids); return e }
+
+const UNITS = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+export function size(n) {
+  let u = 0
+  while (n >= 1024 && u < UNITS.length - 1) { n /= 1024; u++ }
+  if (u === 0) return n === 1 ? "1 byte" : `${n} bytes`
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${UNITS[u]}`
+}
+export const count = (n, one, many = one + "s") => `${n.toLocaleString("en")} ${n === 1 ? one : many}`
+export function when(t) {
+  const d = new Date(t)
+  return isNaN(d) ? "" : d.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })
+}
+export const time = (t) => h("time", { datetime: new Date(t).toISOString?.() ?? "", title: new Date(t).toString() }, when(t))
+export function span(seconds) {
+  if (seconds < 90) return count(Math.round(seconds), "second")
+  if (seconds < 5400) return count(Math.round(seconds / 60), "minute")
+  if (seconds < 172800) return count(Math.round(seconds / 3600), "hour")
+  return count(Math.round(seconds / 86400), "day")
+}
+
+export function note(message, bad = false) {
+  const e = h(bad ? "div.note.bad" : "div.note", { role: bad ? "alert" : undefined }, h("span", null, message), h("button.plain", { type: "button", "aria-label": "Dismiss", onclick: () => e.remove() }, "×"))
+  const notes = document.getElementById("notes")
+  notes.append(e)
+  // Shown again each time, which puts it above a dialog that opened meanwhile.
+  if (notes.matches(":popover-open")) notes.hidePopover()
+  notes.showPopover()
+  setTimeout(() => e.remove(), bad ? 12000 : 5000)
+}
+export const problem = (e) => { if (e.name !== "AbortError") note(e.message, true) }
+
+// A button that can't be pressed twice, and says what went wrong.
+export function button(label, act, { kind = "", ...props } = {}) {
+  const b = h("button" + (kind ? "." + kind : ""), { type: "button", ...props }, label)
+  b.addEventListener("click", async () => {
+    b.disabled = true
+    try { await act() } catch (e) { problem(e) } finally { b.disabled = false }
+  })
+  return b
+}
+
+export async function copy(value, e) {
+  try { await navigator.clipboard.writeText(value); note("Copied") } catch {
+    // Without HTTPS there is no clipboard, so the text is selected for the keyboard.
+    e.focus()
+    e.select()
+    note("Press Ctrl+C to copy")
+  }
+}
+export function secret(label, value) {
+  const box = h("input.code", { readonly: true, value, "aria-label": label, spellcheck: "false" })
+  return h("div.field", null, h("span.label", null, label), h("div.row", null, box, button("Copy", () => copy(value, box))))
+}
+
+export function field(label, input, hint) {
+  return h("label.field", null, h("span.label", null, label), input, hint && h("span.hint", null, hint))
+}
+export const check = (label, input, hint) => h("label.check", null, input, h("span", null, label, hint && h("span.hint", null, hint)))
+export const pick = (options, value, props) => h("select", props, options.map(([v, label]) => h("option", { value: v, selected: v === value }, label)))
+
+// A dialog that ends with the answer of `act`, or null if it was closed. `act` may refuse by throwing.
+export function dialog(title, body, { yes = "Save", act, kind = "main", no = "Cancel", wide = false } = {}) {
+  return new Promise((done) => {
+    const wrong = h("p.wrong", { role: "alert", hidden: true })
+    const go = yes && h("button." + kind, { type: "submit" }, yes)
+    let result = null
+    const form = h("form", { method: "dialog", novalidate: false }, h("h2", { id: "dialog-title" }, title), h("div.body", null, body), wrong, h("div.row.end", null, h("button", { type: "button", onclick: () => d.close() }, no), go))
+    const d = h(wide ? "dialog.wide" : "dialog", { "aria-labelledby": "dialog-title" }, form)
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault()
+      if (!go || go.disabled) return
+      go.disabled = true
+      wrong.hidden = true
+      try { result = (await act?.()) ?? true; d.close() } catch (x) {
+        wrong.textContent = x.message
+        wrong.hidden = false
+      } finally { go.disabled = false }
+    })
+    d.addEventListener("close", () => { d.remove(); done(result) })
+    document.body.append(d)
+    d.showModal()
+  })
+}
+export const confirm = (title, body, yes, act, kind = "danger") => dialog(title, body, { yes, act, kind })
+
+export function table(heads, rows, empty) {
+  if (!rows.length && empty) return h("p.empty", null, empty)
+  return h("div.scroll", null, h("table", null, h("thead", null, h("tr", null, heads.map((x) => (x instanceof Node ? h("th", null, x) : h("th" + (x.startsWith(">") ? ".num" : ""), { scope: "col" }, x.replace(/^>/, "")))))), h("tbody", null, rows)))
+}
+export const row = (...cells) => h("tr", null, cells.filter((c) => c !== false).map((c) => (c instanceof HTMLTableCellElement ? c : h("td", null, c))))
+export const num = (...x) => h("td.num", null, x)
+
+export function meter(part, whole, label) {
+  const share = whole > 0 ? Math.min(1, part / whole) : 0
+  const bar = h("span", null)
+  bar.style.width = `${share * 100}%`
+  return h("div.meter" + (share >= 0.75 ? ".high" : ""), { role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(share * 100)), "aria-label": label }, bar)
+}
+export const tag = (label, kind = "") => h("span.tag" + (kind ? "." + kind : ""), null, label)
+export const head = (title, ...actions) => h("header.head", null, h("h1", null, title), h("div.row", null, actions))
+export const tabs = (items) => h("nav.tabs", { "aria-label": "Views" }, items.map(([label, href, on]) => h("a", { href, "aria-current": on ? "page" : undefined }, label)))
+export const waiting = () => h("p.empty", { "aria-busy": "true" }, "Loading…")
+export const failure = (e, again) => h("div.card.failed", { role: "alert" }, h("p", null, e.message), again && button("Try again", again))
+
+// Runs `load` and shows what it returns in place of a waiting line.
+export function later(load, signal) {
+  const box = h("div")
+  const run = async () => {
+    if (!box.hasChildNodes()) fill(box, waiting())
+    try { const e = await load(signal); if (!signal.aborted) fill(box, e) } catch (e) {
+      if (!signal.aborted && e.name !== "AbortError") fill(box, failure(e, run))
+    }
+  }
+  box.reload = run
+  run()
+  return box
+}
+"##
+
+priv const USERS_JS: str = r##"// Users, groups, policies and access keys, over the same user API that AWS tools speak.
+import * as api from "./api.js"
+import { button, check, confirm, dialog, field, h, head, later, note, pick, row, secret, table, tabs, tag, time } from "./ui.js"
+import { edit, pretty } from "./buckets.js"
+
+const iam = api.iam
+const views = (on) => tabs([["Users", "#/users", on === "users"], ["Groups", "#/groups", on === "groups"], ["Policies", "#/policies", on === "policies"]])
+const members = (x, list) => { const l = api.all(x, list)[0]; return l ? Array.from(l.children) : [] }
+const fields = (e) => Object.fromEntries(Array.from(e.children, (k) => [k.localName, k.textContent]))
+const items = async (signal, action, list, args) => members(await iam(action, args, signal), list).map(fields)
+const names = async (signal, action, list, args) => members(await iam(action, args, signal), list).map((m) => m.textContent)
+const userHref = (name) => `#/users/${encodeURIComponent(name)}`
+
+export function usersPage(c) {
+  const list = later(async (signal) => {
+    const all = await items(signal, "ListUsers", "Users")
+    return table(["Name", "Created"], all.map((u) => row([h("a", { href: userHref(u.UserName) }, u.UserName), u.Arn.endsWith(":root") && [" ", tag("May do everything")]], time(u.CreateDate))), "There are no users.")
+  }, c.signal)
+  return [head("Users", button("Create user", () => createUser(c), { kind: "main" })), views("users"), list]
+}
+
+async function createUser(c) {
+  // Whoever may create users can't always see the policies.
+  const policies = await items(c.signal, "ListPolicies", "Policies", { Scope: "Local" }).catch(() => [])
+  const name = h("input", { required: true, maxlength: "64", pattern: "[A-Za-z0-9+=,.@_\\-]+", title: "Letters, digits and +=,.@_-", spellcheck: "false", autocapitalize: "none" })
+  const policy = pick([["", "None yet"], ...policies.map((p) => [p.Arn, p.PolicyName])], "")
+  const key = h("input", { type: "checkbox", checked: true })
+  let made
+  const ok = await dialog("Create a user", [field("Name", name), field("Policy", policy, policies.length ? "Without one, the user may do nothing." : "There are no policies yet. Without one, the user may do nothing. Create one under Policies."), check("Create an access key", key, "Its secret is shown once, right after this.")], {
+    yes: "Create user",
+    act: async () => {
+      await iam("CreateUser", { UserName: name.value })
+      try {
+        if (policy.value) await iam("AttachUserPolicy", { UserName: name.value, PolicyArn: policy.value })
+        if (key.checked) made = await iam("CreateAccessKey", { UserName: name.value })
+      } catch (e) { note(`${name.value} is there, but not all went well: ${e.message}`, true) }
+    },
+  })
+  if (made) await showKey(made)
+  if (ok) location.hash = userHref(name.value)
+}
+
+function showKey(x) {
+  const k = fields(api.all(x, "AccessKey")[0])
+  return dialog(`Access key for ${k.UserName}`, [h("p", null, h("strong", null, "Copy the secret key now."), " It is never shown again."), secret("Access key", k.AccessKeyId), secret("Secret key", k.SecretAccessKey)], { yes: "", no: "I have copied it" })
+}
+
+export function userPage(c, name) {
+  const card = (title, load) => { const box = later(async (signal) => load(signal, () => box.reload()), c.signal); return h("section.card", null, h("h2", null, title), box) }
+  const target = { UserName: name }
+  const keys = card("Access keys", async (signal, again) => {
+    const all = await items(signal, "ListAccessKeys", "AccessKeyMetadata", target)
+    const mine = (k) => k.AccessKeyId === api.accessKey()
+    return [table(["Access key", "State", "Created", ""], all.map((k) => row(h("span.code", null, k.AccessKeyId), [tag(k.Status === "Active" ? "Active" : "Turned off", k.Status === "Active" ? "good" : ""), mine(k) && [" ", tag("You are using it")]], time(k.CreateDate),
+      h("td.end", null, !mine(k) && [button(k.Status === "Active" ? "Turn off" : "Turn on", () => iam("UpdateAccessKey", { ...target, AccessKeyId: k.AccessKeyId, Status: k.Status === "Active" ? "Inactive" : "Active" }).then(again)),
+        button("Delete", () => confirm("Delete this access key?", `Every program that uses ${k.AccessKeyId} stops working.`, "Delete key", () => iam("DeleteAccessKey", { ...target, AccessKeyId: k.AccessKeyId })).then(again))]))), "This user has no access key, so nobody can sign in with it."),
+      button("Create access key", async () => { await showKey(await iam("CreateAccessKey", target)); await again() })]
+  })
+  const policies = card("Policies", async (signal, again) => {
+    const [attached, inline] = await Promise.all([items(signal, "ListAttachedUserPolicies", "AttachedPolicies", target), names(signal, "ListUserPolicies", "PolicyNames", target)])
+    return [table(["Policy", ""], [
+      ...attached.map((p) => row(p.PolicyName, h("td.end", null, button("Take away", () => iam("DetachUserPolicy", { ...target, PolicyArn: p.PolicyArn }).then(again))))),
+      ...inline.map((p) => row([p, " ", tag("Only this user")], h("td.end", null, button("Edit", () => inlinePolicy(target, p).then(again)), button("Delete", () => confirm(`Delete the policy ${p}?`, "What only it allows ends at once.", "Delete", () => iam("DeleteUserPolicy", { ...target, PolicyName: p })).then(again)))))], "No policy of its own. The user may only do what its groups allow."),
+      button("Give a policy", () => attach("AttachUserPolicy", target, attached).then(again))]
+  })
+  const groups = card("Groups", async (signal, again) => {
+    const all = await items(signal, "ListGroupsForUser", "Groups", target)
+    return [table(["Group", ""], all.map((g) => row(g.GroupName, h("td.end", null, button("Leave", () => iam("RemoveUserFromGroup", { ...target, GroupName: g.GroupName }).then(again))))), "Not in any group."),
+      button("Add to a group", async () => {
+        const free = (await items(c.signal, "ListGroups", "Groups")).filter((g) => !all.some((a) => a.GroupName === g.GroupName))
+        if (!free.length) throw new Error(all.length ? "The user is in every group already." : "There are no groups yet. Create one first.")
+        const group = pick(free.map((g) => [g.GroupName, g.GroupName]), free[0].GroupName)
+        await dialog(`Add ${name} to a group`, field("Group", group), { yes: "Add", act: () => iam("AddUserToGroup", { ...target, GroupName: group.value }) })
+        await again()
+      })]
+  })
+  const root = name === "root"
+  const remove = button("Delete user", async () => {
+    const gone = await confirm(`Delete ${name}?`, "Its access keys stop working and its own policies are deleted. Objects stay.", "Delete user", async () => {
+      // The server only deletes a user that nothing belongs to any more.
+      for (const k of await items(undefined, "ListAccessKeys", "AccessKeyMetadata", target)) await iam("DeleteAccessKey", { ...target, AccessKeyId: k.AccessKeyId })
+      for (const p of await items(undefined, "ListAttachedUserPolicies", "AttachedPolicies", target)) await iam("DetachUserPolicy", { ...target, PolicyArn: p.PolicyArn })
+      for (const p of await names(undefined, "ListUserPolicies", "PolicyNames", target)) await iam("DeleteUserPolicy", { ...target, PolicyName: p })
+      for (const g of await items(undefined, "ListGroupsForUser", "Groups", target)) await iam("RemoveUserFromGroup", { ...target, GroupName: g.GroupName })
+      await iam("DeleteUser", target)
+    })
+    if (gone) { note(`Deleted ${name}`); location.hash = "#/users" }
+  })
+  return [h("nav.trail", { "aria-label": "Where you are" }, h("a", { href: "#/users" }, "Users")), head(name, !root && name !== c.who && remove), root ? h("p.card", null, "Root may do everything. Its key is set where the server is started, not here.") : [keys, policies, groups]]
+}
+
+async function inlinePolicy(target, name) {
+  const x = await iam("GetUserPolicy", { ...target, PolicyName: name })
+  await edit(name, pretty(decodeURIComponent(api.all(x, "PolicyDocument")[0].textContent)), (doc) => iam("PutUserPolicy", { ...target, PolicyName: name, PolicyDocument: doc }))
+}
+
+async function attach(action, target, have) {
+  const free = (await items(undefined, "ListPolicies", "Policies", { Scope: "Local" })).filter((p) => !have.some((a) => a.PolicyArn === p.Arn))
+  if (!free.length) throw new Error(have.length ? "It has every policy already." : "There are no policies yet. Create one under Policies.")
+  const policy = pick(free.map((p) => [p.Arn, p.PolicyName]), free[0].Arn)
+  await dialog("Give a policy", field("Policy", policy), { yes: "Give", act: () => iam(action, { ...target, PolicyArn: policy.value }) })
+}
+
+export function groupsPage(c) {
+  const list = later(async (signal) => {
+    const all = await items(signal, "ListGroups", "Groups")
+    const about = await Promise.all(all.map(async (g) => {
+      const target = { GroupName: g.GroupName }
+      const [users, policies] = await Promise.all([items(signal, "GetGroup", "Users", target), items(signal, "ListAttachedGroupPolicies", "AttachedPolicies", target)])
+      return { target, users, policies }
+    }))
+    return table(["Group", "Users", "Policies", ""], about.map(({ target, users, policies }) => row(target.GroupName, users.map((u, i) => [i > 0 && ", ", h("a", { href: userHref(u.UserName) }, u.UserName)]),
+      policies.map((p) => h("span.tag", null, p.PolicyName, h("button.plain", { type: "button", "aria-label": `Take ${p.PolicyName} away`, onclick: () => iam("DetachGroupPolicy", { ...target, PolicyArn: p.PolicyArn }).then(list.reload) }, "×"))),
+      h("td.end", null, button("Give a policy", () => attach("AttachGroupPolicy", target, policies).then(list.reload)), button("Delete", () => confirm(`Delete the group ${target.GroupName}?`, users.length ? `${users.map((u) => u.UserName).join(", ")} lose what only this group allows.` : "Nobody is in it.", "Delete group", async () => {
+        for (const u of users) await iam("RemoveUserFromGroup", { ...target, UserName: u.UserName })
+        for (const p of policies) await iam("DetachGroupPolicy", { ...target, PolicyArn: p.PolicyArn })
+        for (const p of await names(undefined, "ListGroupPolicies", "PolicyNames", target)) await iam("DeleteGroupPolicy", { ...target, PolicyName: p })
+        await iam("DeleteGroup", target)
+      }).then(list.reload))))), "There are no groups. A group gives the same policies to several users.")
+  }, c.signal)
+  return [head("Users", button("Create group", async () => {
+    const name = h("input", { required: true, maxlength: "64", pattern: "[A-Za-z0-9+=,.@_\\-]+", title: "Letters, digits and +=,.@_-", spellcheck: "false" })
+    await dialog("Create a group", field("Name", name), { yes: "Create group", act: () => iam("CreateGroup", { GroupName: name.value }) })
+    await list.reload()
+  }, { kind: "main" })), views("groups"), list]
+}
+
+const doc = (...statements) => JSON.stringify({ Version: "2012-10-17", Statement: statements.map(([Action, Resource]) => ({ Effect: "Allow", Action, Resource })) }, null, 2)
+const SAMPLES = {
+  bucket: ["Read and write one bucket", () => doc([["s3:ListBucket", "s3:GetBucketLocation"], ["arn:aws:s3:::my-bucket"]], [["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], ["arn:aws:s3:::my-bucket/*"]])],
+  read: ["Read all buckets", () => doc([["s3:ListAllMyBuckets", "s3:ListBucket", "s3:GetBucketLocation", "s3:GetObject"], ["*"]])],
+  storage: ["Everything with buckets and objects", () => doc([["s3:*"], ["*"]])],
+  watch: ["See the cluster's health", () => doc([["s0:status", "s0:machine.list", "s0:disk.list", "s0:job.list"], ["*"]])],
+  admin: ["Everything, users and machines included", () => doc([["s3:*", "iam:*", "sts:*", "s0:*"], ["*"]])],
+}
+
+export function policiesPage(c) {
+  const list = later(async (signal) => {
+    const all = await items(signal, "ListPolicies", "Policies", { Scope: "Local" })
+    return table(["Policy", ">Used by", "Changed", ""], all.map((p) => row([p.PolicyName, p.Description && h("div.hint", null, p.Description)], h("td.num", null, p.AttachmentCount), time(p.UpdateDate), h("td.end", null,
+      button("Edit", async () => {
+        const x = await iam("GetPolicyVersion", { PolicyArn: p.Arn, VersionId: "v1" })
+        await edit(p.PolicyName, pretty(decodeURIComponent(api.all(x, "Document")[0].textContent)), (d) => iam("CreatePolicyVersion", { PolicyArn: p.Arn, PolicyDocument: d, SetAsDefault: "true" }), false, "Changes hold at once for everyone who has this policy.")
+        await list.reload()
+      }), button("Delete", () => confirm(`Delete the policy ${p.PolicyName}?`, "This works only once no user and no group has it.", "Delete policy", () => iam("DeletePolicy", { PolicyArn: p.Arn })).then(list.reload))))), "There are no policies. A policy says what a user may do.")
+  }, c.signal)
+  return [head("Users", button("Create policy", async () => {
+    const name = h("input", { required: true, maxlength: "64", pattern: "[A-Za-z0-9+=,.@_\\-]+", title: "Letters, digits and +=,.@_-", spellcheck: "false" })
+    const area = h("textarea.code", { rows: "14", spellcheck: "false" })
+    const sample = pick(Object.entries(SAMPLES).map(([k, [label]]) => [k, label]), "bucket", { onchange: () => { area.value = SAMPLES[sample.value][1]() } })
+    area.value = SAMPLES.bucket[1]()
+    await dialog("Create a policy", [field("Name", name), field("Start from", sample), field("What it allows", area, "In the language of AWS policies")], { wide: true, yes: "Create policy", act: () => iam("CreatePolicy", { PolicyName: name.value, PolicyDocument: area.value }) })
+    await list.reload()
+  }, { kind: "main" })), views("policies"), list]
+}
+"##
