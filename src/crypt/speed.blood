@@ -1,0 +1,63 @@
+/// Speed of sealing and opening on one core. Run with `src/crypt/speed.sh`. Not part of the tests.
+namespace crypt
+
+priv const SPEED_STEP: u64 = 1048576
+priv const SPEED_STEPS: u64 = 64
+
+/// Fills a Sealer 1 MiB at a time, through 64 MiB, so the input comes from memory.
+pub fn bench_seal(mut b: std.perf.Bencher) -> u64 {
+    let d: Vec<u8> = []
+    d.resize_u8(SPEED_STEP * SPEED_STEPS, 7)
+    b.set_bytes_per_iter(SPEED_STEP)
+    let s = sealer([], [1; 32])
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n: u64 = 0
+    while b.step() {
+        out.clear()
+        s.feed(d[i * SPEED_STEP..(i + 1) * SPEED_STEP], mut out)
+        n += out.len()
+        i = (i + 1) % SPEED_STEPS
+    }
+    n
+}
+
+/// Opens a sealed body of 1 MiB, key setup included.
+pub fn bench_open(mut b: std.perf.Bencher) -> u64 {
+    let d: Vec<u8> = []
+    d.resize_u8(SPEED_STEP, 7)
+    b.set_bytes_per_iter(SPEED_STEP)
+    let s = sealer([], [1; 32])
+    let sealed: Vec<u8> = []
+    s.feed(d, mut sealed)
+    s.finish(mut sealed)
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    while b.step() {
+        let .Ok(o0) = try opener([aes([1; 32])], SPEED_STEP, 0, SPEED_STEP) else { return 0 }
+        let o = o0.clone()
+        out.clear()
+        if o.feed(sealed, true, mut out).is_some() { return 0 }
+        n += out.len()
+    }
+    n
+}
+
+/// Everything a new 4 KB object needs: key, envelope and sealing.
+pub fn bench_small(mut b: std.perf.Bencher) -> u64 {
+    let d: Vec<u8> = []
+    d.resize_u8(4096, 7)
+    b.set_bytes_per_iter(4096)
+    let w = Want { kind: .Server, name: SERVER_KEY, version: 1, md5: [0; 16], secret: [3; 32] }
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    while b.step() {
+        let (e, k) = wrap(w, d)
+        let s = sealer(move e, body_key(k))
+        out.clear()
+        s.feed(d, mut out)
+        s.finish(mut out)
+        n += out.len()
+    }
+    n
+}

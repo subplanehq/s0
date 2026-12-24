@@ -1,0 +1,313 @@
+/// Bodies: ranges, parts, changed bytes, and published test vectors.
+namespace crypt
+
+// ---- Helpers, also for the other tests of this folder
+
+const KEYS: str = "s0-keys 1\ns0 1 raw AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\npayroll 1 raw ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\n"
+priv fn ring_of(text: str) -> Ring {
+    provide { fake.Outbound.Down } {
+        try { load(text, .None)? } catch { _ => { assert false; Ring.none() } }
+    }
+}
+priv fn head(hs: Vec<(str, str)>) -> base.Head {
+    base.Head { method: "PUT", path: "/", query: "", headers: hs.clone(), length: .None, peer: "", tls: true }
+}
+priv fn box(setting: str) -> base.Bucket {
+    let b = base.Bucket { id: 1, name: "box", owner: "root", created_ms: 0, settings: [], versioning: .Never, locks: false }
+    if !setting.is_empty() { b.settings.push(("encryption", std.bytes.of_str(setting))) }
+    b
+}
+priv fn customer_head(byte: u8) -> base.Head {
+    let k: [u8; 32] = [byte; 32]
+    head([(CUSTOMER_ALGORITHM, "AES256"), (CUSTOMER_KEY, std.enc.base64_str(k, .Standard)), (CUSTOMER_MD5, std.enc.base64_str(std.crypto.md5(k), .Standard))])
+}
+priv fn fault_code(f: base.Fault) -> str { match f { .S3 { code, .. } => code.clone(), .Damaged => "Damaged", _ => "other" } }
+priv fn noise(seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while out.len() < len { out.push_bytes(std.crypto.sha256(std.bytes.of_str("$seed $i"))); i += 1 }
+    out.truncate(len)
+    out
+}
+priv fn seed32(n: u64) -> Vec<u8> { noise(n, 32) }
+
+/// Seals `data`, fed in pieces of `piece` bytes.
+priv fn seal_all(mut s: Sealer, data: [u8], piece: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(piece, data.len() - at)
+        s.feed(data[at..at + n], mut out)
+        at += n
+    }
+    s.finish(mut out)
+    out
+}
+/// Reads through an opener, from everything that is stored. `None` if it reports damage.
+priv fn read_all(mut o: Opener, stored: [u8], piece: u64) -> Option<Vec<u8>> {
+    let (from, len) = o.span()
+    if from + len > stored.len() { return .None }
+    let out: Vec<u8> = []
+    let at = from
+    let end = from + len
+    while at < end {
+        let n = std.num.min(piece, end - at)
+        if o.feed(stored[at..at + n], at + n == end, mut out).is_some() { return .None }
+        at += n
+    }
+    .Some(out)
+}
+priv fn begun(r: Ring, b: base.Bucket, h: base.Head, seed: u64) -> Sealer {
+    match begin(r, b, h, seed32(seed)) {
+        .Ok(o) => { if o is .Some(s) { return s.clone() } }
+        .Err(_) => {}
+    }
+    assert false
+    sealer([], [0; 32])
+}
+
+// ---- Ranges
+
+@derive(Copy, Show) priv struct Trip { size: u64, off: u64, len: u64, put: u64, get: u64, seed: u64, parted: bool }
+
+/// Sizes near the edges of chunks are the interesting ones.
+priv fn draw_size(mut t: std.Tape) -> u64 {
+    match t.pick(4) {
+        0 => t.uint_span(0, 40),
+        1 => t.uint_span(0, 3) * CHUNK,
+        2 => t.uint_span(1, 3) * CHUNK + t.uint_span(0, 34) - 17,
+        _ => t.uint_span(0, 3 * CHUNK),
+    }
+}
+priv fn draw_trip(mut t: std.Tape) -> Trip {
+    let size = draw_size(mut t)
+    let off = std.num.min(draw_size(mut t), size)
+    let len = if t.bool() { size - off } else { t.uint_span(0, size - off) }
+    let piece: [u64; 6] = [777, CHUNK, CHUNK + TAG, CHUNK - 1, 100000, 1000000]
+    Trip { size, off, len, put: piece[t.pick(6)], get: piece[t.pick(6)], seed: t.uint_span(0, 99), parted: t.bool() }
+}
+
+/// `mistake`: the reader asks for one byte further on.
+priv fn trips(mistake: bool) -> verify.Proof<()> {
+    let r = ring_of(KEYS)
+    verify.check(.{ name: "ranges", seed: 31, trials: 250 }) { mut t =>
+        let x = draw_trip(mut t)
+        let plain = noise(x.seed, x.size)
+        let s = begun(r, box(""), head([(SSE, "AES256")]), x.seed)
+        let object = s.envelope.clone()
+        let part: Vec<u8> = []
+        if x.parted {
+            let .Ok(o) = begin_part(r, object, head([]), 7, seed32(1000 + x.seed)) else { return false }
+            let .Some(p) = o else { return false }
+            s = p.clone()
+            part = s.envelope.clone()
+        }
+        let stored = seal_all(mut s, plain, x.put)
+        if stored.len() != stored_size(if x.parted { part } else { object }, x.size) { return false }
+        let off = if mistake && x.off + x.len < x.size { x.off + 1 } else { x.off }
+        let got = if x.parted { open_part(r, object, part, head([]), x.size, off, x.len) } else { open(r, object, head([]), x.size, off, x.len) }
+        let .Ok(o0) = got else { return false }
+        let o = o0.clone()
+        read_all(mut o, stored, x.get) == .Some(plain.slice(x.off, x.off + x.len))
+    }
+}
+test "any range of an object or part reads back, however the bytes arrive" {
+    trips(false).assert_ok()
+    verify.breaks("range off by one", trips(true), .{}).assert_caught()
+}
+
+test "a range fetches only the chunks it touches" {
+    let r = ring_of(KEYS)
+    let s = begun(r, box(""), head([(SSE, "AES256")]), 1)
+    let .Ok(o) = open(r, s.envelope, head([]), 10 * CHUNK, 3 * CHUNK + 5, 10) else { assert false; return }
+    assert o.span() == (3 * (CHUNK + TAG), CHUNK + TAG)
+    let .Ok(p) = open(r, s.envelope, head([]), 10 * CHUNK, 0, 0) else { assert false; return }
+    assert p.span() == (0, 0)
+    assert open(r, s.envelope, head([]), 10, 5, 6) is .Err(_)
+    // Damaged sizes are refused, not computed with.
+    assert open(r, s.envelope, head([]), std.u64.MAX, 0, 1) is .Err(_)
+    assert open(r, s.envelope, head([]), 10, std.u64.MAX, 2) is .Err(_)
+    assert stored_size(s.envelope, std.u64.MAX) > 0
+}
+
+test "an object that isn't encrypted passes through" {
+    let .Ok(o0) = open(Ring.none(), [], head([]), 10, 2, 5) else { assert false; return }
+    let o = o0.clone()
+    assert o.span() == (2, 5) && stored_size([], 10) == 10
+    let out: Vec<u8> = []
+    assert o.feed(b"cde", false, mut out).is_none() && o.feed(b"fg", true, mut out).is_none()
+    assert out == b"cdefg".to_vec()
+    assert o.feed(b"x", true, mut out) is .Some(.Damaged)
+}
+
+// ---- Changed bytes
+
+/// Changes what is stored and reads all of it. True if that was noticed, and nothing wrong came out.
+/// `mistake`: the change is made but lies outside of what is read.
+priv fn changes(mistake: bool) -> verify.Proof<()> {
+    let r = ring_of(KEYS)
+    verify.check(.{ name: "changes", seed: 32, trials: 250 }) { mut t =>
+        let size = std.num.max(draw_size(mut t), 1)
+        let plain = noise(3, size)
+        let s = begun(r, box(""), head([(SSE, "AES256")]), 5)
+        let envelope = s.envelope.clone()
+        let stored = seal_all(mut s, plain, 1000000)
+        let bad = stored.clone()
+        let whole = CHUNK + TAG
+        match t.pick(4) {
+            1 if bad.len() >= 2 * whole => {
+                // Two full chunks trade places.
+                bad = stored.slice(whole, 2 * whole)
+                bad.push_bytes(stored[0..whole])
+                bad.push_bytes(stored[2 * whole..])
+            }
+            2 => {
+                // Another object's bytes, with the same server key.
+                let other = begun(r, box(""), head([(SSE, "AES256")]), 6)
+                bad = seal_all(mut other, plain, 1000000)
+            }
+            _ => {
+                let at = t.pick(bad.len())
+                bad[at] = bad[at] ^ (1u64 << t.pick(8)).to_u8()
+            }
+        }
+        if mistake { bad = stored.clone() }
+        let .Ok(o0) = open(r, envelope, head([]), size, 0, size) else { return false }
+        let o = o0.clone()
+        let out: Vec<u8> = []
+        let noticed = o.feed(bad, true, mut out) is .Some(.Damaged)
+        // What came out before the damage is right, and nothing comes out after it.
+        let before = out.len()
+        noticed && out == plain.slice(0, before) && o.feed([], false, mut out) is .Some(.Damaged) && out.len() == before
+    }
+}
+test "flipped bits, swapped chunks and another object's bytes are noticed" {
+    changes(false).assert_ok()
+    verify.breaks("nothing was changed", changes(true), .{}).assert_caught()
+}
+
+test "a body cut at the end of a chunk is noticed, even if the size agrees" {
+    let r = ring_of(KEYS)
+    let s = begun(r, box(""), head([(SSE, "AES256")]), 5)
+    let envelope = s.envelope.clone()
+    let stored = seal_all(mut s, noise(3, 3 * CHUNK), 1000)
+    let .Ok(o0) = open(r, envelope, head([]), 2 * CHUNK, 0, 2 * CHUNK) else { assert false; return }
+    let o = o0.clone()
+    assert read_all(mut o, stored, 1000000).is_none()
+    // And a stream that just ends early.
+    let .Ok(q0) = open(r, envelope, head([]), 3 * CHUNK, 0, 3 * CHUNK) else { assert false; return }
+    let q = q0.clone()
+    let out: Vec<u8> = []
+    assert q.feed(stored[0..CHUNK + TAG], true, mut out) is .Some(.Damaged)
+}
+
+test "parts can't trade places, and a part doesn't open as an object" {
+    let r = ring_of(KEYS)
+    let up = begun(r, box(""), head([(SSE, "AES256")]), 5).envelope
+    let .Ok(a) = begin_part(r, up, head([]), 1, seed32(1)) else { assert false; return }
+    let .Ok(b) = begin_part(r, up, head([]), 2, seed32(2)) else { assert false; return }
+    let .Some(p) = a else { assert false; return }
+    let .Some(q) = b else { assert false; return }
+    let p1 = p.clone()
+    let one = seal_all(mut p1, noise(1, 1000), 1000)
+    let .Ok(o0) = open_part(r, up, q.envelope, head([]), 1000, 0, 1000) else { assert false; return }
+    let o = o0.clone()
+    assert read_all(mut o, one, 5000).is_none()
+    let .Ok(w0) = open(r, up, head([]), 1000, 0, 1000) else { assert false; return }
+    let w = w0.clone()
+    assert read_all(mut w, one, 5000).is_none()
+    assert open_part(r, up, [], head([]), 1000, 0, 1000) is .Err(.Damaged)
+    assert open_part(r, [], q.envelope, head([]), 1000, 0, 1000) is .Err(.Damaged)
+    // The same number uploaded again gets another key.
+    let .Ok(c) = begin_part(r, up, head([]), 1, seed32(3)) else { assert false; return }
+    let .Some(again) = c else { assert false; return }
+    let p2 = again.clone()
+    assert p2.envelope != p1.envelope && seal_all(mut p2, noise(1, 1000), 1000) != one
+}
+
+// ---- Envelopes
+
+/// With its CRC repaired, only the check of the key is left to notice the change.
+test "a changed envelope never opens, even with its CRC repaired" {
+    let r = ring_of(KEYS)
+    for h in [head([(SSE, "AES256")]), head([(SSE, "aws:kms"), (KEY_ID, "payroll")])] {
+        let e = begun(r, box(""), h, 9).envelope
+        for i in 0..e.len() {
+            for repair in [false, true] {
+                let bad = e.clone()
+                bad[i] = bad[i] ^ 1
+                if repair {
+                    bad.truncate(bad.len() - 4)
+                    let crc = coding.crc32(0, bad)
+                    put_u32(mut bad, crc)
+                    if bad == e { continue }
+                }
+                assert open(r, bad, head([]), 10, 0, 10) is .Err(_)
+            }
+        }
+    }
+}
+test "random bytes are never an envelope, and never trap" {
+    let r = ring_of(KEYS)
+    let good = begun(r, box(""), head([(SSE, "AES256")]), 9).envelope
+    verify.property(seed: 33, trials: 500) { mut t =>
+        let b = if t.bool() { noise(t.uint_span(0, 999), t.uint_span(1, 300)) } else { good.slice(0, t.uint_span(1, good.len() - 1)) }
+        let _ = headers(b)
+        (open(r, b, head([]), 10, 0, 10) is .Err(_)) && !plain_etag(b) && (open_part(r, good, b, head([]), 10, 0, 10) is .Err(_))
+    }
+}
+
+// ---- Published vectors, and s0's own format
+
+priv fn hex(t: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let n: u64 = try { v.push_hex_decoded(t)? } catch { _ => 0 }
+    assert n * 2 == t.len()
+    v
+}
+
+test "AES-256-GCM: test cases 13 to 16 of the GCM specification" {
+    let zero: [u8; 32] = [0; 32]
+    let key = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let iv = hex("cafebabefacedbaddecaf888")
+    let text = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")
+    let c = "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
+    let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+    let cases: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, str)> = [
+        (zero.to_vec(), noise(0, 0), hex("000000000000000000000000"), noise(0, 0), "530f8afbc74536b9a963b4f1c4cb738b"),
+        (zero.to_vec(), hex("00000000000000000000000000000000"), hex("000000000000000000000000"), noise(0, 0), "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"),
+        (key.clone(), text.clone(), iv.clone(), noise(0, 0), "${c}b094dac5d93471bdec1a502270e3cc6c"),
+        (key.clone(), text.slice(0, 60), iv.clone(), aad.clone(), "${c[0..120]}76fc6ece0f4e1768cddf8853bb2d551b"),
+    ]
+    for x in cases {
+        let k = aes(first32(x.0))
+        let out = std.bytes.Bytes.new()
+        k.seal(x.2, x.3, x.1, mut out)?
+        assert std.enc.hex_str(out.view_of()) == x.4
+        let back = std.bytes.Bytes.new()
+        k.open(x.2, x.3, out.view_of(), mut back)?
+        assert back.view_of() == x.1.view_of()
+    }
+}
+
+test "HKDF-SHA256: test cases 1 and 3 of RFC 5869" {
+    let ikm = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+    assert std.enc.hex_str(derive(hex("000102030405060708090a0b0c"), ikm, hex("f0f1f2f3f4f5f6f7f8f9"), 42)) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    assert std.enc.hex_str(derive([], ikm, [], 42)) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+}
+
+/// A stored object from a fixed key and seed, so that the format can't change by accident.
+/// docs/encryption/read_object.py reads it with another AES-GCM and HKDF.
+test "the stored format stays what it is" {
+    let r = ring_of(KEYS)
+    let s = begun(r, box(""), head([(SSE, "aws:kms"), (KEY_ID, "payroll")]), 77)
+    let object = s.envelope.clone()
+    let stored = seal_all(mut s, b"hello, s0", 4)
+    let .Ok(p0) = begin_part(r, object, head([]), 3, seed32(78)) else { assert false; return }
+    let .Some(p1) = p0 else { assert false; return }
+    let p = p1.clone()
+    let body = seal_all(mut p, noise(4, CHUNK + 5), 1000)
+    let seen = "${std.enc.hex_str(object)} ${std.enc.hex_str(stored)} ${std.enc.hex_str(p.envelope)} ${std.enc.hex_str(body[CHUNK..])} ${std.enc.hex_str(std.crypto.sha256(body))}"
+    assert seen == GOLDEN
+}
+const GOLDEN: str = "733045010207706179726f6c6c010000000000000000000000000000000000000071d8e8308eaccf32963c35f51b5d95c1d0a31765c6a431950da05e7eafaafe29d43e64197e4a400e39eef33cc48c2a908d96d1938ccaed80d247abd36ce093c0fcf5e598c70a1f7c109d86eaf7dba6fe80c18483695caa1042744a5603e6221a3e0733e6 17345f06ecd17f6646e208f67c6a1404cb0cb717351f0b48dd 733050010300000035638217f5b6f2f665b9bf7d0bd256cbe964ae9b 0fbd099fe3411cf691f5a98c38953e3b7c934758cbff74be3c6c444668439ba405fe1c5832 c433e34ceaac5b96a12236fba759e72c9c1f71fa66187db765b84b7833661491"

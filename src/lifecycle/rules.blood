@@ -1,0 +1,137 @@
+/// What a bucket's lifecycle rules say. Pure: `s3` uses it for the `x-amz-expiration` header, and the
+/// `Lifecycle` actor to decide what goes.
+///
+/// `bucket.check` has already refused bad documents. Still, a rule that this code doesn't understand
+/// completely does nothing at all: keeping too much can be repaired, deleting too much can't.
+namespace lifecycle
+
+pub const DAY_MS: u64 = 86_400_000
+
+pub struct Rule {
+    pub id: str
+    pub prefix: Vec<u8>
+    /// An object needs all of these.
+    pub tags: Vec<(str, str)>
+    /// Sizes strictly over and under these.
+    pub over: Option<u64>
+    pub under: Option<u64>
+    /// Days after the current version was written.
+    pub days: Option<u64>
+    pub date_ms: Option<u64>
+    /// Removes delete marks with no older versions behind them.
+    pub marks: bool
+    /// Days after a version was replaced, and how many replaced versions stay whatever their age.
+    pub old_days: Option<u64>
+    pub keep: u64
+    /// Days after a multipart upload was started.
+    pub abort_days: Option<u64>
+}
+
+/// The enabled rules of a bucket. Reading them parses XML, so keep them for a run of objects.
+pub fn rules(b: base.Bucket) -> Vec<Rule> {
+    let .Some(doc) = bucket.setting(b, "lifecycle") else { return [] }
+    let n = try { bucket.read(doc)? } catch { std.Malformed { .. } => return [] }
+    let out: Vec<Rule> = []
+    if n.name != "LifecycleConfiguration" { return out }
+    for r in n.kids { if r.get_text("Status") == .Some("Enabled") { if rule(r) is .Some(x) { out.push(x.clone()) } } }
+    out
+}
+
+/// A number that is there but unreadable makes the whole rule unusable.
+priv fn number(n: bucket.Node, name: str) -> Option<u64> fails { std.Malformed } {
+    if !n.has(name) { return .None }
+    let v = std.num.parse_u64(n.get_text(name) ?? "") catch { _ => fail std.Malformed { at: 0 } }
+    .Some(v)
+}
+priv fn days(n: bucket.Node, name: str) -> Option<u64> fails { std.Malformed } {
+    let d = number(n, name)?
+    if d is .Some(x) && (x == 0 || x > 0x7fffffff) { fail std.Malformed { at: 0 } }
+    d
+}
+priv fn known(n: bucket.Node, ones: [str], many: [str]) fails { std.Malformed } { if !n.shaped(ones, many) { fail std.Malformed { at: 0 } } }
+
+priv fn rule(n: bucket.Node) -> Option<Rule> { (try { read_rule(n)? }).ok() }
+
+priv fn read_rule(n: bucket.Node) -> Rule fails { std.Malformed } {
+    known(n, ["ID", "Status", "Prefix", "Filter", "Expiration", "NoncurrentVersionExpiration", "AbortIncompleteMultipartUpload"], [])?
+    let r = Rule { id: n.get_text("ID") ?? "", prefix: std.bytes.of_str(n.get_text("Prefix") ?? ""), tags: [], over: .None, under: .None, days: .None, date_ms: .None,
+        marks: false, old_days: .None, keep: 0, abort_days: .None }
+    if n.kid("Filter") is .Some(f) {
+        let inner = f.clone()
+        if f.kid("And") is .Some(a) {
+            known(f, ["And"], [])?
+            inner = a.clone()
+        }
+        known(inner, ["Prefix", "ObjectSizeGreaterThan", "ObjectSizeLessThan"], ["Tag"])?
+        if inner.has("Prefix") { r.prefix = std.bytes.of_str(inner.get_text("Prefix") ?? "") }
+        r.over = number(inner, "ObjectSizeGreaterThan")?
+        r.under = number(inner, "ObjectSizeLessThan")?
+        for t in inner.all("Tag") {
+            known(t, ["Key", "Value"], [])?
+            r.tags.push((t.get_text("Key") ?? "", t.get_text("Value") ?? ""))
+        }
+    }
+    if n.kid("Expiration") is .Some(e) {
+        known(e, ["Days", "Date", "ExpiredObjectDeleteMarker"], [])?
+        r.days = days(e, "Days")?
+        if e.has("Date") {
+            let .Some(t) = bucket.parse_time(e.get_text("Date") ?? "") else { fail std.Malformed { at: 0 } }
+            r.date_ms = .Some(t)
+        }
+        r.marks = e.get_text("ExpiredObjectDeleteMarker") == .Some("true")
+    }
+    if n.kid("NoncurrentVersionExpiration") is .Some(e) {
+        known(e, ["NoncurrentDays", "NewerNoncurrentVersions"], [])?
+        r.old_days = days(e, "NoncurrentDays")?
+        r.keep = number(e, "NewerNoncurrentVersions")? ?? 0
+    }
+    if n.kid("AbortIncompleteMultipartUpload") is .Some(e) {
+        known(e, ["DaysAfterInitiation"], [])?
+        r.abort_days = days(e, "DaysAfterInitiation")?
+    }
+    r
+}
+
+/// Whether the rule looks at more than the key. Such a rule never touches delete marks or uploads,
+/// which have neither tags nor a size.
+pub fn Rule.picky(r: Rule) -> bool { !r.tags.is_empty() || r.over.is_some() || r.under.is_some() }
+
+pub fn Rule.covers(r: Rule, key: [u8], o: base.Object) -> bool {
+    if !std.bytes.starts_with(key, r.prefix) || (o.deleted && r.picky()) { return false }
+    for t in r.tags { if !o.tags.contains(t) { return false } }
+    if r.over is .Some(n) && o.size <= n { return false }
+    if r.under is .Some(n) && o.size >= n { return false }
+    true
+}
+
+/// When `days` after `from` are over. Real days end at midnight UTC, as in S3. `day_ms` is shorter only in tests,
+/// and then nothing is rounded.
+pub fn after(from: u64, days: u64, day_ms: u64) -> u64 {
+    let t = from + days * day_ms
+    if day_ms == DAY_MS { (t + DAY_MS - 1) / DAY_MS * DAY_MS } else { t }
+}
+
+/// When the current version `o` of `key` expires, in milliseconds since 1970, and the ID of the rule that comes
+/// first. The time may be in the past, if the rule hasn't run yet. Call it only for the newest version.
+pub fn expires(all: Vec<Rule>, key: [u8], o: base.Object, day_ms: u64) -> Option<(u64, str)> {
+    let best: Option<(u64, str)> = .None
+    if o.deleted { return best }
+    for r in all {
+        if !r.covers(key, o) { continue }
+        let at = if r.days is .Some(d) { after(o.modified_ms, d, day_ms) } else if r.date_ms is .Some(t) { t } else { continue }
+        if best is .Some(b) && b.0 <= at { continue }
+        best = .Some((at, r.id.clone()))
+    }
+    best
+}
+
+/// The value of `x-amz-expiration` for the current version `o` of `key`, or `None` if no rule will expire it.
+/// It needs `modified_ms`, `size` and `tags` of `o`, and always counts in real days.
+/// Buckets without rules cost one look at their settings.
+pub fn expiration(b: base.Bucket, key: [u8], o: base.Object) -> Option<str> {
+    let .Some(x) = expires(rules(b), key, o, DAY_MS) else { return .None }
+    // S3 percent-encodes the ID. That also keeps quotes and line ends out of the header.
+    let id = ""
+    std.enc.push_percent(mut id, x.1, .Component)
+    .Some("expiry-date=\"${bucket.http_date(x.0)}\", rule-id=\"$id\"")
+}
