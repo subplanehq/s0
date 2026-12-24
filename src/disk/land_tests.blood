@@ -1,9 +1,7 @@
-/// A hard disk with an SSD in front, step by step. The random power cuts are in `crash_tests.blood`.
 namespace disk
 
 priv const BACK: Config = Config { capacity: 4194304, segment: 32768, large: 8192 }
 
-/// A pair whose SSD is as full as it gets, with what is in it.
 priv fn full_front(p: Place, len: u64) -> u64 needs { std.sys.Fs } {
     let n: u64 = 0
     while p.write([put(n + 1, len)])[0] is .Stored && n < 1000 {
@@ -19,18 +17,15 @@ test "shards land on the SSD, move on in time, and are found on both sides" {
         let p = Place.of(pair_up("/d", "/f", 1, BACK, SMALL)?)
         for i in 1u64..60 { assert p.write([put(i, 1000 + i * 40)])[0] is .Stored }
         assert count(p.fast[0]) == 59 && count(p.main) == 0
-        // Above the limit it goes straight to the hard disk.
         assert p.write([put(60, 40000)])[0] is .Stored && count(p.main) == 1
         for i in 61u64..200 { assert p.write([put(i, 4000)])[0] is .Stored }
         while p.idle() {}
         let (here, there) = (count(p.fast[0]), count(p.main))
         assert here > 0 && there > 1 && here + there == 199
-        // The oldest are gone from the SSD.
         assert !has(p.fast[0], bid(1)) && has(p.main, bid(1))
         for i in 1u64..200 { assert p.whole(i, if i < 60 { 1000 + i * 40 } else if i == 60 { 40000 } else { 4000 }) }
         assert p.listed(7).len() == 199 && p.listed(1000).len() == 199
         assert p.look(.Stat) is .Stat { s } && s.shards == 199 && s.damaged == 0
-        // Once more is fine, wherever it is now, and one free takes it away everywhere.
         assert p.write([put(1, 1040), put(199, 4000)]).all({ r => r is .Stored })
         assert !has(p.fast[0], bid(1))
         let ids: Vec<base.BlobId> = []
@@ -54,10 +49,8 @@ test "a full SSD sends shards on to the hard disk, whole and in pieces" {
         assert a[0] is .Got { upto: 0 } && a[1] is .Got { upto: 5000 }
         let b = p.write([.Open { id, shard: 0, size: 9000, map_ver: 0 }, .Append { id, shard: 0, off: 5000, data: data.slice(5000, 9000) }, .Seal { head: head_of(500, 0, data) }])
         assert b[0] is .Got { upto: 5000 } && b[1] is .Got { upto: 9000 } && b[2] is .Stored
-        // Said again after it is done.
         assert p.write([.Seal { head: head_of(500, 0, data) }])[0] is .Stored
         assert p.whole(500, 9000) && has(p.main, id)
-        // Stored and freed in one go: it must not come in behind the free.
         let c = p.write([put(501, 9000), .Free { ids: [bid(501)] }])
         assert c[1] is .Ok && !p.whole(501, 9000)
         Place.done(move p)
@@ -94,7 +87,6 @@ priv fn why_not(dir: str, fast: str) -> bool needs { std.sys.Fs, std.sys.Random 
 }
 test "a hard disk and its SSD open only together" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live } {
-        // The SSD comes later, in front of a disk with data.
         let c = Cell.of(open_with("/d", 1, BACK)?)
         assert one(c, put(1, 4000)) is .Stored
         Cell.done(move c)
@@ -103,7 +95,6 @@ test "a hard disk and its SSD open only together" {
         Place.done(move p)
         assert ok
         assert why_not("/d", "") && why_not("/f", "") && why_not("/d", "/new") && why_not("/new2", "/f") && !why_not("/d", "/f")
-        // An SSD part that is a disk of its own.
         let e = Cell.of(open_with("/e", 1, BACK)?)
         let stored = one(e, put(1, 4000)) is .Stored
         Cell.done(move e)

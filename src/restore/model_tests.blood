@@ -1,6 +1,4 @@
-/// A model of the whole protocol, searched to the end. It follows `docs/spikes/07-lose-all-metadata/Restore.tla`
-/// and adds what that one took for granted: mail and shards on their way, fenced disks, and numbers that two
-/// restores fight over. Any step may wait as long as the others like, so a crash needs no step of its own.
+/// Any step may wait as long as the others like, so a crash needs no step of its own.
 ///
 /// Machine 0 leads the old cluster, 1 and 2 follow. One restore runs on machine 1 and one on machine 2, and each
 /// may become the only voter of a generation. A log piece is confirmed, and can be read, with a shard on both
@@ -10,7 +8,6 @@ namespace restore
 @derive(Copy, Eq, Show)
 priv enum Slip {
     None, NoSeals, OneIsEnough, NoFences, FenceAfterList, NoSecondRound, SecondRoundEarly, NumberForTwo, FirstVotersOnly, OldLogWins, RaisesAndGoesOn, OpensThoughSealed, GoneCountAsSealed, NewsStopsNothing
-    /// Not mistakes: the search must be able to reach these.
     Adopted, BothOpened, LateConfirm, HalfWritten
 }
 
@@ -22,7 +19,6 @@ priv fn starts(a: u32, b: u32) -> bool {
     a == x
 }
 priv fn mark(g: u8) -> u32 { (2 * g + 1).to_u32() }
-/// The bit of an entry's piece.
 priv fn bit_of(e: u32) -> u8 { 1u8 << (e.to_u8() - 1) }
 
 priv const SEALING: u8 = 0
@@ -38,26 +34,19 @@ priv struct Try { step: u8, gen: u8, won: bool, voters: u8, sealed: u8, fenced: 
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Whole {
-    /// The old leader: entries proposed and confirmed, and how many each follower has.
     prop: u8
     sure: u8
     acks: [u8; 2]
-    /// Pieces that were sent, and those on each disk. The oldest generation each disk takes writes of.
     sent: u8
     disks: [u8; 2]
     floor: [u8; 2]
-    /// Each machine's promise, and which restore has the number.
     over: [u8; 3]
     by: [u8; 3]
-    /// The newest generation it was told about. Its writes go under that map then, whoever they are from.
     knows: [u8; 3]
     tries: [Try; 2]
-    /// The log that each generation begins with, and which restore made it.
     logs: [u32; 3]
     home: [u8; 3]
-    /// Everything that was confirmed to anyone, in order.
     truth: u32
-    /// Machine 0 is gone.
     dead: bool
     bad: bool
     late: bool
@@ -66,11 +55,9 @@ priv struct Whole {
 @derive(Copy, Eq, Hash, Show)
 priv enum Go { Propose, Ack { n: u8 }, Land { d: u8, e: u8 }, Confirm, Ask { r: u8, n: u8 }, Fence { r: u8, d: u8 }, List { r: u8, d: u8 }, Written { r: u8 }, Open { r: u8 }, Add { g: u8 }, Sure { g: u8 }, Tell { g: u8, n: u8 }, Die }
 
-/// `entries` of the old cluster, and at most `gens` generations after it.
 @derive(Copy)
 priv struct Lost {
     slip: Slip, entries: u8, gens: u8
-    /// The old leader's machine dies before anyone restores, and both operators say that it is gone.
     gone: bool
     /// `Control` stops the old cluster on news of a newer one, but forgets to raise the machine's promise.
     /// Then only the second round is left to stop an older restore on that machine.
@@ -78,7 +65,6 @@ priv struct Lost {
 }
 priv fn small(slip: Slip) -> Lost { Lost { slip, entries: 1, gens: 2, gone: false, forgets: false } }
 
-/// `log` is confirmed up to its end.
 priv fn confirm(w: Whole, log: u32) -> Whole {
     if starts(log, w.truth) { w } else if starts(w.truth, log) { Whole { truth: log, ..w } } else { Whole { bad: true, ..w } }
 }
@@ -116,7 +102,6 @@ priv fn ask(m: Lost, w: Whole, r: u8, n: u8) -> Option<Whole> {
     .Some(set_try(x, r, if t.step == SEALING { reading(Try { won: true, ..got }) } else { Try { step: SAVED, ..got } }))
 }
 
-/// Both disks said what they hold.
 priv fn found_all(m: Lost, w: Whole, r: u8) -> Whole {
     let t = w.tries[r.to_u64()]
     let g: u8 = 0
@@ -169,7 +154,6 @@ impl verify.Model<Whole, Go> for Lost {
     }
     fn step(m: Self, w: Whole, a: Go) -> Option<Whole> {
         match a {
-            // The old cluster. A sealed machine has no part in it any more, but what it sent before still counts.
             .Propose => {
                 if w.dead || w.over[0] != 0 || w.prop == m.entries { return .None }
                 .Some(Whole { prop: w.prop + 1, sent: w.sent | bit_of(w.prop.to_u32() + 1), ..w })
@@ -197,7 +181,6 @@ impl verify.Model<Whole, Go> for Lost {
                 .Some(x)
             }
             .Die => if !m.gone || w.dead { .None } else { .Some(Whole { dead: true, ..w }) },
-            // A restore.
             .Ask { r, n } => ask(m, w, r, n),
             .Fence { r, d } => {
                 let t = w.tries[r.to_u64()]
@@ -225,10 +208,8 @@ impl verify.Model<Whole, Go> for Lost {
                 if w.over[r.to_u64() + 1] > t.gen && m.slip != .OpensThoughSealed { return .None }
                 let log = w.logs[t.gen.to_u64() - 1]
                 let x = set_try(w, r, Try { step: OPENED, ..t })
-                // Everything confirmed must be in the log that goes on from here.
                 .Some(if starts(w.truth, log) { Whole { truth: log, ..x } } else { Whole { bad: true, ..x } })
             }
-            // The cluster of a generation: one voter, until it is sealed.
             .Add { g } => {
                 let r = w.home[g.to_u64() - 1]
                 let t = w.tries[r.to_u64()]
@@ -283,7 +264,7 @@ priv fn slips(slip: Slip, move why: str) -> verify.BreakVerdict { breaks(small(s
 test "model: two restores, one old entry" { searched(small(.None)).assert_proved() }
 test "model: the old leader's machine is gone" { searched(Lost { gone: true, ..small(.None) }).assert_proved() }
 test "model: the second round is enough where promises aren't raised by news" { searched(Lost { forgets: true, ..small(.None) }).assert_proved() }
-/// With the old leader alive as well, and with two old entries, it takes too long for every run. See README.md.
+/// With the old leader alive as well, and with two old entries, it takes too long for every run.
 test "model: three generations" { searched(Lost { gens: 3, gone: true, ..small(.None) }).assert_proved() }
 test "model: every planted mistake about promises is caught" {
     verify.assert_all_break([

@@ -1,4 +1,3 @@
-/// The handshake, pieces and queues, without sockets.
 namespace wire
 
 priv fn seed_of(n: u8) -> [u8; 32] { [n; 32] }
@@ -6,7 +5,6 @@ priv fn me_of(n: u8, secret: str) -> Me {
     Me { seed: seed_of(n), key: std.crypto.ed25519_public(seed_of(n)), card: Card { cluster: std.bytes.of_str("cluster"), boot: n.to_u64(), release: "0.1.0", level: 1 }, secret: std.bytes.of_str(secret) }
 }
 
-/// Two links joined by hand. Every byte goes through `cross`.
 priv struct Pair { a: Link, b: Link, am: Me, bm: Me, ah: Vec<Heard>, bh: Vec<Heard> }
 priv fn pair_of(class: base.Class, mode: Mode, am: Me, bm: Me) -> Pair {
     Pair { a: Link.dial(seed_of(101), class, mode), b: Link.listen(seed_of(102)), am: am.clone(), bm: bm.clone(), ah: [], bh: [] }
@@ -82,7 +80,6 @@ test "a first start needs the same secret on both sides" {
     }
 }
 
-/// Runs a handshake while `spoil` changes the bytes of one message. Says whether anyone was fooled.
 priv fn survives(step: u64, at: u64, by: u8) -> bool {
     let p = pair_of(.Read, .Member, me_of(1, ""), me_of(2, ""))
     let r = try {
@@ -123,10 +120,8 @@ test "knowing a machine's public key, or having recorded it, isn't being it" {
     p.cross()?
     p.a.welcome(p.am, mut p.ah)
     assert (try p.cross()).is_err() && !proved_by(p.bh, p.am)
-    // The other way round: a listener with a stolen key.
     let q = pair_of(.Read, .Member, me_of(2, ""), thief)
     assert (try q.cross()).is_err()
-    // All that machine 1 said to one listener, said again to another. Only its fresh key differs.
     let r = pair_of(.Read, .Member, me_of(1, ""), me_of(2, ""))
     let said = r.a.tx.view_of().to_vec()
     r.cross()?
@@ -137,7 +132,6 @@ test "knowing a machine's public key, or having recorded it, isn't being it" {
     let heard: Vec<Heard> = []
     other.feed(r.bm, mut heard)?
     assert (try other.feed(r.bm, mut heard)).is_err() && heard.is_empty()
-    // The same bytes convince the listener they were meant for.
     r.cross()?
     assert proved_by(r.bh, r.am)
 }
@@ -147,7 +141,6 @@ test "random bytes never trap a link, whatever state it is in" {
         let p = try { if t.bool() { ready_pair()? } else { pair_of(.Read, .Member, me_of(1, ""), me_of(2, "")) } } catch { Bad { .. } => return false }
         p.bh.clear()
         let junk = t.bytes(300)
-        // Sometimes a good start, so that the junk gets past the first checks.
         if t.bool() { p.b.rx.push_u32_le(MAGIC); p.b.rx.push_u16_le(t.pick(300).to_u16()) }
         else if t.bool() { p.b.rx.push_u32_le(t.pick(200).to_u32()) }
         p.b.rx.push_bytes(junk)
@@ -177,7 +170,6 @@ test "pieces that are changed, dropped, repeated or swapped end the link before 
         for x in pieces { p.b.rx.push_bytes(x) }
         let bad = (try p.b.feed(p.bm, mut p.bh)).is_err()
         let got = ids(p.bh)
-        // A changed length can also make it wait for more. Then nothing more is heard either.
         for i in 0..got.len() { if got[i] != i { return false } }
         got.len() <= hit + 1 && (bad || got.len() == hit)
     }
@@ -208,7 +200,6 @@ test "short mail waits for at most one piece of long mail, and long mail still m
     p.a.post(base.encode(mail(1, 3_000_000)))
     p.a.fill()
     assert p.a.tx.len() < AHEAD + PIECE + 64
-    // Whatever was sealed is on its way. From here, the next thing sealed is the short one.
     p.b.rx.push_bytes(p.a.tx)
     p.a.tx.clear()
     p.a.post(base.encode(mail(2, 5)))
@@ -241,7 +232,6 @@ test "keys change on the way without losing a piece" {
         assert into.to_str()? == "piece $i"
     }
     assert at == tx.len()
-    // Planted mistake: a side that forgets to change its key is noticed at the fourth piece.
     let old = Opener.new(seed_of(7))
     let heard: u64 = 0
     at = 0
@@ -258,7 +248,6 @@ test "a long mail can't grow past the limit" {
     p.a.post(base.encode(mail(2, 200_000)))
     let r = try { while p.cross()? {} }
     assert r.is_err() && ids(p.bh) == [1]
-    // It stops at the limit, not at the end of the mail.
     assert p.b.whole.len() <= p.b.mail_max + PIECE
 }
 

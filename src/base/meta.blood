@@ -1,7 +1,5 @@
-/// Asking the leader about keys, buckets and documents. Requests go to `Role.Meta` on the leader.
 namespace base
 
-/// A change to the metadata. One entry in the log each, all or nothing.
 @derive(std.Draw, bind.Pack)
 pub enum Change {
     CreateBucket { name: str, owner: str, locks: bool }
@@ -16,34 +14,27 @@ pub enum Change {
     /// For an import, `if_none_match` `*` also fails on a delete mark: s0's own deletes win.
     /// While a bucket has the setting `migrate`, every delete leaves a mark.
     Put { bucket: str, key: Vec<u8>, obj: Object, cond: Cond, import: bool }
-    /// Without `vid`, adds a delete mark if the bucket has versions.
     Delete { bucket: str, key: Vec<u8>, vid: Option<str>, cond: Cond, bypass: bool }
     SetTags { bucket: str, key: Vec<u8>, vid: Option<str>, tags: Vec<(str, str)> }
     SetLock { bucket: str, key: Vec<u8>, vid: Option<str>, lock: Lock, bypass: bool }
-    /// `obj` carries the headers, tags, lock and owner of the object to come.
     StartUpload { bucket: str, key: Vec<u8>, upload: str, obj: Object }
     PutPart { bucket: str, key: Vec<u8>, upload: str, part: Part }
-    /// `parts` lists number and ETag. The leader reads the parts themselves from the log.
     Complete { bucket: str, key: Vec<u8>, upload: str, parts: Vec<(u32, str)>, etag: str, sums: Vec<Sum>, cond: Cond }
     Abort { bucket: str, key: Vec<u8>, upload: str }
-    /// Small named documents: users, policies, settings of s0 itself. `if_ver` 0 means "must be new".
+    /// `if_ver` 0 means "must be new".
     PutDoc { space: str, name: str, body: Vec<u8>, if_ver: Option<u64> }
     DropDoc { space: str, name: str }
-    /// Forgets delivered events.
     AckEvents { queue: Queue, upto: u64 }
-    /// These two change one half of the lock and leave the other as it is. Clients set them in separate
-    /// requests, so writing both with `SetLock` could undo a hold that was set a moment before.
-    /// Mode `None` with 0 removes the retention. Rules as for `SetLock`; a hold needs no bypass.
+    /// These two change one half of the lock. Clients set them in separate requests, so writing both with `SetLock`
+    /// could undo a hold that was set a moment before. Mode `None` with 0 removes the retention.
     SetRetention { bucket: str, key: Vec<u8>, vid: Option<str>, mode: LockMode, until_ms: u64, bypass: bool }
     SetHold { bucket: str, key: Vec<u8>, vid: Option<str>, hold: bool }
 }
 
-/// Events wait here until they are delivered. They are written by the same entry as the change.
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub enum Queue { Notify, Replicate }
 
-/// `name` is S3's, such as `s3:ObjectCreated:Put` or `s3:ObjectTagging:Delete`. Names that begin with `s0:` have no
-/// place in S3, so only `Replicate` gets them: `s0:ObjectLock:Put` for a changed retention or legal hold.
+/// As in S3, except that names that begin with `s0:` go to `Replicate` only.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Event { pub seq: u64, pub name: str, pub bucket: str, pub key: Vec<u8>, pub vid: str, pub size: u64, pub etag: str, pub at_ms: u64 }
 
@@ -55,7 +46,6 @@ pub struct ListReq {
     pub kind: ListKind
     pub bucket: str
     pub prefix: Vec<u8>
-    /// Empty for none.
     pub delimiter: Vec<u8>
     /// Results come strictly after this key, and this version or upload ID of it.
     pub after: Vec<u8>
@@ -63,12 +53,10 @@ pub struct ListReq {
     pub max: u32
 }
 
-/// One result. `obj` has no body. For uploads, `id` is the upload ID, otherwise the version ID.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct ListRow { pub key: Vec<u8>, pub id: str, pub latest: bool, pub obj: Object }
 
 /// `more` may be true with few rows or none: listing stops after a fixed amount of work.
-/// Go on from `next` and `next_id`. `prefixes` are the common prefixes, each ending in the delimiter.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Page { pub rows: Vec<ListRow>, pub prefixes: Vec<Vec<u8>>, pub more: bool, pub next: Vec<u8>, pub next_id: str }
 
@@ -83,32 +71,21 @@ pub enum MetaReq {
     List { q: ListReq, docs: u64 }
     GetBucket { name: str }
     ListBuckets { after: str, max: u32 }
-    /// The upload and its parts.
     GetUpload { bucket: str, key: Vec<u8>, upload: str }
     GetDoc { space: str, name: str }
-    /// All documents of a space.
     ListDocs { space: str }
     Events { queue: Queue, after: u64, max: u32 }
-    /// Asks for a session number. Each gateway core has its own.
     OpenSession { node: u32, lane: u32 }
-    /// Refuses a session for good.
     Fence { session: u64 }
-    /// Which of these does a key, an open upload, the table list or a kept checkpoint still need?
-    /// `owner` is what the blob's header says, see `BlobReq`.
     Named { blobs: Vec<(BlobId, Vec<u8>)> }
-    /// Blobs that were replaced or deleted, and that no kept checkpoint names any more.
     Garbage { max: u32 }
-    /// These are gone from the disks.
     Freed { blobs: Vec<BlobId> }
-    /// What a bucket holds, old versions included.
     Usage { bucket: str }
 }
 
 @derive(std.Draw, bind.Pack)
 pub enum MetaRsp {
-    /// Confirmed. `vid` is the new version, or the delete mark. `obj` is set for `Complete` and `Delete`, without body.
     Done { vid: str, pos: u64, obj: Option<Object> }
-    /// The bucket comes along because most requests need its settings.
     Found { obj: Object, latest: bool, bucket: Bucket }
     Page { page: Page }
     Bucket { bucket: Bucket }
@@ -117,7 +94,6 @@ pub enum MetaRsp {
     Docs { docs: Vec<Doc>, ver: u64 }
     Events { events: Vec<Event> }
     Session { n: u64 }
-    /// The blobs that must stay.
     Named { keep: Vec<BlobId> }
     Garbage { blobs: Vec<BlobRef> }
     Ok

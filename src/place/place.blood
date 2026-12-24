@@ -1,21 +1,18 @@
-/// Pure rules about cluster state: applying changes, and deciding whether shards are safe enough.
-/// `layout.blood` chooses the code, the groups and the voters. The rules are in README.md.
 namespace place
 
 /// In `Group.from`: this shard is nowhere yet and has to be built.
 pub const NOWHERE: u32 = 0xffffffff
 
-/// The job that comes before a higher promise. Its `target` is the new one. New writes keep that one already, and
-/// `Repair` looks whether everything older does. It reports the job over, with `done` the map version it looked under.
+/// The job that comes before a higher promise. New writes keep that one already, and `Repair` looks whether everything
+/// older does.
 pub const RAISE: str = "promise"
-/// The machine losses that a new write has to survive.
 pub fn writes_survive(c: base.Cluster) -> u32 {
     let m = c.promise
     for j in c.jobs { if j.kind == RAISE { m = std.num.max(m, (std.num.parse_u64(j.target) ?? 0).to_u32()) } }
     m
 }
 
-/// Applies one confirmed change. Every machine does this in the same order, so it must never fail or guess.
+/// Every machine does this in the same order, so it must never fail or guess.
 pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
     c.ver += 1
     match op {
@@ -41,7 +38,7 @@ pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
         }
         .DropToken { hash } => c.tokens.retain { t => t.hash != hash },
         .SetJob { job } => {
-            // From here on every write keeps the higher promise. The disks refuse those that don't know it yet.
+            // The disks refuse writes that don't know the higher promise yet.
             if job.kind == RAISE && !c.jobs.any({ j => j.kind == RAISE && j.target == job.target }) { c.map_ver += 1 }
             c.jobs.retain { j => j.id != job.id }
             c.jobs.push(job.clone())
@@ -84,15 +81,13 @@ pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
     }
 }
 
-/// Applies a confirmed set of voters. Whoever keeps cluster state from the log calls this for `Op.Voters`,
-/// or versions would differ between machines.
+/// Whoever keeps cluster state from the log calls this for `Op.Voters`, or versions would differ between machines.
 pub fn set_voters(mut c: base.Cluster, voters: Vec<base.Voter>) {
     c.ver += 1
     c.voters = voters.clone()
 }
 
-/// Do the synced shards alone survive the loss of any `m` machines? Never a fixed count.
-/// `synced[i]` is shard `i` on `disks[i]`. With `m` 0, any one disk may be lost instead, if the code has parity.
+/// With `m` 0, any one disk may be lost instead, if the code has parity.
 pub fn safe(c: base.Cluster, code: base.Code, disks: Vec<u32>, synced: Vec<bool>, m: u32) -> bool
     requires disks.len() == code.total() && synced.len() == disks.len()
 {
@@ -101,7 +96,6 @@ pub fn safe(c: base.Cluster, code: base.Code, disks: Vec<u32>, synced: Vec<bool>
     safe_on(code, nodes, synced, m)
 }
 
-/// `safe`, for shards whose machines are known.
 pub fn safe_on(code: base.Code, on: Vec<u32>, synced: Vec<bool>, m: u32) -> bool
     requires on.len() == code.total() && synced.len() == on.len()
 {
@@ -116,15 +110,12 @@ pub fn safe_on(code: base.Code, on: Vec<u32>, synced: Vec<bool>, m: u32) -> bool
     }
     let need = code.data()
     if m == 0 { return have >= if code.total() > need { need + 1 } else { need } }
-    // Lose the machines with the most shards.
     nodes.sort_by { a, b => b.1.cmp(a.1) }
     let lost: u64 = 0
     for i in 0..nodes.len() { if i < m.to_u64() { lost += nodes[i].1 } }
     have >= lost + need
 }
 
-/// The most machine losses that every blob survives, wherever its group is on its way. A shard on a disk
-/// that is out counts as lost. `None` if even one disk loss could be too much for a code with parity.
 pub fn kept(c: base.Cluster) -> Option<u32> {
     let homes = homes(c)
     let least: u32 = 3
@@ -146,7 +137,6 @@ pub fn kept(c: base.Cluster) -> Option<u32> {
     .Some(least)
 }
 
-/// Each disk's machine, and whether the disk still counts.
 priv fn homes(c: base.Cluster) -> Map<u32, (u32, bool)> {
     let out: Map<u32, (u32, bool)> = Map.new()
     let known: Set<u32> = Set.new()
@@ -155,10 +145,9 @@ priv fn homes(c: base.Cluster) -> Map<u32, (u32, bool)> {
     out
 }
 
-/// A piece of the log has to outlive the loss of these disks, besides `safe`: enough of its synced shards for reading
-/// are on others. These are all disks that voters use, if the group has enough others. If it hasn't, the disks
-/// with a log, for the notes hold nothing that a restore needs. If it hasn't even that, none.
-/// Whoever writes pieces and whoever judges what a restore may miss have to agree on this.
+/// Disks whose loss a piece of the log has to outlive, besides `safe`: all that voters use, else those with a log, for the
+/// notes hold nothing that a restore needs, else none. Whoever writes pieces and whoever judges what a restore may miss
+/// have to agree on this.
 pub fn avoids(voters: Vec<base.Voter>, g: base.Group) -> Vec<u32> {
     let logs: Vec<u32> = []
     let all: Vec<u32> = []
@@ -171,8 +160,6 @@ pub fn avoids(voters: Vec<base.Voter>, g: base.Group) -> Vec<u32> {
     []
 }
 
-/// Can the log go on now, and outlive the loss of all disks that hold it? Counts the machines that are up.
-/// `None` if no group takes writes.
 pub fn log_outlives(c: base.Cluster) -> Option<bool> {
     let homes = homes(c)
     let up: Set<u32> = Set.new()
@@ -198,13 +185,10 @@ pub fn log_outlives(c: base.Cluster) -> Option<bool> {
     some
 }
 
-/// Is there, whichever `promise` machines are silent, a group that takes writes and has enough shards for reading off
-/// the disks that `avoids` names? With promise 0: whichever disk is silent. Disks that are out count as lost, but
-/// not machines that are down, so the answer stays the same when one goes down.
+/// Disks that are out count as lost, but not machines that are down, so the answer stays the same when one goes down.
 pub fn logs_apart(c: base.Cluster) -> bool {
     let homes = homes(c)
     let picks: Vec<Pick> = []
-    // Groups made for machines that are down come last, and they are the most likely to do.
     for i in 0..c.groups.len() {
         let g = c.groups[c.groups.len() - 1 - i]
         if g.disks.len() != g.code.total() { continue }
@@ -223,20 +207,18 @@ pub fn logs_apart(c: base.Cluster) -> bool {
     let seen: Set<str> = Set.new()
     !blocked(picks, [], std.num.max(c.promise, 1), c.promise, mut seen)
 }
-/// A group as `logs_apart` sees it. `units` are what can go silent: machines, or disks with promise 0.
 priv struct Pick { code: base.Code, on: Vec<u32>, units: Vec<u32>, there: Vec<bool>, off: Vec<bool> }
 priv fn Pick.works(p: Pick, down: Vec<u32>, m: u32) -> bool {
     let there: Vec<bool> = []
     let have: u64 = 0
     let off: u64 = 0
     for i in 0..p.units.len() { if p.there[i] && !down.contains(p.units[i]) { have += 1; if p.off[i] { off += 1 } } }
-    // Most fail here: each further machine takes at least one shard.
     if off < p.code.data() || have < p.code.data() + m.to_u64() { return false }
     for i in 0..p.units.len() { there.push(p.there[i] && !down.contains(p.units[i])) }
     safe_on(p.code, p.on, there, m)
 }
-/// Can `left` more silent units, beside `down`, leave no group that works? They would have to hit the first one that
-/// still does, so only its units need a try. That is exact, because no group gets better when more is silent.
+/// They would have to hit the first group that still works, so only its units need a try. That is exact, because no
+/// group gets better when more is silent.
 priv fn blocked(picks: Vec<Pick>, down: Vec<u32>, left: u32, m: u32, mut seen: Set<str>) -> bool {
     let first: Option<u64> = .None
     for i in 0..picks.len() { if picks[i].works(down, m) { first = .Some(i); break } }
@@ -253,7 +235,6 @@ priv fn blocked(picks: Vec<Pick>, down: Vec<u32>, left: u32, m: u32, mut seen: S
     false
 }
 
-/// Every shard of the group is where the map says.
 pub fn settled(g: base.Group) -> bool { g.from == g.disks }
 
 pub fn setting(c: base.Cluster, name: str) -> Option<str> {
@@ -261,8 +242,7 @@ pub fn setting(c: base.Cluster, name: str) -> Option<str> {
     .None
 }
 
-/// A cluster for tests: `machines` machines with `per` disks each, planned and ready. Disk IDs are `machine * 100 + n`.
-/// All its groups are ordinary ones. Those that take writes while machines are down come with the next `plan`.
+/// For tests. Disk IDs are `machine * 100 + n`.
 pub fn example(machines: u32, per: u32) -> base.Cluster {
     let c = base.Cluster.empty()
     apply(mut c, base.ClusterOp.Create { id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] })

@@ -11,13 +11,11 @@ priv fn signed_by_root(c: base.HttpCall, wall_ms: u64) -> bool {
     match auth.authenticate_body(auth.Directory.load(move docs, 1), c.head, c.body, base.Now { mono: 0, wall: wall_ms }) { .Ok(who) => who.root, .Err(_) => false }
 }
 
-/// What the fake server will say.
 priv shareable service Script { fn will_say(status: u32, body: str); }
 
 priv struct Say { status: u32, body: str }
 priv fn nothing_yet() -> Say { Say { status: 0, body: "" } }
 
-/// Checks the signature as the gateway does. With status 0 it repeats what it was asked.
 priv layer Outbound.Server(): base.Outbound, Script needs { std.sys.Clock } {
     let next: std.sync.Shared<std.sync.Mutex<Say>> = std.sync.Shared.new_mutex<Say>(nothing_yet())
     fn will_say(status: u32, body: str) { std.sync.Shared.with_mutex(next, { mut x => x.status = status; x.body = body.clone() }) }
@@ -35,7 +33,6 @@ priv fn reply_to(c: base.HttpCall, status: u32, body: str, wall_ms: u64) -> base
 @derive(std.Json)
 priv struct Echo { note: str }
 
-/// Runs a command as root, and gives its exit status, output and error output.
 priv fn try_out(line: str, status: u32, body: str) -> (u8, str, str) needs { base.Outbound, Script, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Env.TestControl } fails { std.Malformed } {
     for (k, v) in [("S0_ACCESS_KEY", ACCESS), ("S0_SECRET_KEY", SECRET), ("S0_FROM_ACCESS_KEY", "old"), ("S0_FROM_SECRET_KEY", "old-secret"), ("S0_TARGET_TOKEN", "hook-token"), ("S0_TARGET_ACCESS_KEY", "far"), ("S0_TARGET_SECRET_KEY", "far-secret")] { std.sys.Env.Test.set(k, v) }
     Script.will_say(status, body)
@@ -100,7 +97,6 @@ test "every command reaches the server under its name, signed, with its argument
             assert !out.contains(SECRET)
             let _ = seen.insert(name.clone())
         }
-        // Nothing in the table was forgotten here. `restore.check` is the trial run of another.
         for s in specs() { assert seen.contains(s.name) }
     }
 }
@@ -169,7 +165,6 @@ test "a target's secrets come from the environment, and the list shows what wait
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
         let (_, out, _) = try_out("target list", 200, "{\"targets\":[{\"name\":\"hook\",\"kind\":\"webhook\",\"url\":\"https://h/x?...\",\"access\":\"\",\"inside\":false,\"usable\":true,\"waiting\":7,\"failures\":2}],\"trouble\":\"\"}")?
         assert out.contains("NAME  KIND     URL              ACCESS  INSIDE  USABLE  WAITING  FAILURES\nhook  webhook  https://h/x?...  -       no      yes     7        2\n")
-        // A mistyped option doesn't repeat what may be a secret.
         assert !try_out("target set hook --url https://h --token=hush", 0, "")?.2.contains("hush")
         assert !try_out("target set hook --url https://h --token hush", 0, "")?.2.contains("hush")
         std.sys.Env.Test.unset("S0_TARGET_TOKEN")
@@ -268,7 +263,6 @@ test "health needs no key" {
     }
 }
 
-/// Nothing a server says may move the cursor. The planted `mistake` prints it as it came.
 priv fn tame(mistake: bool) -> verify.Proof<()> {
     verify.check(.{ name: "tame", seed: 3, trials: 400 }) { mut t =>
         let evil = "${t.draw<str>()}${["\u{1b}[2J", "\u{9b}31m", "\r", "\u{7f}"][t.pick(4)]}${t.draw<str>()}"
@@ -297,4 +291,31 @@ test "any words are read or refused, never a trap" {
         let _ = is_here(t.draw<str>())
         true
     }.assert_ok()
+}
+
+test "every command that a help topic shows is one that s0 takes" {
+    let shown: u64 = 0
+    for t in topics() {
+        for l in t.text.split("\n") {
+            if !l.starts_with("    s0 ") || l.starts_with("    s0 server") { continue }
+            let words: Vec<str> = []
+            for w in l.trim().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            let o = read_order(words.slice(1, words.len()))?
+            assert !o.held
+            shown += 1
+        }
+    }
+    assert shown > 15
+}
+
+test "help topics are listed and shown" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        for t in topics() {
+            assert manual().contains("s0 help ${t.name} ")
+            let (e, out, _) = try_out("help ${t.name}", 0, "")?
+            assert e == DONE && out == t.text
+        }
+        let (e, _, err) = try_out("help nonsense", 0, "")?
+        assert e == MISUSED && err.contains("encryption, disk")
+    }
 }

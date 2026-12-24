@@ -1,19 +1,11 @@
-/// Makes room in the log: moves what still counts out of the emptiest segments, then marks them free.
-///
-/// Order: copy, sync, tell the index, and when nothing is left, mark the segment free and sync again.
-/// One segment at a time, so when a segment is marked free, every older copy of its shards is gone too.
-/// That is why a freed copy only has to be remembered until its segment is reused.
+/// Order: copy, sync, tell the index, mark the segment free, sync. One segment at a time, so when it is marked free,
+/// every older copy of its shards is gone too. So a freed copy has to be remembered only until its segment is reused.
 namespace disk
 
-/// The segment being emptied, over several calls.
 pub struct Victim { pub seg: u32, pub entries: Vec<Entry>, pub next: u64 }
 
-/// Bytes read in one step.
 priv const STEP: u64 = 1048576
 
-/// While the disk has space, a segment is cleaned only if less than this percentage of it counts. Then
-/// cleaning writes at most 1.2 bytes for each new one. With steady overwrites that keeps the log about 75%
-/// full, by spike 5's measurements. When the log can't grow any more, almost anything is worth cleaning.
 priv const CHEAP: u64 = 55
 priv const DEAR: u64 = 95
 
@@ -25,9 +17,7 @@ priv fn grow(mut w: Writer, v: Shared<Mutex<View>>) {
     Shared.with_mutex(v) { mut x => x.segs.push(SegNote { no: 0, open: false }) }
 }
 
-/// Tries to have `want` free segments, and says how many there are.
 priv fn make_room(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, want: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
-    // Each round frees more than it uses, but a wrong count must not hang the disk.
     let rounds = w.segs.len() * 4 + 16
     while w.free.len() < want && rounds > 0 {
         rounds -= 1
@@ -48,14 +38,11 @@ priv fn clean_one(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, limit: 
     true
 }
 
-/// Units a segment would still need somewhere else.
 priv fn weight(s: Seg) -> u64 { s.live + (s.dead * DEAD + UNIT - 1) / UNIT }
 
-/// Whether moving what counts would take less than `limit` percent of what the segment takes now.
 priv fn worth(s: Seg, limit: u64) -> bool { s.state == .Full && weight(s) * 100 < s.all * limit }
 
-/// What a full segment lists. If that can't be told for sure, the segment is never reused: emptying it
-/// would lose shards, or bring freed ones back.
+/// If that can't be told for sure, the segment is never reused: emptying it would lose shards, or bring freed ones back.
 priv fn listed_in(mut w: Writer, log: std.os.Fd, i: u64) -> Option<Vec<Entry>> needs { std.sys.Fs } {
     let l = load(w.site, log, i)
     if !l.stuck && l.holes == 0 && l.head.no == w.segs[i].no { return .Some(l.entries.clone()) }
@@ -70,10 +57,8 @@ priv fn emptiest(w: Writer, limit: u64) -> Option<u64> {
     pick
 }
 
-/// Picks the emptiest segment that is worth it.
 priv fn choose(mut w: Writer, log: std.os.Fd, limit: u64) -> bool needs { std.sys.Fs } {
     loop {
-        // Remembered copies are counted as if all were needed. Look again before giving up on a segment.
         if emptiest(w, limit).is_none() {
             for i in 0..w.segs.len() {
                 if w.segs[i].state != .Full || w.segs[i].dead == 0 { continue }
@@ -90,13 +75,11 @@ priv fn choose(mut w: Writer, log: std.os.Fd, limit: u64) -> bool needs { std.sy
     }
 }
 
-/// Whether a freed copy may still be on the disk once segment `g` is gone.
 priv fn needed(w: Writer, g: u64, e: Entry) -> bool {
     let t = e.ext / w.site.units()
     t != g && t < w.segs.len() && w.segs[t].no == e.order
 }
 
-/// Moves up to `STEP` bytes, or frees the segment if nothing is left. False if there is no room to move to.
 priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
     let .Some(x) = std.mem.replace(mut w.victim, .None) else { return false }
     let g = x.seg.to_u64()
@@ -117,7 +100,6 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
     x.next = i
     let no = w.segs[g].no
     if live.is_empty() && dead.is_empty() && i == x.entries.len() {
-        // The list missed a shard that is still in use.
         if w.segs[g].live != 0 { w.segs[g].state = .Bad; return true }
         put_at(log, g * w.site.segment, put_seg(SegHead { no, free: true, moved: false }, w.site.mark(g)))?
         sync_log(mut w, log)?
@@ -154,7 +136,6 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
                 spots.push(append(mut w, 1, v, log, e.id, old, rec_head(again.view_of(), old), rec_body(again.view_of(), old))?)
                 continue
             }
-            // Remember that something was here, and which blocks it had.
             lost.push(e.id)
             spots.push(append(mut w, 1, v, log, e.id, Rec { kind: .Lost, shard: e.shard, order: e.order, head: DEAD.to_u32(), len: e.len, ext: e.ext, batch: 0 }, put_dead([Dead { id: e.id, place: 0, no: 0 }]), [])?)
         }
@@ -166,7 +147,6 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
         for k in 0..live.len() {
             w.segs[g].live -= live[k].units.to_u64()
             w.live -= live[k].units.to_u64()
-            // `large` in the index means that the record has blocks there, readable or not.
             let s = Spot { large: live[k].ext != 0, ..spots[k] }
             show(mut w, mut y, live[k].id, s, .Some(first + live[k].at.to_u64()))
             w.old.push_entry(live[k].id, Dead { id: live[k].id, place: first + live[k].at.to_u64(), no })
@@ -178,7 +158,6 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
     true
 }
 
-/// Reads what can be read. The rest is zeros, which no check accepts.
 priv fn read_some(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
     if (try get_at(fd, at, len)).ok() is .Some(b) { return b }
     let out = std.bytes.Bytes.with_capacity(len)
@@ -189,10 +168,8 @@ priv fn read_some(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { s
     out
 }
 
-/// Free segments to have for the next burst. Cleaning earlier costs more, because segments empty by themselves.
 fn ready(w: Writer) -> u64 { std.num.max(4, w.segs.len() / 32) }
 
-/// A little work while the disk has nothing better to do. Says whether there is more.
 priv fn rest(mut w: Writer, v: Shared<Mutex<View>>) -> bool needs { std.sys.Fs } {
     if w.broken.is_some() { return false }
     let more = try { rest_step(mut w, v)? } catch {

@@ -11,7 +11,6 @@ priv fn box(keys: Vec<str>, locks: bool) -> fake.Bench {
     for k in keys { put(mut b, k) }
     b
 }
-/// Keys and common prefixes, as `a b | c/`.
 priv fn names(n: bucket.Node) -> str {
     let keys: Vec<str> = []
     let groups: Vec<str> = []
@@ -26,7 +25,6 @@ test "names, prefixes and what is echoed" {
     let n = doc(get(mut b, .ListObjects, [("delimiter", "/"), ("encoding-type", "url")]))
     assert names(n) == "asdf%2Bb | foo%2B1/ foo/ quux%20ab/"
     assert n.get_text("Delimiter") == .Some("/") && n.get_text("Marker") == .Some("") && n.get_text("MaxKeys") == .Some("1000")
-    // Clients don't decode the prefix of version 1.
     for f in [(base.S3Op.ListObjects, "\n"), (base.S3Op.ListObjectsV2, "%0A"), (base.S3Op.ListObjectVersions, "%0A")] {
         let echo = doc(get(mut b, f.0, [("prefix", "\n"), ("encoding-type", "url")]))
         assert echo.get_text("Prefix") == .Some(f.1.clone())
@@ -62,8 +60,6 @@ test "versions and delete marks" {
     assert q.all("Version").len() == 2 && q.all("DeleteMarker").len() == 1
 }
 
-/// The leader may stop early, with few rows or none. `lazy` does that at random, as a real one does
-/// when it has to step over many delete marks.
 priv fn lazy(mut b: fake.Bench, mut t: std.Tape, r: base.S3Req) -> base.Answer {
     let seen: Vec<base.MetaRsp> = []
     loop {
@@ -81,12 +77,10 @@ priv fn lazy(mut b: fake.Bench, mut t: std.Tape, r: base.S3Req) -> base.Answer {
     }
 }
 
-/// Lists everything page by page, following the markers like a client.
 priv fn walk(mut b: fake.Bench, mut t: std.Tape, op: base.S3Op, prefix: str, delimiter: str, mistake: bool) -> Vec<str> {
     let out: Vec<str> = []
     let args: Vec<(str, str)> = [("prefix", prefix.clone()), ("delimiter", delimiter.clone())]
     let next: Vec<(str, str)> = []
-    // At most 28 rows, and at least one a page.
     for _ in 0..40 {
         let all = args.clone()
         for x in next { all.push(x.clone()) }
@@ -110,7 +104,6 @@ priv fn walk(mut b: fake.Bench, mut t: std.Tape, op: base.S3Op, prefix: str, del
     out
 }
 
-/// Pages of any size must add up to the simple answer. `mistake` forgets the version marker.
 priv fn adds_up(mistake: bool) -> verify.Proof<()> {
     verify.check(.{ name: "pages", seed: 21, trials: 250 }) { mut t =>
         let b = box([], t.bool() || mistake)
@@ -125,7 +118,6 @@ priv fn adds_up(mistake: bool) -> verify.Proof<()> {
         let op: base.S3Op = if mistake { .ListObjectVersions } else { [base.S3Op.ListObjects, base.S3Op.ListObjectsV2, base.S3Op.ListObjectVersions][t.pick(3)] }
         let prefix = ["", "a", "a/", "\u{e9}"][t.pick(4)]
         let delimiter = ["", "/", "-", "a/"][t.pick(4)]
-        // The simple way: every row of the store, grouped by hand.
         let want: Vec<str> = []
         let kind: base.ListKind = if op is .ListObjectVersions { .Versions } else { .Keys }
         let .Page { page } = b.ask(.List { q: base.ListReq { kind, bucket: "box", prefix: [], delimiter: [], after: [], after_id: "", max: 1000 }, docs: 0 }) else { return false }
@@ -164,7 +156,6 @@ test "a client may delete each page before it asks for the next" {
 test "a null version as the marker, also when it is gone" {
     let b = box(["a", "a"], true)
     let id = b.meta.buckets[0].id
-    // A null version between two others, as a bucket gets by suspending versions for a while.
     b.meta.buckets[0].versioning = .Suspended
     put(mut b, "a")
     b.meta.buckets[0].versioning = .On

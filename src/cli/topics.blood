@@ -1,0 +1,167 @@
+namespace cli
+
+priv struct Topic { name: str, about: str, text: str }
+
+priv fn topics() -> Vec<Topic> {
+    [
+        Topic { name: "encryption", about: "turn on encryption, replace a key, go on without a lost key file", text: """
+s0's encryption is a preview: nobody has audited it. For real secrets, also encrypt the disks or in the client.
+
+Turn it on before the first start of a cluster. Make one key file, and give every machine the same:
+
+    umask 077
+    printf 's0-keys 1\\ns0 1 raw %s\\n' "$$(openssl rand -base64 32)" > /etc/s0/keys
+    s0 server --keys /etc/s0/keys ...
+
+Back the file up, away from the cluster and from backups of its data. What it encrypted is lost without it.
+It seals users' secret keys. Objects are encrypted if the request or the bucket asks for it, or all new ones
+with --encrypt-all. Names, sizes, tags, metadata and checksums stay readable on the disks.
+
+Add a key to a cluster that has none: copy the file to all machines, stop s0 on all of them, and only then start them
+again with --keys. Secret keys that were stored before stay readable on the disks, so make new ones for all users.
+
+Replace a key: add a line `s0 2 raw NEW-KEY next` on every machine and restart each. Then remove the word `next`
+on every machine and restart again. Keep the old line, because old objects still need it.
+
+If the key file is lost, encrypted objects and users' secret keys are gone. To get the other objects out:
+  1. Make a new key file, the same for every machine, and stop all machines.
+  2. Start them with --keys, --lost-keys, and a root key in MINIO_ROOT_USER and MINIO_ROOT_PASSWORD.
+  3. Sign in with that root key, and copy the objects to a new cluster.
+If the old file turns up again, start all machines once more with it, --lost-keys and the root key.
+""" },
+        Topic { name: "disk", about: "replace a dead disk or one that still works", text: """
+A dead disk: `s0 status` names it, and s0 repairs its data on other disks if there is room.
+  1. Mount a blank disk with a file system at the same path.
+  2. Restart s0 on that machine. It takes the disk as a new one and fills it again.
+Without a new disk at hand, start s0 with --lost-disk DIR in place of --data DIR.
+
+A disk that still works: empty it first, then swap it as above.
+
+    s0 disk replace DISK
+
+s0 never erases a disk that holds something. To use one again that the cluster has given up:
+
+    s0 disk wipe DISK --yes
+""" },
+        Topic { name: "machine", about: "add, remove or replace a machine", text: """
+Add one. A cluster needs three to survive the loss of a machine.
+
+    s0 token create
+
+Start the new machine with --data, --internal ITS-ADDRESS:9001 and --join TOKEN, and the same key file as the others.
+
+Remove one that works, or one that won't come back:
+
+    s0 machine remove MACHINE
+    s0 machine remove MACHINE --dead --yes
+
+Replace one, dead or alive. Add the new machine first:
+
+    s0 machine replace OLD --with NEW
+
+If an object is damaged beyond repair, the move stops and `s0 status` names it. Write the object again or delete it.
+The move then goes on within about a day.
+""" },
+        Topic { name: "upgrade", about: "install a new release without a pause", text: """
+One machine after the other:
+
+    s0 upgrade check RELEASE
+    s0 machine stop MACHINE
+
+Replace the program, start it, and wait until `s0 status` is fine before the next one.
+New formats stay off for 24 hours after the last machine, and until then you can go back. This shows the deadline:
+
+    s0 upgrade status
+""" },
+        Topic { name: "restore", about: "bring the metadata back after its logs are lost", text: """
+If only a minority of the voters lost their log, do nothing here: replace the disk or the machine.
+If a majority did, start all machines that are left, and check the clock of the one you restore on: if it is ahead,
+retention locks can end too early. Then, with the root key and against that machine:
+
+    s0 restore --dry-run
+    s0 restore --yes
+
+It needs a majority of the old voter machines, also without their logs. If some are gone for good, name them:
+
+    s0 restore --gone MACHINE,MACHINE --yes
+
+If it says that something may be missing, --accept-loss goes on all the same. Repeat the command to see how far it is.
+Encrypted data also needs the key file.
+""" },
+        Topic { name: "minio", about: "move here from MinIO, and back", text: """
+Set S0_FROM_ACCESS_KEY and S0_FROM_SECRET_KEY to a key of MinIO. s0 needs disks of its own.
+
+  1. Look for what can't move, then copy while clients still use MinIO:
+
+    s0 migrate check --from http://minio:9000
+    s0 migrate start --from http://minio:9000
+
+  2. Create the users on s0, with the same keys. They don't move by themselves.
+  3. Stop all writes to MinIO. It hides some objects from every listing, so run src/migrate/hidden.sh from the
+     sources of s0 on MinIO's disks, and store the list in a bucket on MinIO.
+  4. Compare everything again, until the status is `ready`:
+
+    s0 migrate freeze --hidden BUCKET/hidden.txt
+    s0 migrate status
+
+  5. Switch the clients to s0. What is missing is still fetched from MinIO.
+  6. To go back, stop all clients first. To finish, cut over. After that there is no way back:
+
+    s0 migrate back --frozen
+    s0 migrate cutover --yes
+
+Objects with customer keys, notifications and replication don't move. Of a hidden object only the newest version does.
+""" },
+        Topic { name: "replication", about: "copy a bucket to another cluster", text: """
+  1. Over there, make the bucket with versioning on, and with object lock if the source has it.
+  2. Here, set S0_TARGET_ACCESS_KEY and S0_TARGET_SECRET_KEY to a key that may read, write, tag, lock and delete there:
+
+    s0 target set far --kind s3 --url https://far.example.com
+
+  3. Put an S3 replication configuration on the bucket here, with versioning on, and arn:s0:replication::far:BUCKET as
+     the destination.
+
+Copies follow later, so if this cluster is lost, the changes that still waited are lost too. See how far it is:
+
+    s0 target list
+
+Objects from before the rule and objects with customer keys aren't copied. If both sides change the same key, they may
+end up different.
+""" },
+        Topic { name: "events", about: "tell a webhook about changes in a bucket", text: """
+Set S0_TARGET_TOKEN to what the webhook should get as its bearer token, and name its address. For a private address
+or plain HTTP, add --inside:
+
+    s0 target set hook --url https://example.com/hook
+
+Then put a notification configuration on the bucket, with the queue arn:s0:sqs::hook:webhook.
+An event may arrive twice, with the same `sequencer`. Dropping a target also drops the events that wait for it.
+""" },
+        Topic { name: "monitoring", about: "health checks, metrics and the audit log", text: """
+Health, without a key. 200 means yes:
+  /s0/health/live                       the process answers
+  /s0/health/ready                      this machine can serve clients
+  /s0/health/cluster                    a majority of the voters is up
+  /s0/health/cluster?maintenance=true   one more machine may stop. A dead one still counts as up for 10 seconds
+
+Metrics for Prometheus are at /s0/metrics, with the bearer token from S0_METRICS_TOKEN. Worth an alert:
+  s0_ready                                                          0
+  s0_raft_broken, s0_raft_doubt                                     1
+  s0_raft_checkpoint_gone                                           1 for a minute. On all voters: `s0 help restore`
+  s0_cluster_machines{state="down"}, s0_cluster_disks{state="out"}  above 0
+  s0_repair_unreadable_blobs_total, s0_blob_wrong_shards_total      rising
+  s0_events_oldest_milliseconds                                     rising. See `s0 target list`
+  s0_report_age_seconds                                             above 30
+
+The audit log is audit/audit.log in the first data folder: operator commands, changes to users, and refused requests.
+s0 keeps 10 files of 64 MiB. Copy them elsewhere to keep more.
+""" },
+    ]
+}
+
+priv fn topic(name: str) -> str fails { Misuse } {
+    for t in topics() { if t.name == name { return t.text.clone() } }
+    let names: Vec<str> = []
+    for t in topics() { names.push(t.name.clone()) }
+    fail Misuse { why: "no help about $name. There is: ${std.text.join(names, ", ")}" }
+}

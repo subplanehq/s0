@@ -1,48 +1,30 @@
-/// How the log and the large shards share one disk.
-///
-/// Both files are as long as they ever were. What is free in the middle of one can be given back to the file system,
-/// and then the other may grow. That is rare work: `Cell.trim` does it only when there is little space left. Until
-/// then, the space still counts for the file it is in.
 namespace disk
 
-/// Blocks that are given back together: 1 MiB, or a segment if that is less.
 priv fn chunk(w: Writer) -> u64 { std.num.min(256, w.site.segment / base.BLOCK) }
-/// Chunks looked at in one go.
 priv const LOOK: u64 = 4096
 
 pub struct Share {
-    /// Blocks up to the end of `large`.
     high: u64
-    /// Chunks of `large` and segments that take no space on the disk now. The chunks are marked as used, so that
-    /// nobody writes there by accident.
+    /// Also marked as used in `space`, so that nobody writes there by accident.
     chunks: Vec<u64>
     segs: Vec<u32>
-    /// Where the next search begins.
     hand: u64
-    /// Something was refused for lack of space.
     short: bool
-    /// Large shards need what the log can spare, so cleaning goes on.
     starved: bool
-    /// The file system can't give space back.
     never: bool
-    /// Pieces given back since the start.
     given: u64
 }
 fn Share.new() -> Share { Share { high: 0, chunks: [], segs: [], hand: 0, short: false, starved: false, never: false, given: 0 } }
-/// Blocks that are marked as used and hold nothing.
 fn held(w: Writer) -> u64 { w.share.chunks.len() * chunk(w) }
 
-/// Bytes that the files may still grow by.
 fn room_left(w: Writer) -> u64 {
     let log = (std.num.max(w.segs.len(), LOG_MIN) - w.share.segs.len()) * w.site.segment
     let large = (w.share.high - held(w)) * base.BLOCK
     w.cfg.capacity.saturating_sub(log + large)
 }
 
-/// Enough room for a while, so that nobody has to wait for more.
 priv fn plenty(w: Writer) -> bool { room_left(w) >= std.num.max(4 * w.site.segment, w.cfg.capacity / 64) }
 
-/// Finds and marks `n` blocks for a large shard.
 fn find_large(mut w: Writer, n: u64) -> Option<u64> {
     let size = chunk(w)
     loop {
@@ -60,15 +42,12 @@ fn find_large(mut w: Writer, n: u64) -> Option<u64> {
     .None
 }
 
-/// Gives back what neither side needs, if there is little room left. `punch` does it for a part of a file, or says
-/// that it can't.
 fn share_out(mut w: Writer, punch: |str, u64, u64| -> bool) {
     if w.share.never || w.broken.is_some() || !w.share.short && plenty(w) { return }
     w.share.short = false
     while w.free.len() > ready(w) && w.segs.len() - w.share.segs.len() > LOG_MIN {
         let .Some(g) = (try w.free.pop()).ok() else { break }
-        // The first block stays: it says that the segment is free. If the power went halfway without it, the old
-        // list at the end would bring everything back.
+        // The first block stays: it says that the segment is free. Without it, the old list could bring everything back.
         if !punch(w.site.log, g.to_u64() * w.site.segment + base.BLOCK, w.site.segment - base.BLOCK) { w.free.push(g); w.share.never = true; return }
         w.share.segs.push(g)
         w.share.given += 1
@@ -76,7 +55,6 @@ fn share_out(mut w: Writer, punch: |str, u64, u64| -> bool) {
     if plenty(w) { w.share.starved = false }
     let size = chunk(w)
     let total = w.share.high / size
-    // Four segments, so that this isn't needed again for each one.
     let want = w.site.segment / base.BLOCK / size * 4
     for _ in 0..std.num.min(total, LOOK) {
         if want == 0 || w.share.high - w.space.used() < size { return }

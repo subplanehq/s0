@@ -1,18 +1,13 @@
-/// AWS Signature Version 4, in a header or in the query.
 namespace auth
 
 priv const ALGORITHM: str = "AWS4-HMAC-SHA256"
 priv const UNSIGNED: str = "UNSIGNED-PAYLOAD"
 priv const EMPTY_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-/// How far a client's clock may be off.
 priv const SKEW_MS: u64 = 900_000
-/// A presigned URL lives at most 7 days.
 priv const MAX_EXPIRES_S: u64 = 604_800
 
-/// What a request says about its signature. Nothing in it is believed until `verify_claim`.
 priv struct Claim {
     access: str
-    /// `date/region/service/aws4_request`
     scope: str
     date: str
     aws_region: str
@@ -20,7 +15,6 @@ priv struct Claim {
     signed: Vec<str>
     signed_text: str
     sig: str
-    /// `YYYYMMDDTHHMMSSZ`
     stamp: str
     at_ms: u64
     payload: str
@@ -29,7 +23,6 @@ priv struct Claim {
     expires_s: u64
 }
 
-/// The query, decoded, in order. Fails on a bad `%`, or on text that isn't UTF-8.
 priv fn query_args(q: str) -> Vec<(str, str)> fails { base.Fault } {
     let out: Vec<(str, str)> = []
     for piece in q.split("&") {
@@ -66,7 +59,6 @@ priv fn unescape_bytes(s: str, plus: bool) -> Vec<u8> fails { base.Fault } {
     out
 }
 
-/// Percent-encodes everything but letters, digits, `-._~`, and `/` if `slash`.
 priv fn escape(mut out: std.bytes.Bytes, d: [u8], slash: bool) {
     for c in d {
         if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slash && c == '/') { out.push_byte(c) }
@@ -89,8 +81,7 @@ priv fn one_arg(args: Vec<(str, str)>, name: str) -> str fails { base.Fault } {
     got ?? ""
 }
 
-/// `None` for an anonymous request. Any sign of an attempt to authenticate that isn't Signature V4 fails:
-/// it must never fall back to anonymous.
+/// Any sign of an attempt to authenticate that isn't Signature V4 fails: it must never fall back to anonymous.
 priv fn read_claim(h: base.Head) -> Option<Claim> fails { base.Fault } {
     let args = query_args(h.query)?
     let in_query = false
@@ -145,7 +136,6 @@ priv fn claim_from_query(h: base.Head, args: Vec<(str, str)>) -> Claim fails { b
     let stamp = one_arg(args, "X-Amz-Date")?
     let at_ms = stamp_ms(stamp) ?? (fail bad(code, "X-Amz-Date must look like 20130524T000000Z"))
     let lasts = one_arg(args, "X-Amz-Expires")?
-    // A URL made for the past is as good as an expired one.
     if lasts.starts_with("-") && number(lasts[1..]).is_some() { fail bad("AccessDenied", "Request has expired") }
     let expires = number(lasts) ?? (fail bad(code, "X-Amz-Expires must be a number"))
     if expires < 1 || expires > MAX_EXPIRES_S { fail bad(code, "X-Amz-Expires must be between 1 second and 7 days") }
@@ -157,7 +147,6 @@ priv fn claim_from_query(h: base.Head, args: Vec<(str, str)>) -> Claim fails { b
         one_arg(args, "X-Amz-Security-Token")?, true, expires)?
 }
 
-/// Digits only, and short enough for a `u64`.
 priv fn number(s: str) -> Option<u64> {
     if s.is_empty() || s.len() > 18 { return .None }
     let n: u64 = 0
@@ -176,7 +165,6 @@ priv fn claim_of(credential: str, signed_text: str, sig: str, stamp: str, at_ms:
     if n < 5 || c[n - 1] != "aws4_request" || c[n - 3].is_empty() { fail bad(code, "The Credential is malformed. Expecting \"<access key>/YYYYMMDD/REGION/SERVICE/aws4_request\".") }
     if c[n - 2] != "s3" && c[n - 2] != "sts" && c[n - 2] != "iam" { fail bad(code, "The service in the Credential must be s3") }
     if !stamp.starts_with(c[n - 4]) || c[n - 4].len() != 8 { fail bad(code, "The date in the Credential isn't the date of the request") }
-    // An access key may itself hold a slash.
     let scope = "${c[n - 4]}/${c[n - 3]}/${c[n - 2]}/${c[n - 1]}"
     let access: str = credential[..credential.len() - scope.len() - 1].clone()
     if access.is_empty() || !std.enc.is_lower_hex(sig) || sig.len() != 64 { fail bad(code, "The Signature must be 64 hex digits") }
@@ -186,21 +174,18 @@ priv fn claim_of(credential: str, signed_text: str, sig: str, stamp: str, at_ms:
         if signed[i].is_empty() || signed[i] != std.text.ascii_lower_str(signed[i]) || (i > 0 && !(signed[i - 1] < signed[i])) { fail bad(code, "SignedHeaders must be lower-case and in order") }
         if signed[i] == "host" { host = true }
     }
-    // Such a request could be sent on to another server. It isn't malformed, so S3 clients expect a plain refusal.
     if !host { fail if presigned { bad(code, "The host header must be signed") } else { bad("AccessDenied", "The host header must be signed") } }
     Claim { access: move access, scope: move scope, date: c[n - 4].clone(), aws_region: c[n - 3].clone(), service: c[n - 2].clone(), signed: move signed,
         signed_text: signed_text.clone(), sig: sig.clone(), stamp: stamp.clone(), at_ms, payload: payload.clone(), token: token.clone(), presigned, expires_s }
 }
 
-/// Every `x-amz-*` header must be under the signature: otherwise whoever holds a presigned URL
-/// could add a copy source or a storage class to it. The payload's hash needn't be named: it is signed
-/// anyway, as the last line of the canonical request.
+/// Otherwise whoever holds a presigned URL could add a copy source to it. The payload's hash is signed anyway, as the last
+/// line of the canonical request.
 priv fn all_signed(h: base.Head, signed: Vec<str>) -> bool {
     for x in h.headers { if x.0.starts_with("x-amz-") && x.0 != "x-amz-content-sha256" && !signed.contains(x.0) { return false } }
     true
 }
 
-/// The canonical request of Signature V4 for S3.
 priv fn canonical(h: base.Head, signed: Vec<str>, signed_text: str, payload: str) -> std.bytes.Bytes fails { base.Fault } {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str(h.method)
@@ -234,7 +219,6 @@ priv fn canonical(h: base.Head, signed: Vec<str>, signed_text: str, payload: str
             many = true
             push_squeezed(mut out, x.1)
         }
-        // The web server may keep the length apart.
         if !many && name == "content-length" { if h.length is .Some(n) { out.push_u64(n) } }
         out.push_byte('\n')
     }
@@ -245,7 +229,6 @@ priv fn canonical(h: base.Head, signed: Vec<str>, signed_text: str, payload: str
     out
 }
 
-/// Without spaces around it, and with single spaces inside.
 priv fn push_squeezed(mut out: std.bytes.Bytes, s: str) {
     let gap = false
     let any = false
@@ -259,7 +242,6 @@ priv fn push_squeezed(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
-/// The key for one day, region and service.
 priv fn signing_key(secret: str, date: str, aws_region: str, service: str) -> [u8; 32] {
     let k = std.crypto.hmac_sha256("AWS4$secret", date)
     let r = std.crypto.hmac_sha256(k, aws_region)
@@ -272,7 +254,6 @@ priv fn signature(key: [u8; 32], stamp: str, scope: str, canon: [u8]) -> str {
     std.enc.hex_str(std.crypto.hmac_sha256(key, text))
 }
 
-/// Judges the claim. `payload` replaces what the client said about its body, if that is empty.
 priv fn verify_claim(d: Directory, h: base.Head, c: Claim, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
     let holder = find_holder(d, c.access)?
     let said = if c.payload.is_empty() { payload } else { c.payload }
@@ -308,8 +289,6 @@ priv fn check_token(h: Holder, token: str, now: base.Now) fails { base.Fault } {
     if !token.is_empty() { fail bad("InvalidToken", "The provided token is malformed or otherwise invalid.") }
 }
 
-// ---- dates ----
-
 priv fn digits_at(s: str, from: u64, n: u64) -> Option<u64> {
     if from + n > s.len() { return .None }
     let v: u64 = 0
@@ -321,27 +300,23 @@ priv fn digits_at(s: str, from: u64, n: u64) -> Option<u64> {
     .Some(v)
 }
 
-/// Milliseconds since 1970. `None` for a date that doesn't exist, or before 1970.
 priv fn civil_ms(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<u64> {
     if year < 1970 || year > 9999 || hour > 23 || minute > 59 || second > 59 { return .None }
     if month < 1 || month > 12 || day < 1 { return .None }
     let long: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
     if day > long[month - 1] + (if month == 2 && leap { 1 } else { 0 }) { return .None }
-    // Days since 1970, counting years from March.
     let y = if month <= 2 { year - 1 } else { year }
     let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
     let days = y * 365 + y / 4 - y / 100 + y / 400 + of_year - 719468
     .Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
 }
 
-/// `YYYYMMDDTHHMMSSZ`
 priv fn stamp_ms(s: str) -> Option<u64> {
     if s.len() != 16 || s.byte(8) != 'T' || s.byte(15) != 'Z' { return .None }
     civil_ms(digits_at(s, 0, 4)?, digits_at(s, 4, 2)?, digits_at(s, 6, 2)?, digits_at(s, 9, 2)?, digits_at(s, 11, 2)?, digits_at(s, 13, 2)?)
 }
 
-/// `Fri, 24 May 2013 00:00:00 GMT`
 priv fn http_date_ms(s: str) -> Option<u64> {
     if s.len() != 29 || !s.ends_with(" GMT") { return .None }
     let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -357,7 +332,6 @@ priv fn push_two(mut s: str, n: u64) {
     s.push_u64(n)
 }
 
-/// `YYYYMMDDTHHMMSSZ` for milliseconds since 1970.
 pub fn stamp_text(ms: u64) -> str {
     let capped = if ms > 253_402_300_799_000 { 253_402_300_799_000 } else { ms }
     let d = std.time.civil_from_days((capped / 86_400_000).to_i64())

@@ -1,16 +1,11 @@
-/// The voter's log in memory, from the last checkpoint on.
 namespace raft
 
 pub struct Slots {
-    /// The position just before the first entry.
     pub start: base.LogPos
     items: Vec<base.Entry>
-    /// Encoded bytes up to and including each entry, counted since the actor started.
     sums: Vec<u64>
     gone: u64
-    /// Indexes of the entries that change the voters, lowest first.
     sets: Vec<u64>
-    /// Indexes of the entries that set placement groups.
     groups: Vec<u64>
 }
 
@@ -18,7 +13,6 @@ pub fn Slots.new(start: base.LogPos) -> Slots { Slots { start, items: [], sums: 
 
 pub fn Slots.last(s: Slots) -> base.LogPos { if s.items.is_empty() { s.start } else { s.items[s.items.len() - 1].pos } }
 
-/// `None` before the start and after the end.
 pub fn Slots.term_at(s: Slots, index: u64) -> Option<u64> {
     if index == s.start.index { return .Some(s.start.term) }
     if index < s.start.index || index > s.start.index + s.items.len() { return .None }
@@ -37,16 +31,13 @@ pub fn Slots.push(mut s: Slots, move e: base.Entry) {
 
 priv fn Slots.total(s: Slots, index: u64) -> u64 { if index <= s.start.index { s.gone } else { s.sums[index - s.start.index - 1] } }
 
-/// Encoded bytes of the entries after `from`, up to and including `to`.
 pub fn Slots.bytes(s: Slots, from: u64, to: u64) -> u64 { if to <= from { 0 } else { s.total(to) - s.total(from) } }
 
-/// The entries after `from`, up to and including `to`.
 pub fn Slots.some(s: Slots, from: u64, to: u64) -> Vec<base.Entry> {
     if to <= from { return [] }
     s.items.slice(from - s.start.index, to - s.start.index)
 }
 
-/// The last index of a stretch after `from` that holds at most `max` bytes, but at least one entry if there is one.
 pub fn Slots.fit(s: Slots, from: u64, max: u64) -> u64 {
     let end = s.last().index
     if from >= end { return end }
@@ -59,7 +50,6 @@ pub fn Slots.fit(s: Slots, from: u64, max: u64) -> u64 {
     lo
 }
 
-/// Throws away everything after `index`.
 pub fn Slots.cut(mut s: Slots, index: u64) {
     if index >= s.last().index { return }
     s.items.truncate(index - s.start.index)
@@ -68,7 +58,6 @@ pub fn Slots.cut(mut s: Slots, index: u64) {
     s.groups.retain { i => i <= index }
 }
 
-/// Forgets everything up to `at`. If the log doesn't hold `at`, it is empty afterwards.
 pub fn Slots.trim(mut s: Slots, at: base.LogPos) {
     if s.term_at(at.index) == .Some(at.term) {
         s.gone = s.total(at.index)
@@ -87,7 +76,6 @@ pub fn Slots.trim(mut s: Slots, at: base.LogPos) {
     s.start = at
 }
 
-/// The entries after `from` that `Control` gets.
 pub fn Slots.changes(s: Slots, from: u64) -> Vec<base.Entry> {
     let out: Vec<base.Entry> = []
     for k in std.num.max(from, s.start.index) - s.start.index..s.items.len() {
@@ -98,7 +86,6 @@ pub fn Slots.changes(s: Slots, from: u64) -> Vec<base.Entry> {
 
 priv fn for_control(op: base.Op) -> bool { op is .Cluster { .. } | .Voters { .. } }
 
-/// The newest voters that the log names up to `index`, and where.
 pub fn Slots.voters(s: Slots, index: u64) -> Option<(u64, Vec<base.Voter>)> {
     for k in 0..s.sets.len() {
         let i = s.sets[s.sets.len() - 1 - k]
@@ -108,5 +95,4 @@ pub fn Slots.voters(s: Slots, index: u64) -> Option<(u64, Vec<base.Voter>)> {
     .None
 }
 
-/// Where the log first sets placement groups.
 pub fn Slots.first_groups(s: Slots) -> Option<u64> { if s.groups.is_empty() { .None } else { .Some(s.groups[0]) } }

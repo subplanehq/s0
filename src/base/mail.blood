@@ -1,6 +1,5 @@
-/// How parts talk. Every role is an `Actor`: mail comes in, mail goes out, and nothing else happens.
 /// `on_mail` lists no `needs`, so the compiler refuses clocks, files, sockets and random numbers in it.
-/// That is what lets a whole cluster replay from one seed.
+/// That lets a whole cluster replay from one seed.
 ///
 /// Rules:
 /// - A reply swaps `from` and `to`, and keeps `id`. The asker picks `id`, unique among its own open requests.
@@ -12,39 +11,23 @@ namespace base
 
 @derive(Copy, Eq, Hash, Show, std.Draw, bind.Pack)
 pub enum Role {
-    /// Sockets and HTTP framing. Does I/O.
     Http
-    /// S3 requests, one lane per gateway core.
     S3
-    /// Reads and writes coded blobs, one lane per core that needs it.
     Blob
-    /// Raft and log pieces.
     Log
-    /// The Raft log disk and the voter's note. Does I/O.
     Wal
-    /// Keys, buckets and documents.
     Meta
-    /// One data disk. The lane is the disk ID. Does I/O.
+    /// The lane is the disk ID.
     Disk
-    /// Cluster state, joining and jobs.
     Control
-    /// Rebuilding, moving and checking shards.
     Repair
-    /// Finds and frees blobs nobody needs.
     Gc
-    /// Lifecycle rules, on the leader.
     Lifecycle
-    /// Event notifications, on the leader.
     Notify
-    /// Copies to another cluster, on the leader.
     Replicate
-    /// Fetches objects that a migration hasn't copied yet.
     Migrate
-    /// Counters and the audit log.
     Observe
-    /// Test clients and tools.
     Client
-    /// Brings the metadata back after its log is lost, and tries that out every week.
     Restore
 }
 
@@ -73,22 +56,17 @@ pub enum Msg {
     Repair { m: RepairMsg }
     AdminReq { r: AdminReq }
     AdminRsp { r: AdminRsp }
-    /// The newest cluster state. Control sends it to every role on its machine when it changes.
     State { s: Cluster }
-    /// From `S3` to `Migrate`: a key is missing in a bucket that has the setting `migrate`.
-    /// `Migrate` imports it if the old server has it, and answers `Fetched`. Then look it up again.
     Fetch { bucket: str, key: Vec<u8> }
     Fetched { found: bool, fault: Option<Fault> }
-    /// To `Observe`, from any actor, at most once a second: totals since the start.
     Stats { stats: Vec<(str, u64)> }
-    /// To `Observe`: refused signatures, denied requests and admin commands. Never holds a secret.
+    /// Never holds a secret.
     Audit { at_ms: u64, who: str, action: str, resource: str, status: u32, peer: str }
 }
 
 @derive(std.Draw, bind.Pack)
 pub struct Mail { pub from: Addr, pub to: Addr, pub id: u64, pub class: Class, pub msg: Msg }
 
-/// Where an actor puts the mail it sends.
 pub struct Out { pub me: Addr, pub mail: Vec<Mail> }
 
 pub fn Out.new(me: Addr) -> Out { Out { me, mail: [] } }
@@ -97,12 +75,10 @@ pub fn Out.send(mut o: Out, to: Addr, id: u64, class: Class, move msg: Msg) {
     o.mail.push(Mail { from: o.me, to, id, class, msg: move msg })
 }
 
-/// Answers mail that came from `to` with `id`.
 pub fn Out.reply(mut o: Out, to: Addr, id: u64, move msg: Msg) { o.send(to, id, .Read, move msg) }
 
 pub trait Actor {
     fn on_mail(mut a: Self, now: Now, move m: Mail, mut out: Out);
-    /// Called about every 10 ms. All timers live here.
     fn on_time(mut a: Self, now: Now, mut out: Out);
 }
 

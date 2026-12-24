@@ -16,7 +16,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent
 CACHE = pathlib.Path(os.environ.get("S0_TEST_CACHE", pathlib.Path.home() / ".cache/s0-tests"))
 CEPH = "b28cdfb7f19bb1a53da670660765043b704ed295"
-REQUIRED = REPO / "docs/spikes/08-s3-compatibility/required-tests.txt"
+REQUIRED = HERE / "s3/required-tests.txt"
 KNOWN = HERE / "s3/known-failures.txt"
 # These get a server of their own. The first lists all buckets of a user and wants to see none.
 # The second wants customer keys to be refused in new buckets, which all other tests with such keys contradict.

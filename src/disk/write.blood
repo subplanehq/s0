@@ -1,52 +1,38 @@
-/// Everything that changes a disk.
-///
-/// Order for one group of requests: data of large shards, sync, records in the log, sync, then the view
-/// and the answers. After a failed write or sync nothing is written again until a restart, because
-/// a second sync can falsely succeed.
+/// Order: data of large shards, sync, records in the log, sync, then the view and the answers. After a failed write
+/// or sync nothing is written until a restart, because a second sync can falsely succeed.
 namespace disk
 
 @derive(Copy, Eq, Show)
 pub enum SegState {
     Free
     Open
-    /// Has its list, or gets none any more.
     Full
-    /// Can't be read. Never used again.
     Bad
 }
 @derive(Copy)
 pub struct Seg {
     pub no: u64
     pub state: SegState
-    /// Units of records that count.
     pub live: u64
-    /// Units taken by all records and the gaps between them, once the segment is full.
     pub all: u64
-    /// Freed copies listed here that may still be needed.
     pub dead: u64
 }
 
-/// New records go to stream 0, moved ones to stream 1. Mixing them makes cleaning dearer (spike 5).
 pub struct Stream {
     pub seg: Option<u32>
-    /// Units used, `buf` included.
     pub fill: u64
-    /// Records not written yet. They end at `fill`.
     pub buf: std.bytes.Bytes
     pub entries: Vec<Entry>
     pub batch: u32
 }
 pub fn Stream.new() -> Stream { Stream { seg: .None, fill: 0, buf: std.bytes.Bytes.new(), entries: [], batch: 0 } }
 
-/// A shard that arrives in pieces.
 pub struct Coming {
     pub id: base.BlobId
     pub shard: u8
     pub size: u64
     pub got: u64
-    /// First block and number of blocks in `large`. If there is none, everything is in `tail`.
     pub ext: Option<(u64, u64)>
-    /// Bytes not written yet.
     pub tail: std.bytes.Bytes
     pub sums: Vec<u32>
 }
@@ -64,29 +50,22 @@ pub struct Writer {
     pub share: Share
     pub coming: Vec<Coming>
     pub victim: Option<Victim>
-    /// Older copies of shards that are still in a segment nobody emptied to the end: the cleaner moved them,
-    /// or a start found a newer copy. Whoever frees the shard must name these too. Otherwise the newest copy's
-    /// segment may be reused first, and then a start would take an older copy for the shard.
+    /// Older copies that are still in a segment. Whoever frees the shard must name these too, or a start could take one
+    /// for the shard once the newest copy's segment is reused.
     pub old: Map<base.BlobId, Vec<Dead>>
     pub broken: Option<str>
-    /// Units in the log that count.
     pub live: u64
     pub counts: Counts
 }
 
-/// Bytes written, by cause.
 @derive(Copy, Show)
 pub struct Counts { pub shards: u64 = 0, pub moved: u64 = 0, pub lists: u64 = 0, pub syncs: u64 = 0, pub cleaned: u64 = 0 }
 
-/// There is no free segment. Checked before anything is written.
 @derive(Copy)
 pub struct NoRoom {}
 
 priv fn blocks(len: u64) -> u64 { up(len, base.BLOCK) / base.BLOCK }
-/// Bytes in use.
 pub fn Writer.used(w: Writer) -> u64 { w.live * UNIT + (w.space.used() - held(w)) * base.BLOCK }
-
-// ---- the log ----
 
 priv fn sync_log(mut w: Writer, log: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync(log, .Ordered)?
@@ -94,7 +73,7 @@ priv fn sync_log(mut w: Writer, log: std.os.Fd) needs { std.sys.Fs } fails { std
     for i in 0..2 { w.streams[i].batch += 1 }
 }
 
-/// Writes what the stream holds back. A block with synced records is never written again.
+/// A block with synced records is never written again.
 priv fn flush(mut w: Writer, s: u64, log: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(g) = w.streams[s].seg else { return }
     let n = w.streams[s].buf.len()
@@ -108,7 +87,6 @@ priv fn flush(mut w: Writer, s: u64, log: std.os.Fd) needs { std.sys.Fs } fails 
     w.streams[s].buf.clear()
 }
 
-/// Ends the stream's segment with a list of its records.
 priv fn seal(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(g) = w.streams[s].seg else { return }
     flush(mut w, s, log)?
@@ -142,13 +120,12 @@ priv fn begin(mut w: Writer, s: u64, v: Shared<Mutex<View>>) fails { NoRoom } {
     Shared.with_mutex(v) { mut x => x.segs[i] = SegNote { no, open: true } }
 }
 
-/// Whether a record of `units` that adds `n` entries still fits before the list.
 priv fn fits(w: Writer, s: u64, units: u64, n: u64) -> bool {
     if w.streams[s].seg.is_none() { return false }
     (up(w.streams[s].fill + units, base.BLOCK / UNIT)) * UNIT + list_bytes(w.streams[s].entries.len() + n) <= w.site.segment
 }
 
-/// Puts one record into the stream. It counts only after `flush` and `sync_log`.
+/// It counts only after `flush` and `sync_log`.
 priv fn append(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd, id: base.BlobId, what: Rec, head: [u8], data: [u8]) -> Spot needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
     let units = rec_units(what)
     let dead: Vec<Dead> = if what.kind is .Freed { get_dead(head) } else { [] }
@@ -168,7 +145,6 @@ priv fn append(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.Fd, id
     Spot { place: g * w.site.units() + at.to_u64(), units: units.to_u32(), large: r.kind is .Large }
 }
 
-/// Tells the readers about a record that is synced now. `from` is where it was before.
 priv fn show(mut w: Writer, mut x: View, id: base.BlobId, s: Spot, from: Option<u64>) {
     let h = hash_of(id)
     let g = s.place / w.site.units()
@@ -181,7 +157,6 @@ priv fn show(mut w: Writer, mut x: View, id: base.BlobId, s: Spot, from: Option<
 priv const WATCH_MAX: u64 = 1048576
 priv fn note(mut x: View, id: base.BlobId) {
     if x.watch is .Some(l) {
-        // Too much happened. The listing starts over.
         if l.len() >= WATCH_MAX { x.watch = .None; return }
     } else { return }
     let l = std.mem.replace(mut x.watch, .None) ?? []
@@ -189,18 +164,13 @@ priv fn note(mut x: View, id: base.BlobId) {
     x.watch = .Some(move l)
 }
 
-// ---- requests ----
-
-/// A copy of a shard on this disk.
 @derive(Copy)
 priv struct Copy1 { spot: Spot, no: u64, ext: Option<(u64, u64)> }
 
-/// One record to write, and what follows from it.
 priv struct Todo {
     id: base.BlobId
     rec: Rec
     head: Vec<u8>
-    /// The data is in this request, or here.
     from: Option<u64>
     data: Vec<u8>
 }
@@ -226,8 +196,6 @@ priv fn size_of(r: base.DiskReq) -> u64 {
     }
 }
 
-/// Requests go in groups that share the syncs. A group ends before a request about a blob that is already
-/// in it, before a read, and before it could fill a segment.
 priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
     let out: Vec<base.DiskRsp> = []
     let i: u64 = 0
@@ -259,15 +227,13 @@ priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskR
     out
 }
 
-/// Whether a new shard of `len` bytes would leave the disk no more than 80% full. Cleaning gets dear above that.
 priv fn has_space(w: Writer, len: u64) -> bool { (w.used() + len) / 4 <= w.cfg.capacity / 5 }
 
-/// The index has 8 bits for the size of a record. No real shard comes near that.
+/// The index has 8 bits for the size of a record.
 priv fn fits_index(w: Writer, head: u64, len: u64) -> bool { HEAD + head + (if len < w.cfg.large { len } else { 0 }) <= 255 * UNIT }
 
 priv fn old_map(w: Writer, ver: u64) -> bool { ver < w.sup.map_ver }
 
-/// Every copy of a blob on this disk, any shard. Reads the log only where the index isn't enough.
 priv fn copies(w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, id: base.BlobId) -> Vec<(Copy1, u8)> needs { std.sys.Fs } {
     let spots = Shared.with_mutex(v) { mut x => spots_of(x, id) }
     let out: Vec<(Copy1, u8)> = []
@@ -275,7 +241,6 @@ priv fn copies(w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, id: base.BlobI
         let g = s.place / w.site.units()
         let at = s.place % w.site.units()
         let no = w.segs[g].no
-        // One small record: this hash is as good as the ID.
         if spots.len() == 1 && !s.large { out.push((Copy1 { spot: s, no, ext: .None }, 255)); continue }
         let e = entry_at(w.site, log, g, no, at)
         if e is .Some(e) {
@@ -285,7 +250,7 @@ priv fn copies(w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, id: base.BlobI
     }
     out
 }
-/// The blocks in `large` that belong to a record. Block 0 is never given out, so 0 means "none".
+/// Block 0 is never given out, so 0 means "none".
 priv fn extent(e: Entry) -> Option<(u64, u64)> { if e.kind is .Freed || e.ext == 0 { .None } else { .Some((e.ext, blocks(e.len.to_u64()))) } }
 
 priv fn spots_of(x: View, id: base.BlobId) -> Vec<Spot> {
@@ -296,10 +261,8 @@ priv fn spots_of(x: View, id: base.BlobId) -> Vec<Spot> {
     out
 }
 
-/// What the record at a place says, or the segment's list if the record is damaged.
 priv fn entry_at(site: Site, log: std.os.Fd, g: u64, no: u64, at: u64) -> Option<Entry> needs { std.sys.Fs } {
     let b = try { get_at(log, g * site.segment + at * UNIT, base.BLOCK)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.zeroed(base.BLOCK) }
-    // The head may be longer than a block. Then its checksum needs all of it.
     let want = HEAD + std.bytes.load_u32_le(b.view_of(), 36).to_u64()
     if want > base.BLOCK && want <= 131072 { b = try { get_at(log, g * site.segment + at * UNIT, want)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.zeroed(base.BLOCK) } }
     if get_rec(b.view_of(), no, at.to_u32(), site.mark(g)) is .Some(r) {
@@ -311,7 +274,6 @@ priv fn entry_at(site: Site, log: std.os.Fd, g: u64, no: u64, at: u64) -> Option
     .None
 }
 
-/// Requests `i..j`. Each gets one answer in `out`.
 priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, mut out: Vec<base.DiskRsp>) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
     let log = std.sys.Fs.open(w.site.log, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move log)
@@ -323,7 +285,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
         if reqs[k] is .Put { .. } | .Seal { .. } { adds = true; writes = true }
         if reqs[k] is .Free { .. } { writes = true }
     }
-    // Frees may use the last segment but one, because they are what makes room. The last one is for cleaning.
+    // Frees may use the last segment but one, because they make room. The last one is for cleaning.
     let size: u64 = 0
     for k in i..j { size += size_of(reqs[k]) }
     let free = if adds || writes && !fits(w, 0, size / UNIT + 1, size / (DEAD + ENTRY)) { make_room(mut w, c.v, log, if adds { 3 } else { 2 })? } else { 2 }
@@ -392,7 +354,6 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: got.to_u32(), ext: 0, batch: 0 }
                 let data: Vec<u8> = []
                 if w.coming[n].ext is .Some((at, size)) {
-                    // Less came than was announced.
                     if blocks(got) < size { w.space.give(at + blocks(got), size - blocks(got)) }
                     r.kind = .Large
                     r.ext = at
@@ -461,7 +422,6 @@ priv fn append_dead(mut w: Writer, s: u64, v: Shared<Mutex<View>>, log: std.os.F
     }
 }
 
-/// Whether this very shard is here and whole. A damaged copy is put on `kill`, so that a repair can write it again.
 priv fn already(mut w: Writer, c: Cell, log: std.os.Fd, id: base.BlobId, shard: u8, mut kill: Vec<(base.BlobId, Copy1)>) -> bool needs { std.sys.Fs } {
     let had = Shared.with_mutex(c.v) { mut x => x.index.nth(hash_of(id), 0).is_some() }
     if !had { return false }
@@ -475,11 +435,8 @@ priv fn already(mut w: Writer, c: Cell, log: std.os.Fd, id: base.BlobId, shard: 
     }
 }
 
-// ---- shards in pieces ----
-
 priv fn put_big(big: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let whole = data.len() / base.BLOCK * base.BLOCK
-    // Too short to go past the page cache, see `DIRECT_MIN`.
     put_pieces(big, at, data[0..whole], DIRECT_MIN - base.BLOCK)?
     if whole < data.len() {
         let b = std.bytes.Bytes.new()
@@ -494,7 +451,6 @@ priv fn coming_at(w: Writer, id: base.BlobId, shard: u8) -> Option<u64> {
     .None
 }
 
-/// Takes the next bytes. Whole blocks of a large shard are written at once.
 priv fn more(mut w: Writer, n: u64, big: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let from = w.coming[n].got - w.coming[n].tail.len()
     w.coming[n].got += data.len()
@@ -527,7 +483,6 @@ priv fn give_up(mut w: Writer, n: u64) {
     let _ = try w.coming.swap_remove(n)
 }
 
-/// Writes the slot that is older.
 priv fn save_super(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.sup.seq += 1
     let fd = std.sys.Fs.open(w.site.sup, .ReadWrite)?

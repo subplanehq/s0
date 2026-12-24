@@ -1,34 +1,25 @@
-/// S3 requests after routing, and the pattern for operations that need no body stream.
 namespace base
 
-/// Every S3 operation s0 knows. The `s3` part finds it from method, path and query.
-/// Anything else is refused with `NotImplemented`, never ignored.
 @derive(Copy, Eq, Hash, Show)
 pub enum S3Op {
     ListBuckets, CreateBucket, DeleteBucket, HeadBucket, GetBucketLocation
-    /// `?versioning`, `?lifecycle`, `?cors`, `?policy`, `?tagging`, `?notification`, `?replication`, `?encryption`,
-    /// `?object-lock`, `?publicAccessBlock`, `?policyStatus`, `?ownershipControls`. The query says which.
     GetBucketSetting, PutBucketSetting, DeleteBucketSetting
     ListObjects, ListObjectsV2, ListObjectVersions, ListMultipartUploads, ListParts
     GetObject, HeadObject, PutObject, CopyObject, PostObject, DeleteObject, DeleteObjects, GetObjectAttributes
     CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload
     GetObjectTagging, PutObjectTagging, DeleteObjectTagging
     GetObjectRetention, PutObjectRetention, GetObjectLegalHold, PutObjectLegalHold
-    /// A CORS preflight.
     Options
-    /// The user and token APIs: `POST /` with an `Action`.
     Iam, Sts
-    /// `/s0/admin/v1/...` and `/s0/console/...`.
     Admin, Console
 }
 
-/// Who sent a request. Made only by `auth.authenticate`.
+/// Made only by `auth.authenticate`.
 pub struct Identity {
-    /// Empty for an anonymous request.
     pub user: str
     pub access: str
     pub root: bool
-    /// Policy documents that apply, and the one of a temporary session, which can only narrow them.
+    /// The policies that apply, and the one of a temporary session, which can only narrow them.
     pub policies: Vec<Vec<u8>>
     pub session_policy: Vec<u8>
 }
@@ -37,10 +28,8 @@ pub fn Identity.nobody() -> Identity { Identity { user: "", access: "", root: fa
 pub struct S3Req {
     pub op: S3Op
     pub bucket: str
-    /// Decoded.
     pub key: Vec<u8>
     pub vid: Option<str>
-    /// Decoded query, in order.
     pub args: Vec<(str, str)>
     pub head: Head
     pub who: Identity
@@ -54,7 +43,6 @@ pub fn S3Req.arg(r: S3Req, name: str) -> Option<str> {
 
 pub struct Answer { pub status: u32, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
 
-/// What an operation wants next.
 pub enum Step {
     /// Send all of these to the leader. Their answers are added to `seen`, in this order.
     /// The caller fills in `req` and `docs` of a `Commit`, and `docs` everywhere else.
@@ -62,18 +50,13 @@ pub enum Step {
     Reply { answer: Answer }
 }
 
-// Operations with small bodies are one pure function, called again after every round of answers:
-//
-//     pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step
-//
-// `seen` is empty the first time. Authentication and authorization are already done, except where the
-// body names more keys, as in `DeleteObjects`: there it returns `AccessDenied` for the keys `auth.allow` refuses.
+// Operations with small bodies are one pure function, called again after every round of answers. `seen` is empty
+// the first time. Authorization is already done, except where the body names more keys, as in `DeleteObjects`.
 
 pub fn reply(status: u32, move headers: Vec<(str, str)>, move body: Vec<u8>) -> Step {
     Step.Reply { answer: Answer { status, headers: move headers, body: move body } }
 }
 
-/// The S3 error document.
 pub fn error_answer(f: Fault, resource: str, token: str) -> Answer {
     let code = f.code()
     let detail: str = match f { .S3 { detail, .. } if !detail.is_empty() => detail.clone(), _ => code.clone() }
@@ -87,14 +70,12 @@ pub fn error_answer(f: Fault, resource: str, token: str) -> Answer {
     Answer { status: s3_status(code), headers: [("content-type", "application/xml")], body: x.finish() }
 }
 
-/// Writes XML. For reading, use Blood's `xml` package.
 pub struct Xml { out: std.bytes.Bytes }
 pub fn Xml.new() -> Xml {
     let out = std.bytes.Bytes.new()
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     Xml { out: move out }
 }
-/// `tag` may carry attributes.
 pub fn Xml.open(mut x: Xml, tag: str) { x.out.push_str("<$tag>") }
 pub fn Xml.close(mut x: Xml, name: str) { x.out.push_str("</$name>") }
 pub fn Xml.leaf(mut x: Xml, name: str, text: str) {

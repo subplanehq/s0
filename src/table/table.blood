@@ -1,5 +1,3 @@
-/// Sorted tables of keys, as bytes. Pure: whoever holds one of these fetches the bytes.
-///
 /// ```text
 /// table  = "s0table" version | blocks | index | footer
 /// block  = crc32c(4) count(4) rows, then zeros up to the end of the block
@@ -12,7 +10,6 @@
 /// `CELL / 4` may reach across.
 namespace table
 
-/// Rows sort by `key`, then by `pos`, newest first. `meta` builds keys so that this order is the one it needs.
 @derive(Eq, bind.Pack)
 pub struct Row { pub key: Vec<u8>, pub pos: u64, pub dead: bool, pub val: Vec<u8> }
 
@@ -20,23 +17,17 @@ pub fn before(a: Row, b: Row) -> bool {
     match std.bytes.cmp(a.key, b.key) { .Less => true, .Greater => false, .Equal => a.pos > b.pos }
 }
 
-/// What a blob checksums as one piece (`base.ShardHead.all`). `coding.unit_for` is a multiple of it.
 pub const CELL: u64 = 16384
-/// Longest key of a row. More than `base.KEY_MAX`, for what `meta` puts around it.
 pub const KEY_LIMIT: u64 = 4096
 pub const FOOTER: u64 = 32
-/// Longest table that `Builder` makes. Tables also have to fit in a blob, so stop well before `base.BLOB_MAX`.
 pub const TABLE_MAX: u64 = 0x7fffffff
-/// "s0table" and version 1.
 const MAGIC: u64 = 0x01656c6261743073
 const HEAD: u64 = 8
 const BLOCK_HEAD: u64 = 8
 const INDEX_HEAD: u64 = 20
 
-/// Builds a table. Memory is the table itself.
 pub struct Builder {
     out: std.bytes.Bytes
-    /// Where the open block begins, and its rows so far.
     start: u64
     count: u64
     last: Vec<u8>
@@ -44,9 +35,7 @@ pub struct Builder {
     lo: Vec<u8>
     rows: u64
     blocks: u64
-    /// The index entries of finished blocks.
     ends: std.bytes.Bytes
-    /// One per different key.
     hashes: Vec<u64>
 }
 pub fn Builder.new() -> Builder {
@@ -55,13 +44,11 @@ pub fn Builder.new() -> Builder {
     Builder { out: move out, start: HEAD, count: 0, last: [], last_pos: 0, lo: [], rows: 0, blocks: 0, ends: std.bytes.Bytes.new(), hashes: [] }
 }
 
-/// Whether a row with this key and position may come next: strictly after the last one.
 pub fn Builder.takes(b: Builder, key: [u8], pos: u64) -> bool {
     let o = std.bytes.cmp(b.last, key)
     b.rows == 0 || (o is .Less) || ((o is .Equal) && b.last_pos > pos)
 }
 
-/// Rows must come in order, and never the same key and position twice.
 pub fn Builder.add(mut b: Builder, move r: Row)
     requires r.key.len() <= KEY_LIMIT && r.val.len() < TABLE_MAX && b.size() + r.val.len() < TABLE_MAX
 {
@@ -72,7 +59,6 @@ pub fn Builder.add(mut b: Builder, move r: Row)
     if b.count > 0 {
         let end = b.out.len() + tail - shared + bind.varint_len(shared) + bind.varint_len(r.key.len() - shared)
         if (end - 1) / CELL != b.start / CELL {
-            // The row starts a new block, in this cell if it fits there or is large.
             let need = BLOCK_HEAD + 1 + bind.varint_len(r.key.len()) + tail
             let at = b.out.len()
             let next = (at / CELL + 1) * CELL
@@ -100,7 +86,6 @@ pub fn Builder.add(mut b: Builder, move r: Row)
     b.rows += 1
 }
 
-/// Finishes the open block. Zeros at its end belong to it.
 priv fn close(mut b: Builder) {
     b.out.put_u32_le(b.start + 4, b.count.to_u32())
     let sum = std.hash.crc32c(b.out.view_range(b.start + 4, b.out.len()))
@@ -112,16 +97,13 @@ priv fn close(mut b: Builder) {
     b.count = 0
 }
 
-/// How long `finish` would be now. Never too little, and at most `KEY_LIMIT` and some bytes too much.
 pub fn Builder.size(b: Builder) -> u64 {
     b.out.len() + INDEX_HEAD + filter_len(b.hashes.len()) + b.ends.len() + b.last.len() + 16 + FOOTER
 }
 pub fn Builder.rows(b: Builder) -> u64 { b.rows }
-/// The first and the last key, as `base.TableRef` wants them. Empty without rows.
 pub fn Builder.lo(b: Builder) -> Vec<u8> { b.lo.clone() }
 pub fn Builder.hi(b: Builder) -> Vec<u8> { b.last.clone() }
 
-/// The table: blocks, then the index, then a footer of `FOOTER` bytes.
 pub fn Builder.finish(move b: Builder) -> Vec<u8>
     ensures { t => t.len() >= HEAD + INDEX_HEAD + FOOTER && t.len() <= TABLE_MAX }
 {
@@ -148,14 +130,11 @@ pub fn Builder.finish(move b: Builder) -> Vec<u8>
     std.bytes.Bytes.into_vec(move b.out)
 }
 
-/// Where the index is, from the last `FOOTER` bytes of a table of `len` bytes: offset and length.
-/// Refuses another version, a table cut short, and one with something behind it.
 pub fn index_at(footer: [u8], len: u64) -> (u64, u64) fails { std.Malformed }
     ensures { r => r.0 >= HEAD && r.1 >= INDEX_HEAD && r.0 + r.1 + FOOTER == len }
 {
     if footer.len() != FOOTER || len < HEAD + INDEX_HEAD + FOOTER || len > TABLE_MAX { fail std.Malformed { at: 0 } }
     if std.bytes.load_u64_le(footer, 24) != MAGIC { fail std.Malformed { at: 24 } }
-    // The checksum was taken with zeros in its own place.
     let sum = std.hash.crc32c_from(std.hash.crc32c_from(std.hash.crc32c(footer[..20]), [0, 0, 0, 0]), footer[24..])
     if std.bytes.load_u32_le(footer, 20) != sum { fail std.Malformed { at: 20 } }
     let off = std.bytes.load_u64_le(footer, 0)
@@ -164,10 +143,8 @@ pub fn index_at(footer: [u8], len: u64) -> (u64, u64) fails { std.Malformed }
     (off, n)
 }
 
-/// The opened index. Small enough to keep in memory for every table: about 1% of it.
 pub struct Index {
     rows: u64
-    /// Block `i` is `offs[i]..offs[i + 1]`, and its last key `keys[key_ends[i]..key_ends[i + 1]]`.
     offs: Vec<u32>
     key_ends: Vec<u32>
     keys: Vec<u8>
@@ -201,22 +178,17 @@ pub fn Index.open(bytes: [u8]) -> Index fails { std.Malformed } {
     if at != bytes.len() { fail std.Malformed { at } }
     move x
 }
-/// How many blocks there are. None in a table without rows.
 pub fn Index.blocks(x: Index) -> u64 { x.offs.len() - 1 }
-/// How many rows the whole table has.
 pub fn Index.rows(x: Index) -> u64 { x.rows }
-/// Offset and length of block `i`.
 pub fn Index.block(x: Index, i: u64) -> (u64, u64)
     requires i < x.blocks()
     ensures { r => r.0 >= HEAD && r.1 > BLOCK_HEAD }
 { (x.offs[i].to_u64(), (x.offs[i + 1] - x.offs[i]).to_u64()) }
 
-/// The last key of block `i`.
 pub fn Index.last(x: Index, i: u64) -> [u8]
     requires i < x.blocks()
 { x.keys.view_of()[x.key_ends[i].to_u64()..x.key_ends[i + 1].to_u64()] }
 
-/// The first block that can hold a key at or after `key`. `None` if all keys are smaller.
 /// The newest row of `key` is in this block or nowhere. Older rows of it may go on in the next ones.
 pub fn Index.seek(x: Index, key: [u8]) -> Option<u64>
     ensures { r => match r { .Some(i) => i < x.blocks(), .None => true } }
@@ -229,10 +201,7 @@ pub fn Index.seek(x: Index, key: [u8]) -> Option<u64>
     }
     if lo < x.blocks() { .Some(lo) } else { .None }
 }
-/// False means that exact key is surely not here. True is wrong for about 1 key in 200.
 pub fn Index.may_have(x: Index, key: [u8]) -> bool { in_filter(x.filter, hash(key)) }
-
-// ---- inside a block ----
 
 priv fn push_varint(mut out: std.bytes.Bytes, x: u64) {
     let v = x
@@ -250,7 +219,6 @@ priv fn varint(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
         if at >= d.len() { fail std.Malformed { at } }
         let c = d[at].to_u64()
         at += 1
-        // The tenth byte has room for one bit.
         if shift == 63 && c > 1 { fail std.Malformed { at } }
         v = v | ((c & 127) << shift)
         if c < 128 { return v }
@@ -258,11 +226,9 @@ priv fn varint(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
     }
 }
 
-/// One row's numbers. Its key ends at `val`, its value at `end`.
 @derive(Copy)
 priv struct Cut { shared: u64, key: u64, pos: u64, dead: bool, val: u64, end: u64 }
 
-/// Reads the numbers of the row at `at`. `prev` is the length of the key before it.
 priv fn cut(d: [u8], at: u64, prev: u64) -> Cut fails { std.Malformed } {
     let i = at
     let shared = varint(d, mut i)?
@@ -273,16 +239,13 @@ priv fn cut(d: [u8], at: u64, prev: u64) -> Cut fails { std.Malformed } {
     Cut { shared, key: i, pos, dead: n % 2 == 1, val: i + rest, end: i + rest + n / 2 }
 }
 
-/// Checks the sum and gives the number of rows.
 priv fn count(block: [u8]) -> u64 fails { std.Malformed } {
     if block.len() < BLOCK_HEAD || std.bytes.load_u32_le(block, 0) != std.hash.crc32c(block[4..]) { fail std.Malformed { at: 0 } }
     let n = std.bytes.load_u32_le(block, 4).to_u64()
-    // A row takes at least four bytes.
     if n == 0 || n > (block.len() - BLOCK_HEAD) / 4 { fail std.Malformed { at: 4 } }
     n
 }
 
-/// All rows of a block, in order.
 pub fn rows(block: [u8]) -> Vec<Row> fails { std.Malformed } {
     let n = count(block)?
     rows_of(block, n)?
@@ -301,18 +264,14 @@ priv fn rows_of(block: [u8], n: u64) -> Vec<Row> fails { std.Malformed } {
     move out
 }
 
-/// Rows between two marks, at least.
 const STEP: u64 = 8
 
-/// One row that a search can start behind: where the next row begins, how many follow, and where its key ends in `Block.keys`.
 @derive(Copy)
 priv struct Mark { next: u32, left: u32, key_end: u32 }
 
-/// A block to search again and again, in memory. The checksum and the order are checked once, in `open`.
 pub struct Block {
     bytes: Vec<u8>
     marks: Vec<Mark>
-    /// The whole keys of the marked rows, one after another.
     keys: Vec<u8>
 }
 
@@ -336,7 +295,6 @@ pub fn Block.open(move bytes: Vec<u8>) -> Block fails { std.Malformed } {
         last_pos = c.pos
         at = c.end
         since += 1
-        // The second rule keeps the marks under a quarter of the block, however long its keys are.
         if since >= STEP && at - marked >= 4 * now.len() {
             keys.push_bytes(now)
             marks.push(Mark { next: at.to_u32(), left: (n - i - 1).to_u32(), key_end: keys.len().to_u32() })
@@ -347,17 +305,14 @@ pub fn Block.open(move bytes: Vec<u8>) -> Block fails { std.Malformed } {
     Block { bytes: move bytes, marks: move marks, keys: move keys }
 }
 
-/// Bytes it takes in memory, about.
 pub fn Block.size(b: Block) -> u64 { b.bytes.len() + b.keys.len() + b.marks.len() * 12 }
 
-/// All rows, in order.
 pub fn Block.rows(b: Block) -> Vec<Row> fails { std.Malformed } { rows_of(b.bytes, std.bytes.load_u32_le(b.bytes, 4).to_u64())? }
 
 priv fn Block.mark_key(b: Block, i: u64) -> [u8]
     requires i < b.marks.len()
 { b.keys.view_of()[(if i == 0 { 0 } else { b.marks[i - 1].key_end.to_u64() })..b.marks[i].key_end.to_u64()] }
 
-/// The newest row of exactly this key, from the block that `Index.seek` named.
 pub fn Block.find(b: Block, key: [u8]) -> Option<Row> fails { std.Malformed } {
     // Behind the last mark with a smaller key. Not an equal one: a newer row of the key may come before it.
     let lo: u64 = 0
@@ -397,7 +352,6 @@ pub fn Block.find(b: Block, key: [u8]) -> Option<Row> fails { std.Malformed } {
     .None
 }
 
-/// Checks every byte and rule of a whole table: checksums, order, bounds, counts and filter. For scrubbing and restoring.
 pub fn check(t: [u8]) fails { std.Malformed } {
     if t.len() < HEAD + INDEX_HEAD + FOOTER || std.bytes.load_u64_le(t, 0) != MAGIC { fail std.Malformed { at: 0 } }
     let (off, n) = index_at(t[t.len() - FOOTER..], t.len())?

@@ -2,7 +2,6 @@ namespace control
 
 priv fn ok(r: base.AdminRsp) -> bool { if r.status != 200 { let _ = dbg("${r.status} ${r.json}") }; r.status == 200 }
 priv fn up(c: base.Cluster) -> u64 { let n: u64 = 0; for x in c.nodes { if x.state is .Up { n += 1 } }; n }
-/// Lets everything finish.
 priv fn calm(mut t: Town) {
     for _ in 0..200 {
         t.wait(2000)
@@ -12,7 +11,6 @@ priv fn calm(mut t: Town) {
 }
 priv fn write_some(mut t: Town, n: u64) { for _ in 0..n { t.write() } }
 
-/// Machines join until there are `n`.
 priv fn grow(mut t: Town, n: u64, disks: u32) {
     let secret = t.token(n - t.boxes.len())
     assert secret.len() == 32
@@ -38,7 +36,6 @@ test "growing 1, 3, 4, 6, 12 and back over real messages keeps the promise" {
     while have > 3 {
         let want = place.promise_of(have - 1)
         if want < t.state().promise {
-            // Leaving would break the promise, so it has to be lowered first.
             let r = t.run("machine.remove", [("machine", "m$have")])
             assert r.status == 409 && r.json.contains("s0 config set promise $want")
             assert ok(t.run("config.set", [("name", "promise"), ("value", "$want")]))
@@ -74,7 +71,6 @@ test "machines that never heard that they were let in hold nothing" {
     let secret = t.token(2)
     let b = t.arrive("m2", 3, 1 << 40, secret)
     let c = t.arrive("m3", 3, 1 << 40, secret)
-    // They ask, and the answer doesn't reach them.
     for i in [b, c] {
         t.boxes[i].up = false
         let .Some(w) = t.boxes[i].ctl.wish else { continue }
@@ -86,7 +82,6 @@ test "machines that never heard that they were let in hold nothing" {
     t.wait(20_000)
     let s = t.state()
     assert up(s) == 1 && !s.groups.any({ g => g.disks.any({ d => s.node_of(d) != 0 }) })
-    // One alone isn't enough either.
     t.boxes[b].up = true
     t.wait(20_000)
     assert up(t.state()) == 1 && t.boxes[b].node != base.NO_NODE
@@ -113,7 +108,6 @@ test "a leader that stood still calls nobody down, and lets nobody stop before i
         t.wait(15_000)
         assert up(t.state()) == n && t.state().ver == ver
         if n == 1 { continue }
-        // Whoever is really gone is still noticed.
         let l = t.leader ?? 0
         t.boxes[(l + 1) % 3].up = false
         t.now.mono += 100_000_000
@@ -146,7 +140,6 @@ test "status promises a rebuild only if the others have room, and lists machines
     }
 }
 
-/// What `Blob` is told when machine 0 hears this from its log.
 priv fn foretold(mut a: Control, e: base.LogEv) -> Vec<(u64, base.Cluster)> { heard_by_blob(mut a, 0, .Log, 0, .LogEv { e: e.clone() }) }
 priv fn heard_by_blob(mut a: Control, id: u64, from: base.Role, ms: u64, msg: base.Msg) -> Vec<(u64, base.Cluster)> {
     let out = base.Out.new(base.at(0, .Control))
@@ -162,7 +155,6 @@ test "a new leader tells Blob what its log leads to, and nobody else" {
     let ops: Vec<base.Op> = [.Cluster { op: .Setting { name: "x", value: "old" } }, .Cluster { op: .SetGroups { groups: [g.clone()] } }, .Voters { voters: [base.Voter { id: 9, node: 1, log_disk: 100, note_disk: 101 }] }]
     let entries: Vec<base.Entry> = []
     for i in 0..3u64 { entries.push(base.Entry { pos: base.LogPos { term: 1, index: 10 + i }, tag: base.FIRST_TAG, op: ops[i].clone() }) }
-    // The first one is in the state already.
     let want = c.clone()
     place.apply(mut want, .SetGroups { groups: [g.clone()] })
     place.set_voters(mut want, [base.Voter { id: 9, node: 1, log_disk: 100, note_disk: 101 }])
@@ -172,16 +164,13 @@ test "a new leader tells Blob what its log leads to, and nobody else" {
     let a = Control.resume(base.at(0, .Control), c.clone(), at, 1)
     assert foretold(mut a, .Ahead { term: 4, entries: entries.clone() }) == said
     assert a.state == c && a.log == c && a.at == at && !a.fresh
-    // Once it is confirmed, there is nothing to tell.
     let _ = foretold(mut a, .Committed { entries: entries.clone() })
     assert a.state == want && foretold(mut a, .Ahead { term: 5, entries: entries.clone() }).is_empty()
 
-    // The state came from a leader that was further than this log. Nothing is counted twice.
     let b = Control.resume(base.at(0, .Control), c.clone(), at, 1)
     let _ = heard_by_blob(mut b, 0, .Control, 0, .Control { m: .Newer { s: want.clone() } })
     assert b.state == want && foretold(mut b, .Ahead { term: 4, entries: entries.clone() }).is_empty()
 
-    // The state is still being read from a checkpoint. Then it waits, unless this machine stops leading.
     for lost in [false, true] {
         let d = Control.new(base.at(0, .Control), base.Cluster.empty(), 1)
         let blob = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C44, unit: 4096, len: 100 }
@@ -225,7 +214,6 @@ test "a voter doesn't come in any more once the log wants others" {
         t.slow = 12
         let a = ((t.leader ?? 0) + 1) % 3
         for v in t.voters.clone() { if v.node == t.boxes[a].node { t.boxes[a].ctl.log_lost(v) } }
-        // While its new voter catches up, the disk for that one's log fails, so another new voter is wanted.
         for _ in 0..40 { t.wait(500); if wanted_voters(t.state()).is_some() { break } }
         for v in wanted_voters(t.state()) ?? [] {
             if v.node != t.boxes[a].node || t.voters.contains(v) { continue }
@@ -240,7 +228,6 @@ test "a voter doesn't come in any more once the log wants others" {
     assert changed > 5
 }
 
-/// Three machines that are ready for a higher promise, while `Repair` still looks through what was written before.
 priv fn before_the_rise(seed: u64) -> Town {
     let t = Town.new(seed, 3, [], .None)
     t.wait(3000)
@@ -254,13 +241,11 @@ priv fn before_the_rise(seed: u64) -> Town {
 }
 test "the promise waits until everything older keeps it, and new writes keep it first" {
     let t = before_the_rise(26)
-    // Each is away for a moment, too short to count as down.
     t.pace = 0
     for i in 1..3u64 { t.boxes[i].up = false; for _ in 0..100 { t.write() }; t.boxes[i].up = true }
     assert t.blobs.len() > 20 && t.broken(1, false) == .None
     t.wait(30_000)
     assert t.state().promise == 0 && t.run("status", []).json.contains("checking that every object survives 1")
-    // It found everything, but under a map that has changed since.
     let l = t.leader ?? 0
     let c = t.state()
     t.hand(l, local(t.boxes[l].node, .Repair, .Control { m: .JobAt { id: c.jobs[0].id, done: c.map_ver - 1, total: 0, note: "", over: true } }))
@@ -302,13 +287,11 @@ test "a voter whose log stopped is replaced, and its disk stays in" {
         for i in 0..n { if t.boxes[i].node == v.node { t.hand(i, local(v.node, .Log, .LogEv { e: .Broken { voter: v.id, disk: .None, why: "full" } })) } }
         t.slow = 1000000
         t.wait(5000)
-        // On the same machine, the old voter goes first. Then only the change itself is left to be seen.
         assert t.run("status", []).json.contains(if n == 3 { "changing who holds the metadata log" } else { "The metadata log on" })
         t.slow = 0
         calm(mut t)
         let c = t.state()
         assert c.voters.len() == 3 && !c.voters.any({ x => x.id == v.id }) && !c.disks.any({ x => x.state is .Out })
-        // Another machine takes over, if there is one.
         assert c.voters.any({ x => x.node == v.node }) == (n == 3)
     }
 }
@@ -344,7 +327,6 @@ test "a dead machine that should become a voter again doesn't stand in the way" 
     calm(mut t)
     let c = t.state()
     assert c.promise == 1 && c.voters.len() == 3
-    // The disk with a voter's note fails. It gets a new voter with another disk, but dies before that comes in.
     let i: u64 = 0
     let d: u32 = 0
     for v in c.voters { if v.node != t.boxes[t.leader ?? 0].node { d = v.note_disk; for k in 0..4u64 { if t.boxes[k].node == v.node { i = k } } } }
@@ -369,7 +351,6 @@ test "a machine that dies while the promise is about to rise stops nothing" {
     t.restart(2)
     calm(mut t)
     assert t.state().promise == 1 && t.state().jobs.is_empty()
-    // And if it never comes back, the job ends too.
     let t = before_the_rise(28)
     t.boxes[2].up = false
     t.wait(1_000_000)
@@ -387,7 +368,6 @@ test "status says ok only once new machines hold data and the promise is there" 
     assert two.contains("\"health\":\"working\"") && two.contains("m2 waits for a third machine")
     t.pace = 5
     let _ = t.arrive("m3", 3, 1 << 40, secret)
-    // Asked at every moment, before it does anything else.
     let seen: u64 = 0
     for _ in 0..200 {
         if t.leader is .Some(l) {
@@ -443,7 +423,6 @@ test "a token works for its count, for an hour, and only as it was made" {
     let w = t.arrive("m4", 1, 1 << 40, old)
     t.wait(3000)
     assert t.boxes[w].node == base.NO_NODE && t.state().tokens.is_empty()
-    // The state holds no secret.
     let s = t.token(1)
     let bytes = base.encode(t.state())
     for i in 0..bytes.len() - 32 { assert bytes.view_of()[i..i + 32] != s.view_of() }
@@ -468,7 +447,6 @@ test "a first start from a list waits for every machine, and makes one cluster" 
     t.wait(5000)
     assert t.state().id.is_empty()
     let _ = t.arrive("m3", 3, 1 << 40, [])
-    // `calm` could be over before they count as members.
     for _ in 0..60 { t.wait(500); if up(t.state()) == 3 { break } }
     calm(mut t)
     let c = t.state()
@@ -509,11 +487,9 @@ test "status names objects that are damaged beyond repair and hold up a move, an
     let owners: Vec<Vec<u8>> = []
     for i in 0..7 { owners.push(base.owner_of("photos", std.bytes.of_str("cat $i"))) }
     let news = base.Mail { from: base.at(me, .Repair), to: base.at(me, .Control), id: 0, class: .Background, msg: .Control { m: .Beyond { owners: owners.clone(), total: 30, own: 0 } } }
-    // Only the leader's own `Repair` may say so.
     t.hand(l, base.Mail { from: base.at((me + 1) % 5, .Repair), ..news.clone() })
     assert t.run("status", []).json.contains("\"health\":\"ok\"")
     let target = t.boxes[(l + 1) % 5].name.clone()
-    // One lost machine is all that four can promise.
     assert ok(t.run("config.set", [("name", "promise"), ("value", "1")]))
     t.wait(3000)
     assert ok(t.run("machine.remove", [("machine", target.clone())]))
@@ -522,11 +498,9 @@ test "status names objects that are damaged beyond repair and hold up a move, an
     let id = t.state().jobs[0].id
     for want in ["trouble", "repair: photos/cat 4", "25 more objects", "keep $target from leaving", "`s0 job cancel $id`"] { if !s.contains(want) { let _ = dbg(s); assert false } }
     assert !s.contains("cat 5")
-    // It is over once nobody repeats it.
     t.wait(12_000)
     assert !t.run("status", []).json.contains("beyond repair")
     calm(mut t)
-    // With nothing to cancel, no cancel is named. A long name is cut.
     t.hand(l, base.Mail { msg: .Control { m: .Beyond { owners: [base.owner_of("b", std.bytes.of_str("x".repeat(1000)))], total: 1, own: 2 } }, ..news.clone() })
     let e = t.run("status", []).json
     assert e.contains("That object keeps some data") && e.contains("xxx...") && e.contains("2 pieces of s0's own metadata") && !e.contains("job cancel")
@@ -567,7 +541,6 @@ test "stopping: refused while another machine is down, and the leader hands over
     assert r.status == 409 && r.json.contains("down")
     t.restart(l)
     calm(mut t)
-    // It doesn't stop again because of an old wish.
     assert t.boxes[l].up && up(t.state()) == 3 && t.broken(1, false) == .None
 }
 
@@ -583,7 +556,6 @@ test "no second machine may stop while the first one is on its way to being down
         let other: Vec<(str, str)> = [("machine", t.boxes[b].name.clone()), ("dry-run", "true")]
         assert ok(t.run("machine.stop", other))
         if killed { t.boxes[a].up = false; t.wait(3000) } else { assert ok(t.run("machine.stop", [("machine", t.boxes[a].name.clone())])) }
-        // Each answer takes half a second at least.
         for _ in 0..40 { assert t.run("machine.stop", other).status == 409 }
         assert !t.boxes[a].up
         t.restart(a)
@@ -617,7 +589,6 @@ test "a voter that lost only its log gets a new number, and the others keep thei
     for v in before { if v.node == node { old = v } }
     t.boxes[a].ctl.log_lost(old)
     t.wait(1000)
-    // Also if the leader changes on the way.
     t.any_leader()
     calm(mut t)
     t.wait(5000)
@@ -625,7 +596,6 @@ test "a voter that lost only its log gets a new number, and the others keep thei
     assert now.len() == 3 && !t.voters_reused
     for v in before { assert now.contains(v) == (v.id != old.id) }
     for v in now { if v.node == node { assert v.id > 3 && voter_on(t.state(), node) == .Some(v) } }
-    // It is said once more by a machine that knows only the old state. That changes nothing.
     let ver = t.state().ver
     t.wait(10_000)
     assert t.state().ver == ver
@@ -663,7 +633,6 @@ test "refusals say what to do, and a dry run changes nothing" {
     assert up(t.state()) == 4
 }
 
-/// Runs a command that has to be refused, and checks that nothing changed.
 priv fn refused(mut t: Town, name: str, args: Vec<(str, str)>, why: str) -> bool {
     let before = t.state()
     let r = t.run(name, args)
@@ -678,13 +647,11 @@ test "refusals while something is wrong or going on" {
     grow(mut t, 4, 4)
     assert refused(mut t, "machine.remove", [("machine", "m2"), ("dead", "true")], "still answers")
     assert refused(mut t, "machine.replace", [("machine", "m2"), ("with", "m2")], "replace itself")
-    // Full disks: three machines have no room for the data of four.
     t.used = 700 << 30
     t.wait(10_000)
     assert refused(mut t, "machine.remove", [("machine", "m4")], "80% full")
     t.used = 1 << 30
     t.wait(10_000)
-    // Two scrubs, and two machines down.
     assert ok(t.run("scrub.start", []))
     t.wait(1000)
     assert refused(mut t, "scrub.start", [], "already running")
@@ -696,7 +663,6 @@ test "refusals while something is wrong or going on" {
     let other = t.boxes[b].name.clone()
     t.boxes[a].up = false
     t.wait(15_000)
-    // While it is down the others can still write, or none of this could be confirmed.
     assert !t.closed()
     assert refused(mut t, "machine.stop", [("machine", name.clone())], "already down")
     assert refused(mut t, "machine.stop", [("machine", other.clone())], "$name is down")
@@ -744,7 +710,6 @@ test "every shard is read again after 30 days" {
     t.now.wall += DAY
     t.wait(3000)
     let .Some(id) = scrubbing(t) else { assert false; return }
-    // A new leader goes on where the last one stopped, from the note.
     let l = t.leader ?? 0
     let node = t.boxes[l].node
     t.hand(l, base.Mail { from: base.at(node, .Repair), to: base.at(node, .Control), id: 0, class: .Background, msg: .Control { m: .JobAt { id, done: 7, total: 0, note: "group 7", over: false } } })
@@ -764,7 +729,6 @@ test "every shard is read again after 30 days" {
     t.now.wall += 5 * DAY
     t.wait(3000)
     assert scrubbing(t) == .None
-    // Cancelled means until next time.
     assert ok(t.run("scrub.start", []))
     t.wait(1000)
     assert ok(t.run("job.cancel", [("job", "${scrubbing(t) ?? 0}")]))
@@ -782,9 +746,7 @@ test "a restore stops the old cluster, and all machines join the new one before 
     write_some(mut t, 20)
     let map = t.state().map_ver
     let asker = base.at_lane(900, .Client, 1)
-    // A change of voters was under way. Its numbers belong to the old cluster.
     assert t.state().jobs.any({ j => j.kind == "voters" })
-    // Two of the three voters, and the fourth machine is away.
     let away: u64 = 0
     for i in 0..4u64 { if !t.votes(i) { away = i } }
     t.boxes[away].up = false
@@ -794,7 +756,6 @@ test "a restore stops the old cluster, and all machines join the new one before 
     for i in two { t.hand(i, base.Mail { from: asker, to: base.at(t.boxes[i].node, .Control), id: 256, class: .Read, msg: .Control { m: .Seal { generation: 0 } } }) }
     t.wait(5000)
     for i in two { assert t.boxes[i].ctl.sealed() && !t.boxes[i].seal.allows(0) }
-    // Nobody can lead the old cluster, also not after a restart, and what is left of it isn't believed.
     assert t.leader.is_none()
     for i in two { t.restart(i) }
     t.wait(5000)
@@ -803,7 +764,6 @@ test "a restore stops the old cluster, and all machines join the new one before 
     t.wait(20_000)
     let c = t.state()
     assert c.generation == 1 && c.map_ver >= 1 << 32 && map < 1 << 32
-    // The machine that is away could still go on with the old one.
     assert c.voters.len() == 1 && c.jobs.any({ j => j.kind == "restore" })
     t.restart(away)
     calm(mut t)
@@ -852,7 +812,6 @@ test "news of a restored cluster stops the old one before anyone else hears it" 
     base.Actor.on_mail(mut a, now, base.Mail { from: base.at(1, .Control), to: base.at(0, .Control), id: 0, class: .Read, msg: .Control { m: .Newer { s: c.clone() } } }, mut out)
     base.Actor.on_mail(mut a, now, local(0, .Log, .LogEv { e: .Led { term: 4 } }), mut out)
     base.Actor.on_time(mut a, now, mut out)
-    // No new map for a disk, no state for `Blob`, and no report that this machine has joined the new cluster.
     assert out.mail.is_empty() && a.term.is_none()
     assert a.sealed() && !a.restored()
     assert a.take_seal() is .Some(s) && !s.allows(0) && s.allows(1)
@@ -875,7 +834,6 @@ test "a member that starts with another address tells the cluster" {
     t.wait(5000)
     let c = t.state()
     assert c.nodes.any({ n => n.name == "m2" && n.addr == "elsewhere:7000" && n.key == t.boxes[1].key }) && c.nodes.len() == 3
-    // Nothing is said twice.
     let ver = c.ver
     t.wait(10_000)
     assert t.state().ver == ver

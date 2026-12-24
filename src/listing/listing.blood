@@ -1,4 +1,3 @@
-/// Listings, multipart control, tags, locks and multi-delete. Pure functions in the pattern of `base/s3.blood`.
 namespace listing
 
 pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Step {
@@ -24,15 +23,12 @@ pub fn answer(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>)
 
 priv fn malformed() -> base.Fault { base.s3("MalformedXML") }
 priv fn flag(b: bool) -> str { if b { "true" } else { "false" } }
-/// Whether a request header says `true`.
 priv fn says_true(r: base.S3Req, name: str) -> bool { bucket.lower(r.head.header(name) ?? "") == "true" }
-/// An ETag without its quotes.
 pub fn bare_etag(s: str) -> str {
     let t = s.trim()
     if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..(t.len() - 1)].clone() } else { t }
 }
 
-/// The object a `Lookup` found, or the answer that says why there is none.
 priv fn found(r: base.S3Req, seen: Vec<base.MetaRsp>) -> Result<(base.Object, base.Bucket), base.Step> {
     for s in seen {
         if s is .Early { .. } { continue }
@@ -46,23 +42,17 @@ priv fn found(r: base.S3Req, seen: Vec<base.MetaRsp>) -> Result<(base.Object, ba
     .Err(bucket.failed(r, seen) ?? bucket.refuse(r, base.s3("InternalError")))
 }
 priv fn look(r: base.S3Req) -> base.Step { .Ask { asks: [base.MetaReq.Lookup { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), docs: 0 }] } }
-/// Headers that name the version, for buckets that have versions.
 priv fn version_header(o: base.Object, b: base.Bucket) -> Vec<(str, str)> {
     if b.versioning is .Never { [] } else { [("x-amz-version-id", o.vid.clone())] }
 }
-/// The answer after one change to one version.
 priv fn changed(r: base.S3Req, seen: Vec<base.MetaRsp>, status: u32) -> base.Step {
     if bucket.failed(r, seen) is .Some(s) { return s }
     let .Done { vid, .. } = seen[seen.len() - 1] else { return bucket.refuse(r, base.s3("InternalError")) }
     base.reply(status, if vid.is_empty() || vid == "null" { [] } else { [("x-amz-version-id", vid.clone())] }, [])
 }
 
-// ---- What a new object carries
-
 const KEPT: [str; 7] = ["content-type", "cache-control", "content-disposition", "content-language", "expires", "x-amz-website-redirect-location", "content-encoding"]
 
-/// An object without body, size and ETag, from the headers of a `PutObject`, `CreateMultipartUpload` or a
-/// copy that replaces them: stored headers, metadata, tags, lock and owner. Refuses what s0 can't honour.
 pub fn describe(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Object, base.Fault> {
     if bucket.no_acl(r.head) is .Some(f) { return .Err(f) }
     if r.head.header("x-amz-storage-class") is .Some(c) && c != "STANDARD" { return .Err(base.s3("InvalidStorageClass")) }
@@ -73,7 +63,6 @@ pub fn describe(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Obj
         if h.0.starts_with("x-amz-meta-") { meta += h.0.len() - 11 + h.1.len() } else if !bucket.one_of(KEPT, h.0) { continue }
         let v = h.1.clone()
         if h.0 == "content-encoding" {
-            // `aws-chunked` describes the upload, not the object.
             let parts: Vec<str> = []
             for p in h.1.split(",") { if p.trim() != "aws-chunked" && !p.trim().is_empty() { parts.push(p.trim()) } }
             if parts.is_empty() { continue }
@@ -89,7 +78,6 @@ pub fn describe(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Obj
     .Ok(o)
 }
 
-/// Reads the `x-amz-tagging` header, `a=1&b=2`.
 pub fn header_tags(t: str) -> Result<Vec<(str, str)>, base.Fault> {
     let out: Vec<(str, str)> = []
     for p in t.split("&") {
@@ -110,7 +98,6 @@ pub fn header_tags(t: str) -> Result<Vec<(str, str)>, base.Fault> {
     .Ok(out)
 }
 
-/// The lock headers win over the bucket's default retention.
 priv fn new_lock(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Lock, base.Fault> {
     let mode = r.head.header("x-amz-object-lock-mode")
     let until = r.head.header("x-amz-object-lock-retain-until-date")
@@ -131,8 +118,6 @@ priv fn new_lock(now: base.Now, r: base.S3Req, b: base.Bucket) -> Result<base.Lo
     }
     .Ok(lock)
 }
-
-// ---- Tags
 
 priv fn get_tags(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
     if seen.is_empty() { return look(r) }
@@ -167,8 +152,6 @@ priv fn put_tags(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Ste
     bucket.commit(.SetTags { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), tags })
 }
 
-// ---- Locks
-
 priv fn get_lock(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
     if seen.is_empty() { return look(r) }
     match found(r, seen) {
@@ -196,7 +179,6 @@ priv fn put_retention(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.M
     if !seen.is_empty() { return changed(r, seen, 200) }
     let n = try { bucket.read(body)? } catch { std.Malformed { .. } => return bucket.refuse(r, malformed()) }
     if n.name != "Retention" || !n.shaped(["Mode", "RetainUntilDate"], []) { return bucket.refuse(r, malformed()) }
-    // An empty document is refused too. Someone who may bypass can shorten the retention instead.
     let .Some(mode) = bucket.mode_of(n.get_text("Mode") ?? "") else { return bucket.refuse(r, malformed()) }
     let .Some(until) = bucket.parse_time(n.get_text("RetainUntilDate") ?? "") else { return bucket.refuse(r, malformed()) }
     if until <= now.wall { return bucket.refuse(r, bucket.fault("InvalidArgument", "The retain until date must be in the future!")) }
@@ -210,8 +192,6 @@ priv fn put_hold(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.Ste
     if n.name != "LegalHold" || !n.shaped(["Status"], []) || (s != "ON" && s != "OFF") { return bucket.refuse(r, malformed()) }
     bucket.commit(.SetHold { bucket: r.bucket.clone(), key: r.key.clone(), vid: r.vid.clone(), hold: s == "ON" })
 }
-
-// ---- Deleting many
 
 priv struct Doomed { key: str, vid: Option<str>, cond: base.Cond }
 
@@ -264,7 +244,6 @@ priv fn delete_many(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.Met
             // A key that may not be deleted asks for the bucket instead. That keeps answers and keys in step,
             // and the verdict is given once: a policy with a date could judge differently a moment later.
             if barred(now, r, b, d) { asks.push(.GetBucket { name: r.bucket.clone() }); continue }
-            // Without the permission the header counts for nothing, and a locked version stays.
             let bypass = force && may(now, r, b, d, "s3:BypassGovernanceRetention")
             asks.push(bucket.change(.Delete { bucket: r.bucket.clone(), key: std.bytes.of_str(d.key), vid: d.vid.clone(), cond: d.cond.clone(), bypass }))
         }
@@ -299,7 +278,6 @@ priv fn delete_many(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.Met
         x.leaf("Key", key)
         if vid is .Some(v) { x.leaf("VersionId", v) }
         if o is .Some(gone) && gone.deleted {
-            // Either a mark that was just made, or one that was removed by its version.
             x.leaf("DeleteMarker", "true")
             x.leaf("DeleteMarkerVersionId", gone.vid)
         }
@@ -308,8 +286,6 @@ priv fn delete_many(now: base.Now, r: base.S3Req, body: [u8], seen: Vec<base.Met
     x.close("DeleteResult")
     bucket.xml_reply(move x)
 }
-
-// ---- Attributes
 
 priv fn attributes(r: base.S3Req, seen: Vec<base.MetaRsp>) -> base.Step {
     let want: Vec<str> = []

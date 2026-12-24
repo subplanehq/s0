@@ -1,19 +1,15 @@
-/// Reads a request head. Strict on purpose: what two parsers could read in two ways is refused, so
-/// nothing can be smuggled past a proxy in front of s0. Touches no socket and no clock.
+/// Strict on purpose: what two parsers could read in two ways is refused, so nothing can be smuggled past a proxy.
 namespace web
 
-/// Longest request line and headers together.
 pub const HEAD_MAX: u64 = 65536
 pub const HEADERS_MAX: u64 = 256
 
-/// Why a request was refused. `code` follows S3 where S3 has one.
 @derive(Eq, Show, Copy)
 pub enum Refusal {
     Malformed
     HeadTooLong
     BadHost
     BadLength
-    /// A transfer coding other than `chunked`.
     Coding
     BadChunk
     Version
@@ -52,11 +48,9 @@ pub fn Refusal.text(r: Refusal) -> str {
     }
 }
 
-/// How far the search for the end of a head has come, so that no byte is looked at twice.
 @derive(Copy)
 pub struct Scan { pub at: u64 = 0, pub line: u64 = 0 }
 
-/// The end of the head that starts at 0, once it's all there. Every line has to end in CR LF.
 pub fn head_end(d: [u8], mut s: Scan) -> Option<u64> fails { Refusal } {
     while s.at < d.len() {
         let nl = std.bytes.find_byte(d, s.at, d.len(), '\n')
@@ -70,26 +64,19 @@ pub fn head_end(d: [u8], mut s: Scan) -> Option<u64> fails { Refusal } {
     .None
 }
 
-/// A request head and how its body is framed.
 pub struct Request {
     pub head: base.Head
     pub chunked: bool
-    /// The client waits for `100 Continue`.
     pub expect: bool
-    /// The connection may carry another request.
     pub keep: bool
-    /// HTTP/1.0: no chunked answers.
     pub old: bool
 }
 
-/// Where a connection comes from.
 pub struct Origin {
     pub ip: std.sys.IpAddr
-    /// The other side is a proxy of ours, so its `X-Forwarded-*` headers count.
     pub proxied: bool
 }
 
-/// Bytes allowed in a method or header name.
 priv fn is_token(b: u8) -> bool {
     match b {
         '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
@@ -102,7 +89,6 @@ priv fn all_token(d: [u8]) -> bool {
     d.len() > 0
 }
 
-/// No control characters except the tab.
 priv fn value_ok(d: [u8]) -> bool {
     for b in d { if b < 32 && b != '\t' || b == 127 { return false } }
     true
@@ -118,7 +104,6 @@ priv fn trim(d: [u8]) -> [u8] from { d } {
     d[a..b]
 }
 
-/// Digits only: no sign, no list, no blanks.
 priv fn number(s: str) -> u64 fails { Refusal } {
     let d: [u8] = s
     if d.len() == 0 || d.len() > 18 { fail Refusal.BadLength }
@@ -130,7 +115,6 @@ priv fn number(s: str) -> u64 fails { Refusal } {
     n
 }
 
-/// Headers that decide who asks, for what, or how much. Twice means two readers may pick differently.
 priv fn only_once(name: str) -> bool {
     match name {
         "host" | "content-length" | "transfer-encoding" | "expect" | "authorization" | "range" | "content-md5" | "content-type" => true,
@@ -139,7 +123,6 @@ priv fn only_once(name: str) -> bool {
     }
 }
 
-/// `name`, `name:port`, `[v6]` or `[v6]:port`.
 priv fn host_ok(h: str) -> bool {
     let d: [u8] = h
     if d.len() == 0 || d.len() > 255 { return false }
@@ -154,18 +137,15 @@ priv fn host_ok(h: str) -> bool {
     true
 }
 
-/// Whether the comma-separated `list` holds `want`, in any case.
 priv fn lists(list: str, want: str) -> bool {
     for x in list.split(",") { if std.text.eq_ignore_ascii_case(x.trim(), want) { return true } }
     false
 }
 
-/// Reads the whole head `d`, up to and including the empty line that `head_end` found.
 pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
     let line_end = std.bytes.find_byte(d, 0, d.len(), '\r')
     if line_end + 1 >= d.len() || d[line_end + 1] != '\n' { fail Refusal.Malformed }
     let line = d[0..line_end]
-    // Method, one blank, target, one blank, version.
     let a = std.bytes.find_byte(line, 0, line.len(), ' ')
     if a == line.len() || a > 32 || !all_token(line[0..a]) { fail Refusal.Malformed }
     let b = std.bytes.find_byte(line, a + 1, line.len(), ' ')
@@ -189,13 +169,11 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
     let at = line_end + 2
     while at < d.len() {
         let end = std.bytes.find_byte(d, at, d.len(), '\r')
-        // A CR has to be part of CR LF.
         if end + 1 >= d.len() || d[end + 1] != '\n' { fail Refusal.Malformed }
         if end == at { break }
         let row = d[at..end]
         at = end + 2
         let colon = std.bytes.find_byte(row, 0, row.len(), ':')
-        // Also refuses folded lines and a blank before the colon.
         if colon == row.len() || !all_token(row[0..colon]) { fail Refusal.Malformed }
         let raw = trim(row[colon + 1..])
         if !value_ok(raw) { fail Refusal.Malformed }
@@ -222,17 +200,14 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
     let chunked = false
     if coding is .Some(c) {
         if !std.text.eq_ignore_ascii_case(c, "chunked") { fail Refusal.Coding }
-        // HTTP/1.0 has no chunks, and two lengths are how smuggling starts.
         if old || length.is_some() { fail Refusal.BadLength }
         chunked = true
     }
     let waits = false
     if expect is .Some(e) {
-        // S3 ignores any other expectation, and so do its tests.
         waits = std.text.eq_ignore_ascii_case(e, "100-continue") && !old
     }
 
-    // `http://host/path`, as sent to proxies, means the same as the path if it names the same host.
     let rest = target
     if target.len() > 7 && std.bytes.eq_ignore_ascii_case(target, 0, 7, "http://") {
         let slash = std.bytes.find_byte(target, 7, target.len(), '/')
@@ -251,8 +226,7 @@ pub fn read_head(d: [u8], from: Origin) -> Request fails { Refusal } {
     Request { head: move head, chunked, expect: waits, keep: !close && (!old || stay), old }
 }
 
-/// The client and whether it used TLS, by a proxy of ours. The nearest proxy adds its entry last, and
-/// anything before that came from outside, so only the last entry counts.
+/// The nearest proxy adds its entry last. Anything before that came from outside.
 priv fn forwarded(ip: std.sys.IpAddr, headers: [(str, str)]) -> (std.sys.IpAddr, bool) {
     let peer = ip
     let tls = false
@@ -268,7 +242,6 @@ priv fn last(list: str) -> str {
     parts[parts.len() - 1].trim().clone()
 }
 
-/// An address, with IPv4 written inside IPv6 turned back into IPv4, so policies can't be dodged.
 pub fn parse_ip(s: str) -> Option<std.sys.IpAddr> {
     let ip = try { std.sys.IpAddr.parse(s)? } catch { std.Malformed { .. } => return .None }
     .Some(plain(ip))

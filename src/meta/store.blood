@@ -1,40 +1,29 @@
-/// Reading rows from recent writes and tables as one.
-///
 /// Nothing here waits. If a block of a table isn't in memory, the read notes it in `Cache.wants` and fails
 /// with `Wait`. The actor fetches what is wanted and runs the same question again from the start. So every
 /// question is a plain function of the state, and never sees half of a change.
 namespace meta
 
-/// A block is missing. It is in `Cache.wants`.
 pub struct Wait {}
 /// A table can't be read, though it was synced. Nothing may be concluded from it.
 pub struct Broken { pub blob: base.BlobId }
 
-/// Stands for a table's index in `Want.block`.
 pub const INDEX: u64 = std.u64.MAX
-/// How many blocks a scan asks for at a time.
 const AHEAD: u64 = 4
-/// Rows taken from recent writes at a time.
 const CHUNK: u64 = 32
 
 @derive(Copy, Eq, Hash)
 pub struct Want { pub blob: base.BlobId, pub block: u64 }
 
-/// `None` if its bytes were wrong.
 priv struct Held { block: Option<table.Block>, size: u64, used: u64 }
 
 pub struct Cache {
     indexes: Map<base.BlobId, table.Index>
     blocks: Map<Want, Held>
     size: u64
-    /// Blocks are dropped from about here on.
     pub limit: u64
     clock: u64
-    /// Missing since this was last taken.
     pub wants: Vec<Want>
-    /// No `GONE` row is left before this key.
     pub gone_from: Vec<u8>
-    /// Buckets about to be dropped: nothing is left before this key. Nobody else may write there meanwhile.
     pub empty_to: Map<u64, Vec<u8>>
 }
 pub fn Cache.new(limit: u64) -> Cache { Cache { indexes: Map.new(), blocks: Map.new(), size: 0, limit, clock: 0, wants: [], gone_from: [], empty_to: Map.new() } }
@@ -46,7 +35,6 @@ priv fn want(mut c: Cache, blob: base.BlobId, block: u64) {
 
 pub fn Cache.has(c: Cache, w: Want) -> bool { if w.block == INDEX { c.indexes.contains(w.blob) } else { c.blocks.contains(w) } }
 pub fn Cache.add_index(mut c: Cache, blob: base.BlobId, move x: table.Index) { c.indexes.insert(blob, move x) }
-/// Offset and length of a block, if the index is here.
 pub fn Cache.place(c: Cache, w: Want) -> Option<(u64, u64)> {
     let .Some(x) = c.indexes.get_view(w.blob) else { return .None }
     if w.block < x.blocks() { .Some(x.block(w.block)) } else { .None }
@@ -65,7 +53,6 @@ pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
     let ages: Vec<u64> = []
     c.blocks.for_each { _, b => ages.push(b.used) }
     ages.sort()
-    // The oldest quarter goes.
     let line = ages[ages.len() / 4]
     let freed: u64 = 0
     c.blocks.retain { w, b =>
@@ -75,7 +62,6 @@ pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
     }
     c.size -= freed
 }
-/// Forgets tables that are no longer in the list.
 pub fn Cache.only(mut c: Cache, tables: Vec<base.TableRef>) {
     let live: Set<base.BlobId> = Set.new()
     for t in tables { let _ = live.insert(t.blob.id) }
@@ -89,7 +75,6 @@ pub fn Cache.only(mut c: Cache, tables: Vec<base.TableRef>) {
     c.size -= freed
 }
 
-/// Marks a block as used. False, and noted, if it isn't here.
 priv fn touch(mut c: Cache, blob: base.BlobId, block: u64) -> bool {
     c.clock += 1
     let now = c.clock
@@ -100,7 +85,6 @@ priv fn touch(mut c: Cache, blob: base.BlobId, block: u64) -> bool {
 
 priv fn row_of(key: [u8], c: Cell) -> table.Row { table.Row { key: key.to_vec(), pos: c.pos, dead: c.dead, val: c.val.clone() } }
 
-/// The newest row of a key in tables alone. A delete mark is returned as such.
 pub fn in_tables(s: State, mut c: Cache, key: Vec<u8>) -> Option<table.Row> fails { Wait, Broken } {
     let missing = false
     for t in s.tables {
@@ -114,7 +98,6 @@ pub fn in_tables(s: State, mut c: Cache, key: Vec<u8>) -> Option<table.Row> fail
             missing = true
             continue
         }
-        // An older table can't answer before the newer ones are known not to.
         if missing { continue }
         let .Some(i) = at else { continue }
         if !touch(mut c, t.blob.id, i) { missing = true; continue }
@@ -127,7 +110,6 @@ pub fn in_tables(s: State, mut c: Cache, key: Vec<u8>) -> Option<table.Row> fail
     .None
 }
 
-/// The newest row of a key. `None` if there is none or it is a delete mark.
 pub fn get(s: State, mut c: Cache, key: Vec<u8>) -> Option<Vec<u8>> fails { Wait, Broken } {
     if s.mem.rows.get_view(key) is .Some(x) { return if x.dead { .None } else { .Some(x.val.clone()) } }
     if s.frozen is .Some(f) {
@@ -140,28 +122,17 @@ pub fn get(s: State, mut c: Cache, key: Vec<u8>) -> Option<Vec<u8>> fails { Wait
     }
 }
 
-// ---- Scans
-
 priv enum From { Mem, Frozen, Run { at: u64, end: u64, block: u64 } }
 
-/// Rows from one key up to another, newest of each key only, without deleted ones.
-///
-///     let sc = Scan.new(s, from, to)
-///     while sc.next(s, mut c)? is .Some(r) { .. }
 pub struct Scan {
     m: table.Merge
     from: Vec<From>
-    /// Where each source goes on.
     next_key: Vec<Vec<u8>>
-    /// Not included. Empty for no end.
     to: Vec<u8>
-    /// Rows looked at, deleted ones included.
     pub work: u64
-    /// `next` also stops with `None` once `work` gets here. Then `tired` is set, and `at` is the last key looked at.
     pub limit: u64
     pub tired: bool
     pub at: Vec<u8>
-    /// Also return rows that newer ones have replaced.
     pub old: bool
 }
 
@@ -175,7 +146,6 @@ pub fn Scan.new(s: State, from: Vec<u8>, to: Vec<u8>, limit: u64) -> Scan {
 
 priv fn beyond(key: [u8], to: [u8]) -> bool { !to.is_empty() && !(std.bytes.cmp(key, to) is .Less) }
 
-/// The next few rows of recent writes. Sets where to go on.
 priv fn chunk(m: Mem, mut from: Vec<u8>, to: Vec<u8>) -> Vec<table.Row> {
     let out: Vec<table.Row> = []
     let hi: std.Bound<Vec<u8>> = if to.is_empty() { .Unbounded } else { .Excluded(to.clone()) }
@@ -194,7 +164,6 @@ priv fn chunk(m: Mem, mut from: Vec<u8>, to: Vec<u8>) -> Vec<table.Row> {
     out
 }
 
-/// Feeds source `i`, or ends it.
 priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broken } {
     let to = sc.to.clone()
     match sc.from[i].clone() {
@@ -210,7 +179,6 @@ priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broke
             let at = at0
             let block = block0
             let from = sc.next_key[i].clone()
-            // Tables of a run follow each other, so the first that reaches `from` can be found by halving.
             if block == INDEX {
                 let hi = end
                 while at < hi {

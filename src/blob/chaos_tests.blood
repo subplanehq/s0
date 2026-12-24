@@ -1,21 +1,14 @@
-/// Uploads and downloads at random, over a network that loses, repeats and reorders mail, while machines
-/// die, hang and lie, and while the group map changes.
 namespace blob
 
 @derive(Copy, Eq, Show)
 priv enum Ill { Dead, Hung, Lies, Cut }
 
-/// Mistakes that the checks below must notice.
 @derive(Copy, Eq, Show)
 priv enum Mistake {
     None
-    /// The actor believes that no machine may be lost.
     NoPromise
-    /// Every disk says it stored what it dropped.
     FalseSync
-    /// One machine more than promised is lost.
     OneMore
-    /// Changed bytes come with checksums that fit them.
     Forged
 }
 
@@ -27,7 +20,6 @@ priv struct World {
     ill: Vec<(u32, Ill)>
     mistake: Mistake
     answers: Vec<(u64, base.BlobRsp)>
-    /// What each request wants to store, and the blobs that were confirmed.
     want: Map<u64, Vec<u8>>
     stored: Vec<(u64, base.BlobRef)>
     ok: bool
@@ -37,7 +29,6 @@ priv struct World {
 priv fn is_ill(w: World, node: u32, how: Ill) -> bool { for x in w.ill { if x.0 == node && x.1 == how { return true } }; false }
 priv fn blame(mut w: World, ok: bool, why: str) { if !ok && w.ok { w.ok = false; w.why = why.clone() } }
 
-/// A `Stored` may only come when the shards that are really on disks keep the promise.
 priv fn judge(mut w: World, id: u64, blob: base.BlobRef, crc: u32) {
     let data = w.want.lookup(id) ?? []
     blame(mut w, blob.len == data.len() && crc == coding.crc32(0, data), "wrong length or checksum")
@@ -59,7 +50,6 @@ priv fn send(mut w: World, id: u64, r: base.BlobReq) {
     took(mut w, move o.mail)
 }
 
-/// Sorts what the actor sent: answers to us, and mail for the network.
 priv fn took(mut w: World, move mail: Vec<base.Mail>) {
     let out: Vec<base.Mail> = []
     for m in move mail {
@@ -86,7 +76,6 @@ priv fn step(mut w: World, mut t: std.Tape) {
         } else {
             let o = base.Out.new(m.to)
             let lies = is_ill(w, m.to.node, .Lies)
-            // A liar loses some of what it says it stored.
             let writes = if m.msg is .DiskReq { r } { r is .Put { .. } | .Seal { .. } } else { false }
             if writes && (w.mistake is .FalseSync || (lies && t.bool())) { o.reply(m.from, m.id, .DiskRsp { r: .Stored }) }
             else { w.disks.on_mail(w.now, move m, mut o) }
@@ -101,7 +90,6 @@ priv fn step(mut w: World, mut t: std.Tape) {
     took(mut w, move o.mail)
 }
 
-/// Changes one byte or one checksum. `forged` changes the first byte and makes the checksum fit.
 priv fn twist(mut m: base.Msg, forged: bool, mut t: std.Tape) {
     if !(m is .DiskRsp { .. }) { return }
     let .DiskRsp { r } = m.clone() else { return }
@@ -127,7 +115,6 @@ priv fn twist(mut m: base.Msg, forged: bool, mut t: std.Tape) {
     }
 }
 
-/// Moves one shard of every tenth group to another machine's disk or to another disk, as `control` does.
 priv fn change_map(mut w: World, mut t: std.Tape) {
     let c = w.a.state.clone()
     let gs = c.groups.clone()
@@ -138,7 +125,6 @@ priv fn change_map(mut w: World, mut t: std.Tape) {
         for d in c.disks { if !g.disks.contains(d.id) && d.node == c.node_of(g.disks[i]) { g.disks[i] = d.id; break } }
     }
     place.apply(mut c, .SetGroups { groups: move gs })
-    // Disks and the actor learn of it in any order.
     let first = t.bool()
     if first { tell_state(mut w, c); for _ in 0..t.pick(3) { step(mut w, mut t) } }
     for d in c.disks {
@@ -170,7 +156,6 @@ priv fn fall_ill(mut w: World, mut t: std.Tape, m: u32, machines: u32) {
     }
 }
 
-/// One run. `(all checks held, blobs stored)`
 priv fn run(mut t: std.Tape, mistake: Mistake) -> (bool, u64) {
     let (machines, per): (u32, u32) = match t.pick(4) { 0 => (3, 4), 1 => (6, 3), 2 => (3, 1), _ => (12, 2) }
     let c = place.example(machines, per)
@@ -179,7 +164,6 @@ priv fn run(mut t: std.Tape, mistake: Mistake) -> (bool, u64) {
         now: base.Now { mono: 1_000_000, wall: 0 }, ill: [], mistake, answers: [], want: Map.new(), stored: [], ok: true, why: "" }
     if mistake is .NoPromise { w.a.state.promise = 0 }
     let lost = if mistake is .OneMore { m + 1 } else { t.pick(m.to_u64() + 1).to_u32() }
-    // In half of the runs, machines fall ill before or during the uploads, else after them.
     let early = t.bool() && !(mistake is .OneMore)
     if early { for _ in 0..t.pick(3) { step(mut w, mut t) }; fall_ill(mut w, mut t, lost, machines) }
 
@@ -222,7 +206,6 @@ priv fn run(mut t: std.Tape, mistake: Mistake) -> (bool, u64) {
         for _ in 0..4 {
             id += 1
             if load(mut w, mut t, id, s.1, off, len) is .Some(d) {
-                // Never wrong bytes, whatever happens.
                 blame(mut w, d == want.slice(off, off + len), "wrong bytes")
                 got = .Some(move d)
                 break

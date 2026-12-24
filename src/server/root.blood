@@ -1,46 +1,29 @@
-/// Creates the root user of a cluster, through `Meta` like any other change. Works on the machine that leads.
-/// Every machine also checks at its start that its encryption keys open the secrets that are stored. Without the right
-/// keys it would turn users away, and one that leads would store the root key as plain text over the sealed one.
 namespace server
 
-/// How the root user comes to be. `docs` are from `auth.first_docs`.
 pub struct Root {
     pub docs: Vec<base.Change>
-    /// The operator chose the key, so it replaces the stored one. A key that s0 made up never does.
     pub given: bool
-    /// What to tell the operator once the key is confirmed.
     pub notice: str
-    /// The operator says that the keys of older secrets are gone for good.
     pub lost_keys: bool
 }
 
-/// Lane 1 of `Control`, so that the answers don't go to `control` itself.
 const ROOT_LANE: u32 = 1
 
-/// Documents of these spaces may be sealed. Sessions may be too, but they end by themselves, and nobody misses them.
 priv const SEALED: [str; 3] = ["key", "setting", notify.SPACE]
-/// Questions of the check have numbers from here on, so that they never look like those of a leader.
 priv const CHECK: u64 = 1 << 63
-/// How long to wait for an answer before asking the next voter, in microseconds.
-priv const PATIENCE: u64 = 500_000
-/// How long to wait after a machine said that it doesn't lead.
-priv const PAUSE: u64 = 20_000
+priv const PATIENCE_US: u64 = 500_000
+priv const PAUSE_US: u64 = 20_000
 
 pub struct RootMaker {
     me: base.Addr
     root: Root
     ring: crypt.Ring
-    /// The number of the last question to `Meta`, and the confirmations still to come.
     asked: u64
     open: u64
     say: str
-    /// There is a root user, as far as this machine knows.
     pub done: bool
-    /// The keys fit what is stored.
     pub checked: bool
-    /// They don't, so this machine has to stop.
     pub refused: bool
-    /// The check: the number of its last question, how many spaces are done, whom to ask, and when to ask again.
     question: u64
     spaces: u64
     leader: u32
@@ -51,10 +34,8 @@ pub fn RootMaker.new(node: u32, move root: Root, ring: crypt.Ring) -> RootMaker 
     RootMaker { me: base.at_lane(node, .Control, ROOT_LANE), root: move root, ring: ring.clone(), asked: 0, open: 0, say: "", done: false, checked, refused: false, question: CHECK, spaces: 0, leader: node, again: 0 }
 }
 
-/// Lines for the operator.
 pub fn RootMaker.take_notice(mut a: RootMaker) -> str { std.mem.take(mut a.say) }
 
-/// This machine leads now. Is there a root user yet, and which key does it have?
 /// The term makes the request numbers new for each leader, so that a key from the operator isn't taken for a repeat.
 pub fn RootMaker.led(mut a: RootMaker, term: u64, mut todo: Vec<base.Mail>) {
     a.asked = term << 8
@@ -64,10 +45,8 @@ pub fn RootMaker.led(mut a: RootMaker, term: u64, mut todo: Vec<base.Mail>) {
     todo.append_move(move out.mail)
 }
 
-/// Goes on with the check. `voters` are the machines that may lead.
 pub fn RootMaker.on_time(mut a: RootMaker, now: base.Now, voters: Vec<u32>, mut todo: Vec<base.Mail>) {
     if a.checked || a.refused || now.mono < a.again { return }
-    // Whoever was asked last gave no answer, or said that it doesn't lead without knowing who does.
     if a.again != 0 && !voters.is_empty() {
         let next = voters[0]
         for i in 0..voters.len() { if voters[i] == a.leader { next = voters[(i + 1) % voters.len()] } }
@@ -77,13 +56,12 @@ pub fn RootMaker.on_time(mut a: RootMaker, now: base.Now, voters: Vec<u32>, mut 
 }
 priv fn RootMaker.ask(mut a: RootMaker, now: base.Now, mut todo: Vec<base.Mail>) {
     a.question += 1
-    a.again = now.mono + PATIENCE
+    a.again = now.mono + PATIENCE_US
     let out = base.Out.new(a.me)
     out.send(base.at(a.leader, .Meta), a.question, .Read, .MetaReq { r: .ListDocs { space: SEALED[a.spaces].clone() } })
     todo.append_move(move out.mail)
 }
 
-/// Why the keys can't open one of these. Damage is no reason: other keys wouldn't help.
 priv fn misfit(ring: crypt.Ring, docs: Vec<base.Doc>) -> Option<str> {
     for d in docs { if crypt.open_doc(ring, d.space, d.name, d.body) is .Err(f) && (f is .S3 { detail, .. }) { return .Some(detail.clone()) } }
     .None
@@ -94,7 +72,7 @@ priv fn RootMaker.check(mut a: RootMaker, now: base.Now, r: base.MetaRsp, mut ou
         .Docs { docs, .. } => {
             if misfit(a.ring, docs) is .Some(why) {
                 a.refused = true
-                a.say = "s0: stopped, because secrets are stored here that its encryption keys can't open. $why\ns0: start it with --keys and the key file that this cluster has used so far. If that file is gone for good, see \"If the key file is lost\" in docs/encryption.md"
+                a.say = "s0: stopped, because secrets are stored here that its encryption keys can't open. $why\ns0: start it with --keys and the key file that this cluster has used so far. If that file is gone for good, see `s0 help encryption`"
                 return
             }
             a.spaces += 1
@@ -102,14 +80,13 @@ priv fn RootMaker.check(mut a: RootMaker, now: base.Now, r: base.MetaRsp, mut ou
             a.ask(now, mut out.mail)
         }
         .Failed { fault: .NotLeader { hint } } => {
-            if hint != base.NO_NODE && hint != a.leader { a.leader = hint; a.ask(now, mut out.mail) } else { a.again = now.mono + PAUSE }
+            if hint != base.NO_NODE && hint != a.leader { a.leader = hint; a.ask(now, mut out.mail) } else { a.again = now.mono + PAUSE_US }
         }
-        .Failed { .. } => { a.again = now.mono + PAUSE }
+        .Failed { .. } => { a.again = now.mono + PAUSE_US }
         _ => {}
     }
 }
 
-/// `Meta` answered. Documents that exist already are refused by themselves, except the key.
 pub fn RootMaker.answer(mut a: RootMaker, now: base.Now, id: u64, r: base.MetaRsp, mut out: base.Out) {
     if id >= CHECK {
         if id == a.question && !a.checked && !a.refused { a.check(now, r, mut out) }
@@ -117,7 +94,6 @@ pub fn RootMaker.answer(mut a: RootMaker, now: base.Now, id: u64, r: base.MetaRs
     }
     if id == a.asked {
         let .Docs { docs, .. } = r else { return }
-        // The first answer says whether there is a root user, and the second what its key is.
         if a.open == 0 && !docs.is_empty() {
             if !a.root.given { a.done = true; return }
             a.asked += 1
@@ -125,7 +101,7 @@ pub fn RootMaker.answer(mut a: RootMaker, now: base.Now, id: u64, r: base.MetaRs
             out.send(base.at(a.me.node, .Meta), a.asked, .Read, .MetaReq { r: .GetDoc { space: "key", name: auth.ROOT } })
             return
         }
-        // Never over a key that this machine can't open. Before the check is over, that also stops the machine.
+        // Never over a key that this machine can't open: that would store it as plain text.
         if !a.root.lost_keys && docs.any({ d => crypt.open_doc(a.ring, d.space, d.name, d.body) is .Err(_) }) {
             a.open = 0
             if !a.refused { a.say = "s0: the root key in the environment isn't used, because this machine's encryption keys can't open the stored one" }
@@ -139,7 +115,6 @@ pub fn RootMaker.answer(mut a: RootMaker, now: base.Now, id: u64, r: base.MetaRs
         }
         return
     }
-    // From an older term.
     if id < a.asked || a.open == 0 { return }
     if r is .Done { .. } {
         a.open -= 1

@@ -1,19 +1,8 @@
-/// Who sent a request, and may they do this? Pure. The only place in s0 that decides either.
-///
-/// Rules, from the flaws found in other servers (docs/spikes/09-security-flaw-catalog.md):
-/// - A request that tries to authenticate and fails is refused. It never becomes anonymous.
-/// - Every `x-amz-*` header must be signed, in every mode.
-/// - No mode skips the signature of the request itself.
-/// - What can't be read (a policy, a setting) denies.
 namespace auth
 
-/// Checks the signature in the header or the query. No signature at all is `Identity.nobody()`.
-/// Every `x-amz-*` header must be signed.
-///
 /// Clients of the user API sign their body's hash without sending it. For those, use `authenticate_body`.
 pub fn authenticate(dir: Directory, h: base.Head, now: base.Now) -> Result<base.Identity, base.Fault> { try judge_head(dir, h, "", now) }
 
-/// The same for a small body that is all there, such as `POST /` with an `Action`. Also checks the body's hash.
 pub fn authenticate_body(dir: Directory, h: base.Head, body: [u8], now: base.Now) -> Result<base.Identity, base.Fault> {
     try {
         let who = judge_head(dir, h, std.enc.hex_str(std.crypto.sha256(body)), now)?
@@ -37,23 +26,16 @@ priv fn judge_head(dir: Directory, h: base.Head, payload: str, now: base.Now) ->
     verify_claim(dir, h, c, payload, now)?
 }
 
-/// What a request is judged by, besides who sent it.
 pub struct Ask {
-    /// Such as `s3:GetObject` or `s0:machine.remove`.
     pub action: str
     pub bucket: str
     pub key: Vec<u8>
-    /// The bucket policy and public-access setting come from here.
     pub settings: Option<base.Bucket>
-    /// Condition keys, such as `aws:SourceIp` and `s3:prefix`.
     pub context: Vec<(str, str)>
 }
 
-/// Signs a request that s0 sends, for replication, migration and the command line.
 pub struct Keys { pub access: str, pub secret: str, pub token: str, pub aws_region: str }
 
-/// `h` needs its `host` header. `payload_sha256` is the hash in hex, or `UNSIGNED-PAYLOAD`.
-/// Replaces the headers that the signature sets.
 pub fn sign(mut h: base.Head, k: Keys, payload_sha256: str, now: base.Now) {
     h.headers.retain { x => x.0 != "authorization" && x.0 != "x-amz-date" && x.0 != "x-amz-content-sha256" && x.0 != "x-amz-security-token" }
     let stamp = stamp_text(now.wall)
@@ -67,13 +49,11 @@ pub fn sign(mut h: base.Head, k: Keys, payload_sha256: str, now: base.Now) {
     signed.sort()
     let names = std.text.join(signed, ";")
     let scope = "${stamp[..8]}/${k.aws_region}/s3/aws4_request"
-    // A path or query that can't be decoded can't be signed. The other side then refuses it.
     let canon = canonical(h, signed, names, payload_sha256) ?? std.bytes.Bytes.new()
     let sig = signature(signing_key(k.secret, stamp[..8], k.aws_region, "s3"), stamp, scope, canon)
     h.headers.push(("authorization", "$ALGORITHM Credential=${k.access}/$scope,SignedHeaders=$names,Signature=$sig"))
 }
 
-/// The query of a presigned URL for `h`, good for `seconds`. `h` needs its `host` header, and only that is signed.
 pub fn presign(h: base.Head, k: Keys, seconds: u64, now: base.Now) -> str {
     let stamp = stamp_text(now.wall)
     let scope = "${stamp[..8]}/${k.aws_region}/s3/aws4_request"

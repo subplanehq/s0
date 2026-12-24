@@ -1,12 +1,6 @@
-/// Packs: many small bodies in one blob. Each stays whole within one shard, so reading it touches one disk.
-///
-/// `pack = "s0-pack" version | bodies`, with zeros where a body would have reached into the next shard.
-/// A body's offset, length and checksum are in the `base.Extent.Packed` of its key.
 namespace table
 
-/// Bytes one shard holds before the next one goes on: `coding.unit_for(.Pack, _)`.
 pub const PACK_UNIT: u64 = 131072
-/// "s0-pack" and version 1.
 const PACK_MAGIC: u64 = 0x016b6361702d3073
 
 pub struct PackBuilder { out: std.bytes.Bytes, total: u64 }
@@ -16,15 +10,12 @@ pub fn PackBuilder.new() -> PackBuilder {
     PackBuilder { out: move out, total: 0 }
 }
 
-/// Where a body of `len` bytes would go.
 priv fn place_for(at: u64, len: u64) -> u64 {
     if len > 0 && (at + len - 1) / PACK_UNIT != at / PACK_UNIT { (at / PACK_UNIT + 1) * PACK_UNIT } else { at }
 }
 
-/// Whether a body of `len` bytes still fits in this pack's blob. If not, `finish` it and start another.
 pub fn PackBuilder.fits(b: PackBuilder, len: u64) -> bool { len <= base.BLOB_MAX && place_for(b.out.len(), len) + len <= base.BLOB_MAX }
 
-/// Adds a body. Gives its offset and CRC32, for `base.Extent.Packed`.
 pub fn PackBuilder.add(mut b: PackBuilder, body: [u8]) -> (u64, u32)
     requires body.len() <= base.INLINE_MAX && b.fits(body.len())
     ensures { r => body.is_empty() || r.0 / PACK_UNIT == (r.0 + body.len() - 1) / PACK_UNIT }
@@ -35,11 +26,8 @@ pub fn PackBuilder.add(mut b: PackBuilder, body: [u8]) -> (u64, u32)
     b.total += body.len()
     (at, std.hash.crc32(body))
 }
-/// Bytes of all bodies: `total` of a new `base.PackRef`, and its `live` too.
 pub fn PackBuilder.total(b: PackBuilder) -> u64 { b.total }
-/// How long `finish` would be now.
 pub fn PackBuilder.size(b: PackBuilder) -> u64 { b.out.len() }
 pub fn PackBuilder.finish(move b: PackBuilder) -> Vec<u8> { std.bytes.Bytes.into_vec(move b.out) }
 
-/// Whether these bytes, read from a pack, are the body that was put there.
 pub fn body_ok(body: [u8], len: u64, crc: u32) -> bool { body.len() == len && std.hash.crc32(body) == crc }

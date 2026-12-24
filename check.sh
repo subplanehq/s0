@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
 want="blood 0.0.19"
-case "$(blood --version)" in "$want "*) ;; *) echo "need $want, see docs/build-plan.md" >&2; exit 1 ;; esac
+case "$(blood --version)" in "$want "*) ;; *) echo "need $want, from https://github.com/anomalyco/blood" >&2; exit 1 ;; esac
 if [ "${1:-}" = --main ]; then
     git diff --quiet HEAD || { echo "commit your changes first" >&2; exit 1; }
     git fetch origin main

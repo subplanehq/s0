@@ -1,4 +1,3 @@
-// Command slow holds many slow uploads open at once, and meanwhile times small reads from other clients.
 package main
 
 import (
@@ -42,7 +41,6 @@ func mac(key []byte, s string) []byte {
 	return h.Sum(nil)
 }
 
-// head returns a signed request head for a body that isn't covered by the signature.
 func head(method, key string, length int) string {
 	path := "/" + *bucket + "/" + key
 	stamp := time.Now().UTC().Format("20060102T150405Z")
@@ -58,7 +56,6 @@ func head(method, key string, length int) string {
 		method, path, *addr, stamp, *access, scope, signed, sig, length)
 }
 
-// answer reads one response and returns its body and ETag.
 func answer(r *bufio.Reader) ([]byte, string, error) {
 	resp, err := http.ReadResponse(r, nil)
 	if err != nil {
@@ -72,7 +69,6 @@ func answer(r *bufio.Reader) ([]byte, string, error) {
 	return body, strings.Trim(resp.Header.Get("ETag"), `"`), err
 }
 
-// upload sends body at the chosen rate, ten pieces a second, and checks the ETag.
 func upload(key string, body []byte, wait time.Duration, tag string) error {
 	time.Sleep(wait)
 	c, err := net.Dial("tcp", *addr)
@@ -129,7 +125,6 @@ func main() {
 	}
 	c.Close()
 
-	// Reads run alone first, then with the uploads. Each lane has one connection, and times count from when a read was due.
 	const lanes = 16
 	var done atomic.Bool
 	var failed atomic.Int64
@@ -186,7 +181,6 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// The starts are spread over two seconds.
 			if err := upload(fmt.Sprintf("slow-%d", i), body, 2*time.Second*time.Duration(i)/time.Duration(*conns), tag); err != nil {
 				bad.Add(1)
 				first.Do(func() { log.Print(err) })
