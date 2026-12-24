@@ -1,18 +1,7 @@
-/// The bytes on a data disk. Everything here is pure. `docs/disk.md` has the whole picture.
-///
-/// Three files in the disk's directory:
-/// - `super`: which disk this is. Two slots of 4 KiB, written in turn.
-/// - `log`: segments of equal size. Records go in from the front, the list of them at the back.
-/// - `large`: the data of large shards, in blocks of 4 KiB. Their records are in `log`.
-///
-/// Every structure starts with a magic number and carries a CRC-32C. Records also carry the disk's secret
-/// key, which never leaves the disk, so a client can't store bytes that pass for a record.
 namespace disk
 
-/// Records start at multiples of this.
 pub const UNIT: u64 = 512
 const HEAD: u64 = 64
-/// Size of an `Entry` in a segment's list.
 const ENTRY: u64 = 48
 const VERSION: u32 = 1
 
@@ -23,63 +12,50 @@ const REC_MAGIC: u32 = 0x65723073
 
 priv fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
-/// What a record or an entry of a segment's list says.
 @derive(Copy, Eq, Show, std.Draw)
 pub enum Kind {
-    /// A shard with its data right behind the head.
     Small
-    /// A shard whose data is in `large`.
     Large
-    /// Copies of shards that no longer count.
     Freed
-    /// The shard was here, but can't be read any more. Keeps "damaged" from turning into "missing".
+    /// Keeps "damaged" from turning into "missing".
     Lost
 }
 priv fn kind_code(k: Kind) -> u8 { match k { .Small => 1, .Large => 2, .Freed => 3, .Lost => 4 } }
 priv fn kind_of(c: u8) -> Option<Kind> { match c { 1 => .Some(.Small), 2 => .Some(.Large), 3 => .Some(.Freed), 4 => .Some(.Lost), _ => .None } }
 
-/// The fixed front of a record.
 @derive(Copy, Eq, Show, std.Draw)
 pub struct Rec {
     pub kind: Kind
     pub shard: u8
-    /// The order of puts. A moved record keeps it, so of two copies the higher one is right.
+    /// A moved record keeps it, so of two copies the higher one is right.
     pub order: u64
-    /// Bytes of the packed `ShardHead`, or of the list of freed copies.
     pub head: u32
-    /// Bytes of the shard.
     pub len: u32
-    /// First block in `large`.
     pub ext: u64
-    /// Counts syncs of this segment. Everything before the last batch was synced.
     pub batch: u32
 }
 
-/// One line of a segment's list. For `Freed`, `order` is the segment number of the copy and `ext` its place.
+/// For `Freed`, `order` is the segment number of the copy and `ext` its place.
 @derive(Copy, Eq, Show, std.Draw)
 pub struct Entry {
     pub id: base.BlobId
     pub order: u64
     pub ext: u64
-    /// Unit within the segment.
     pub at: u32
-    /// Units of the whole record.
     pub units: u32
     pub len: u32
     pub kind: Kind
     pub shard: u8
 }
 
-/// A copy of a shard that no longer counts: the place, and the number of the segment that was there.
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct Dead { pub id: base.BlobId, pub place: u64, pub no: u64 }
 const DEAD: u64 = 32
 
-/// Written by a newer s0. Guessing at it could destroy it.
+/// Written by a newer s0. Never guess at it or overwrite it.
 @derive(Copy)
 pub struct Newer {}
 
-/// Which disk this is, and what must outlive a restart.
 @derive(Copy, Eq, Show, std.Draw)
 pub struct Super {
     pub disk: u32
@@ -91,7 +67,6 @@ pub struct Super {
     pub seq: u64
 }
 
-/// Always one block.
 pub fn put_super(s: Super) -> Vec<u8> {
     let b = std.buf.filled<u8>(base.BLOCK, 0)
     std.bytes.store_u32_le(mut b, 0, SUPER_MAGIC)
@@ -107,7 +82,6 @@ pub fn put_super(s: Super) -> Vec<u8> {
     bind.derive.vec_from_buf(move b)
 }
 
-/// The newer of the two slots. `None` if neither is whole.
 pub fn get_super(bytes: [u8]) -> Option<Super> fails { Newer } {
     let best: Option<Super> = .None
     for i in 0..2 {
@@ -127,14 +101,10 @@ pub fn get_super(bytes: [u8]) -> Option<Super> fails { Newer } {
     best
 }
 
-/// The first block of a segment.
 @derive(Copy, Eq, Show, std.Draw)
 pub struct SegHead {
-    /// Never repeats on this disk.
     pub no: u64
-    /// Nothing in the segment counts, and it may be used again.
     pub free: bool
-    /// Holds records that the cleaner moved, not new ones.
     pub moved: bool
 }
 
@@ -157,10 +127,8 @@ pub fn get_seg(b: [u8], key: u64) -> Option<SegHead> {
     .Some(SegHead { no: std.bytes.load_u64_le(b, 16), free: (f & 1) != 0, moved: (f & 2) != 0 })
 }
 
-/// Bytes of a segment's list with `n` entries: the entries in whole blocks, then one block that vouches for them.
 pub fn list_bytes(n: u64) -> u64 { up(n * ENTRY, base.BLOCK) + base.BLOCK }
 
-/// The list of a segment, which goes at its very end.
 pub fn put_list(entries: Vec<Entry>, no: u64, key: u64) -> Vec<u8>
     ensures { r => r.len() == list_bytes(entries.len()) }
 {
@@ -190,14 +158,12 @@ pub fn put_list(entries: Vec<Entry>, no: u64, key: u64) -> Vec<u8>
     bind.derive.vec_from_buf(move b)
 }
 
-/// Reads the last block of a segment: how many entries its list has, if it belongs to segment number `no`.
 pub fn get_tail(b: [u8], no: u64, key: u64) -> Option<(u64, u32)> {
     if b.len() < 64 || std.bytes.load_u32_le(b, 0) != LIST_MAGIC || std.bytes.load_u32_le(b, 4) != coding.crc32c(0, b[8..64]) { return .None }
     if std.bytes.load_u64_le(b, 16) != no || std.bytes.load_u64_le(b, 24) != key { return .None }
     .Some((std.bytes.load_u32_le(b, 8).to_u64(), std.bytes.load_u32_le(b, 12)))
 }
 
-/// The entries of a list, whose blocks before the last one are `b`.
 pub fn get_list(b: [u8], n: u64, sum: u32) -> Option<Vec<Entry>> {
     if b.len() != up(n * ENTRY, base.BLOCK) || coding.crc32c(0, b) != sum { return .None }
     let out: Vec<Entry> = []
@@ -215,13 +181,10 @@ pub fn get_list(b: [u8], n: u64, sum: u32) -> Option<Vec<Entry>> {
     .Some(out)
 }
 
-/// Units that a record takes.
 pub fn rec_units(r: Rec) -> u64 {
     up(HEAD + r.head.to_u64() + (if r.kind is .Small { r.len.to_u64() } else { 0 }), UNIT) / UNIT
 }
 
-/// Appends a record to `out`, which must end at a unit. `no` and `at` say where it will be, so that
-/// a write that lands elsewhere is noticed.
 pub fn put_rec(mut out: std.bytes.Bytes, r: Rec, no: u64, at: u32, key: u64, head: [u8], data: [u8]) {
     let from = out.len()
     out.resize(from + HEAD, 0)
@@ -242,8 +205,6 @@ pub fn put_rec(mut out: std.bytes.Bytes, r: Rec, no: u64, at: u32, key: u64, hea
     out.put_u32_le(from + 4, crc)
 }
 
-/// The record at the front of `b`, if it was written for place `at` of segment number `no`. Its head is
-/// whole then. The data isn't checked. `b` may be longer than the record, but must hold all of its head.
 pub fn get_rec(b: [u8], no: u64, at: u32, key: u64) -> Option<Rec> {
     if b.len() < HEAD || std.bytes.load_u32_le(b, 0) != REC_MAGIC { return .None }
     if std.bytes.load_u64_le(b, 8) != key || std.bytes.load_u64_le(b, 16) != no || std.bytes.load_u32_le(b, 32) != at { return .None }
@@ -257,19 +218,15 @@ pub fn get_rec(b: [u8], no: u64, at: u32, key: u64) -> Option<Rec> {
     })
 }
 
-/// The segment number a record claims, before anything is checked. For a segment whose first block is lost.
 priv fn claimed_no(b: [u8]) -> u64 { if b.len() < HEAD || std.bytes.load_u32_le(b, 0) != REC_MAGIC { 0 } else { std.bytes.load_u64_le(b, 16) } }
 
-/// The packed head of a record that `get_rec` accepted.
 pub fn rec_head(b: [u8], r: Rec) -> [u8] { b[HEAD..HEAD + r.head.to_u64()] }
-/// The data of a small record, if `b` holds all of it.
 pub fn rec_data(b: [u8], r: Rec) -> Option<[u8]> {
     let from = HEAD + r.head.to_u64()
     if b.len() < from + r.len.to_u64() { return .None }
     .Some(b[from..from + r.len.to_u64()])
 }
 
-/// What follows the head in the log: the data of a small record, nothing for others.
 pub fn rec_body(b: [u8], r: Rec) -> [u8] { if r.kind is .Small { rec_data(b, r) ?? [] } else { [] } }
 
 pub fn unpack_head(b: [u8]) -> Option<base.ShardHead> { unpack<base.ShardHead>(b) }
@@ -299,7 +256,6 @@ pub fn get_dead(b: [u8]) -> Vec<Dead> {
     out
 }
 
-/// Whether blocks `from..` of a shard match its checksums. `data` starts at a block and may end inside the last one.
 pub fn sums_match(own: Vec<u32>, from: u64, data: [u8]) -> bool {
     let at: u64 = 0
     let i = from

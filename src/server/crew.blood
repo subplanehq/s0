@@ -1,50 +1,25 @@
-/// Who runs where. A thread has a seat, and a seat runs a crew: some actors that pass mail among themselves.
-/// Nothing here does I/O, so the same crews run in the server and in a simulation.
-///
-///     seat 0 .. gates-1    one gateway core each: its sockets (`Http`) and its `S3` lane
-///     seat gates           the store: metadata and every other role without I/O
-///     seat gates+1         the log disk, if there are data disks
-///     five more per disk   one that writes and four that read, see `worker.blood`
-///     one more             the links to other machines, if there is an address for them
-///     the last             counters, health and the audit log
-///
-/// Calls to other servers have threads without a seat, see `calls.blood`.
 namespace server
 
 pub trait Crew {
-    /// Does this crew play the role that mail to `to` is for?
     fn plays(c: Self, to: base.Addr) -> bool;
-    /// Hands one message to its actor.
     fn hand(mut c: Self, now: base.Now, move m: base.Mail, mut out: base.Out);
-    /// Tells every actor the time, and adds what they send to `todo`.
     fn tick(mut c: Self, now: base.Now, mut todo: Vec<base.Mail>);
-    /// Calls to other servers that may start now, see `calls.blood`.
     fn errands(mut c: Self) -> Vec<Errand>;
-    /// The result of one of them.
     fn returned(mut c: Self, now: base.Now, move r: Return, mut todo: Vec<base.Mail>);
-    /// Cluster state that the thread should now write to every data folder.
     fn news(mut c: Self) -> Option<Saved>;
-    /// What `news` gave is safe on every data folder.
     fn kept(mut c: Self);
-    /// Lines for the operator, or nothing.
     fn notice(mut c: Self) -> str;
-    /// Whether clients may be let in: there is a root user.
     fn ready(c: Self) -> bool;
-    /// Whether the server should end now, and how.
     fn over(c: Self) -> Option<End>;
 }
 
 @derive(Copy, Eq, Show)
 pub enum End {
     Stop
-    /// The operator has to change a setting first.
     Refuse
-    /// Everything starts again in the same process, because this machine has a new part to play in the cluster.
     Again
 }
 
-/// Delivers `todo` and all that follows from it, in order, until the crew has nothing left to say.
-/// Mail for others ends up in `away`.
 pub fn settle<C: Crew>(mut c: C, now: base.Now, mut todo: Vec<base.Mail>, mut away: Vec<base.Mail>) {
     while !todo.is_empty() {
         let batch = std.mem.take(mut todo)
@@ -57,26 +32,19 @@ pub fn settle<C: Crew>(mut c: C, now: base.Now, mut todo: Vec<base.Mail>, mut aw
     }
 }
 
-/// Which seats this process has.
 @derive(Eq)
 pub struct Seats {
-    /// This machine. Mail to any other goes out over the links.
     pub node: u32
     pub gates: u64
-    /// With data disks, each gateway has its own `Blob` actor. In memory all share the store's.
     pub blobs_at_gates: bool
-    /// The disks of this machine. Each has a seat that writes and `READERS` that read.
     pub disks: Vec<u32>
-    /// Whether there are links to other machines.
     pub linked: bool
 }
 pub fn Seats.store(s: Seats) -> u64 { s.gates }
 pub fn Seats.log(s: Seats) -> u64 { s.gates + 1 }
-/// A disk gives several times more to several readers than to one.
 pub const READERS: u64 = 4
 pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + (1 + READERS) * i }
 pub fn Seats.reader(s: Seats, i: u64, j: u64) -> u64 requires j < READERS { s.gates + 3 + (1 + READERS) * i + j }
-/// Which reader takes `r`. Neighbouring stretches of one shard go to different ones.
 priv fn reader_of(r: base.DiskReq) -> u64 {
     match r {
         .Read { id, off, .. } => (id.seq % READERS + off / 131072) % READERS,
@@ -89,7 +57,6 @@ pub fn Seats.watch(s: Seats) -> u64 { s.count() - 1 }
 
 pub fn Seats.links(s: Seats) -> Option<u64> { if s.disks.is_empty() || !s.linked { .None } else { .Some(s.gates + 2 + (1 + READERS) * s.disks.len()) } }
 
-/// The seat on this machine that takes `m`. `None` if nobody does.
 pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
     if m.to.node != s.node { return s.links() }
     let lane = m.to.lane.to_u64()
@@ -105,25 +72,17 @@ pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
             .None
         }
         .Observe => .Some(s.watch()),
-        // Test clients are never part of a server.
         .Client => .None,
         _ => .Some(s.store()),
     }
 }
 
-/// The S3 actor of one gateway core. Its sockets belong to the thread, because they do I/O.
-/// With data disks it also runs its own `Blob` actor.
 pub struct Gateway {
     pub s3: s3.S3
-    /// None or one. Then this gateway serves the operator and nobody else.
     keeper: Vec<Keeper>
-    /// None or one.
     blobs: Vec<blob.Blob>
 }
 
-/// `random` is 32 fresh bytes from the system. Upload IDs and encryption keys come from it.
-/// `state` is the cluster state for the `Blob` actor, or `None` if the store has the blobs.
-/// `keeper` holds the root user's documents if the metadata is out of reach, see `keeper.blood`.
 pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: crypt.Ring, state: Option<base.Cluster>, keeper: Option<Vec<base.Change>>) -> Gateway {
     let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), move ring, 0)
     a.mix(random)
@@ -162,10 +121,8 @@ priv fn tick_one<A: base.Actor>(mut a: A, me: base.Addr, now: base.Now, mut todo
     todo.append_move(move out.mail)
 }
 
-/// `s0 server --memory`: metadata and blobs in memory, gone when the process ends.
 pub struct MemoryStore { node: u32, meta: fake.Meta, blob: fake.Blob, log: fake.Log, pub life: lifecycle.Lifecycle }
 
-/// `first` are the changes that make the root user, see `auth.first_docs`.
 pub fn MemoryStore.new(node: u32, first: Vec<base.Change>, now: base.Now) -> MemoryStore fails { base.Fault } {
     let meta = fake.Meta.new()
     for i in 0..first.len() {
@@ -176,7 +133,6 @@ pub fn MemoryStore.new(node: u32, first: Vec<base.Change>, now: base.Now) -> Mem
 }
 
 impl Crew for MemoryStore {
-    /// Everything that isn't the gateway's comes here, so that a question nobody can answer yet gets a refusal.
     fn plays(c: MemoryStore, to: base.Addr) -> bool { to.node == c.node && !(to.role is .Http | .S3 | .Observe | .Client) }
     fn hand(mut c: MemoryStore, now: base.Now, move m: base.Mail, mut out: base.Out) {
         match m.to.role {
@@ -202,20 +158,9 @@ impl Crew for MemoryStore {
     fn over(c: MemoryStore) -> Option<End> { let _ = c.node; .None }
 }
 
-/// A young cluster gets votes until this many machines have one.
 priv const VOTERS: u64 = 3
-/// How long a machine waits before it opens its port anyway: for a vote in a young cluster, or to compare its keys, in microseconds.
-priv const SOON: u64 = 3_000_000
+priv const SOON_US: u64 = 3_000_000
 
-/// The store of a machine with data disks. `M` is the `Meta` actor.
-/// `random` is fresh from the system, and `ring` has the server's encryption keys.
-/// A machine that doesn't vote has no Raft log. `voter` is its number as a voter, or 0.
-///
-/// What a restore of the metadata changes here:
-/// - `lost`: the log of this voter is gone. The machine doesn't vote, and an operator can start a restore on it.
-/// - Once `control` is sealed, nothing of the old cluster goes on: Raft falls silent at once, before the promise leaves.
-///   The server then starts again, and serves only the operator until it hears of the new cluster.
-/// - The end of a restore, here or elsewhere, starts everything again as part of the new cluster.
 pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, pub gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, disks: Vec<u32>, pub offered: Vec<base.Disk>, pub gone: Vec<u32>, opened: bool, promised: bool, wrong: bool, began: u64, time: u64 }
 
 pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32], saved: Saved, lost: Option<base.Voter>, disks: Vec<u32>) -> DiskStore<M> {
@@ -247,7 +192,6 @@ impl<M: base.Actor> Crew for DiskStore<M> {
             }
             .Lifecycle => base.Actor.on_mail(mut c.life, now, move m, mut out),
             .Repair => {
-                // `control` doesn't send its state to `Restore`.
                 if m.msg is .State { .. } { base.Actor.on_mail(mut c.rescue, now, m.clone(), mut out) }
                 base.Actor.on_mail(mut c.repair, now, move m, mut out)
             }
@@ -266,7 +210,6 @@ impl<M: base.Actor> Crew for DiskStore<M> {
             tick_one(mut c.raft[0], base.at(c.node, .Log), now, mut todo)
             c.rescue.confirmed(base.LogPos { term: c.raft[0].hard.term, index: c.raft[0].commit })
         }
-        // A machine that lets only the operator in has no metadata to compare its keys with.
         if !c.quiet && !c.control.sealed() && !c.control.state.id.is_empty() {
             let voters: Vec<u32> = []
             for v in c.control.state.voters { voters.push(v.node) }
@@ -274,7 +217,6 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         }
         tick_one(mut c.rescue, base.at(c.node, .Restore), now, mut todo)
         tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
-        // Disks that the operator says are lost: the cluster needn't wait to see that they are silent.
         for d in std.mem.take(mut c.gone) { todo.push(base.Mail { from: base.at_lane(c.node, .Disk, d), to: base.at(c.node, .Control), id: 0, class: .Read, msg: .DiskRsp { r: .Broken { why: "the operator said that it is lost" } } }) }
         tick_one(mut c.control, base.at(c.node, .Control), now, mut todo)
         tick_one(mut c.repair, base.at(c.node, .Repair), now, mut todo)
@@ -303,7 +245,6 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         todo.append_move(move out.mail)
     }
     fn news(mut c: DiskStore<M>) -> Option<Saved> {
-        // `control` hears of the restored cluster as well, but doesn't know that its log is already here.
         if c.opened { return .None }
         if (c.lost is .Some(old)) && (c.rescue.finished() is .Some(x)) {
             if x.1.log_disk == old.log_disk && x.1.note_disk == old.note_disk {
@@ -327,12 +268,9 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         if !root.is_empty() { lines.push(move root) }
         std.text.join(lines, "\n")
     }
-    /// A cluster that existed before this start has had its root user since its first one.
-    /// The first machines of a cluster soon get a vote and then start again, so they don't take connections just before that.
     fn ready(c: DiskStore<M>) -> bool {
-        if c.voter == 0 && c.control.state.voters.len() < VOTERS && c.time - c.began < SOON { return false }
-        // Without an answer the port opens all the same, so that the operator can ask what is wrong.
-        if c.root.refused || (!c.root.checked && !c.quiet && c.time - c.began < SOON) { return false }
+        if c.voter == 0 && c.control.state.voters.len() < VOTERS && c.time - c.began < SOON_US { return false }
+        if c.root.refused || (!c.root.checked && !c.quiet && c.time - c.began < SOON_US) { return false }
         c.old || c.root.done
     }
     fn over(c: DiskStore<M>) -> Option<End> {
@@ -340,10 +278,8 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         if c.control.should_stop() || c.wrong { return .Some(.Stop) }
         if c.opened || c.control.restored() { return .Some(.Again) }
         if c.control.sealed() { return if c.quiet { .None } else { .Some(.Again) } }
-        // A new disk has its number, or one is to be erased.
         for d in c.offered { if c.control.state.disks.any({ x => x.node == c.node && x.path == d.path && x.serial == d.serial && !(x.state is .Out) }) { return .Some(.Again) } }
         for d in c.control.wipes() { if c.disks.contains(d) { return .Some(.Again) } }
-        // Before the cluster exists, the state doesn't name anybody yet.
         if c.control.state.id.is_empty() { return .None }
         let voter = if control.voter_on(c.control.state, c.node) is .Some(v) { v.id } else { 0 }
         if voter != c.voter { .Some(.Again) } else { .None }
@@ -354,12 +290,10 @@ priv fn done_of(move r: Return) -> notify.Done {
     match move r.got { .Ok(x) => notify.Done { n: r.n, reply: .Some(move x), why: "" }, .Err(e) => notify.Done { n: r.n, reply: .None, why: e.why.clone() } }
 }
 
-/// This machine doesn't vote, so it never leads.
 priv fn no_log(m: base.Mail, mut out: base.Out) {
     if (m.msg is .LogReq { r }) && (r is .Confirm) { out.reply(m.from, m.id, .LogEv { e: .ReadFailed { hint: base.NO_NODE } }) }
 }
 
-/// For roles whose part isn't in this server. Whoever waits for an answer gets one.
 priv fn refuse(move m: base.Mail, mut out: base.Out) {
     match m.msg {
         .AdminReq { .. } => out.reply(m.from, m.id, .AdminRsp { r: base.AdminRsp { status: 501, json: "{\"error\":\"This server can't do that yet.\"}" } }),

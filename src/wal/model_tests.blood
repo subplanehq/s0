@@ -1,11 +1,6 @@
-/// A model of one voter's two disks, searched to the end, and the real code against it.
-///
-/// A batch is up to three synced steps: lower the note, write the log, write the note. Power can go after
-/// any of them, and also between the steps of a start. The log disk may lose its last write, once.
-/// Not in the model: trimming, bodies, and torn writes. The random runs in `wal_tests.blood` have them.
 namespace wal
 
-/// A log of up to 15 entries as a number: two bits for each entry's term, the first entry lowest.
+/// Two bits for each entry's term, the first entry lowest.
 @derive(Copy, Eq, Hash, Show)
 priv struct Two {
     log: u32
@@ -14,16 +9,11 @@ priv struct Two {
     claim: u8
     claim_term: u8
     doubt: bool
-    /// The note names a place that the log no longer reaches.
     short: bool
-    /// The note names the log's last record.
     covers: bool
-    /// Power is off, or the start isn't finished.
     down: bool
-    /// Not on any disk: what was answered for and not overruled since, and the highest term answered for.
     sure: u32
     sure_term: u8
-    /// The log before its last write.
     was: u32
     was_term: u8
     was_covered: bool
@@ -32,9 +22,7 @@ priv struct Two {
 
 @derive(Copy, Eq, Hash, Show)
 priv enum Do {
-    /// Term `term`, keep `keep` entries, append `add` of this term. Power goes after `stop` steps.
     Batch { term: u8, keep: u8, add: u8, stop: u8 }
-    /// The caller ends the doubt.
     Settle
     Restart { stop: u8 }
     LoseLastWrite
@@ -88,7 +76,6 @@ impl verify.Model<Two, Do> for Pair {
         let now = std.num.max(s.log_term, 1)
         for term in now..=m.terms {
             for keep in 0..=n {
-                // Only a new term overrules anything.
                 if keep < n && term == now { continue }
                 for add in 0..=std.num.min(m.len - keep, 2) {
                     if keep == n && add == 0 && term == s.log_term { continue }
@@ -103,7 +90,6 @@ impl verify.Model<Two, Do> for Pair {
             .Batch { term, keep, add, stop } => {
                 if s.down { return .None }
                 let to = target(s, term, keep, add)
-                // Entries that are being overruled need no protection any more.
                 let t = Two { sure: if keep < size(s.sure) { first(s.sure, keep) } else { s.sure }, ..s }
                 let lower = !s.doubt && keep < s.claim && !(m.bug is .NeverLowered)
                 if lower {
@@ -115,12 +101,10 @@ impl verify.Model<Two, Do> for Pair {
                 let noted = Two { note_term: term, ..t }
                 if !s.doubt { noted = Two { claim: size(to), claim_term: term_of(to, size(to)), ..noted } }
                 if stop == (if lower { 2 } else { 1 }) {
-                    // With the bug, the note lands before the log.
                     return .Some(Two { down: true, ..if m.bug is .NoteFirst { noted } else { logged } })
                 }
                 if stop != DONE { return .None }
                 t = Two { note_term: noted.note_term, claim: noted.claim, claim_term: noted.claim_term, covers: true, ..logged }
-                // In doubt, nothing is promised until the caller ends it.
                 .Some(if s.doubt { t } else { Two { sure: to, sure_term: term, ..t } })
             }
             .Settle => {
@@ -164,10 +148,6 @@ test "model: every planted mistake is caught" {
     ])
 }
 
-// ---- the real code on a simulated disk, against the model ----
-
-/// Runs all actions so far on a new disk when it is looked at. What no disk holds comes from the model.
-/// `now` is only for that and for the message.
 priv struct Real { m: Pair, now: Two, done: Vec<Do> }
 
 priv fn files(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -188,13 +168,11 @@ priv fn batch(s: Two, term: u8, keep: u8, add: u8) -> Vec<base.WalReq> {
     [save(if keep < size(s.log) { .Some(keep.to_u64()) } else { .None }, es, s.doubt, term.to_u64())]
 }
 
-/// Segments of 200 bytes, so most runs also change files.
 priv fn start_real() -> Option<Wal> needs { std.sys.Fs } {
     let got = try open_sized("/log", "/note", 200)
     if move got is .Ok((w, _)) { .Some(move w) } else { .None }
 }
 
-/// Runs `all` and reads the disks. The last write and the last sync before the cut are the model's steps.
 priv fn on_disk(m: Pair, all: Vec<Do>) -> Two needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
     let w = start_real()
     let s = BLANK
@@ -214,7 +192,6 @@ priv fn on_disk(m: Pair, all: Vec<Do>) -> Two needs { std.sim.Disk, std.sys.Fs }
                 if stop != DONE {
                     // The note's write and sync come last, and also first if it is lowered.
                     let n = edges()?
-                    // After that, segments that are no longer needed are renamed or removed.
                     for f in logs { if !std.sys.Fs.exists(f.0)? && !f.0.contains("spare") { n -= 1 } }
                     put_back("/log", logs)?
                     put_back("/note", notes)?

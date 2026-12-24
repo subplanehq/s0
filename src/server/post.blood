@@ -1,10 +1,7 @@
-/// Mail between the threads of one process.
 namespace server
 
-/// One box per seat. A sender appends under a short lock and wakes the owner's poller.
 pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
 
-/// `wakers` has one for each seat, in order.
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
     for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
@@ -12,8 +9,6 @@ pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), seats: move seats }
 }
 
-/// Brings `away` to the other seats, and leaves it empty. One seat's mail to another stays in order.
-/// Mail that no seat takes is dropped.
 pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
     if away.is_empty() { return }
     let sorted: Vec<Vec<base.Mail>> = []
@@ -28,35 +23,29 @@ pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
     }
 }
 
-/// Adds the mail that arrived for `seat` to `todo`.
 pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) {
     let got: Vec<base.Mail> = []
     p.boxes[seat].with { mut b => std.mem.swap(mut b, mut got) }
     todo.append_move(move got)
 }
 
-/// Mail for one seat, whatever its address says.
 pub fn Post.put(p: Post, seat: u64, m: base.Mail) {
     let bag: Vec<base.Mail> = [m.clone()]
     p.boxes[seat].with { mut b => b.append_move(std.mem.take(mut bag)) }
     p.wakers[seat].wake()
 }
 
-/// Makes calls to other servers until the store is done, and wakes the store for each result.
 pub fn Post.run_calls(p: Post) needs { std.tasks.Tasks, base.Outbound } { p.calls.run(p.wakers[p.seats.store()]) }
 
-/// Asks every seat to finish.
 pub fn Post.ask_to_stop(p: Post) {
     p.stop.store(true, .Release)
     for i in 0..p.wakers.len() { p.wakers[i].wake() }
 }
 pub fn Post.stopping(p: Post) -> bool { p.stop.load(.Acquire) }
 
-/// A gateway is done. The last one wakes the store, which has to outlive them all.
 pub fn Post.gate_closed(p: Post) { if p.open.fetch_sub(1, .AcqRel) == 1 { p.wakers[p.seats.store()].wake() } }
 pub fn Post.gates_open(p: Post) -> u64 { p.open.load(.Acquire) }
 
-/// The store is done. Only then may the disks stop. Calls to other servers are given up.
 pub fn Post.store_closed(p: Post) {
     p.store_open.store(false, .Release)
     p.calls.end()
@@ -64,7 +53,6 @@ pub fn Post.store_closed(p: Post) {
 }
 pub fn Post.is_store_open(p: Post) -> bool { p.store_open.load(.Acquire) }
 
-/// Host names that the links want to know. A lookup can take seconds, so another thread does it.
 pub fn Post.ask_names(p: Post, move names: Vec<str>) {
     if names.is_empty() { return }
     p.names.with { mut b => b.append_move(std.mem.take(mut names)) }
@@ -74,7 +62,6 @@ pub fn Post.take_names(p: Post) -> Vec<str> {
     p.names.with { mut b => std.mem.swap(mut b, mut got) }
     got
 }
-/// The addresses of `host`, or none if the lookup failed.
 pub fn Post.name_found(p: Post, host: str, ips: Vec<str>) {
     let bag: Vec<(str, Vec<str>)> = [(host.clone(), ips.clone())]
     p.ips.with { mut b => b.append_move(std.mem.take(mut bag)) }
@@ -86,34 +73,29 @@ pub fn Post.found_names(p: Post) -> Vec<(str, Vec<str>)> {
     got
 }
 
-/// The root user exists, so the gateways may let clients in.
 pub fn Post.open_doors(p: Post) {
     p.ready.store(true, .Release)
     for i in 0..p.seats.gates { p.wakers[i].wake() }
 }
 pub fn Post.is_open(p: Post) -> bool { p.ready.load(.Acquire) }
 
-/// The operator's word also ends a restart that has begun.
 pub fn Post.stop_for_good(p: Post) {
     p.again.store(false, .Release)
     p.ask_to_stop()
 }
 
-/// Asks every seat to finish, and `main` to start again then.
 pub fn Post.ask_for_restart(p: Post) {
     p.again.store(true, .Release)
     p.ask_to_stop()
 }
 pub fn Post.wants_restart(p: Post) -> bool { p.again.load(.Acquire) }
 
-/// A thread broke, so the whole server stops.
 pub fn Post.fail_all(p: Post) {
     p.failed.store(true, .Release)
     p.ask_to_stop()
 }
 pub fn Post.has_failed(p: Post) -> bool { p.failed.load(.Acquire) }
 
-/// The settings don't fit the data, so the server ends, and starting it again wouldn't help.
 pub fn Post.refuse(p: Post) {
     p.refused.store(true, .Release)
     p.stop_for_good()

@@ -1,11 +1,9 @@
-/// The crews of `s0 server --memory`, joined without threads or sockets.
 namespace server
 
 const ACCESS: str = "ROOTACCESS"
 const SECRET: str = "rootsecretrootsecret"
 const NOW: base.Now = base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }
 
-/// Two gateway cores and the store. `run` plays the threads' part.
 priv struct House { gates: Vec<Gateway>, store: MemoryStore, now: base.Now, id: u64, http: Vec<base.Mail> }
 
 priv fn house() -> House {
@@ -19,10 +17,8 @@ priv fn house() -> House {
 
 priv fn in_memory() -> Seats { Seats { node: 0, gates: 2, blobs_at_gates: false, disks: [], linked: false } }
 
-/// Runs seats in turn until nobody has mail. What goes to sockets is kept in `http`.
 priv fn run(mut h: House, move first: Vec<base.Mail>) {
     let seats = in_memory()
-    // The last one belongs to `Observe`, which has a thread of its own and is not in this house.
     let post: Vec<Vec<base.Mail>> = [[], [], [], []]
     let away: Vec<base.Mail> = move first
     for round in 0..200 {
@@ -52,7 +48,6 @@ priv fn call(mut h: House, lane: u32, method: str, target: str, body: Vec<u8>, s
     let evs: Vec<base.HttpEv> = [.Head { head }]
     if !body.is_empty() { evs.push(.Body { data: body.clone() }); evs.push(.End) }
     h.http.clear()
-    // One at a time: a body may only follow once it was granted.
     for e in move evs { run(mut h, [base.Mail { from: web, to: base.at_lane(0, .S3, lane), id, class: .Read, msg: .HttpEv { e: move e } }]) }
     let got = Got { status: 0, body: [] }
     for m in h.http {
@@ -67,7 +62,6 @@ priv fn call(mut h: House, lane: u32, method: str, target: str, body: Vec<u8>, s
 test "an object written through one core is read through the other" {
     let h = house()
     assert call(mut h, 0, "PUT", "/box", [], SECRET).status == 200
-    // Too long to travel inside the log entry, so it goes through the blob store.
     let big: Vec<u8> = []
     for i in 0..100_000 { big.push((i % 251).to_u8()) }
     assert call(mut h, 0, "PUT", "/box/big", big, SECRET).status == 200
@@ -99,12 +93,10 @@ const ROLES: [base.Role; 16] = [.Http, .S3, .Blob, .Log, .Wal, .Meta, .Disk, .Co
 
 priv fn letter(to: base.Addr, r: base.DiskReq) -> base.Mail { base.Mail { from: base.at(0, .Client), to, id: 1, class: .Read, msg: .DiskReq { r: r.clone() } } }
 
-/// Whether mail that `route` sends to a seat is always played there, and only there.
 priv fn agrees(h: House, to: base.Addr, route: fn(Seats, base.Mail) -> Option<u64>) -> bool {
     let seats: Vec<bool> = [Crew.plays(h.gates[0], to), Crew.plays(h.gates[1], to), Crew.plays(h.store, to)]
     let got = route(in_memory(), letter(to, .Stat))
     for i in 0..3 {
-        // Sockets belong to the thread, not to its crew.
         let want = got == .Some(i) && !(to.role is .Http)
         if seats[i] != want { return false }
     }

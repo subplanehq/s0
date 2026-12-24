@@ -1,18 +1,12 @@
-/// Small XML documents as a tree. Settings, tags, multi-delete and multipart completion are all read
-/// with it, so there is one place that decides what a document means.
 namespace bucket
 
-/// An element. Attributes and namespaces are dropped, no setting of S3 needs them.
 @derive(Eq)
 pub struct Node { pub name: str, pub text: str, pub kids: Vec<Node> }
 
 const MAX_DEPTH: u64 = 16
 
-/// Reads a whole document. Refuses document types (and so every entity trick), elements that don't
-/// match, more than one root, and text next to it.
 pub fn read(doc: [u8]) -> Node fails { std.Malformed } {
     let s = xml.Scanner.new()
-    // A byte order mark is allowed in front.
     let from: u64 = if doc.len() >= 3 && doc[0] == 0xef && doc[1] == 0xbb && doc[2] == 0xbf { 3 } else { 0 }
     s.push(doc[from..])
     s.finish()
@@ -51,7 +45,6 @@ pub fn read(doc: [u8]) -> Node fails { std.Malformed } {
     n
 }
 
-/// Hangs a finished element into its parent, or returns it as the root.
 priv fn close(mut open: Vec<Node>, move n: Node) -> Option<Node> {
     if open.is_empty() { return .Some(move n) }
     let last = open.len() - 1
@@ -59,8 +52,6 @@ priv fn close(mut open: Vec<Node>, move n: Node) -> Option<Node> {
     .None
 }
 
-/// Whether the element holds only these: each of `ones` at most once, `many` any number of times.
-/// A second `Status` would let two readers of one document disagree, so it is refused.
 pub fn Node.shaped(n: Node, ones: [str], many: [str]) -> bool {
     for i in 0..n.kids.len() {
         let name = n.kids[i].name.clone()
@@ -78,7 +69,6 @@ pub fn Node.has(n: Node, name: str) -> bool {
     for k in n.kids { if k.name == name { return true } }
     false
 }
-/// The text of a child that has no children itself.
 pub fn Node.get_text(n: Node, name: str) -> Option<str> {
     for k in n.kids { if k.name == name && k.kids.is_empty() { return .Some(k.text.clone()) } }
     .None
@@ -94,7 +84,6 @@ pub fn Node.all(n: Node, name: str) -> Vec<Node> {
 }
 pub fn leaf(name: str, text: str) -> Node { Node { name: name.clone(), text: text.clone(), kids: [] } }
 
-/// The document in one fixed form: no attributes, comments or spaces between elements.
 pub fn Node.write(n: Node) -> Vec<u8> {
     let x = base.Xml.new()
     x.open("${n.name} $XMLNS")
@@ -112,7 +101,6 @@ priv fn inside(mut x: base.Xml, n: Node) {
 }
 pub const XMLNS: str = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
 
-/// `2026-12-23T22:52:38.000Z`. S3 shows whole seconds.
 pub fn iso(ms: u64) -> str {
     let day = std.num.min(ms / 86_400_000, 2_900_000)
     let d = std.time.civil_from_days(day.to_i64())
@@ -121,7 +109,6 @@ pub fn iso(ms: u64) -> str {
 }
 priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
-/// Milliseconds of an ISO 8601 time, or of a plain date.
 pub fn parse_time(s: str) -> Option<u64> {
     let full = if s.len() == 10 { "${s}T00:00:00Z" } else { s.clone() }
     let t = try { std.time.parse_rfc3339(full)? } catch { std.Malformed { .. } => return .None }
@@ -132,14 +119,12 @@ pub fn parse_time(s: str) -> Option<u64> {
 const DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
 const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-/// `Wed, 23 Dec 2026 22:52:38 GMT`, for `Last-Modified`.
 pub fn http_date(ms: u64) -> str {
     let t = iso(ms)
     let day = std.num.min(ms / 86_400_000, 2_900_000)
     let month = std.time.civil_from_days(day.to_i64()).month
     "${DAYS[day % 7]}, ${t[8..10]} ${MONTHS[month.to_u64() - 1]} ${t[0..4]} ${t[11..19]} GMT"
 }
-/// Milliseconds of an HTTP date in the form above.
 pub fn parse_http_date(s: str) -> Option<u64> {
     let p = s.split(" ")
     if p.len() != 6 || p[1].len() != 2 || p[3].len() != 4 || p[4].len() != 8 || p[5] != "GMT" { return .None }

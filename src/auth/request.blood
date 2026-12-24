@@ -1,7 +1,5 @@
-/// What a request needs permission for, and under which conditions it is judged.
 namespace auth
 
-/// Bucket settings by query name: what reading one is called, and writing it. Deleting counts as writing.
 priv const SETTINGS: [(str, str, str); 12] = [
     ("versioning", "s3:GetBucketVersioning", "s3:PutBucketVersioning"),
     ("lifecycle", "s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration"),
@@ -32,11 +30,8 @@ priv fn setting_actions(r: base.S3Req) -> Vec<str> {
     out
 }
 
-/// An action that only root and `*` have, for what s0 can't name.
 priv const NOBODY: str = "s0:Unknown"
 
-/// The IAM actions an operation needs. All must be allowed.
-///
 /// Empty only for `Options` and `Console`, which touch no data, and `DeleteObjects`, where each key is judged alone.
 pub fn actions(r: base.S3Req) -> Vec<str> {
     let old = r.vid.is_some()
@@ -62,7 +57,6 @@ pub fn actions(r: base.S3Req) -> Vec<str> {
         }
         .PutObject | .CopyObject | .PostObject | .CreateMultipartUpload | .UploadPart | .UploadPartCopy | .CompleteMultipartUpload => {
             out.push("s3:PutObject")
-            // Writing over an old version would destroy it.
             if old { out.push("s3:DeleteObjectVersion") }
             if r.head.header("x-amz-tagging").is_some() { out.push("s3:PutObjectTagging") }
             if r.head.header("x-amz-object-lock-mode").is_some() || r.head.header("x-amz-object-lock-retain-until-date").is_some() { out.push("s3:PutObjectRetention") }
@@ -91,7 +85,6 @@ pub fn actions(r: base.S3Req) -> Vec<str> {
     out
 }
 
-/// What a call of the user API works on, such as `user/ann`. Without a name, it is the caller.
 priv fn iam_target(r: base.S3Req) -> str {
     let action = r.arg("Action") ?? ""
     if action.contains("Group") && action != "ListGroupsForUser" { return "group/${r.arg("GroupName") ?? ""}" }
@@ -99,13 +92,11 @@ priv fn iam_target(r: base.S3Req) -> str {
     "policy/${policy_name(r.arg("PolicyArn") ?? (r.arg("PolicyName") ?? ""))}"
 }
 
-/// The name at the end of `arn:aws:iam::...:policy/path/name`.
 pub fn policy_name(arn: str) -> str {
     let slash = std.bytes.rfind_byte(arn, '/')
     if slash is .Some(i) { arn[i + 1..].clone() } else { arn.clone() }
 }
 
-/// The condition keys of a request, except those about its sender, which `allow` adds itself.
 pub fn context(r: base.S3Req, now: base.Now) -> Vec<(str, str)> {
     let h = r.head
     let out: Vec<(str, str)> = [("aws:SourceIp", h.peer.clone()), ("aws:SecureTransport", if h.tls { "true" } else { "false" }), ("aws:EpochTime", "${now.wall / 1000}"),
@@ -145,21 +136,17 @@ pub fn context(r: base.S3Req, now: base.Now) -> Vec<(str, str)> {
     out
 }
 
-/// `bucket/key`, without a leading slash, encoding or version.
 priv fn copy_source_text(s: str) -> str {
     let end = s.find("?versionId=") ?? s.len()
     let t = unescape(s[..end].clone(), false) ?? s.clone()
     if t.starts_with("/") { t[1..].clone() } else { t }
 }
 
-/// `2026-12-23T22:52:31Z`
 pub fn iso_text(ms: u64) -> str {
     let s = stamp_text(ms)
     "${s[..4]}-${s[4..6]}-${s[6..8]}T${s[9..11]}:${s[11..13]}:${s[13..15]}Z"
 }
 
-/// The one question `s3` asks about the target of every request. `extra` holds condition keys that only the
-/// caller knows, such as `s3:ExistingObjectTag/color`.
 pub fn permit(dir: Directory, r: base.S3Req, settings: Option<base.Bucket>, extra: Vec<(str, str)>, now: base.Now) -> bool {
     let ctx = context(r, now)
     for x in extra { ctx.push(x.clone()) }
@@ -171,7 +158,6 @@ pub fn permit(dir: Directory, r: base.S3Req, settings: Option<base.Bucket>, extr
     true
 }
 
-/// The source of `CopyObject` and `UploadPartCopy`, judged by the settings of its own bucket.
 pub fn permit_source(dir: Directory, r: base.S3Req, bucket: str, key: Vec<u8>, vid: Option<str>, settings: Option<base.Bucket>, extra: Vec<(str, str)>, now: base.Now) -> bool {
     let ctx: Vec<(str, str)> = []
     for x in context(r, now) { if !std.text.eq_ignore_ascii_case(x.0, "s3:VersionId") { ctx.push(x.clone()) } }

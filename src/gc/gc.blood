@@ -1,41 +1,29 @@
-/// Frees blobs that nothing needs. An `Actor` for `Role.Gc`. The rules, and why they are safe, are in README.md.
-///
 /// Every machine has one, and only the leader's does anything: the others hear `NotLeader` from `Meta` and wait.
-///
-/// This file: the actor, and garbage, which `Meta` knows of. `sweep.blood`: orphans, which only the disks know of.
 namespace gc
 
-/// Microseconds until it asks again after a refusal, and when there was nothing to do.
+/// Microseconds.
 const PAUSE: u64 = 1_000_000
 const QUIET: u64 = 10_000_000
-/// After this long an answer isn't waited for. Longer than `Blob` takes to give up on a disk.
+/// Longer than `Blob` takes to give up on a disk.
 const SILENT: u64 = 30_000_000
-/// Blobs in one question for garbage, at first and at most, in one order to free, and such orders at the same time.
 const FEW: u32 = 1024
 const MANY: u32 = 65536
 const BATCH: u64 = 256
 const WINDOW: u64 = 4
 
-/// Planted mistakes, for tests only. Each switches one rule off.
+/// Planted mistakes, for tests only.
 @derive(Copy, Eq, Show)
 pub enum Flaw {
     None
-    /// Looks for references without refusing the session first.
     NoFence
-    /// Sweeps what was fenced in the same round.
     SweepAtOnce
-    /// Treats unfinished work of the present leader as garbage.
     AnyTerm
-    /// Calls a round complete although a disk said nothing.
     SkipSilent
-    /// Tells `Meta` that blobs are gone although a disk still has them.
     ForgetEarly
 }
 
-/// What an open question is for.
 priv enum Ask {
     Garbage
-    /// An order to free garbage, and the confirmation that it is gone.
     Free { ids: Vec<base.BlobId> }
     Freed
     Sweep
@@ -48,11 +36,9 @@ pub struct Gc {
     last_id: u64
     asks: Map<u64, (Ask, u64)>
 
-    // Garbage
     due: u64
     busy: bool
     want: u32
-    /// The last list was as long as it could be.
     full: bool
     todo: Vec<(u32, Vec<base.BlobRef>)>
     moved: bool
@@ -83,8 +69,6 @@ priv fn ask(mut a: Gc, now: base.Now, to: base.Addr, move what: Ask, move msg: b
 priv fn meta_at(a: Gc) -> base.Addr { base.at(a.me.node, .Meta) }
 priv fn blob_at(a: Gc) -> base.Addr { base.at(a.me.node, .Blob) }
 
-// ---- Garbage: replaced and deleted, and no kept checkpoint names it
-
 priv fn ask_garbage(mut a: Gc, now: base.Now, mut out: base.Out) {
     a.busy = true
     a.moved = false
@@ -95,7 +79,6 @@ priv fn ask_garbage(mut a: Gc, now: base.Now, mut out: base.Out) {
 
 priv fn on_garbage(mut a: Gc, now: base.Now, blobs: Vec<base.BlobRef>, mut out: base.Out) {
     a.full = blobs.len() >= a.want.to_u64()
-    // By group, so that a group with a machine down doesn't hold up the others.
     let by: Map<u32, Vec<base.BlobRef>> = Map.new()
     for b in blobs { by.push_entry(b.group, b) }
     a.todo = []
@@ -127,7 +110,6 @@ priv fn free_more(mut a: Gc, now: base.Now, mut out: base.Out) {
     if open > 0 { return }
     a.busy = false
     if a.moved { a.want = FEW; a.due = now.mono; return }
-    // All of it belongs to machines that are down. Look further next time.
     if a.full { a.want = std.num.min(a.want * 2, MANY) }
     a.due = now.mono + QUIET
 }

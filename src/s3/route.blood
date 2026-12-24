@@ -1,13 +1,9 @@
-/// Which operation is this? Pure: from method, path, query and headers to a `base.S3Req`.
-/// Whatever isn't known here is refused, never ignored, so nobody believes in a protection that isn't there.
 namespace s3
 
-/// Path prefixes of s0 itself. No bucket can be called `s0`: names have at least 3 letters.
 priv const ADMIN: str = "/s0/admin/v1/"
 priv const CONSOLE: str = "/s0/console"
 
 priv const SETTINGS: str = " versioning lifecycle cors policy tagging notification replication encryption object-lock publicAccessBlock policyStatus ownershipControls "
-/// Query names that choose an operation. At most one may come.
 priv const CHOICES: str = " location versions uploads uploadId delete retention legal-hold attributes list-type "
 
 priv fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
@@ -16,7 +12,6 @@ priv fn listed(all: str, name: str) -> bool { !name.is_empty() && !name.contains
 
 priv fn refuse(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
 
-/// The parts of a presigned URL. `auth` reads them.
 priv fn signing(name: str) -> bool {
     listed(" x-amz-algorithm x-amz-credential x-amz-date x-amz-expires x-amz-signedheaders x-amz-signature x-amz-security-token x-amz-content-sha256 ", std.text.ascii_lower_str(name))
 }
@@ -35,7 +30,6 @@ priv fn split_query(q: str) -> Vec<(str, str)> fails { std.Malformed } {
     out
 }
 
-/// Bucket and encoded rest of the path. With a domain, `bucket.domain` in `Host` names the bucket.
 priv fn split_path(h: base.Head, domain: str) -> (str, str) {
     let path: str = if h.path.starts_with("/") { cut(h.path, 1, h.path.len()) } else { h.path.clone() }
     if !domain.is_empty() {
@@ -48,7 +42,6 @@ priv fn split_path(h: base.Head, domain: str) -> (str, str) {
     (cut(path, 0, at), if at < path.len() { cut(path, at + 1, path.len()) } else { "" })
 }
 
-/// The operation, if there is one.
 priv fn choose(method: str, bucket: bool, key: bool, sub: str, h: base.Head) -> Option<base.S3Op> {
     if !bucket {
         if !sub.is_empty() { return .None }
@@ -103,7 +96,6 @@ priv fn choose(method: str, bucket: bool, key: bool, sub: str, h: base.Head) -> 
     }
 }
 
-/// Query names an operation understands, besides the one that chose it.
 priv fn known_args(op: base.S3Op) -> str {
     match op {
         .ListBuckets => " max-buckets continuation-token prefix bucket-region ",
@@ -112,7 +104,6 @@ priv fn known_args(op: base.S3Op) -> str {
         .ListObjectVersions => " prefix delimiter key-marker version-id-marker max-keys encoding-type ",
         .ListMultipartUploads => " prefix delimiter key-marker upload-id-marker max-uploads encoding-type ",
         .ListParts => " max-parts part-number-marker encoding-type ",
-        // MinIO's client asks when the rules were set. It copes without an answer.
         .GetBucketSetting => " withUpdatedAt ",
         .GetObject | .HeadObject => " versionId partNumber response-content-type response-content-language response-expires response-cache-control response-content-disposition response-content-encoding ",
         .UploadPart | .UploadPartCopy => " partNumber ",
@@ -122,7 +113,6 @@ priv fn known_args(op: base.S3Op) -> str {
     }
 }
 
-/// `x-amz-` headers an operation understands, without that prefix. Those of every operation are in `known_header`.
 priv fn known_headers(op: base.S3Op) -> str {
     match op {
         .PutObject => " tagging acl storage-class object-lock-mode object-lock-retain-until-date object-lock-legal-hold ",
@@ -141,7 +131,6 @@ priv fn known_headers(op: base.S3Op) -> str {
     }
 }
 
-/// Operations whose body is checked against `x-amz-checksum-*`.
 priv fn has_body(op: base.S3Op) -> bool {
     match op {
         .PutObject | .UploadPart | .CompleteMultipartUpload | .DeleteObjects | .PutBucketSetting | .PutObjectTagging | .PutObjectRetention
@@ -152,7 +141,6 @@ priv fn has_body(op: base.S3Op) -> bool {
 
 priv fn stores(op: base.S3Op) -> bool { op is .PutObject | .CopyObject | .CreateMultipartUpload }
 
-/// Operations that read or write object bytes, which may be encrypted.
 priv fn touches_data(op: base.S3Op) -> bool {
     op is .PutObject | .CopyObject | .CreateMultipartUpload | .UploadPart | .UploadPartCopy | .CompleteMultipartUpload | .GetObject | .HeadObject | .GetObjectAttributes
 }
@@ -167,8 +155,6 @@ priv fn known_header(op: base.S3Op, name: str) -> bool {
     listed(known_headers(op), n)
 }
 
-/// A read can't lose anything, so like S3 it goes on with a header that nobody knows. The exceptions are names that sound as if
-/// they decide what is read, by whom, or how it is checked.
 priv fn harmless(op: base.S3Op, name: str) -> bool {
     if !(op is .ListBuckets | .HeadBucket | .GetBucketLocation | .GetBucketSetting | .ListObjects | .ListObjectsV2 | .ListObjectVersions | .ListMultipartUploads
         | .ListParts | .GetObject | .HeadObject | .GetObjectAttributes | .GetObjectTagging | .GetObjectRetention | .GetObjectLegalHold) { return false }
@@ -176,7 +162,6 @@ priv fn harmless(op: base.S3Op, name: str) -> bool {
     true
 }
 
-/// Headers outside `x-amz-` that would change what a write means, and that s0 doesn't do.
 priv fn unsafe_header(op: base.S3Op, name: str) -> bool {
     match name {
         "content-range" => true,
@@ -202,7 +187,6 @@ priv fn check_headers(op: base.S3Op, h: base.Head) -> Option<base.Fault> {
     .None
 }
 
-/// Metadata that comes in several headers of one name is one value with commas, as signatures see it.
 priv fn join_meta(h: base.Head) -> base.Head {
     let out: Vec<(str, str)> = []
     for x in h.headers {
@@ -223,15 +207,13 @@ priv fn plain_bucket(name: str) -> bool {
     true
 }
 
-/// `GetObject` and so on.
 priv fn op_name(op: base.S3Op) -> str {
     let s = "$op"
     cut(s, "S3Op.".len(), s.len())
 }
 
-/// Finds the operation. `domain` is empty unless buckets may be named in `Host`. Nobody is authenticated yet:
-/// `who` is nobody and `token` is empty. `head` of the result carries `x-amz-*` arguments of a presigned
-/// URL as headers, so `auth.authenticate` must get the original one.
+/// `head` of the result carries `x-amz-*` arguments of a presigned URL as headers, so `auth.authenticate` must get the
+/// original one.
 pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
     let head = join_meta(h)
     let nobody = base.Identity.nobody()
@@ -264,7 +246,6 @@ pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
         let name = args[i].0.clone()
         for j in 0..i { if args[j].0 == name { return .Err(refuse("InvalidArgument", "The argument $name came twice.")) } }
         if name == "x-id" { continue }
-        // They stay arguments: policies ask how a request was signed.
         if signing(name) { kept.push(args[i].clone()); continue }
         let low = std.text.ascii_lower_str(name)
         if low.starts_with("x-amz-") {

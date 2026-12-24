@@ -1,13 +1,7 @@
-/// `CopyObject` and `UploadPartCopy`: data flows from a source object straight into a new one.
-///
-/// Both halves are the ones of a download and an upload. `give` hands the bytes to `write` instead of the
-/// client, and the source is read only as fast as the blob store takes them.
 namespace s3
 
-/// Where a copy comes from.
 priv struct Source { bucket: str, key: Vec<u8>, vid: Option<str>, settings: Option<base.Bucket>, tags: Vec<(str, str)>, obj: Option<base.Object> }
 
-/// Reads `x-amz-copy-source`: `bucket/key`, percent-encoded, perhaps with `/` in front and `?versionId=` behind.
 priv fn read_source(text: str) -> Source fails { base.Fault } {
     let bad = refuse("InvalidArgument", "Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
     let mark = "?versionId="
@@ -20,7 +14,6 @@ priv fn read_source(text: str) -> Source fails { base.Fault } {
         try { std.enc.push_percent_decode(mut v, tail[mark.len()..])? } catch { std.Malformed { .. } => fail bad }
         vid = .Some(v)
     }
-    // Encoded slashes count: some clients encode the whole value.
     let raw = try { std.enc.percent_decode_bytes(text[..end])? } catch { std.Malformed { .. } => fail bad }
     let from: u64 = if raw.len() > 0 && raw[0] == '/' { 1 } else { 0 }
     let slash = from
@@ -33,7 +26,6 @@ priv fn read_source(text: str) -> Source fails { base.Fault } {
     Source { bucket: name, key: move key, vid, settings: .None, tags: [], obj: .None }
 }
 
-/// `x-amz-copy-source-range`. Unlike `Range`, whatever isn't exactly `bytes=first-last` is refused.
 priv fn copy_range(text: str, size: u64) -> (u64, u64) fails { base.Fault } {
     let bad = refuse("InvalidArgument", "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy")
     if !text.starts_with("bytes=") { fail bad }
@@ -46,7 +38,6 @@ priv fn copy_range(text: str, size: u64) -> (u64, u64) fails { base.Fault } {
     (from, to - from + 1)
 }
 
-/// `true` for `REPLACE`. The other value is `COPY`, which is also the default.
 priv fn replaces(h: base.Head, name: str) -> bool fails { base.Fault } {
     match h.header(name) ?? "COPY" {
         "COPY" => false,
@@ -55,7 +46,6 @@ priv fn replaces(h: base.Head, name: str) -> bool fails { base.Fault } {
     }
 }
 
-/// The customer key of the source, under the names that `crypt.open` reads.
 priv fn source_head(h: base.Head) -> base.Head {
     let out: Vec<(str, str)> = []
     for x in h.headers {
@@ -65,10 +55,8 @@ priv fn source_head(h: base.Head) -> base.Head {
     base.Head { method: h.method.clone(), path: h.path.clone(), query: h.query.clone(), headers: move out, length: h.length, peer: h.peer.clone(), tls: h.tls }
 }
 
-/// Whether a copy onto itself would change anything.
 priv fn changes_something(h: base.Head) -> bool fails { base.Fault } {
     if replaces(h, "x-amz-metadata-directive")? { return true }
-    // S3 doesn't count tags. `PutObjectTagging` is there for them.
     let _ = replaces(h, "x-amz-tagging-directive")?
     for x in h.headers {
         if x.0.starts_with("x-amz-server-side-encryption") || x.0 == "x-amz-storage-class" || x.0.starts_with("x-amz-object-lock-") || x.0 == "x-amz-checksum-algorithm" { return true }
@@ -76,7 +64,6 @@ priv fn changes_something(h: base.Head) -> bool fails { base.Fault } {
     false
 }
 
-/// Target bucket, source object, source bucket, and for parts the upload are here.
 priv fn start_copy(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, now: base.Now, mut out: base.Out) fails { base.Fault } {
     o.settings = .Some(bucket_of(all[0])?)
     let .Some(s0) = std.mem.replace(mut o.src, .None) else { fail base.s3("InternalError") }
@@ -134,8 +121,6 @@ priv fn start_copy(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, now: base.Now, 
     fetch_next(mut a, mut o, now, mut out)?
 }
 
-/// The new object of a `CopyObject`. Headers and tags come from the source unless the request replaces them.
-/// The lock never does, as in S3.
 priv fn like_source(o: Op, mut x: base.Object) fails { base.Fault } {
     let .Some(s) = o.src else { return }
     let .Some(old) = s.obj else { return }
@@ -143,7 +128,6 @@ priv fn like_source(o: Op, mut x: base.Object) fails { base.Fault } {
     if !replaces(o.r.head, "x-amz-tagging-directive")? { x.tags = old.tags.clone() }
 }
 
-/// The checksum that a copy gets: the one asked for, or of the kind the source has.
 priv fn copy_sum(o: Op) -> Option<base.SumKind> fails { base.Fault } {
     if o.r.head.header("x-amz-checksum-algorithm") is .Some(t) {
         return .Some(listing.kind_named(t) ?? (fail refuse("InvalidRequest", "Checksum algorithm provided is unsupported.")))
@@ -153,7 +137,6 @@ priv fn copy_sum(o: Op) -> Option<base.SumKind> fails { base.Fault } {
     if x.sums.is_empty() { .None } else { .Some(x.sums[0].kind) }
 }
 
-/// The source had a checksum of all its bytes. The copy must have the same.
 priv fn same_sums(o: Op) -> bool {
     let .Some(s) = o.src else { return true }
     let .Some(x) = s.obj else { return true }

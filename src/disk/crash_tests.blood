@@ -1,26 +1,21 @@
-/// Many lives of one disk, each ended by a power cut at a random write or sync, starts included.
 namespace disk
 
-/// What is allowed to be there for one blob: the confirmed state, or any later one.
 struct Blob1 { n: u64, len: u64, sure: bool, maybe: Vec<bool> }
 fn Blob1.last(b: Blob1) -> bool { if b.maybe.is_empty() { b.sure } else { b.maybe[b.maybe.len() - 1] } }
 
 struct Life { rnd: u64, blobs: Vec<Blob1>, next: u64, cleaned: u64, cuts: u64, ops: u64, trims: u64, pair: bool = false, moved: u64 = 0 }
 fn Life.pick(mut l: Life, n: u64) -> u64 { l.rnd = mix(l.rnd); (l.rnd >> 8) % n }
 
-/// Small enough that the log is cleaned all the time.
 priv const TIGHT: Config = Config { capacity: 700000, segment: 32768, large: 8192 }
 
 fn Life.new_len(mut l: Life) -> u64 {
     match l.pick(6) { 0 => 1 + l.pick(600), 1 => 8192 + l.pick(20000), 2 => 4096, 3 => 8192, _ => 1 + l.pick(8000) }
 }
 
-/// Sends random batches until the disk breaks or `batches` are done. Returns a broken promise, if any.
 fn Life.work(mut l: Life, c: Place, batches: u64) -> Option<str> needs { std.sys.Fs } {
     for _ in 0..batches {
         if l.pick(4) == 0 { let _ = c.idle(); c.trim(zeros); continue }
         let reqs: Vec<base.DiskReq> = []
-        // Which blob each request is about, and whether it should be there afterwards.
         let want: Vec<Option<(u64, bool)>> = []
         for _ in 0..1 + l.pick(5) {
             let live = l.blobs.filter { b => b.last() }.len()
@@ -32,7 +27,6 @@ fn Life.work(mut l: Life, c: Place, batches: u64) -> Option<str> needs { std.sys
                 continue
             }
             let i = l.blobs.len()
-            // Now and then a shard comes back to a disk that had it before.
             if !l.blobs.is_empty() && l.pick(5) == 0 { i = l.pick(l.blobs.len()) }
             if i == l.blobs.len() { let len = l.new_len(); l.blobs.push(Blob1 { n: l.next, len, sure: false, maybe: [] }); l.next += 1 }
             let n = l.blobs[i].n
@@ -55,7 +49,6 @@ fn Life.work(mut l: Life, c: Place, batches: u64) -> Option<str> needs { std.sys
             match got[k] {
                 .Broken { .. } => return .None,
                 .Full | .Damaged | .Missing | .OldMap { .. } => {
-                    // A refused seal changes nothing. "Missing" follows a refused open.
                     if got[k] is .Damaged { return .Some("damaged, for a good shard") }
                     if want[k] is .Some((_, w)) && !w { return .Some("a free was refused") }
                 }
@@ -75,7 +68,6 @@ fn Life.work(mut l: Life, c: Place, batches: u64) -> Option<str> needs { std.sys
     .None
 }
 
-/// Whether a restart found everything that was confirmed, and nothing that can't be there.
 fn Life.judge(mut l: Life, c: Place) -> Option<str> needs { std.sys.Fs } {
     let there: Set<base.BlobId> = Set.new()
     for x in c.listed(7) { if !there.insert(x) { return .Some("listed twice") } }
@@ -90,7 +82,6 @@ fn Life.judge(mut l: Life, c: Place) -> Option<str> needs { std.sys.Fs } {
     }
     if n != there.len() { return .Some("a blob nobody stored") }
     if c.look(.Stat) is .Stat { s } && s.damaged != 0 { return .Some("${s.damaged} damaged without a cause") }
-    // Forget what is gone, or the test gets slow. Some stay, to come back.
     if l.blobs.len() > 200 { l.blobs = l.blobs.filter { b => b.sure || b.n % 4 == 0 } }
     let bad = audit(c.main)
     if bad.is_none() && !c.fast.is_empty() { bad = audit(c.fast[0]) }
@@ -111,7 +102,6 @@ fn Place.listed(p: Place, page: u32) -> Vec<base.BlobId> needs { std.sys.Fs } {
     out
 }
 
-/// An SSD part that is smaller than what the hard disk part holds.
 priv const FRONT: Config = Config { capacity: 600000, segment: 32768, large: 8192 }
 
 priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random } {
@@ -119,7 +109,6 @@ priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim
     if !reset { return .Some("no disk") }
     l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: l.cleaned, cuts: l.cuts, ops: 0, trims: l.trims, pair: l.pair, moved: l.moved }
     for life in 0..count {
-        // One life in three is cut while it starts.
         let far: u64 = if l.pick(3) == 0 { 12 } else { 400 }
         let at = 1 + l.pick(far)
         let before = l.pick(2) == 0
@@ -129,7 +118,6 @@ priv fn lives(seed: u64, count: u64, mut l: Life) -> Option<str> needs { std.sim
         if move opened is .Some(d) {
             let c = Place.of(move d)
             bad = l.judge(c)
-            // A cut makes reads fail too. Then nothing can be said.
             if bad.is_none() { let n = l.pick(150); bad = l.work(c, n) }
             l.moved += Shared.with_mutex(c.moving) { mut m => m.count }
             l.trims += Shared.with_mutex(c.main.w) { mut w => w.share.given }

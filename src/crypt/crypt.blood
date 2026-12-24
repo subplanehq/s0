@@ -1,20 +1,10 @@
-/// Encryption at rest: server keys, customer keys and external keys. Pure, except for `load`.
-///
-/// The design is in docs/encryption.md. In short: every object and every part has a key of its own and is
-/// cut into chunks of 64 KiB, each sealed with AES-256-GCM. The envelope holds that key, wrapped by a
-/// server's or a customer's key.
-///
-/// It uses Blood's own cryptography, which is unaudited and which Blood says not to use in production.
+/// Blood's own cryptography is unaudited, and Blood says not to use it in production.
 namespace crypt
 
-/// Plain bytes in a chunk. All but the last chunk are full.
 pub const CHUNK: u64 = 65536
-/// Bytes that sealing adds to a chunk.
 pub const TAG: u64 = 16
-/// No object is this large. Keeps sums far from overflow when stored metadata is damaged.
 priv const SIZE_MAX: u64 = 1u64 << 60
 
-/// Bytes on disk for `size` plain bytes of an object or part with this envelope.
 pub fn stored_size(envelope: [u8], size: u64) -> u64 {
     if envelope.len() == 0 { size } else { sealed_size(std.num.min(size, SIZE_MAX)) }
 }
@@ -25,8 +15,8 @@ priv fn sealed_size(size: u64) -> u64
     size + (size + CHUNK - 1) / CHUNK * TAG
 }
 
-/// The number of the chunk, and whether it is the last. So chunks can't be swapped, and a body can't be
-/// cut short at the end of a chunk. A key seals only one body, so no nonce repeats.
+/// So chunks can't be swapped, and a body can't be cut short at the end of a chunk. A key seals only one body, so no
+/// nonce repeats.
 priv fn nonce(i: u64, last: bool) -> [u8; 12] {
     let n: [u8; 12] = [0; 12]
     for b in 0..8 { n[3 + b] = (i >> (8 * (7 - b)) & 255).to_u8() }
@@ -34,20 +24,16 @@ priv fn nonce(i: u64, last: bool) -> [u8; 12] {
     n
 }
 
-// ---- Writing
-
-/// Turns plain bytes into stored bytes for one object or part. `envelope` goes into `Object.crypt` or
-/// `Part.crypt`. Don't clone it: two copies that are both fed use a nonce twice, which breaks AES-GCM.
+/// Don't clone it: two copies that are both fed use a nonce twice, which breaks AES-GCM.
 pub struct Sealer {
     pub envelope: Vec<u8>
     priv key: std.crypto.AesGcmKey
     priv next: u64
-    /// A chunk waits here until it is known whether another one follows.
     priv buf: Vec<u8>
     priv done: bool
 }
 
-/// `None` means store it plainly. `seed` is 32 fresh random bytes, never used for anything else.
+/// `seed` is 32 fresh random bytes, never used for anything else.
 pub fn begin(ring: Ring, bucket: base.Bucket, h: base.Head, seed: [u8]) -> Result<Option<Sealer>, base.Fault>
     requires seed.len() >= 32
 {
@@ -60,8 +46,6 @@ priv fn make(ring: Ring, bucket: base.Bucket, h: base.Head, seed: [u8]) -> Optio
     .Some(sealer(move envelope, body_key(data_key)))
 }
 
-/// For one part of a multipart upload. `upload` is the envelope that `begin` gave the upload.
-/// Refuses a customer key that is missing or isn't the upload's.
 pub fn begin_part(ring: Ring, upload: [u8], h: base.Head, number: u32, seed: [u8]) -> Result<Option<Sealer>, base.Fault>
     requires seed.len() >= 32
 {
@@ -88,7 +72,6 @@ priv fn Sealer.seal(mut s: Sealer, plain: [u8], last: bool, mut out: Vec<u8>) re
 pub fn Sealer.feed(mut s: Sealer, data: [u8], mut out: Vec<u8>) requires !s.done {
     let at: u64 = 0
     while at < data.len() {
-        // More follows, so nothing sealed here is the last chunk.
         if s.buf.len() == CHUNK {
             let full = std.mem.take(mut s.buf)
             s.seal(full, false, mut out)
@@ -106,7 +89,6 @@ pub fn Sealer.feed(mut s: Sealer, data: [u8], mut out: Vec<u8>) requires !s.done
     }
 }
 
-/// The body is complete. An empty one is stored as nothing. Nothing can be fed afterwards.
 pub fn Sealer.finish(mut s: Sealer, mut out: Vec<u8>) requires !s.done {
     let rest = std.mem.take(mut s.buf)
     if !rest.is_empty() { s.seal(rest, true, mut out) }
@@ -114,26 +96,18 @@ pub fn Sealer.finish(mut s: Sealer, mut out: Vec<u8>) requires !s.done {
     s.done = true
 }
 
-// ---- Reading
-
-/// Reads a range of an object or part. `span` says which stored bytes to fetch for it.
 pub struct Opener {
-    /// Holds one key, or none if the body isn't encrypted.
     priv keys: Vec<std.crypto.AesGcmKey>
     priv size: u64
-    /// The plain bytes that were asked for.
     priv off: u64
     priv end: u64
-    /// The next chunk, and the one after the last that is needed.
     priv next: u64
     priv stop: u64
-    /// The start of a chunk that hasn't arrived completely.
     priv buf: Vec<u8>
     priv clear: std.bytes.Bytes
     priv failed: bool
 }
 
-/// Reads `len` bytes from `off` of an object that wasn't uploaded in parts. `size` is its plain size.
 /// With `len` 0 it only checks that the caller may read it, as HEAD needs.
 pub fn open(ring: Ring, envelope: [u8], h: base.Head, size: u64, off: u64, len: u64) -> Result<Opener, base.Fault> {
     try open_object(ring, envelope, h, size, off, len)
@@ -144,7 +118,6 @@ priv fn open_object(ring: Ring, envelope: [u8], h: base.Head, size: u64, off: u6
     opener(move keys, size, off, len)?
 }
 
-/// The same for one part of an object. `size`, `off` and `len` count within the part, and so does `span`.
 pub fn open_part(ring: Ring, envelope: [u8], part: [u8], h: base.Head, size: u64, off: u64, len: u64) -> Result<Opener, base.Fault> {
     try open_one(ring, envelope, part, h, size, off, len)
 }
@@ -168,16 +141,14 @@ priv fn opener(move keys: Vec<std.crypto.AesGcmKey>, size: u64, off: u64, len: u
     Opener { keys: move keys, size, off, end, next, stop, buf: [], clear: std.bytes.Bytes.new(), failed: false }
 }
 
-/// Where the needed stored bytes start, and how many they are. Ask before the first `feed`.
+/// Ask before the first `feed`.
 pub fn Opener.span(o: Opener) -> (u64, u64) {
     if o.keys.is_empty() || o.end == o.off { return (o.off, o.end - o.off) }
     let from = o.next * (CHUNK + TAG)
     (from, std.num.min(o.stop * (CHUNK + TAG), sealed_size(o.size)) - from)
 }
 
-/// Takes the bytes of `span` in order, in pieces of any size, and adds plain bytes to `out`. A chunk is
-/// checked before any of it comes out. Fails with `Damaged` if the stored bytes were changed or cut short,
-/// and then keeps failing.
+/// A chunk is checked before any of it comes out.
 pub fn Opener.feed(mut o: Opener, data: [u8], last: bool, mut out: Vec<u8>) -> Option<base.Fault> {
     if o.failed { return .Some(.Damaged) }
     let ok = if o.keys.is_empty() { o.pass(data, last, mut out) } else { o.unseal(data, last, mut out) }
@@ -186,7 +157,6 @@ pub fn Opener.feed(mut o: Opener, data: [u8], last: bool, mut out: Vec<u8>) -> O
     .Some(.Damaged)
 }
 
-/// The same for data that nobody else needs. Bytes that aren't encrypted aren't copied then, if `out` is empty.
 pub fn Opener.take(mut o: Opener, move data: Vec<u8>, last: bool, mut out: Vec<u8>) -> Option<base.Fault> {
     if o.failed || !o.keys.is_empty() || !out.is_empty() { return o.feed(data, last, mut out) }
     if o.passed(data.len(), last) { out = move data; return .None }
@@ -199,7 +169,6 @@ priv fn Opener.pass(mut o: Opener, data: [u8], last: bool, mut out: Vec<u8>) -> 
     out.push_bytes(data)
     true
 }
-/// Whether `n` more bytes belong to what was asked for, and are all of it if they are the last.
 priv fn Opener.passed(mut o: Opener, n: u64, last: bool) -> bool {
     if n > o.end - o.off { return false }
     o.off += n
@@ -240,9 +209,6 @@ priv fn Opener.chunk(mut o: Opener, sealed: [u8], mut out: Vec<u8>) -> bool {
     true
 }
 
-// ---- What clients are told
-
-/// Headers that say how the object is encrypted.
 pub fn headers(envelope: [u8]) -> Vec<(str, str)> {
     let e = try { read(envelope)? } catch { _ => return [] }
     match e.kind {
@@ -253,8 +219,8 @@ pub fn headers(envelope: [u8]) -> Vec<(str, str)> {
     }
 }
 
-/// Whether the ETag may be the MD5 of the plain bytes. With a customer's or a named key it would tell
-/// anyone who can list the bucket something about the data (flaw F-SSE-C-ETAG-LEAK).
+/// With a customer's or a named key, the MD5 of the plain bytes would tell anyone who can list the bucket something
+/// about the data.
 pub fn plain_etag(envelope: [u8]) -> bool {
     try { read(envelope)?.kind is .Plain | .Server } catch { _ => false }
 }

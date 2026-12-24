@@ -1,50 +1,38 @@
-/// One order: build a shard, or scrub a blob. Both ask every shard's disk for its checksums, agree on the
-/// blob's own, and then go through the shards stretch by stretch. A build has at most one shard in memory.
 namespace repair
 
 priv const SCRUB: u8 = 255
-/// Why a build failed for good: what is missing or damaged stays so.
 priv const TOO_FEW: str = "too few good shards"
-/// Orders worked on at once, and bytes of shards in memory for them.
 priv const JOBS: u64 = 16
 priv const MEMORY: u64 = 67108864
-/// Orders that wait. More are dropped: the leader repeats its own, and finds what a `Blob` missed.
+/// More are dropped: the leader repeats its own, and finds what a `Blob` missed.
 priv const WAITING: u64 = 4096
-/// Bytes per second read for unhurried work, if there is no setting. A quarter of a 25 GbE link.
+/// Bytes per second. A guess: a quarter of a 25 GbE link.
 priv const PACE: u64 = 780_000_000
 
 priv struct Order { who: base.Addr, id: u64, class: base.Class, blob: base.BlobRef, shard: u8, disk: u32, from: Option<u32> }
 
 @derive(Copy, Eq)
 priv enum What { Head { src: u64 }, Read { src: u64, off: u64 }, Check, Clear, Reset, Write { upto: u64 }, Seal,
-    /// The leader's: a new map, a page of what the disk holds, and old copies to free.
     Map, List, Toss { n: u64 } }
 
-/// A question to a disk. It is repeated under the same number.
 priv struct Ask { job: u64, disk: u32, what: What, class: base.Class, req: base.DiskReq, first: u64, sent: u64 }
 
 @derive(Copy, Eq)
 priv enum Health {
-    /// Hasn't given its checksums yet.
     New
     Good
     Missing
-    /// Its checksums don't belong to this blob.
     Wrong
-    /// Doesn't answer, or its disk is broken.
     Silent
 }
-/// A place where a shard may be.
 priv struct Source { shard: u8, disk: u32, health: Health, head: Option<base.ShardHead>, mine: bool }
 
-/// One stretch of one source, which fits the shard's own checksums.
 priv struct Got { src: u64, data: Vec<u8> }
 @derive(Copy)
 priv struct Wait { src: u64, ask: u64, since: u64 }
 
 @derive(Copy, Eq)
 priv enum Phase { Heads, Read, Clear, Write, Over }
-/// What is in the place where the shard goes.
 @derive(Copy, Eq)
 priv enum Here { Unknown, Nothing, Whole, Damaged }
 
@@ -52,7 +40,6 @@ priv struct Job {
     who: Vec<(base.Addr, u64)>
     class: base.Class
     blob: base.BlobRef
-    /// `SCRUB`, or the shard to build.
     shard: u8
     disk: u32
     copied: bool
@@ -60,24 +47,17 @@ priv struct Job {
     since: u64
     srcs: Vec<Source>
     here: Here
-    /// What most shards say about the blob.
     truth: Option<base.ShardHead>
     size: u64
-    /// The stretch in hand.
     off: u64
     paid: bool
     got: Vec<Got>
     waits: Vec<Wait>
-    /// Sources that couldn't give this stretch.
     failed: Vec<u64>
-    /// How many more shards than usual are needed, because what came didn't fit together.
     extra: u64
     made: Vec<u8>
-    /// Shards found wrong by a scrub.
     bad: Vec<u8>
 }
-
-// ---- orders ----
 
 priv fn order(mut a: Repair, who: base.Addr, id: u64, class: base.Class, m: base.RepairMsg, now: base.Now, mut out: base.Out) {
     for t in a.told { if t.0 == who && t.1 == id { out.reply(who, id, .Repair { m: t.2.clone() }); return } }
@@ -87,7 +67,6 @@ priv fn order(mut a: Repair, who: base.Addr, id: u64, class: base.Class, m: base
         _ => return,
     }
     if a.keys.lookup((o.blob.id, o.shard)) is .Some(t) {
-        // The same work for somebody else, or the same mail again.
         let hurry = false
         if a.jobs.remove(t) is .Some(j) {
             if !j.who.contains((who, id)) && j.who.len() < 16 { j.who.push((who, id)) }
@@ -103,7 +82,6 @@ priv fn order(mut a: Repair, who: base.Addr, id: u64, class: base.Class, m: base
     begin(mut a, now, mut out)
 }
 
-/// Starts waiting orders while there is room, the urgent ones first.
 priv fn begin(mut a: Repair, now: base.Now, mut out: base.Out) {
     while !a.queue.is_empty() && a.jobs.len() < JOBS {
         let i: u64 = 0
@@ -131,7 +109,6 @@ priv fn start(mut a: Repair, move o: Order, now: base.Now, mut out: base.Out) {
         refuse(mut a, o, "the shard doesn't belong here", mut out)
         return
     }
-    // In the order in which they are tried: the shard itself elsewhere, the data shards, parity, old places.
     let srcs: Vec<Source> = []
     if !scrub {
         if o.from is .Some(d) { add(a, mut srcs, o.shard, d, o.disk) }
@@ -154,7 +131,6 @@ priv fn start(mut a: Repair, move o: Order, now: base.Now, mut out: base.Out) {
     a.jobs.insert(t, move j)
 }
 
-/// Adds a place, unless it is known, out of reach, or the place where the shard goes.
 priv fn add(a: Repair, mut srcs: Vec<Source>, shard: u8, disk: u32, target: u32) {
     if disk == target || !readable(a, disk) { return }
     for s in srcs { if s.shard == shard && s.disk == disk { return } }
@@ -167,8 +143,6 @@ priv fn ask(mut a: Repair, job: u64, disk: u32, what: What, class: base.Class, m
     a.asks.insert(id, Ask { job, disk, what, class, req: move req, first: now.mono, sent: now.mono })
     id
 }
-
-// ---- time ----
 
 priv fn work_time(mut a: Repair, now: base.Now, mut out: base.Out) {
     fill_purse(mut a, now)
@@ -192,7 +166,6 @@ priv fn work_time(mut a: Repair, now: base.Now, mut out: base.Out) {
     begin(mut a, now, mut out)
 }
 
-/// Unhurried work may read this many bytes a second on this machine.
 priv fn pace(a: Repair, copied: bool) -> u64 {
     let n = std.num.parse_u64(setting(a, "repair-limit") ?? "") ?? PACE
     if !copied { return n }
@@ -207,15 +180,12 @@ priv fn fill_purse(mut a: Repair, now: base.Now) {
     a.purse = std.num.min(a.purse + (most * gone / 1_000_000).to_i64(), std.num.max(most / 10, STRETCH).to_i64())
 }
 
-// ---- answers ----
-
 priv fn on_disk(mut a: Repair, id: u64, disk: u32, move r: base.DiskRsp, now: base.Now, mut out: base.Out) {
     let .Some(k) = a.asks.remove(id) else { return }
     if k.disk != disk { a.asks.insert(id, move k); return }
     tell(mut a, id, move k, .Some(move r), now, mut out)
 }
 
-/// Gives a job an answer, or the news that none will come.
 priv fn tell(mut a: Repair, id: u64, move k: Ask, r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
     let t = k.job
     if r is .None { a.suspect.insert(k.disk, now.mono + SUSPECT) } else { let _ = a.suspect.remove(k.disk) }
@@ -227,7 +197,6 @@ priv fn tell(mut a: Repair, id: u64, move k: Ask, r: Option<base.DiskRsp>, now: 
     go(mut a, t, now, mut out)
 }
 
-/// Notes an answer. Says why the job can't go on, or nothing.
 priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
     match k.what {
         .Head { src } => {
@@ -236,7 +205,6 @@ priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
                     let blocks = (j.size + base.BLOCK - 1) / base.BLOCK
                     let fits = head.blob == j.blob && head.shard == j.srcs[src].shard && head.own.len() == blocks
                     j.srcs[src].head = .Some(head.clone())
-                    // One that comes late must fit what the others agreed on.
                     let agreed = if j.truth is .Some(t) { t.kind == head.kind && t.owner == head.owner && t.all == head.all } else { true }
                     if fits && agreed { .Good } else { .Wrong }
                 }
@@ -313,9 +281,6 @@ priv fn finish(mut a: Repair, t: u64, move j: Job, why: str, mut out: base.Out) 
     }
 }
 
-// ---- the work ----
-
-/// Does what can be done now.
 priv fn go(mut a: Repair, t: u64, now: base.Now, mut out: base.Out) {
     let .Some(j) = a.jobs.remove(t) else { return }
     let why = step(mut a, mut j, t, now, mut out)
@@ -323,7 +288,6 @@ priv fn go(mut a: Repair, t: u64, now: base.Now, mut out: base.Out) {
     finish(mut a, t, move j, why, mut out)
 }
 
-/// Whether the map still wants the shard here.
 priv fn wanted(a: Repair, j: Job) -> bool {
     let .Some(i) = a.groups.lookup(j.blob.group) else { return false }
     j.shard == SCRUB || a.state.groups[i].disks.get_cloned(j.shard.to_u64()) == .Some(j.disk)
@@ -334,9 +298,7 @@ priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out
         let (open, good): (u64, u64) = (0, 0)
         for s in j.srcs { if (s.health is .New) && !suspected(a, s.disk, now) { open += 1 }; if s.health is .Good { good += 1 } }
         if j.here is .Unknown { return "" }
-        // A disk that says nothing holds up a scrub, but a build only for a moment.
         if open > 0 && (j.shard == SCRUB || good < j.blob.code.data() || now.mono - j.since < LATE) { return "" }
-        // The next builds don't wait for it again. Its first answer clears it.
         for s in j.srcs { if (s.health is .New) && !suspected(a, s.disk, now) { a.suspect.insert(s.disk, now.mono + SUSPECT) } }
         let why = agree(mut j)
         if why != "" { return why }
@@ -370,7 +332,6 @@ priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out
         if !(j.here is .Nothing) {
             let k = ask(mut a, t, j.disk, .Clear, j.class, .Free { ids: [id] }, now, mut out)
             j.waits.push(Wait { src: 0, ask: k, since: now.mono })
-            // The answer sets `here`.
             j.phase = .Write
             return ""
         }
@@ -380,7 +341,6 @@ priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out
     ""
 }
 
-/// Takes what most shards say about the blob, and drops the sources that say something else.
 priv fn agree(mut j: Job) -> str {
     let seen: Vec<(u64, u64)> = []
     let missing: u64 = 0
@@ -416,7 +376,6 @@ priv fn solved(j: Job) -> Option<Vec<Vec<u8>>> {
     solve(j.blob, j.off, have, all_of(j))
 }
 
-/// The wanted shard's bytes for this stretch, if what came is enough.
 priv fn result(mut j: Job) -> Option<Vec<u8>> {
     let k = j.blob.code.data()
     for g in j.got {
@@ -432,7 +391,6 @@ priv fn result(mut j: Job) -> Option<Vec<u8>> {
     .None
 }
 
-/// Compares every shard of this stretch with what it should be. False if more has to come first.
 priv fn compare(mut j: Job) -> bool {
     for i in 0..j.srcs.len() {
         if !(j.srcs[i].health is .Good) || j.failed.contains(i) { continue }
@@ -450,14 +408,12 @@ priv fn compare(mut j: Job) -> bool {
                 if derive(j.blob.code, data, s) != g.data { wrong.push(s) }
             }
         }
-        // Too much is wrong to say which. Building them will tell.
         .None => { if j.got.len() >= j.blob.code.data() { for g in j.got { wrong.push(j.srcs[g.src].shard) } } }
     }
     for s in wrong { if !j.bad.contains(s) { j.bad.push(s) } }
     true
 }
 
-/// Asks for what this stretch still needs.
 priv fn read_more(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out) -> str {
     let k = j.blob.code.data()
     let len = std.num.min(STRETCH, j.size - j.off)
@@ -468,7 +424,6 @@ priv fn read_more(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: bas
         }
         j.paid = true
     }
-    // The shard itself from another place is enough on its own.
     let alone = false
     let coming: Vec<u8> = []
     for g in j.got { if !coming.contains(j.srcs[g.src].shard) { coming.push(j.srcs[g.src].shard) } }
@@ -508,7 +463,7 @@ priv fn head_of(j: Job, ver: u64) -> base.ShardHead {
     base.ShardHead { blob: j.blob, shard: j.shard, kind, owner: move owner, map_ver: ver, own: coding.block_sums(j.made, base.BLOCK), all: all_of(j) }
 }
 
-/// The whole shard is in memory. Is the one on the disk the same?
+/// Only from here on may a wrong shard on the disk go: its replacement is whole in memory.
 priv fn made(mut j: Job) -> str {
     if j.made.len() != j.size { return "a stretch came out wrong" }
     let new = head_of(j, 0)
@@ -528,7 +483,6 @@ priv fn write(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Ou
     let (what, req): (What, base.DiskReq) =
         if j.size <= STRETCH { (.Seal, .Put { head: head_of(j, ver), data: j.made.clone() }) }
         else if !j.paid {
-            // An upload may have left an unfinished one.
             let _ = ask(mut a, t, disk, .Reset, j.class, .Drop { id, shard }, now, mut out)
             j.paid = true
             (.Write { upto: 0 }, .Open { id, shard, size: j.size, map_ver: ver })

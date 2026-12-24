@@ -1,56 +1,37 @@
-/// Writes and reads coded blobs across disks. An `Actor` for `Role.Blob`.
-///
-/// - A write is confirmed only when the shards that are already synced survive the promised losses. Shards
-///   that come later are waited for a little, and then left to `Repair`.
-/// - Confirmations count only if all of them came under one version of the group map. A writer that
-///   meets a newer version confirms every shard again (`docs/research/models/placement_change_tests.blood`).
-/// - Every byte that is read was checked here, against checksums that came from the disks as well. A shard
-///   that is late, gone or wrong is replaced by others.
-/// - Memory for each upload and download is fixed: `WINDOW` and `AHEAD`.
-///
-/// `write.blood` and `read.blood` hold the two paths, `layout.blood` the pure rules.
+/// Confirmations count only if all of them came under one version of the group map. A writer that meets a newer version
+/// confirms every shard again.
 namespace blob
 
-/// Bytes of one upload that are held here, waiting for disks. Parity comes on top, at most as much again.
 pub const WINDOW: u64 = 4194304
-/// Bytes of one download that are fetched at a time.
 pub const AHEAD: u64 = 2097152
 
-// Times in microseconds.
+// Microseconds.
 priv const AGAIN: u64 = 1_000_000
-/// A shard that hasn't answered a read by now is rebuilt from others.
 priv const LATE: u64 = 100_000
-/// A shard that holds up an upload for this long is given up, if the others are enough. If they aren't,
-/// the upload moves to a group whose disks all answer, if there is one and all bytes are still here.
 priv const LAG: u64 = 500_000
 priv const GIVE_UP: u64 = 5_000_000
 priv const READ_LIMIT: u64 = 10_000_000
 priv const SUSPECT: u64 = 10_000_000
 
-/// Who asked, and under which number.
 @derive(Copy, Eq, Hash)
 priv struct Name { who: base.Addr, id: u64 }
 
 @derive(Copy, Eq)
 priv enum What { Open, Append { off: u64 }, Seal, Put, Data { seg: u64, from: u64, to: u64 }, Head, Free }
 
-/// A question to a disk. The same number is used when it is asked again, so any answer to it counts.
+/// Asked again under the same number, so any answer counts.
 priv struct Ask { job: u64, shard: u8, disk: u32, what: What, class: base.Class, ids: Vec<base.BlobId>, first: u64, sent: u64 }
 
 @derive(Copy)
 priv struct Freeing { who: Name, left: u64, failed: bool }
 
-/// Checksums of a shard, as its disk gave them.
-/// Groups that are equally good for a new blob, as places in `state.groups`.
 priv struct Rank {
     /// A higher class is only for when no group of a lower one keeps the promise with the disks that answer.
     class: u64
-    /// All their disks work, by the cluster state. In the others just enough of them do.
     whole: bool
     groups: Vec<u64>
 }
 
-/// A cluster state and what follows from it.
 priv struct Outlook { state: base.Cluster, broad: bool, homes: Map<u32, (u32, bool)>, ranks: Vec<Rank>, apart: Vec<Rank>, voter_disks: Vec<u32> }
 
 priv struct Known { own: Vec<u32>, all: Vec<u32> }
@@ -58,20 +39,17 @@ priv struct Known { own: Vec<u32>, all: Vec<u32> }
 pub struct Blob {
     pub me: base.Addr
     state: base.Cluster
-    /// Machines that are marked down count too, each as soon as it answers.
     broad: bool
-    /// By disk: its machine, and whether shards on it count.
     homes: Map<u32, (u32, bool)>
-    /// The groups that can be written to, best first. `apart` is for log pieces: first groups that outlive the
-    /// loss of all voters' disks, then those that outlive the loss of the disks with a log, then the rest.
+    /// `apart` is for log pieces: first groups that outlive the loss of all voters' disks, then those that outlive the
+    /// loss of the disks with a log, then the rest.
     ranks: Vec<Rank>
     apart: Vec<Rank>
     voter_disks: Vec<u32>
-    /// For the log pieces of the leader with this session: what its log leads to. The disks may refuse older maps
-    /// already, because the last leader had confirmed a new one. That map is in the log, but the new leader can't
-    /// confirm it before its piece is stored. If a piece ever counts, all that is before it in the log does too.
+    /// What the log of the leader with this session leads to, for its log pieces only. The disks may refuse older maps
+    /// already, but the new leader can't confirm the newest map before its piece is stored. If a piece ever counts,
+    /// all that is before it in the log does too.
     ahead: Option<(u64, Outlook)>
-    /// For those that write with session 0. Asked for when first needed.
     session: u64
     leader: u32
     session_ask: u64
@@ -84,11 +62,8 @@ pub struct Blob {
     reads: Map<u64, Read>
     frees: Map<u64, Freeing>
     asks: Map<u64, Ask>
-    /// Disks that were late or failed, until when. Others are preferred meanwhile.
     suspect: Map<u32, u64>
-    /// When each machine's disks last answered anything.
     heard: Map<u32, u64>
-    /// Machines of which no disk answers. They are asked every second whether they are back.
     quiet: Set<u32>
     probed: u64
     heads: Map<(base.BlobId, u8), Known>
@@ -112,13 +87,11 @@ pub fn Blob.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Blob {
     a
 }
 
-/// Bytes of uploads held here now, for tests and stats.
 pub fn Blob.held(a: Blob) -> u64 {
     let n: u64 = 0
     for w in a.writes.values_view() { n += kept(w) }
     n
 }
-/// Uploads, downloads and frees that aren't over, late shards included.
 pub fn Blob.busy(a: Blob) -> u64 { a.writes.len() + a.reads.len() + a.frees.len() }
 
 priv fn next(mut a: Blob) -> u64 { a.last += 1; a.last }
@@ -133,9 +106,6 @@ priv fn next(mut a: Blob) -> u64 { a.last += 1; a.last }
     (z ^ (z >> 31)) % n
 }
 
-// ---- cluster state ----
-
-/// Takes over a cluster state and works out which groups can be written to.
 priv fn learn(mut a: Blob, move s: base.Cluster) {
     let same = (s.generation, s.ver) == (a.state.generation, a.state.ver)
     a.state = move s
@@ -144,7 +114,6 @@ priv fn learn(mut a: Blob, move s: base.Cluster) {
     a.voter_disks = []
     for v in a.state.voters { a.voter_disks.push(v.log_disk); a.voter_disks.push(v.note_disk) }
     find_homes(mut a, same && a.broad)
-    // Those that are marked down get asked whether they are back, see `pick_group`.
     for n in a.state.nodes {
         if !(n.state is .Down) { continue }
         let lately = if a.heard.lookup(n.id) is .Some(t) { t + 2 * AGAIN > a.probed } else { false }
@@ -152,7 +121,6 @@ priv fn learn(mut a: Blob, move s: base.Cluster) {
     }
     if a.apart.is_empty() && !a.state.groups.is_empty() { find_homes(mut a, true) }
 }
-/// Which machine each disk is in and whether shards on it count, and with that the groups for new blobs.
 priv fn find_homes(mut a: Blob, broad: bool) {
     a.broad = broad
     a.homes = Map.new()
@@ -165,16 +133,12 @@ priv fn find_homes(mut a: Blob, broad: bool) {
     sort_groups(mut a)
 }
 
-/// Finds the groups that can be written to. The last group has the code that the cluster uses now. Groups with
-/// another one are there for their old blobs, or for the time when machines are down.
 priv fn sort_groups(mut a: Blob) {
     a.ranks = []
     a.apart = []
     let n = a.state.groups.len()
     if n == 0 { return }
     let code = a.state.groups[n - 1].code
-    // By class, and in it those whose disks all work first. For log pieces, a class has two parts: groups
-    // without any voter's disk come before those that just have enough others. There are two classes for each level.
     let ranks: Vec<Vec<u64>> = []
     let apart: Vec<Vec<u64>> = []
     for _ in 0..4 { ranks.push([]) }
@@ -197,7 +161,6 @@ priv fn sort_groups(mut a: Blob) {
     for k in 0..4 { if !ranks[k].is_empty() { a.ranks.push(Rank { class: k / 2, whole: k % 2 == 0, groups: ranks[k].clone() }) } }
     for k in 0..24 { if !apart[k].is_empty() { a.apart.push(Rank { class: k / 4, whole: k % 2 == 0, groups: apart[k].clone() }) } }
 }
-/// Whether enough shards for reading are on other disks than `avoid`.
 priv fn outlives(avoid: Vec<u32>, disks: Vec<u32>, there: Vec<bool>, need: u64) -> bool
     requires disks.len() == there.len()
 {
@@ -206,7 +169,6 @@ priv fn outlives(avoid: Vec<u32>, disks: Vec<u32>, there: Vec<bool>, need: u64) 
     for i in 0..disks.len() { if there[i] && !avoid.contains(disks[i]) { n += 1 } }
     n >= need
 }
-/// How many disks of a group no voter uses.
 priv fn off_voters(a: Blob, g: base.Group) -> u64 {
     let n: u64 = 0
     for d in g.disks { if !a.voter_disks.contains(d) { n += 1 } }
@@ -220,11 +182,9 @@ priv fn nodes_of(homes: Map<u32, (u32, bool)>, disks: Vec<u32>) -> Vec<u32> {
 }
 priv fn node_of(a: Blob, disk: u32) -> u32 {
     if a.homes.lookup(disk) is .Some(h) { return h.0 }
-    // A disk that only a log piece knows of.
     if a.ahead is .Some(x) && x.1.homes.lookup(disk) is .Some(h) { h.0 } else { base.NO_NODE }
 }
 
-/// Swaps the cluster state with the one in `ahead`, and everything that follows from it.
 priv fn swap_ahead(mut a: Blob) {
     let .Some(x) = std.mem.replace(mut a.ahead, .None) else { return }
     std.mem.swap(mut a.state, mut x.1.state)
@@ -235,7 +195,6 @@ priv fn swap_ahead(mut a: Blob) {
     std.mem.swap(mut a.voter_disks, mut x.1.voter_disks)
     a.ahead = .Some(move x)
 }
-/// Whether a write goes by `ahead`.
 priv fn looks_ahead(a: Blob, kind: base.BlobKind, session: u64) -> bool {
     if a.ahead is .Some(x) { (kind is .Piece) && x.0 == session } else { false }
 }
@@ -253,8 +212,7 @@ priv fn suspected(a: Blob, disk: u32, now: base.Now) -> bool {
 }
 priv fn doubt(mut a: Blob, disk: u32, now: base.Now) { a.suspect.insert(disk, now.mono + SUSPECT) }
 
-/// A disk hasn't answered a question from `first`. If nothing else on its machine has either, the whole
-/// machine is taken for gone, or each of its disks would hold up writes once.
+/// If nothing else on its machine answers either, the whole machine is doubted, or each of its disks would hold up writes.
 priv fn doubt_late(mut a: Blob, disk: u32, first: u64, now: base.Now) {
     let n = node_of(a, disk)
     if (a.heard.lookup(n) ?? 0) < first { let _ = a.quiet.insert(n) } else { doubt(mut a, disk, now) }
@@ -263,7 +221,6 @@ priv fn hear(mut a: Blob, node: u32, now: base.Now) {
     a.heard.insert(node, now.mono)
     let _ = a.quiet.remove(node)
 }
-/// Any answer will do. It isn't waited for.
 priv fn probe(mut a: Blob, now: base.Now, mut out: base.Out) {
     a.probed = now.mono
     if a.quiet.is_empty() { return }
@@ -272,8 +229,7 @@ priv fn probe(mut a: Blob, now: base.Now, mut out: base.Out) {
     for d in ask { let id = next(mut a); tell_disk(a, d, id, .Read, .Stat, mut out) }
 }
 
-/// How many disks of a group don't answer, and whether the others keep the promise. A log piece also
-/// has to outlive the disks in `place.avoids`. `restore` relies on this.
+/// A log piece also has to outlive the disks in `place.avoids`: `restore` relies on this.
 priv fn without_suspects(a: Blob, g: base.Group, piece: bool, now: base.Now) -> (u64, bool) {
     let bad: u64 = 0
     let there: Vec<bool> = []
@@ -286,11 +242,8 @@ priv fn without_suspects(a: Blob, g: base.Group, piece: bool, now: base.Now) -> 
     (bad, (!piece || outlives(place.avoids(a.state.voters, g), g.disks, there, g.code.data())) && enough(g.code, nodes_of(a.homes, g.disks), there, a.state.promise))
 }
 
-/// A group for a new blob, and whether it keeps the promise with only the disks that answer. The cluster
-/// state may not know yet that a machine is gone. To write that down takes a log piece, which must find
-/// a group without that machine, even one of another code. The marks may be wrong the other way too: a machine that
-/// is marked down answers again, and only a piece can mark it up. So if a piece finds no group without such machines,
-/// they count as well.
+/// The cluster state may be wrong about which machines work, and only a log piece can correct it. So a piece must find
+/// a group without the silent ones, even one of another code, and may count machines marked down that answer again.
 priv fn pick_group(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(base.Group, bool)> {
     let x = pick_known(mut a, kind, now)
     if a.broad || !(kind is .Piece) || !down_answers(a) { return x }
@@ -298,12 +251,10 @@ priv fn pick_group(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(b
     find_homes(mut a, true)
     pick_known(mut a, kind, now)
 }
-/// Whether a machine that is marked down answers.
 priv fn down_answers(a: Blob) -> bool {
     for n in a.state.nodes { if (n.state is .Down) && !a.quiet.contains(n.id) { return true } }
     false
 }
-/// The same, with only the machines that count now.
 priv fn pick_known(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(base.Group, bool)> {
     let piece = kind is .Piece
     let good: Option<u64> = .None
@@ -313,13 +264,11 @@ priv fn pick_known(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(b
     for r in 0..if piece { a.apart.len() } else { a.ranks.len() } {
         let k = if piece { a.apart[r] } else { a.ranks[r] }
         let (whole, n) = (k.whole, k.groups.len())
-        // If no group will do, one of the best class gets it.
         let last_hope = best.is_none() || k.class == best_class
         if k.class != class {
             if good.is_some() { break }
             class = k.class
         }
-        // At random, so that all groups fill evenly. If that finds none, one after the other.
         let start = roll(mut a, n)
         for t in 0..std.num.min(n, 256) + 16 {
             let j = if t < 16 { roll(mut a, n) } else { (start + t) % n }
@@ -328,15 +277,12 @@ priv fn pick_known(mut a: Blob, kind: base.BlobKind, now: base.Now) -> Option<(b
             if bad == 0 { return .Some((a.state.groups[i].clone(), true)) }
             if ok && good.is_none() { good = .Some(i) }
             if last_hope && bad < least { least = bad; best = .Some(i); best_class = class }
-            // Here none is without a fault.
             if ok && !whole { break }
         }
     }
     if good is .Some(i) { return .Some((a.state.groups[i].clone(), true)) }
     if best is .Some(i) { .Some((a.state.groups[i].clone(), false)) } else { .None }
 }
-
-// ---- questions to disks ----
 
 priv fn tell_disk(a: Blob, disk: u32, id: u64, class: base.Class, move r: base.DiskReq, mut out: base.Out) {
     out.send(base.at_lane(node_of(a, disk), .Disk, disk), id, class, .DiskReq { r: move r })
@@ -348,7 +294,6 @@ priv fn new_ask(mut a: Blob, job: u64, shard: u8, disk: u32, what: What, class: 
     id
 }
 
-/// Asks the machine that should hold a shard to rebuild it. Losing this is harmless: scrubbing finds it too.
 priv fn hand_over(mut a: Blob, blob: base.BlobRef, shard: u8, mut out: base.Out) {
     let .Some(g) = a.state.group_at(blob.group) else { return }
     if shard.to_u64() >= a.state.groups[g].disks.len() { return }
@@ -359,8 +304,6 @@ priv fn hand_over(mut a: Blob, blob: base.BlobRef, shard: u8, mut out: base.Out)
 }
 
 priv fn say(who: Name, r: base.BlobRsp, mut out: base.Out) { out.reply(who.who, who.id, .BlobRsp { r: r.clone() }) }
-
-// ---- checksums of shards ----
 
 priv const HEADS: u64 = 33554432
 
@@ -387,8 +330,6 @@ priv fn all_of(a: Blob, id: base.BlobId, shard: u8) -> Option<Vec<u32>> {
     if a.heads.get_view((id, shard)) is .Some(x) { return .Some(x.all.clone()) }
     if a.heads_before.get_view((id, shard)) is .Some(x) { .Some(x.all.clone()) } else { .None }
 }
-
-// ---- mail ----
 
 impl base.Actor for Blob {
     fn on_mail(mut a: Blob, now: base.Now, move m: base.Mail, mut out: base.Out) {
@@ -443,7 +384,6 @@ impl base.Actor for Blob {
     }
 }
 
-/// Sends a question again, under the same number.
 priv fn ask_again(mut a: Blob, id: u64, now: base.Now, mut out: base.Out) {
     let .Some(k) = a.asks.remove(id) else { return }
     k.sent = now.mono
@@ -495,8 +435,6 @@ priv fn on_disk(mut a: Blob, id: u64, disk: u32, move r: base.DiskRsp, now: base
     }
 }
 
-// ---- the actor's own session ----
-
 priv fn ask_session(mut a: Blob, now: base.Now, mut out: base.Out) {
     a.session_ask = next(mut a)
     a.session_sent = now.mono
@@ -512,7 +450,6 @@ priv fn on_session(mut a: Blob, id: u64, r: base.MetaRsp, now: base.Now, mut out
             a.session_ask = 0
             for t in a.writes.keys() { with_write(mut a, t, now, mut out, .Tick) }
         }
-        // Asked again in a second, there or at the next voter.
         .Failed { fault } => if fault is .NotLeader { hint } {
             if hint != base.NO_NODE { a.leader = hint }
             else if !a.state.voters.is_empty() { a.leader = a.state.voters[roll(mut a, a.state.voters.len())].node }
@@ -520,8 +457,6 @@ priv fn on_session(mut a: Blob, id: u64, r: base.MetaRsp, now: base.Now, mut out
         _ => {}
     }
 }
-
-// ---- freeing ----
 
 priv fn start_free(mut a: Blob, name: Name, class: base.Class, blobs: Vec<base.BlobRef>, now: base.Now, mut out: base.Out) {
     let by: Map<u32, Vec<base.BlobId>> = Map.new()
@@ -554,7 +489,7 @@ priv fn out_for_good(a: Blob, disk: u32) -> bool {
     true
 }
 
-/// `late` if the disk never answered. Then the caller has to try again: the shard may still be there.
+/// `late`: the disk never answered, so the shard may still be there and the caller has to try again.
 priv fn on_free(mut a: Blob, id: u64, job: u64, late: bool, mut out: base.Out) {
     let _ = a.asks.remove(id)
     let .Some(f) = a.frees.remove(job) else { return }

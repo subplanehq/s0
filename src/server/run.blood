@@ -1,32 +1,23 @@
-/// The threads of the server, and their loops. All of the server's I/O is in this file and in `web`.
 namespace server
 
-/// How often actors hear the time, in microseconds. All their timers live in `on_time`.
-priv const TICK: u64 = 10_000
-/// How long open requests may go on after the operator asked the server to stop, in microseconds.
-priv const LAST_CALL: u64 = 10_000_000
+priv const TICK_US: u64 = 10_000
+priv const LAST_CALL_US: u64 = 10_000_000
 
-/// The operator's signals. `web` has bit 62, `wire` has bit 61, and bit 60 is the server's.
+/// Bit 62 belongs to `web`, and bit 61 to `wire`.
 pub const SIGNALS: std.sys.Token = std.sys.Token { raw: 1 << 60 }
 
 pub fn read_clock() -> base.Now needs { std.sys.Clock } {
     base.Now { mono: std.sys.Clock.now() / 1000, wall: (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 }
 
-/// Waits for sockets, mail from other threads or the next tick.
 priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, next: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let mono = read_clock().mono
     let _ = std.sys.Poll.wait(mut poll, mut events, .Some(if mono >= next { 0 } else { (next - mono) * 1000 }))?
 }
 
-/// Bytes of uploads that a gateway works on before it looks at its sockets again. Checksums and coding of more than
-/// this would keep small reads waiting.
 priv const TURN: u64 = 262144
-/// What a disk's answer to an upload counts as: it lets the next stripe be coded and copied.
 priv const ANSWER: u64 = 65536
 
-/// Work for uploads that waits until everything short is done: pieces of bodies, and what disks answer about them.
-/// What follows a piece on its connection waits too.
 pub struct Late { queue: std.VecDeque<base.Mail>, held: Map<u64, u64> }
 pub fn Late.new() -> Late { Late { queue: std.VecDeque.new(), held: Map.new() } }
 pub fn Late.is_empty(l: Late) -> bool { l.queue.is_empty() }
@@ -41,7 +32,6 @@ pub fn Late.push(mut l: Late, move m: base.Mail) {
     if m.msg is .HttpEv { .. } { l.held.insert(m.id, (l.held.lookup(m.id) ?? 0) + 1) }
     l.queue.push_back(move m)
 }
-/// Moves work for up to `room` bytes to `todo`, the oldest first, and says how much room is left. The last may be larger.
 pub fn Late.take(mut l: Late, room: u64, mut todo: Vec<base.Mail>) -> u64 {
     let left = room
     while left > 0 {
@@ -60,7 +50,6 @@ pub fn Late.take(mut l: Late, room: u64, mut todo: Vec<base.Mail>) -> u64 {
     left
 }
 
-/// One gateway core: its sockets and its S3 lane are on one thread, and pass mail without a lock.
 pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web, mut c: Gateway, addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, web.Peers } fails { std.sys.IoError } {
     let http = base.at_lane(c.s3.me.node, .Http, c.s3.me.lane)
     let events: Vec<std.sys.PollEvent> = []
@@ -71,7 +60,6 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
     let late = Late.new()
     let listening = false
     while true {
-        // Uploads that are still waiting get their next turn at once, after a look at the sockets.
         wait(mut poll, mut events, if late.is_empty() { next } else { 0 })?
         let t = read_clock()
         if !listening && p.is_open() && !p.stopping() {
@@ -85,7 +73,7 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
         p.collect(seat, mut came)
         sort_in(c, move came, mut todo, mut late)
         if t.mono >= next {
-            next = t.mono + TICK
+            next = t.mono + TICK_US
             web.Web.on_time(mut w, mut poll, t, mut sockets)
             Crew.tick(mut c, t, mut todo)
         }
@@ -98,7 +86,6 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
             let all = std.mem.take(mut away)
             for m in move all { if m.to == http { web.Web.send(mut w, mut poll, move m) } else { others.push(move m) } }
             p.deliver(mut others)
-            // Writes the answers. That may bring new mail, such as the next request of a connection.
             let more = base.Out.new(http)
             web.Web.settle(mut w, mut poll, t, mut more)
             sort_in(c, move more.mail, mut todo, mut late)
@@ -107,12 +94,11 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
         if until is .Some(end) { if web.Web.busy(w) == 0 || t.mono >= end { return } }
         else if p.stopping() {
             web.Web.stop(mut w, mut poll)
-            until = .Some(t.mono + LAST_CALL)
+            until = .Some(t.mono + LAST_CALL_US)
         }
     }
 }
 
-/// Questions about health and metrics go to `Observe`, not to S3.
 priv fn sort_in(c: Gateway, move mail: Vec<base.Mail>, mut todo: Vec<base.Mail>, mut late: Late) {
     for m in move mail {
         if (m.msg is .HttpEv { e }) && (e is .Head { head }) && observe.mine(head, c.s3.domain) { m.to = base.at(c.s3.me.node, .Observe) }
@@ -120,26 +106,21 @@ priv fn sort_in(c: Gateway, move mail: Vec<base.Mail>, mut todo: Vec<base.Mail>,
     }
 }
 
-/// The seat behind the gateways. It also hears the operator's signal to stop, and goes on until the last of them is done.
-/// `dirs` are the data folders, which each keep a copy of the cluster state. If one of them fails, `Control` hears that
-/// its disk is broken, and the others are enough.
 pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C, dirs: Vec<str>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
     let away: Vec<base.Mail> = []
     let next: u64 = 0
-    // Disks that couldn't take the state.
     let broken: Vec<(u32, str)> = []
     let full = false
     let tell: u64 = 0
     while p.gates_open() > 0 {
         wait(mut poll, mut events, next)?
         let t = read_clock()
-        // The signal itself is never read. Its descriptor reports only changes, so it wakes this loop once.
         for e in events { if e.token == SIGNALS { p.stop_for_good() } }
         p.collect(seat, mut todo)
         if t.mono >= next {
-            next = t.mono + TICK
+            next = t.mono + TICK_US
             Crew.tick(mut c, t, mut todo)
         }
         // Again and again, because `Control` forgets it when the disk still answers questions.
@@ -150,7 +131,6 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
         for r in move p.calls.take() { Crew.returned(mut c, t, move r, mut todo) }
         settle(mut c, t, mut todo, mut away)
         p.calls.send(Crew.errands(mut c))
-        // Rare and small, so this thread may wait for it.
         if Crew.news(mut c) is .Some(x) {
             let kept: u64 = 0
             let last: Option<std.sys.IoError> = .None
@@ -168,7 +148,6 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
                     }
                 }
             }
-            // The newest copy counts at a start, so one is enough. None at all is not.
             if kept == 0 && !dirs.is_empty() { match move last { .Some(e) => fail e, .None => fail std.sys.io(.Other { code: 5 }, dirs[0]) } }
             Crew.kept(mut c)
             if p.seats.links() is .Some(i) {
@@ -184,8 +163,6 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
     }
 }
 
-/// The seat with the links to other machines. All mail in its box is for them, except the cluster state, which says who they are.
-/// It ends after the store.
 pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
@@ -195,7 +172,6 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
         let t = read_clock()
         let came = base.Out.new(base.at(p.seats.node, .Observe))
         for e in events { if w.owns(e.token) { w.ready(mut poll, e, t, mut came) } }
-        // Before the cluster exists, the links don't know this machine's number.
         for i in 0..came.mail.len() { if came.mail[i].to.node == base.NO_NODE { came.mail[i].to.node = p.seats.node } }
         p.collect(seat, mut todo)
         let all = std.mem.take(mut todo)
@@ -206,7 +182,7 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
         for x in p.found_names() { w.found(x.0, x.1) }
         p.ask_names(w.wanted())
         if t.mono >= next {
-            next = t.mono + TICK
+            next = t.mono + TICK_US
             w.on_time(mut poll, t, mut came)
             for line in w.take_notes() { std.sys.Stdio.eprintln("s0: $line") }
         }
@@ -215,11 +191,8 @@ pub fn run_links(p: Post, seat: u64, mut poll: std.sys.Poller, move w: wire.Wire
     w.stop(mut poll)
 }
 
-/// What waits for the disk under the audit log at most, in bytes.
 priv const UNWRITTEN: u64 = 1048576
 
-/// Counters, health, the audit log, and looking up host names. On a thread of its own, because a slow disk or name server may not hold up anything else.
-/// `trail` is empty for `--memory`. It ends after the store.
 pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.Observe, move trail: Vec<observe.Trail>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
@@ -236,7 +209,7 @@ pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.O
         let out = base.Out.new(base.at(p.seats.node, .Observe))
         let all = std.mem.take(mut todo)
         for m in move all { base.Actor.on_mail(mut o, t, move m, mut out) }
-        if t.mono >= next { next = t.mono + TICK; base.Actor.on_time(mut o, t, mut out) }
+        if t.mono >= next { next = t.mono + TICK_US; base.Actor.on_time(mut o, t, mut out) }
         p.deliver(mut out.mail)
         if t.mono < write_at && !p.stopping() { continue }
         write_at = t.mono + 1_000_000
@@ -247,13 +220,11 @@ pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.O
         }
         if trail.is_empty() { lines = ""; continue }
         if lines.is_empty() { continue }
-        // The server goes on without its audit log, and the lines wait. The operator hears of it once.
         let done: Result<(), std.sys.IoError> = try { trail[0].write(lines)? }
         if done is .Err(e) { if !failing { std.sys.Stdio.eprintln("s0: can't write the audit log: ${e.kind} ${e.path}") }; failing = true } else { lines = ""; failing = false; dropped = false }
     }
 }
 
-/// One seat of `worker.blood`. It has no timers, and ends after the store.
 @derive(Copy)
 pub enum Work { Log, Write { disk: u32 }, Read { disk: u32 } }
 
@@ -263,10 +234,8 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
     let away: Vec<base.Mail> = []
     let more = false
     while true {
-        // Tidying goes on only while there is nothing better to do.
         let _ = std.sys.Poll.wait(mut poll, mut events, if more { .Some(0) } else { .None })?
-        // One wake can stand for the last mail and for the end, so this asks for both each time. After the end nobody
-        // waits for an answer.
+        // One wake can stand for the last mail and for the end, so this asks for both each time.
         if !p.is_store_open() { return }
         p.collect(seat, mut todo)
         if todo.is_empty() {
@@ -279,7 +248,6 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
             .Write { disk } => { write_disk(disk, move mail, mut away); more = true }
             .Read { disk } => for m in move mail {
                 read_disk(disk, move m, mut away)
-                // Whoever waits for this one needn't wait for the rest.
                 p.deliver(mut away)
             }
         }

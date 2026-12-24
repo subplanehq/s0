@@ -1,10 +1,6 @@
-/// Uploads from a browser's form: `PostObject`, a `multipart/form-data` body.
-///
-/// Feed the body in. Once `ready`, every field is known and the file begins: ask `sign_in` who sent it, and
-/// `permit` whether they may, before storing anything. Bytes that came out until then must wait.
+/// Bytes that come out before `ready`, `sign_in` and `permit` must not be stored.
 namespace auth
 
-/// All fields together, and also the headers of one part.
 priv const FIELDS_MAX: u64 = 65536
 priv const FIELD_COUNT_MAX: u64 = 200
 
@@ -12,18 +8,14 @@ priv const FIELD_COUNT_MAX: u64 = 200
 
 pub struct Form {
     at: FormAt
-    /// `\r\n--boundary`
     edge: Vec<u8>
     held: Vec<u8>
-    /// Up to here, `held` has no edge.
     searched: u64
     name: str
     used: u64
-    /// Names are lower-case. In order.
     pub fields: Vec<(str, str)>
     pub filename: str
     file_seen: bool
-    /// `content-type` came with the file, not as a field.
     own_kind: bool
     pub size: u64
     range: Option<(u64, u64)>
@@ -37,11 +29,9 @@ priv fn open_form(h: base.Head) -> Form fails { base.Fault } {
     if !std.text.ascii_lower_str(kind).starts_with("multipart/form-data") { fail bad("PreconditionFailed", "Bucket POST must be of the enclosure-type multipart/form-data") }
     let boundary = parameter(kind, "boundary") ?? ""
     if boundary.is_empty() || boundary.len() > 70 { fail bad("MalformedPOSTRequest", "The form has no usable boundary") }
-    // The first edge has no line break before it. Pretend it does.
     Form { at: .Edge, edge: std.bytes.of_str("\r\n--$boundary"), held: b"\r\n", searched: 0, name: "", used: 0, fields: [], filename: "", file_seen: false, own_kind: false, size: 0, range: .None, sum: .None }
 }
 
-/// A parameter of a header such as `form-data; name="key"; filename="a;b"`. Names ignore case.
 priv fn parameter(header: str, name: str) -> Option<str> {
     let i = std.text.find_byte_in(header, 0, header.len(), ';')
     while i < header.len() {
@@ -55,7 +45,6 @@ priv fn parameter(header: str, name: str) -> Option<str> {
             if i < header.len() && header.byte(i) == '"' {
                 i += 1
                 while i < header.len() && header.byte(i) != '"' {
-                    // Browsers write a quote as %22. Others write \" instead.
                     if header.byte(i) == '\\' && i + 1 < header.len() && header.byte(i + 1) == '"' { i += 1 }
                     value.push(header.byte(i))
                     i += 1
@@ -70,7 +59,6 @@ priv fn parameter(header: str, name: str) -> Option<str> {
     .None
 }
 
-/// Adds the file's bytes to `out`. After a fault, every further call fails too.
 pub fn Form.feed(mut f: Form, data: [u8], mut out: Vec<u8>) -> Option<base.Fault> {
     let r: Result<(), base.Fault> = try feed_form(mut f, data, mut out)
     if r is .Err(e) { f.at = .Broken; return .Some(e.clone()) }
@@ -83,7 +71,6 @@ priv fn feed_form(mut f: Form, data: [u8], mut out: Vec<u8>) fails { base.Fault 
     if f.at == FormAt.Broken { fail form_fault("The form already failed") }
     if f.at == FormAt.End { return }
     f.held.push_bytes(data)
-    // `held[from..]` is what isn't dealt with yet.
     let from: u64 = 0
     loop {
         let left = f.held.len() - from
@@ -130,7 +117,6 @@ priv fn feed_form(mut f: Form, data: [u8], mut out: Vec<u8>) fails { base.Fault 
             .File => {
                 let edge = f.edge.clone()
                 let end = hunt(mut f, from, edge)
-                // Without an edge, only the last few bytes could still begin one.
                 let safe = if end is .Some(at) { at } else if left >= edge.len() { f.held.len() - (edge.len() - 1) } else { from }
                 let piece = f.held.slice(from, safe)
                 f.size += piece.len()
@@ -153,7 +139,6 @@ priv fn feed_form(mut f: Form, data: [u8], mut out: Vec<u8>) fails { base.Fault 
     f.searched = if f.searched > from { f.searched - from } else { 0 }
 }
 
-/// Finds `what` in `held[from..]`. Remembers how far it looked, so that tiny pieces don't cost a full search each.
 priv fn hunt(mut f: Form, from: u64, what: [u8]) -> Option<u64> {
     let start = if f.searched > from { f.searched } else { from }
     let at = std.bytes.find(f.held, start, f.held.len(), what)
@@ -183,7 +168,6 @@ priv fn part_headers(mut f: Form, from: u64, to: u64) fails { base.Fault } {
     f.at = .File
     f.file_seen = true
     let full = filename ?? ""
-    // Some browsers send the whole path.
     let cut = std.bytes.rfind_byte(full, '\\') ?? 0
     f.filename = if cut > 0 { full[cut + 1..].clone() } else { full.clone() }
     if f.field("content-type").is_none() && !kind.is_empty() { f.fields.push(("content-type", kind.clone())); f.own_kind = true }
@@ -195,7 +179,6 @@ priv fn part_headers(mut f: Form, from: u64, to: u64) fails { base.Fault } {
     }
 }
 
-/// Whether the fields are complete and the file has begun.
 pub fn Form.ready(f: Form) -> bool { f.file_seen }
 
 pub fn Form.field(f: Form, name: str) -> Option<str> {
@@ -203,15 +186,12 @@ pub fn Form.field(f: Form, name: str) -> Option<str> {
     .None
 }
 
-/// The object key, with `${filename}` filled in.
 pub fn Form.key(f: Form) -> Result<Vec<u8>, base.Fault> {
     let k = f.field("key") ?? ""
     if k.is_empty() { return .Err(bad("InvalidArgument", "Bucket POST must contain a field named 'key'.")) }
     .Ok(std.bytes.of_str(k.replace("$${filename}", f.filename)))
 }
 
-/// Who sent the form. Checks the policy's signature, its date, and that it covers every field.
-/// A form without any of that is anonymous, and only the bucket policy can let it in.
 pub fn Form.sign_in(mut f: Form, dir: Directory, bucket: str, now: base.Now) -> Result<base.Identity, base.Fault> { try form_identity(mut f, dir, bucket, now) }
 
 priv fn form_identity(mut f: Form, dir: Directory, bucket: str, now: base.Now) -> base.Identity fails { base.Fault } {
@@ -246,7 +226,6 @@ priv fn form_identity(mut f: Form, dir: Directory, bucket: str, now: base.Now) -
 
 priv fn bad_policy(why: str) -> base.Fault { bad("InvalidPolicyDocument", why) }
 
-/// The allowed sizes, if the policy says so.
 priv fn check_form_policy(f: Form, policy: str, bucket: str, now: base.Now) -> Option<(u64, u64)> fails { base.Fault } {
     let raw = std.enc.base64_decode_vec(policy, .Standard) ?? (fail bad_policy("Invalid Policy: Invalid Base64"))
     let v = std.json.decode_value_bytes(raw, 8) ?? (fail bad_policy("Invalid Policy: Invalid JSON"))
@@ -284,7 +263,6 @@ priv fn check_form_policy(f: Form, policy: str, bucket: str, now: base.Now) -> O
                 if op == "content-length-range" {
                     let lo = size_of_value(three.get(1))?
                     let hi = size_of_value(three.get(2))?
-                    // Two ranges must both hold.
                     range = if range is .Some(r) { .Some((std.num.max(r.0, lo), std.num.min(r.1, hi))) } else { .Some((lo, hi)) }
                     continue
                 }
@@ -301,7 +279,6 @@ priv fn check_form_policy(f: Form, policy: str, bucket: str, now: base.Now) -> O
     }
     for x in f.fields {
         if x.0 == "policy" || x.0 == "x-amz-signature" || x.0 == "file" || x.0.starts_with("x-ignore-") || covered.contains(x.0) { continue }
-        // The file part's own type, which the browser chose.
         if x.0 == "content-type" && f.own_kind { continue }
         fail bad("AccessDenied", "Invalid according to Policy: Extra input fields: ${x.0}")
     }
@@ -313,13 +290,11 @@ priv fn size_of_value(v: std.json.Value) -> u64 fails { base.Fault } {
     number(text) ?? (fail bad_policy("Invalid Policy: Invalid content-length-range"))
 }
 
-/// Judges one condition. The key is judged with the file's name filled in, because that is what gets stored.
 priv fn meet(f: Form, bucket: str, name: str, want: str, exact: bool) fails { base.Fault } {
     let have = if name == "bucket" { bucket.clone() } else if name == "key" { (if f.key() is .Ok(k) { std.text.from_utf8_lossy(k) } else { "" }) } else { f.field(name) ?? "" }
     if !(if exact { have == want } else { have.starts_with(want) }) { fail bad("AccessDenied", "Invalid according to Policy: Policy Condition failed: [\"${if exact { "eq" } else { "starts-with" }}\", \"$$$name\", \"$want\"]") }
 }
 
-/// The checksums to store. Fails unless the form was whole, its size allowed and its checksum right.
 pub fn Form.finish(move f: Form) -> Result<Vec<base.Sum>, base.Fault> { try finish_form(move f) }
 
 priv fn finish_form(move f: Form) -> Vec<base.Sum> fails { base.Fault } {

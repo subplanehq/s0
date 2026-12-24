@@ -1,27 +1,17 @@
-/// For the tests: a disk that lies, as a layer over any `std.sys.Fs`. From spike 6, the same as in `src/wal`.
-/// Exactly one planned lie is told per run, so every position can be tried in turn.
 namespace disk
 
 @derive(Copy, Eq, Show)
 pub enum Lie {
     Honest
-    /// Reported as done, never stored.
     LostWrite
-    /// Reads see the new bytes until the next `reboot`, then the old ones are back.
     LostAtReboot
-    /// Stored `by` bytes later (or earlier, if `back`).
     Misplaced { by: u64, back: bool }
-    /// Only the first (or last) half is stored.
     Torn { last: bool }
-    /// A read answers with the bytes `by` further on (or back).
     WrongRead { by: u64, back: bool }
-    /// One bit of the stored bytes is wrong.
     Flipped
-    /// The read fails, and so does every later read of the same place, until it is written again.
     Unreadable
-    /// The sync fails and the unsaved bytes are gone at once, as `SimFs` models it.
     SyncDrops
-    /// The sync fails, reads still see the new bytes, a second sync succeeds, and `reboot` loses them.
+    /// Reads still see the new bytes and a second sync succeeds, but `reboot` loses them.
     SyncForgets
 }
 
@@ -33,19 +23,15 @@ pub struct Old {
 
 pub struct LieState {
     pub lie: Lie
-    /// The write, read or sync (counted from 1) that lies. 0: never.
     pub nth: u64
     pub writes: u64
     pub reads: u64
     pub syncs: u64
     pub told: bool
     pub paths: Map<i32, str>
-    /// Where reads fail.
     pub dead: Option<(str, u64)>
     pub skip: str
-    /// What each write since the last sync replaced.
     pub unsynced: Vec<Old>
-    /// What `reboot` brings back.
     pub doomed: Vec<Old>
 }
 
@@ -56,7 +42,6 @@ fn LieState.fresh() -> LieState {
 pub shareable service Lies {
     fn arm(lie: Lie, nth: u64);
     fn counts() -> (u64, u64, u64);
-    /// Whether the planned lie was told. A misdirected read counts only if it returned different bytes.
     fn told() -> bool;
     fn tell();
     fn opened(raw: i32, path: str);
@@ -65,12 +50,9 @@ pub shareable service Lies {
     fn next_read() -> Lie;
     fn next_sync() -> Lie;
     fn wrote(old: Old, doom: bool);
-    /// Whether anyone needs to know what writes replace.
     fn keeps() -> bool;
-    /// From now on, syncs of this file do nothing. A planted mistake.
     fn skip(name: str);
     fn skips(path: str) -> bool;
-    /// Whether this read fails. `kill`: from now on.
     fn fails_at(path: str, at: u64, len: u64, kill: bool) -> bool;
     fn synced(path: str, forget: bool) -> Vec<Old>;
     fn take_doomed() -> Vec<Old>;
@@ -133,7 +115,6 @@ pub layer Lies.Live(): Lies {
     }
     fn wrote(old: Old, doom: bool) {
         Shared.with_mutex<LieState, ()>(s) { mut m =>
-            // A later good write over the same place replaces what a reboot would bring back.
             m.doomed.retain { d => !overlaps(d, old) }
             if m.dead is .Some((p, at)) && p == old.path && at >= old.at && at < old.at + old.bytes.len() { m.dead = .None }
             if doom { m.doomed.push(old.clone()) } else { m.unsynced.push(old.clone()) }
@@ -192,7 +173,6 @@ pub layer std.sys.Fs.LyingDisk: std.sys.Fs needs { std.sys.Fs, Lies } {
         if (lie is .Honest) && !Lies.keeps() { return std.sys.Fs.write_at(fd, at, bytes)? }
         let old = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, pos + from, to - from, mut old)?
-        // Past the file's old end, losing the write leaves zeros.
         old.resize(to - from, 0)
         let mine = bytes[from..to].to_vec()
         if lie is .Flipped { mine[mine.len() / 3] ^= 16 }
@@ -238,13 +218,11 @@ pub layer std.sys.Fs.LyingDisk: std.sys.Fs needs { std.sys.Fs, Lies } {
     ..
 }
 
-/// Power off and on: whatever the disk only pretended to keep goes back to what it was.
 pub fn reboot() needs { std.sys.Fs, Lies } fails { std.sys.IoError } {
     let olds = Lies.take_doomed()
     Lies.arm(.Honest, 0)
     for i in 0..olds.len() {
         let o = olds.get_cloned(olds.len() - 1 - i) ?? Old { path: "", at: 0, bytes: [] }
-        // A power cut may have taken the whole file.
         if !std.sys.Fs.exists(o.path)? { continue }
         let fd = std.sys.Fs.open(o.path, .ReadWrite)?
         defer std.sys.close_quiet(move fd)
@@ -253,13 +231,9 @@ pub fn reboot() needs { std.sys.Fs, Lies } fails { std.sys.IoError } {
     }
 }
 
-// ---- the disk on top ----
-
-/// What a run found after one lie.
 @derive(Copy)
 priv struct Tally { runs: u64, told: u64, lost: u64, most: u64, back: u64 }
 
-/// Compares every blob with what was confirmed. Wrong bytes are never fine. `strict`: nothing may be missing either.
 priv fn Life.after_lie(mut l: Life, c: Place, strict: bool, mut t: Tally) -> Option<str> needs { std.sys.Fs } {
     let lost: u64 = 0
     for b in mut l.blobs {
@@ -283,15 +257,12 @@ priv fn Life.after_lie(mut l: Life, c: Place, strict: bool, mut t: Tally) -> Opt
     .None
 }
 
-/// A start that meets a failing sync may fail. The next one may not.
 priv fn open_again() -> Disk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NotOurs } {
     let d: Option<Disk> = try open_with("/d", 1, TIGHT)
     if move d is .Some(d) { return move d }
     open_with("/d", 1, TIGHT)?
 }
 
-/// One disk, one lie: work, the lie somewhere in more work or in a restart, a restart, more work, and a restart
-/// after the power went.
 priv fn one_lie(seed: u64, lie: Lie, strict: bool, mut t: Tally) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random, Lies } {
     try {
         std.sim.Disk.run(.Reset)?
@@ -302,7 +273,6 @@ priv fn one_lie(seed: u64, lie: Lie, strict: bool, mut t: Tally) -> Option<str> 
         let at_start = l.pick(3) == 0
         if at_start { Place.done(move c); Lies.arm(lie, 1 + l.pick(40)); c = Place.of(open_again()?) }
         else { Lies.arm(lie, 1 + l.pick(if lie is .WrongRead { .. } | .Unreadable { 150 } else { 60 })) }
-        // A lie may refuse or damage what is asked for meanwhile. What counts is what was confirmed.
         for _ in 0..12 { let _ = l.work(c, 3) }
         t.runs += 1
         if Lies.told() { t.told += 1 }
@@ -321,7 +291,6 @@ priv fn one_lie(seed: u64, lie: Lie, strict: bool, mut t: Tally) -> Option<str> 
     } catch { std.sys.IoError { path, .. } => .Some("can't use $path"), NotOurs { why } => .Some(why.clone()) }
 }
 
-/// Tells `lie` in `n` runs. Says what broke first.
 priv fn lies(lie: Lie, strict: bool, n: u64) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random, Lies } {
     let t = Tally { runs: 0, told: 0, lost: 0, most: 0, back: 0 }
     let bad: Option<str> = .None
@@ -329,13 +298,10 @@ priv fn lies(lie: Lie, strict: bool, n: u64) -> Option<str> needs { std.sim.Disk
     for seed in 0..n { if one_lie(seed, lie, strict, mut t) is .Some(w) { bads += 1; if bad.is_none() { bad = .Some("seed $seed: $w") } } }
     let _ = dbg("$lie: ${t.told} of ${t.runs} told, ${t.lost} shards lost, at most ${t.most} at once, ${t.back} freed ones back, $bads bad: $bad")
     assert t.told * 2 > t.runs
-    // One lie costs what was in one write, not a segment.
     assert t.most <= 8
     bad
 }
 
-// With `true`, nothing that was confirmed may be missing. Other lies may cost shards, which other machines have, but
-// never give wrong bytes.
 test "a failed sync whose bytes stay visible loses nothing" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.SyncForgets, true, 30) == .None } }
 test "a failed sync that drops its bytes loses nothing" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.SyncDrops, true, 30) == .None } }
 test "a lost write never gives wrong bytes" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.LostWrite, false, 30) == .None } }
@@ -350,7 +316,6 @@ test "a read from the wrong block loses nothing" { provide { std.sim.SimDisk, Li
 test "a read from the wrong segment loses nothing" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.WrongRead { by: 32768, back: false }, true, 30) == .None } }
 test "a place that can't be read any more never gives wrong bytes" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.Unreadable, false, 30) == .None } }
 
-/// The same small disk again and again, with the lie at every position in turn: in a short piece of work, or in a start.
 priv fn everywhere(lie: Lie, at_start: bool, strict: bool, most: u64) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random, Lies } {
     let t = Tally { runs: 0, told: 0, lost: 0, most: 0, back: 0 }
     for seed in 0..6 { for nth in 1u64..60 {
@@ -364,7 +329,6 @@ priv fn everywhere(lie: Lie, at_start: bool, strict: bool, most: u64) -> Option<
             if at_start { Place.done(move c); Lies.arm(lie, nth); c = Place.of(open_again()?) }
             else { Lies.arm(lie, nth); let _ = l.work(c, 8) }
             if Lies.told() { t.told += 1 }
-            // A start that missed something writes over it now.
             if at_start && w.is_none() { w = l.work(c, 3) }
             Place.done(move c)
             c = Place.of(open_with("/d", 1, TIGHT)?)
@@ -373,7 +337,6 @@ priv fn everywhere(lie: Lie, at_start: bool, strict: bool, most: u64) -> Option<
             w
         } catch { std.sys.IoError { path, .. } => .Some("can't use $path"), NotOurs { why } => .Some(why.clone()) }
         if bad is .Some(w) { return .Some("seed $seed, position $nth: $w") }
-        // Past the last read or write.
         if was == t.told && nth > 40 { break }
     } }
     let _ = dbg("$lie: ${t.told} told, at most ${t.most} lost at once")
@@ -389,7 +352,6 @@ test "a write into a neighbour segment costs only what was in it, wherever it ha
     assert everywhere(.Misplaced { by: 32768, back: false }, false, false, 12) == .None
 } }
 
-/// Whether the power cuts of `crash_tests.blood` notice that one file is never synced.
 priv fn notices(name: str) -> bool needs { std.sim.Disk, std.sys.Fs, std.sys.Random, Lies } {
     Lies.skip(name)
     let l = Life { rnd: 0, blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0, trims: 0 }

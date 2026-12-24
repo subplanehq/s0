@@ -1,38 +1,24 @@
-/// The operator's commands. Each is one signed `POST /s0/admin/v1/NAME` to a running server.
-///
-/// `run_command` needs only `base.Outbound`, so tests play the server.
-///
-/// Rules kept here:
-/// - A command is sent once. If no answer comes it may still have happened, and the operator is told so.
-/// - What can't be undone is only tried out until `--yes` is there.
-/// - Keys come from the environment, never from arguments, and are never printed.
 namespace cli
 
-/// The exit status of the process.
 pub const DONE: u8 = 0
 pub const FAILED: u8 = 1
 pub const MISUSED: u8 = 2
 pub const TROUBLE: u8 = 3
 
-/// Commands go where the operator says, also to private addresses. The real layers, for `main`:
-///
-///     provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
 pub const DIRECT: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
 
-/// Failed, and why.
 priv struct Trouble { why: str }
 
-/// Runs one command and gives the exit status. `args` come after the program's name.
 pub fn run_command(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    if args.is_empty() || args[0] is "help" || args.contains("--help") || args.contains("-h") { return if say(manual()) && !args.is_empty() { DONE } else { MISUSED } }
+    if args.is_empty() || (args[0] is "help" && args.len() == 1) || args.contains("--help") || args.contains("-h") { return if say(manual()) && !args.is_empty() { DONE } else { MISUSED } }
     try {
+        if args[0] == "help" { return if say(topic(args[1])?) { DONE } else { FAILED } }
         if args[0] == "health" { return health(args)? }
         let o = read_order(args)?
         let (status, v) = send(o)?
         let exit = if status == 202 { TROUBLE } else if status != 200 { FAILED } else { exit_of(o, v) }
         if o.json { return if say("${v.encode()}\n") { exit } else { FAILED } }
         let out = show(o.name, v, wall())
-        // Setting a target replaces all of it, so a token that was there before is gone.
         if o.name == "target.set" && !o.args.any({ x => x.0 == "kind" && x.1 == "s3" }) && setting("S0_TARGET_TOKEN").is_none() { out.push("It has no token, because S0_TARGET_TOKEN isn't set.\n") }
         if o.name == "target.drop" && o.dry { out.push("Events that still wait for it would be lost. `s0 target list` shows how many.\n") }
         if o.held { out.push("\nNothing has changed yet. To do it, run the same command with --yes.\n") }
@@ -48,15 +34,11 @@ pub fn run_command(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, s
 
 priv fn exit_of(o: Order, v: std.json.Value) -> u8 { if o.name == "status" && text(v, "health") == "trouble" { TROUBLE } else { DONE } }
 
-/// `false` if nobody took it.
 priv fn say(s: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out(s)).is_ok() }
 priv fn wall() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
 
-// ---- where to and who
-
 priv struct Place { scheme: str, host: str }
 
-/// `http://10.0.0.1:9000` in parts. The port stays in `host`, as the `Host` header has it.
 priv fn read_url(url: str) -> Place fails { Misuse } {
     let bad = Misuse { why: "the server has to look like http://127.0.0.1:9000 or https://s0.example.com" }
     let scheme = if url.starts_with("http://") { "http" } else if url.starts_with("https://") { "https" } else { fail bad.clone() }
@@ -64,7 +46,6 @@ priv fn read_url(url: str) -> Place fails { Misuse } {
     if host.ends_with("/") { host = host[..host.len() - 1].clone() }
     if host.is_empty() || (try http.parse_url("$scheme://$host/")).is_err() { fail bad.clone() }
     for i in 0..host.len() { if host.byte(i) is '/' | '?' | '#' | '@' | ' ' { fail bad.clone() } }
-    // Clients leave out the usual port, and the signature covers what they send.
     let usual = if scheme == "http" { ":80" } else { ":443" }
     if host.ends_with(usual) { host = host[..host.len() - usual.len()].clone() }
     Place { scheme: scheme.clone(), host: std.text.ascii_lower_str(host).clone() }
@@ -77,9 +58,7 @@ priv fn is_here(host: str) -> bool {
     parts.len() == 4 && parts[0] == "127" && parts.all({ p => (std.num.parse_u64(p) ?? 256) <= 255 })
 }
 
-/// `None` if it is empty too.
 priv fn setting(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var_non_empty(name) }
-/// A pair from one source only, so that half of one key never meets half of another.
 priv fn keys() -> auth.Keys needs { std.sys.Env } fails { Misuse } {
     for (a, s) in [("S0_ACCESS_KEY", "S0_SECRET_KEY"), ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")] {
         let access = setting(a)
@@ -90,8 +69,6 @@ priv fn keys() -> auth.Keys needs { std.sys.Env } fails { Misuse } {
     }
     fail Misuse { why: "no key. Set S0_ACCESS_KEY and S0_SECRET_KEY, for example to the root key that the server showed at its first start" }
 }
-
-// ---- asking
 
 priv fn send(o: Order) -> (u32, std.json.Value) needs { base.Outbound, std.sys.Env, std.sys.Clock } fails { Misuse, Trouble } {
     let p = read_url(o.server ?? setting("S0_SERVER") ?? "http://127.0.0.1:9000")?
@@ -114,7 +91,6 @@ priv fn send(o: Order) -> (u32, std.json.Value) needs { base.Outbound, std.sys.E
     }
     let said = std.text.from_utf8_lossy(r.body)
     if r.status == 200 { return (200, std.json.decode_value_bytes(r.body, 16) ?? (fail Trouble { why: "$url gave an answer that isn't JSON. Is it s0?" })) }
-    // A restore answers with its report too while it runs (202), and when it can't go on (409).
     if r.status == 202 || r.status == 409 {
         let v = std.json.decode_value_bytes(r.body, 16) ?? std.json.Value.Null
         if v.get_view("phase").is_some() { return (r.status, move v) }
@@ -122,7 +98,6 @@ priv fn send(o: Order) -> (u32, std.json.Value) needs { base.Outbound, std.sys.E
     fail Trouble { why: refusal(o, r.status, said) }
 }
 
-/// Only what this kind of target uses is sent, so a leftover variable gives no key away.
 priv fn add_target_secrets(mut args: Vec<(str, str)>) needs { std.sys.Env } fails { Misuse } {
     if !args.any({ x => x.0 == "url" && !x.1.is_empty() }) {
         let .Some(url) = setting("S0_TARGET_URL") else { fail Misuse { why: "say where it is with --url, or with S0_TARGET_URL if the address is a secret" } }
@@ -153,7 +128,6 @@ priv fn object(args: Vec<(str, str)>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Why the server said no: `{"error": ".."}` from the cluster, or the XML of S3 from the gateway.
 priv fn refusal(o: Order, status: u32, said: str) -> str {
     let why = text(std.json.Value.parse(said) ?? std.json.Value.Null, "error")
     if !why.is_empty() { return why }
@@ -174,7 +148,6 @@ priv fn between(s: str, from: str, to: str) -> str {
     rest[..b].clone()
 }
 
-/// `s0 health`, for container health checks. It needs no key.
 priv fn health(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, std.sys.Env } fails { Misuse, Trouble } {
     let what = "ready"
     let url = setting("S0_SERVER") ?? "http://127.0.0.1:9000"

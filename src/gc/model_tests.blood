@@ -1,10 +1,4 @@
-/// Two models of the rules, searched to the end. They follow the ones in `docs/spikes`: `Commit.tla` of spike 3
-/// for the race between a late commit and cleanup, and `Reclaim.tla` of spike 11 for garbage and checkpoints.
-/// In both, any step may wait as long as the others like, so clocks need no place in them.
-/// The models are apart from the code: `gc_tests.blood` runs the real actor.
 namespace gc
-
-// ---- One key: late commits, and cleanup
 
 @derive(Copy, Eq, Show)
 priv enum Slip {
@@ -13,9 +7,7 @@ priv enum Slip {
     FenceBeatsCommit, CommitBeatsFence, PartInObject
 }
 
-/// The requests, and at the same time what a log entry says. Fences come after them.
 priv const PUT: u8 = 1
-/// The same PUT, sent again by the client through another gateway.
 priv const AGAIN: u8 = 2
 priv const DELETE: u8 = 3
 priv const PART: u8 = 4
@@ -28,7 +20,6 @@ priv fn session_of(r: u8) -> u8 { if r == PUT || r == PART || r == ABORT { 1 } e
 priv fn bit(n: u8) -> u8 { 1u8 << n }
 priv fn has_blob(r: u8) -> bool { r == PUT || r == AGAIN || r == PART }
 
-/// What the log says up to some entry. A blob has the number of its request.
 @derive(Copy, Eq, Hash, Show)
 priv struct Told { obj: u8, part: u8, up: u8, done: u8, fenced: u8, garbage: u8 }
 priv const OPEN: u8 = 0
@@ -36,13 +27,10 @@ priv const OPEN: u8 = 0
 @derive(Copy, Eq, Hash, Show)
 priv struct Key {
     s: Told
-    /// Entries that only the leader has. A new leader may drop them.
     tail: [u8; 2]
-    /// Blobs written, on disk, and found to be needed by nothing.
     written: u8
     there: u8
     doomed: u8
-    /// Requests sent. They may arrive any number of times.
     sent: u8
     took: u8
     losses: u8
@@ -58,7 +46,6 @@ priv fn junk(t: Told, b: u8) -> Told { if b == 0 { t } else { Told { garbage: t.
 
 priv fn apply(m: Race, t: Told, e: u8) -> Told {
     if e > FENCE {
-        // The session is refused for good, so what it was told may be forgotten.
         let forget: u8 = 0
         for r in 1u8..7 { if session_of(r) == e - FENCE { forget |= bit(r) } }
         return Told { fenced: t.fenced | bit(e - FENCE), done: t.done & ~forget, ..t }
@@ -67,7 +54,6 @@ priv fn apply(m: Race, t: Told, e: u8) -> Told {
     if t.fenced & bit(session_of(e)) != 0 { return if m.slip == .FencedReplyFrees && has_blob(e) { junk(t, e) } else { t } }
     let n = Told { done: t.done | bit(e), ..t }
     if e == PUT || e == AGAIN {
-        // One client request takes effect once.
         if t.done & (bit(PUT) | bit(AGAIN)) != 0 { return junk(n, e) }
         return Told { obj: e, ..junk(n, t.obj) }
     }
@@ -128,7 +114,6 @@ impl verify.Model<Key, Move> for Race {
                 if k.tail[0] == 0 || k.losses == 2 { return .None }
                 .Some(Key { tail: if k.tail[1] == 0 { [0, 0] } else { [k.tail[0], 0] }, losses: k.losses + 1, ..k })
             }
-            // Fence first, then look for references.
             .Judge { b } => {
                 if k.there & bit(b) == 0 || k.doomed & bit(b) != 0 { return .None }
                 let fenced = if m.slip == .FenceInMemory { tentative(m, k).fenced } else { k.s.fenced }
@@ -159,7 +144,6 @@ impl verify.Named<Move> for Race { fn action_name(_m: Self, a: Move) -> str { "$
 
 @derive(Copy, Eq, Hash)
 priv enum Clean { NoGarbage }
-/// The cleaner and the log go on. Clients and gateways may stop for ever.
 @derive(Copy, Eq, Hash)
 priv struct Law { bit: u8 }
 impl verify.Temporal<Key, Move, Clean, Law> for Race {
@@ -198,16 +182,12 @@ test "model: all garbage goes in the end, though gateways may stop for ever" {
     sp.liveness(sp.try_explore(.{ name: "cleanup ends", max_states: .Some(8_000_000) }).space, .{ name: "cleanup ends" })
 }
 
-// ---- Garbage, new leaders and checkpoints
-
 @derive(Copy, Eq, Show)
 priv enum Gap { None, SweepBeforeConfirmed, CompactionForgets, DropAnyCheckpoint, IgnoreCheckpoints, SweptThenLeaderLost }
 
-/// The tables, the garbage they name, and the entry up to which they stand. `at` 0 is no checkpoint.
 @derive(Copy, Eq, Hash, Show)
 priv struct Kept { at: u8, recs: u8, dead: u8 }
 
-/// Entry `n` of the log writes blob `n`, or deletes the key if it has no bit in `puts`. Sets are bits.
 @derive(Copy, Eq, Hash, Show)
 priv struct Shelf { len: u8, puts: u8, sure: u8, recs: u8, dead: u8, gone: u8, list: u8, kept: [Kept; 2], leads: u8, restores: u8 }
 
@@ -221,7 +201,6 @@ priv const LONG: u8 = 4
 priv const NONE_KEPT: Kept = Kept { at: 0, recs: 0, dead: 0 }
 priv fn newest(set: u8) -> u8 { let n: u8 = 0; for i in 1u8..7 { if set & bit(i) != 0 { n = i } }; n }
 priv fn live(s: Shelf, recs: u8) -> u8 { bit(newest(recs)) & s.puts }
-/// A new leader has only what is confirmed, and no list.
 priv fn cut(s: Shelf) -> Shelf { let m = bit(s.sure + 1) - 1; Shelf { len: s.sure, puts: s.puts & m, list: 0, ..s } }
 
 impl verify.Model<Shelf, Act> for Yard {
@@ -265,7 +244,6 @@ impl verify.Model<Shelf, Act> for Yard {
                 for k in s.kept { if k.at != 0 && live(s, k.recs) & bit(b) != 0 && m.gap != .IgnoreCheckpoints { return .None } }
                 .Some(Shelf { gone: s.gone | bit(b), ..s })
             }
-            // Everything is lost but a checkpoint and the confirmed entries after it.
             .Restore { i } => {
                 let k = s.kept[i.to_u64()]
                 if k.at == 0 || s.restores == 1 { return .None }
@@ -313,7 +291,6 @@ test "model: garbage, new leaders, checkpoints and a restore" {
 }
 test "model: every planted mistake about garbage is caught" {
     verify.assert_all_break([gaps(.SweepBeforeConfirmed, "lost"), gaps(.IgnoreCheckpoints, "checkpoint_broken"), gaps(.SweptThenLeaderLost, "reached")])
-    // These lose nothing, but some garbage stays for ever.
     for gap in [Gap.CompactionForgets, .DropAnyCheckpoint] {
         let sp = verify.spec<Yard, Shelf, Act>(Yard { gap })
         let props: Vec<verify.Property<Swept>> = [verify.Property.EventuallyAlways { pred: Swept.AllFreed }]

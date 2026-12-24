@@ -1,50 +1,35 @@
-/// A model of one shard in the log, searched to the end, and the real code against it.
-///
-/// The shard is stored, moved by the cleaner, freed and stored again, in any order, over four segments.
-/// Power can go before or after every sync. The question is always the same: does a start find the shard
-/// exactly when it should? Not in the model: torn records, lists, and the blocks of large shards. The random
-/// runs in `crash_tests.blood` have them.
 namespace disk
 
 const SEGS: u8 = 4
 const RECS: u8 = 3
 
-/// A record. `kind` 0: none, 1: the shard, 2: a freed copy.
-/// For the shard, `a` is its order. For a freed copy, `a` is the segment number and `b` the record there.
+/// `kind` 0: none, 1: the shard, with its order in `a`. 2: a freed copy, with its segment number in `a` and its record
+/// in `b`.
 @derive(Copy, Eq, Hash, Show)
 priv struct R { kind: u8, a: u8, b: u8 }
-/// A segment. `no` 0: free.
 @derive(Copy, Eq, Hash, Show)
 priv struct G { no: u8, n: u8, r: [R; 3] }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Log {
     g: [G; 4]
-    /// The segments that new and moved records go to.
     s: [u8; 2]
     next: u8
     order: u8
     down: bool
-    /// Not on the disk: where the shard is, as segment and record, if anywhere.
     at: Option<(u8, u8)>
-    /// Older copies that are still on the disk: segment number and record.
     old: [(u8, u8); 6]
     victim: Option<u8>
-    /// What was confirmed, and whether something else may be true too, because the power went.
     sure: bool
     maybe: bool
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv enum Act {
-    /// `cut`: it reaches the disk, then the power goes before the answer.
     Store { cut: bool }
     Release { cut: bool }
-    /// The cleaner copies what counts in segment `g`.
     Move { g: u8, cut: bool }
-    /// The cleaner marks the segment it copied as free.
     Empty { cut: bool }
-    /// Stream `s` goes on in segment `to`.
     Turn { s: u8, to: u8 }
     PowerOff
     Start
@@ -68,7 +53,6 @@ priv fn new_log() -> Log {
 }
 
 priv fn room(l: Log, s: u64) -> u8 { RECS - l.g[l.s[s].to_u64()].n }
-/// Adds a record to a stream and says where it went.
 priv fn add_rec(mut l: Log, s: u64, r: R) -> (u8, u8) {
     let g = l.s[s]
     let n = l.g[g.to_u64()].n
@@ -80,7 +64,6 @@ priv fn names(l: Log, no: u8) -> bool { for g in l.g { if g.no == no && no != 0 
 priv fn count_old(l: Log) -> u8 { let n: u8 = 0; for (no, _) in l.old { if no != 0 { n += 1 } }; n }
 priv fn add_old(mut l: Log, no: u8, i: u8) { for k in 0u64..6 { if l.old[k].0 == 0 { l.old[k] = (no, i); return } }; assert false }
 
-/// What a start finds: the newest copy, unless it was freed, and all older copies that nobody freed.
 priv fn started_log(m: One, was: Log) -> Log {
     let l = was
     l.down = false
@@ -105,7 +88,6 @@ priv fn started_log(m: One, was: Log) -> Log {
         if l.at is .Some((h, j)) && l.g[h.to_u64()].no == r.a && j == r.b { l.at = .None }
     } }
     if m.slip is .OldCopiesForgotten { l.old = NO_OLD }
-    // Copies that have a note already don't need another one.
     for k in 0u64..6 { for g in l.g { for r in g.r { if g.no != 0 && r.kind == 2 && l.old[k] == (r.a, r.b) { l.old[k] = (0, 0) } } } }
     if l.at.is_some() == l.sure || l.maybe { l.sure = l.at.is_some(); l.maybe = false }
     l
@@ -147,7 +129,6 @@ impl verify.Model<Log, Act> for One {
                 let .Some((g, i)) = l.at else { return .None }
                 if room(l, 0) < 1 + count_old(l) { return .None }
                 let _ = add_rec(mut l, 0, R { kind: 2, a: l.g[g.to_u64()].no, b: i })
-                // Older copies go too, or one of them would be the newest after this one's segment is reused.
                 for (no, j) in l.old { if no != 0 { let _ = add_rec(mut l, 0, R { kind: 2, a: no, b: j }) } }
                 l.old = NO_OLD
                 if cut { l.maybe = true; l.down = true } else { l.at = .None; l.sure = false }
@@ -155,7 +136,6 @@ impl verify.Model<Log, Act> for One {
             .Move { g, cut } => {
                 if l.victim.is_some() || l.g[g.to_u64()].no == 0 || g == l.s[0] || g == l.s[1] { return .None }
                 let v = l.g[g.to_u64()]
-                // Shards first, then notes, as `step` does.
                 for kind in 1u8..3 { for i in 0u8..v.n {
                     let r = v.r[i.to_u64()]
                     if r.kind != kind { continue }
@@ -200,17 +180,11 @@ test "model: every planted mistake breaks it" {
     ])
 }
 
-// ---- the real code against the model ----
-
-/// Runs all actions so far on a new disk after each one, unless it did that before, with the writer's own steps, so that the model
-/// says which segment is used next. `now` is what the model expects.
-/// Each test takes every `parts`th run of actions, because all of them take longer than one test may. The model walks
-/// in the same order each time, so the parts together leave nothing out.
+/// Each test takes every `parts`th run of actions. The model walks in the same order each time, so nothing is left out.
 priv struct Real { m: One, now: Log, done: Vec<Act>, bad: bool, seen: Set<Vec<Act>>, part: u64, parts: u64 }
 
 priv const PLAIN: Config = Config { capacity: 1048576, segment: 24576, large: 8192 }
 
-/// Goes on with stream `s` in segment `to`, and makes that visible to a start.
 priv fn turn(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, s: u64, to: u32) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
     seal(mut w, s, v, log)?
     w.free.retain { g => g != to }
@@ -220,7 +194,6 @@ priv fn turn(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd, s: u64, to: 
     sync_log(mut w, log)?
 }
 
-/// Does what `a` says, where the model was in `was` before and is in `next` after it.
 priv fn act(c: Cell, was: Log, next: Log, a: Act) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
     let log = std.sys.Fs.open(c.site.log, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move log)
@@ -230,7 +203,6 @@ priv fn act(c: Cell, was: Log, next: Log, a: Act) needs { std.sys.Fs } fails { s
         .Turn { s, to } => Shared.with_mutex(c.w) { mut w => turn(mut w, c.v, log, s.to_u64(), to.to_u32())? },
         .Move { g, .. } => Shared.with_mutex(c.w) { mut w =>
             w.victim = .Some(Victim { seg: g.to_u32(), entries: load(w.site, log, g.to_u64()).entries, next: 0 })
-            // With nothing to copy, the first step would free the segment at once.
             if next.g[next.s[1].to_u64()].n > was.g[was.s[1].to_u64()].n { let _ = step(mut w, c.v, log)? }
         },
         .Empty { .. } => { let _ = Shared.with_mutex(c.w) { mut w => step(mut w, c.v, log)? } }
@@ -238,7 +210,6 @@ priv fn act(c: Cell, was: Log, next: Log, a: Act) needs { std.sys.Fs } fails { s
     }
 }
 
-/// How the disk differs from the model, if it does.
 priv fn differs(c: Cell, l: Log) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let log = std.sys.Fs.open(c.site.log, .Read)?
     defer std.sys.Fs.close_quiet(move log)
@@ -260,7 +231,6 @@ priv fn differs(c: Cell, l: Log) -> Option<str> needs { std.sys.Fs } fails { std
     .None
 }
 
-/// Four segments for the model, and three that stay free, so that nothing is cleaned unasked.
 priv fn prepare(c: Cell) needs { std.sys.Fs } fails { std.sys.IoError, NoRoom } {
     let log = std.sys.Fs.open(c.site.log, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move log)
@@ -289,7 +259,6 @@ priv fn replay(m: One, all: Vec<Act>) -> Option<str> needs { std.sys.Fs, std.sys
         } else if good { good = try { act(c, l, next, a)?; true } catch { std.sys.IoError { .. } => false, NoRoom {} => false } }
         l = next
     }
-    // Without power there is nothing to ask. A start will show what is there.
     let bad: Option<str> = if !good { .Some("a step failed") } else if l.down { .None } else { try { differs(c, l)? } catch { std.sys.IoError { path, .. } => .Some("can't read $path") } }
     Cell.done(move c)
     bad
@@ -316,7 +285,6 @@ priv fn agree(nos: u8, orders: u8, part: u64, parts: u64) needs { std.test.Asser
     sp.conform(space, mut real, .{ name: "log" })
     assert real.seen.len() >= space.states_len() - 1
 }
-// Two more segments, and the shard stored once. Then one more, and stored again after a free.
 test "the real disk does what the model says, on every edge, part 1" { agree(4, 1, 0, 4) }
 test "the real disk does what the model says, on every edge, part 2" { agree(4, 1, 1, 4) }
 test "the real disk does what the model says, on every edge, part 3" { agree(4, 1, 2, 4) }

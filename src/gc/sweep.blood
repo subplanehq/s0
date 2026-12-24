@@ -1,40 +1,24 @@
-/// Orphans: blobs that were written and never committed. No key names them, so only the disks know of them.
-///
-/// ```text
-/// round:  read the book ─► open a session as a mark ─► fence sessions older than a day-old mark ─► write the book
-///         ─► walk the disks over the sessions fenced in earlier rounds ─► write the book
-/// step:   the next stretch of IDs from every disk ─► which are needed? ─► free the rest
-/// ```
-///
-/// Session numbers only rise, so one number says how far everything is fenced, and another how far it is swept.
+/// Orphans: blobs that were written and never committed. First their session is refused for good, and only once that is
+/// confirmed is metadata asked whether anything names them. A session is swept in a later round than it was fenced in, so
+/// that shards on their way have landed. Clocks only choose when to try, so a wrong one loses nothing.
 namespace gc
 
 /// Microseconds between rounds.
 const ROUND: u64 = 21_600_000_000
-/// Milliseconds a gateway has to finish what it began with an old session.
 const GRACE_MS: u64 = 86_400_000
-/// Milliseconds between rounds that look at every blob again, for shards that came back from the dead.
 const FULL_MS: u64 = 2_592_000_000
-/// Shards in one answer of a disk.
 const STRETCH: u32 = 200
 const FENCES: u64 = 64
-/// Microseconds a disk has to answer, and how often it is asked.
 const DISK_WAIT: u64 = 5_000_000
 const TRIES: u64 = 3
-/// Blobs in one question for references.
 const LOOK: u64 = 500
 
-/// Kept as the document `setting/gc`.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Book {
     pub format: u32
-    /// All sessions below are refused for good.
     pub fenced: u64
-    /// No orphans are left below.
     pub swept: u64
-    /// Sessions opened only to know later which ones are older, and when. Oldest first.
     pub marks: Vec<(u64, u64)>
-    /// When every blob was looked at last.
     pub full_ms: u64
 }
 const FORMAT: u32 = 1
@@ -42,18 +26,14 @@ const FORMAT: u32 = 1
 @derive(Copy)
 priv enum Stage { Rest, Read, Mark, Fence, Note, Walk, Judge, Free, Finish }
 
-/// A blob on the stretch at hand.
 priv struct Seen { blob: base.BlobRef, kind: base.BlobKind, owner: Vec<u8>, disks: Vec<u32> }
 
-/// A disk on the walk.
 priv struct Walker { disk: u32, node: u32, tries: u64, ask: u64, over: bool, got: Option<Vec<base.Held>>, more: bool }
 
 pub struct Sweep {
     stage: Stage
     due: u64
-    /// Until it may go on inside a round.
     pause: u64
-    /// Time between rounds, shorter in tests.
     pub every: u64
     pub grace_ms: u64
     pub patience: u64
@@ -61,25 +41,18 @@ pub struct Sweep {
     book_ver: u64
     fences: Vec<u64>
     open: Set<u64>
-    /// A disk was silent or a blob couldn't be freed, so the round doesn't count.
     short: bool
     full: bool
-    /// The walk goes through two ranges: sessions of gateways, then of leaders.
     leaders: bool
     at: base.BlobId
-    /// Where the range ends, this one not included.
     end: base.BlobId
     bound: base.BlobId
-    /// What the book may say is swept, if all goes well.
     swept_to: u64
     walkers: Vec<Walker>
     seen: Vec<Seen>
-    /// How many of `seen` were asked about, and which of them must stay.
     judged: u64
     keep: Set<base.BlobId>
-    /// Disks that said nothing in this round.
     silent: Vec<u32>
-    /// The newest leader whose log piece was seen on a disk.
     piece: u64
     began: u64
     pub rounds: u64
@@ -92,9 +65,8 @@ pub fn Sweep.new() -> Sweep {
         fences: [], open: Set.new(), short: false, full: false, leaders: false, at: NO_BLOB, end: NO_BLOB, bound: NO_BLOB, swept_to: 0, walkers: [], seen: [], judged: 0, keep: Set.new(), silent: [], piece: 0, began: 0, rounds: 0 }
 }
 
-/// Every session number from `from` on and below `to`. Both parts of a number only rise: the restore generation
-/// above, a counter below. After a restore the counter goes on, so the old generation may have used any of them.
-/// The counter starts at 1. Session 0 is s0's own work, the book included, and must never be fenced.
+/// Both parts of a number only rise: the restore generation above, a counter below. After a restore the counter goes on,
+/// so the old generation may have used any of them. Session 0 is s0's own work and must never be fenced.
 pub fn sessions(from: u64, to: u64) -> Vec<u64> {
     let low = (1u64 << 40) - 1
     let out: Vec<u64> = []
@@ -109,7 +81,6 @@ priv fn to_meta(mut a: Gc, now: base.Now, r: base.MetaReq, mut out: base.Out) {
     let _ = a.sweep.open.insert(id)
 }
 
-/// Ends the round without a result.
 priv fn drop_round(mut a: Gc, now: base.Now, wait: u64) {
     a.sweep.stage = .Rest
     a.sweep.due = now.mono + wait
@@ -122,7 +93,6 @@ priv fn drop_round(mut a: Gc, now: base.Now, wait: u64) {
 priv fn sweep_time(mut a: Gc, now: base.Now, mut out: base.Out) {
     match a.sweep.stage {
         .Rest => {
-            // Without disks there is nothing to walk.
             if now.mono < a.sweep.due || a.state.disks.is_empty() || held_back(a) { return }
             a.sweep.stage = .Read
             a.sweep.short = false
@@ -183,7 +153,6 @@ priv fn on_meta(mut a: Gc, now: base.Now, r: base.MetaRsp, mut out: base.Out) {
             a.sweep.book_ver = 0
             for d in docs {
                 let b = base.decode<Book>(d.body) catch { std.Malformed { .. } => return drop_round(mut a, now, a.sweep.every) }
-                // Written by a later release.
                 if b.format != FORMAT { return drop_round(mut a, now, a.sweep.every) }
                 a.sweep.book = b.clone()
                 a.sweep.book_ver = d.ver
@@ -193,7 +162,6 @@ priv fn on_meta(mut a: Gc, now: base.Now, r: base.MetaRsp, mut out: base.Out) {
         }
         .Mark => {
             let .Session { n } = r else { return drop_round(mut a, now, PAUSE * 60) }
-            // What was fenced before this round is swept in it.
             a.sweep.full = now.wall > a.sweep.book.full_ms + FULL_MS
             let from = if a.sweep.full { 0 } else { a.sweep.book.swept }
             a.sweep.at = if from == 0 { NO_BLOB } else { base.BlobId { session: from - 1, seq: std.u64.MAX } }
@@ -213,7 +181,6 @@ priv fn on_meta(mut a: Gc, now: base.Now, r: base.MetaRsp, mut out: base.Out) {
         }
         .Fence => fence(mut a, now, mut out),
         .Note => {
-            // The next write of the book needs its new version.
             if r is .Done { .. } { to_meta(mut a, now, .GetDoc { space: "setting", name: "gc" }, mut out); return }
             let .Docs { docs, .. } = r else { return drop_round(mut a, now, PAUSE * 60) }
             if docs.len() != 1 { return drop_round(mut a, now, PAUSE * 60) }
@@ -236,7 +203,7 @@ priv fn on_meta(mut a: Gc, now: base.Now, r: base.MetaRsp, mut out: base.Out) {
     }
 }
 
-/// Refuses old sessions for good, whatever still arrives from them. The book says so only once all of it is confirmed.
+/// The book says so only once all of it is confirmed.
 priv fn fence(mut a: Gc, now: base.Now, mut out: base.Out) {
     while !a.sweep.fences.is_empty() && a.sweep.open.len() < FENCES {
         let session = a.sweep.fences.pop() ?? 0
@@ -246,8 +213,6 @@ priv fn fence(mut a: Gc, now: base.Now, mut out: base.Out) {
     a.sweep.stage = .Note
     save(mut a, now, mut out)
 }
-
-// ---- The walk
 
 priv fn ask_disk(mut a: Gc, now: base.Now, i: u64, mut out: base.Out) {
     let w = a.sweep.walkers[i].clone()
@@ -262,7 +227,6 @@ priv fn ask_disk(mut a: Gc, now: base.Now, i: u64, mut out: base.Out) {
     a.sweep.walkers[i].tries += 1
 }
 
-/// Asks every disk for its next IDs.
 priv fn stretch(mut a: Gc, now: base.Now, mut out: base.Out) {
     a.sweep.stage = .Walk
     a.sweep.began = now.mono
@@ -288,7 +252,6 @@ priv fn next_range(mut a: Gc, now: base.Now, mut out: base.Out) {
     }
     a.sweep.stage = .Finish
     if a.sweep.short { a.sweep.rounds += 1; drop_round(mut a, now, a.sweep.every); return }
-    // Fenced in an earlier round, and now without orphans.
     a.sweep.book.swept = a.sweep.swept_to
     if a.sweep.full { a.sweep.book.full_ms = now.wall }
     save(mut a, now, mut out)
@@ -304,7 +267,6 @@ priv fn on_disk(mut a: Gc, now: base.Now, id: u64, r: base.DiskRsp, mut out: bas
     for i in 0..a.sweep.walkers.len() {
         if a.sweep.walkers[i].ask != id { continue }
         match r {
-            // An empty answer that isn't the last one would never end.
             .Holds { shards, more } if !(more && shards.is_empty()) => {
                 a.sweep.walkers[i].got = .Some(shards.clone())
                 a.sweep.walkers[i].more = more
@@ -315,7 +277,6 @@ priv fn on_disk(mut a: Gc, now: base.Now, id: u64, r: base.DiskRsp, mut out: bas
     walked(mut a, now, mut out)
 }
 
-/// Once every disk has answered: looks at the IDs up to where all of them have told everything.
 priv fn walked(mut a: Gc, now: base.Now, mut out: base.Out) {
     for w in a.sweep.walkers { if w.got.is_none() && !w.over { return } }
     let bound = a.sweep.end
@@ -339,7 +300,6 @@ priv fn walked(mut a: Gc, now: base.Now, mut out: base.Out) {
     judge(mut a, now, mut out)
 }
 
-/// Whether this blob could still become part of something, so that nobody may even ask.
 priv fn unfinished(a: Gc, s: Seen) -> bool {
     if s.blob.id.session < base.LEADER_SESSION || (s.kind is .Piece) || a.flaw == .AnyTerm { return false }
     // A table, pack or checkpoint is written first and named later. That can't happen any more once a newer leader
@@ -347,7 +307,6 @@ priv fn unfinished(a: Gc, s: Seen) -> bool {
     s.blob.id.session >= a.sweep.piece
 }
 
-/// Asks which of the blobs seen are needed, some at a time, and frees the others once it knows all.
 priv fn judge(mut a: Gc, now: base.Now, mut out: base.Out) {
     let blobs: Vec<(base.BlobId, Vec<u8>)> = []
     while a.sweep.judged < a.sweep.seen.len() && blobs.len() < LOOK {
@@ -385,7 +344,6 @@ priv fn free(mut a: Gc, now: base.Now, mut out: base.Out) {
 
 priv fn freed(mut a: Gc, now: base.Now) { if a.sweep.open.is_empty() { step_on(mut a, now) } }
 
-/// To the next stretch, after a break nine times as long as this one took.
 priv fn step_on(mut a: Gc, now: base.Now) {
     a.sweep.stage = .Walk
     a.sweep.walkers = []
