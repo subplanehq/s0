@@ -166,8 +166,6 @@ priv fn one_life(s: Settings, ring: crypt.Ring, bad: Vec<Bad>) -> Option<u8> nee
         std.sys.Stdio.eprintln(if lost.is_some() { LOST } else { "s0: a restore has ended the cluster that this machine knows. It waits for the restored one" })
         if !root.given { std.sys.Stdio.eprintln("s0: until then this key is for commands only:\n${root.notice}") }
     }
-    let drives = open_drives(s, disks)?
-    make_ready(s.data)?
 
     let c = control.Control.resume(base.at(node, .Control), saved.state.clone(), saved.at, seed_of_life()?)
     c.mix(std.sys.Random.bytes(32)?)
@@ -187,10 +185,13 @@ priv fn one_life(s: Settings, ring: crypt.Ring, bad: Vec<Bad>) -> Option<u8> nee
     let seats = Seats { node, gates: s.gates, blobs_at_gates: true, disks: disks.clone(), linked: !s.internal.is_empty() }
     let m = meta.Meta.new(base.at(node, .Meta), seed_of_life()?)
     let cluster: Option<(base.Cluster, Links)> = .Some((saved.state.clone(), Links { seed: seed.clone(), secret: if s.bootstrap.is_empty() { [] } else { list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? }, root: if shut { .Some(root.docs.clone()) } else { .None } }))
+    // Both read all they have, so side by side.
+    let (drives, opened) = all { open_drives(s, disks)?, open_voter(s, vote)? }
+    make_ready(s.data)?
     provide { disk.Drives.Live(move drives) } {
-        if vote is .Some(v) {
-            let (w, found) = open_log(s.data[v.log], s.data[v.note])?
+        if vote is .Some(v) && move opened is .Some((w, found)) {
             let r: Option<raft.Raft> = if shut { .None } else { .Some(raft.Raft.new(v.voter, found, saved.state, seed_of_life()?)) }
+            let base.Found { .. } = move found
             let store = DiskStore.new(move m, move r, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, lost, disks)
             store.life.day_ms = s.day_ms
             store.offered = offers.clone()
@@ -281,7 +282,11 @@ priv fn open_log(log: str, note: str) -> (wal.Wal, base.Found) needs { std.sys.F
     try { wal.open(std.path.join(log, "log"), std.path.join(note, "note"))? } catch { std.sys.IoError { kind: .Invalid, path } => fail BadSetting { why: path.clone() }, _ => ? }
 }
 
-priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError } {
+priv fn open_voter(s: Settings, vote: Option<Vote>) -> Option<(wal.Wal, base.Found)> needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    if vote is .Some(v) { .Some(open_log(s.data[v.log], s.data[v.note])?) } else { .None }
+}
+
+priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Fs, std.sys.Random, disk.Volume } fails { BadSetting, std.sys.IoError } {
     let drives: Vec<disk.Disk> = []
     for i in 0..disks.len() {
         let dir = std.path.join(s.data[i], "shards")

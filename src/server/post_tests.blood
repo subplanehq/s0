@@ -1,0 +1,152 @@
+namespace server
+
+@derive(Copy, Eq, Show)
+priv enum Slip { None, AsksFirst, ClearsLast, SleepsLate }
+
+@derive(Copy)
+priv struct Box { slip: Slip }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Owner { Lie, Look, Sleep, Rise, Peek, First, Second }
+
+/// `at` counts the steps of each sender's current mail, `left` the mails to go.
+@derive(Copy, Eq, Hash, Show)
+priv struct Room { mail: u8 = 0, full: bool = false, asleep: bool = false, bell: bool = false, owner: Owner = .Lie, at: [u8; 2] = [0, 0], left: [u8; 2] = [2, 2], saw: [bool; 2] = [false, false] }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Step { Send { i: u8 }, Own }
+
+impl verify.Model<Room, Step> for Box {
+    fn init(m: Box, mut out: Vec<Room>) { let _ = m.slip; out.push(Room {}) }
+    fn actions(m: Box, s: Room, mut out: Vec<Step>) {
+        let _ = (m.slip, s.mail)
+        for a in [Step.Send { i: 0 }, Step.Send { i: 1 }, Step.Own] { out.push(a) }
+    }
+    fn step(m: Box, s: Room, a: Step) -> Option<Room> {
+        let n = s
+        match a {
+            .Send { i } => {
+                if s.left[i] == 0 { return .None }
+                let look = if m.slip is .AsksFirst { 1u8 } else { 2 }
+                if s.at[i] == 0 { n.mail += 1 } else if s.at[i] == look { n.saw[i] = s.asleep } else if s.at[i] < 3 { n.full = true } else { if s.saw[i] { n.bell = true }; n.left[i] -= 1 }
+                n.at[i] = (s.at[i] + 1) % 4
+            }
+            .Own => match s.owner {
+                .Lie => { n.asleep = !(m.slip is .SleepsLate); n.owner = .Look }
+                .Look => { n.owner = if s.full { .Rise } else { .Sleep }; if s.full { n.bell = false } }
+                .Sleep => { n.asleep = true; if !s.bell { return if s.asleep { .None } else { .Some(n) } }; n.bell = false; n.owner = .Rise }
+                .Rise => { n.asleep = false; n.owner = .Peek }
+                .Peek => n.owner = if s.full { .First } else { .Lie },
+                .First => { if m.slip is .ClearsLast { n.mail = 0 } else { n.full = false }; n.owner = .Second }
+                .Second => { if m.slip is .ClearsLast { n.full = false } else { n.mail = 0 }; n.owner = .Lie }
+            },
+        }
+        .Some(n)
+    }
+    fn check(m: Box, s: Room, mut broken: Vec<verify.FailureId>) {
+        let _ = m.slip
+        if s.left == [0u8, 0] && s.owner is .Sleep && s.asleep && !s.bell && s.mail > 0 { broken.push(verify.FailureId.invariant("mail", verify.FailureKind.Custom("sleeps_on_mail"))) }
+    }
+}
+
+priv fn verdict(slip: Slip) -> verify.Proof<Step> { verify.spec<Box, Room, Step>(Box { slip }).try_explore(.{ name: std.text.show(slip) }).verdict }
+
+test "nobody sleeps while mail waits" { verdict(.None).assert_proved() }
+test "the model notices each step in the wrong order" {
+    for slip in [Slip.AsksFirst, Slip.ClearsLast, Slip.SleepsLate] { verify.breaks("$slip", verdict(slip), .{ op: .Some("mail") }).assert_caught() }
+}
+
+priv fn ask(id: u64, class: base.Class) -> base.Mail { base.Mail { from: base.at(0, .Blob), to: base.at_lane(0, .Disk, 1), id, class, msg: .DiskReq { r: .Stat } } }
+
+/// Leaves only the poller of the first reader in `polls`.
+priv fn open_post(move seats: Seats, polls: std.sync.Channel<std.sys.Poller>) -> Post needs { std.sys.Poll } {
+    let wakers = Vec.new_linear<std.sys.Waker>()
+    let _: Result<(), std.sys.IoError> = try {
+        for i in 0..seats.count() {
+            let poll = open_poll(mut wakers)?
+            if i == seats.reader(0, 0) { let _ = polls.try_send(move poll) } else { std.sys.Poll.close(mut poll)? }
+        }
+    }
+    Post.new(move seats, move wakers)
+}
+
+priv const ROUNDS: u64 = 20000
+
+priv fn hear(post: Post, seat: u64, polls: std.sync.Channel<std.sys.Poller>, heard: std.sync.Atomic<u64>) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Ok(poll) = polls.try_recv() else { return false }
+    defer std.sys.Poll.close(mut poll)?
+    let events: Vec<std.sys.PollEvent> = []
+    let todo: Vec<base.Mail> = []
+    let next: [u64; 2] = [0, 0]
+    while next != [ROUNDS, ROUNDS] {
+        let began = std.sys.Clock.now()
+        post.wait(seat, mut poll, mut events, .Some(3_000_000_000))?
+        post.collect(seat, mut todo)
+        if std.sys.Clock.now() - began >= 3_000_000_000 { return false }
+        for m in std.mem.take(mut todo) {
+            let i = m.id >> 32
+            if m.id & 0xffff_ffff != next[i] { return false }
+            next[i] += 1
+        }
+        heard.store(next[0] | next[1] << 32, .SeqCst)
+    }
+    true
+}
+
+test "mail arrives once, in order and in time, however two senders and a sleeping owner meet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
+        let seat = seats.reader(0, 0)
+        let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
+        let post = open_post(move seats, polls)
+        let heard = std.sync.Atomic.new(0u64)
+        let fine = std.sync.Atomic.new(false)
+        std.tasks.parallel_for(3) { i =>
+            if i == 2 {
+                fine.store((try hear(post, seat, polls, heard)).ok() ?? false, .SeqCst)
+                post.store_closed()
+            } else {
+                for n in 0..ROUNDS {
+                    post.put(seat, ask(i << 32 | n, .Read))
+                    // So that the owner falls asleep often.
+                    while n % 4 == i && (heard.load(.SeqCst) >> (32 * i)) & 0xffff_ffff <= n && post.is_store_open() { }
+                }
+            }
+        }
+        assert fine.load(.SeqCst)
+        let _ = std.sync.Atomic.into_inner(move fine)
+        let _ = std.sync.Atomic.into_inner(move heard)
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+    }
+}
+
+priv fn work(post: Post, seat: u64, polls: std.sync.Channel<std.sys.Poller>) needs { std.sys.Poll, base.Drives, base.LogStore } {
+    let .Ok(poll) = polls.try_recv() else { return }
+    let _ = try run_worker(post, seat, mut poll, .Read { disk: 1 })
+    let _ = try std.sys.Poll.close(mut poll)
+}
+priv fn answers(post: Post) -> Vec<u64> needs { std.sys.Clock } {
+    let came: Vec<base.Mail> = []
+    let until = std.sys.Clock.now() + 3_000_000_000
+    while came.len() < 3 && std.sys.Clock.now() < until { post.collect(0, mut came) }
+    came.map({ m => m.id })
+}
+priv fn note_ids(into: std.sync.Mutex<Vec<u64>>, ids: Vec<u64>) { into.with { mut x => x.append_move(ids.clone()) } }
+
+test "a client's read goes before the background reads that came earlier" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None } {
+        let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
+        let seat = seats.reader(0, 0)
+        let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
+        let post = open_post(move seats, polls)
+        for m in [ask(1, .Background), ask(2, .Background), ask(3, .Read)] { post.put(seat, m) }
+        let order = std.sync.Mutex.new<Vec<u64>>([])
+        std.tasks.parallel_for(2) { i =>
+            if i == 0 { work(post, seat, polls) } else { note_ids(order, answers(post)); post.store_closed() }
+        }
+        assert std.sync.Mutex.into_inner(move order) == [3u64, 1, 2]
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+    }
+}
