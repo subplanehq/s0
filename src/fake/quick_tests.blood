@@ -1,0 +1,61 @@
+namespace fake
+
+priv fn said(r: Result<std.sim.SimOut, std.sys.IoError>) -> str {
+    match r {
+        .Err(e) => "$e",
+        .Ok(.Bytes { bytes }) => "$bytes",
+        .Ok(.Fd { raw }) => "fd $raw",
+        .Ok(.Flag { yes }) => "$yes",
+        .Ok(.Cut { edges, hit }) => "$edges $hit",
+        .Ok(_) => "",
+    }
+}
+priv fn whole(fs: std.sim.SimFs) -> str {
+    "${fs.live.files} ${fs.disk.files} ${fs.synced} ${fs.files_by_id} ${fs.ino} ${fs.disk_ino} ${fs.edges} ${fs.ops} ${fs.read_ops} ${fs.write_ops} ${fs.cut_hit}"
+}
+
+test "the quick disk is the disk of std, on every path" (seed: u64) {
+    let quick: u64 = 0
+    for round in 0u64..40 {
+        let t = std.rand.seeded(seed * 1000 + round)
+        let a = QuickFs.new()
+        let b = QuickFs.new()
+        let fds: Vec<i32> = []
+        for step in 0u64..150 {
+            let name = "/d/f${t.below(4)}"
+            let fd: i32 = if fds.is_empty() { 3 } else { fds[t.below(fds.len())] }
+            let op: std.sim.SimOp = match t.below(24) {
+                0 | 1 => .Open { path: name, how: [std.sys.OpenHow.ReadWriteCreate, .ReadWriteCreate, .Read, .ReadWriteCreateTrunc, .Append, .Truncate][t.below(6)] },
+                2 => .MakeDirAll { path: "/d" },
+                3 => .Rename { from: name, to: "/d/f${t.below(4)}" },
+                4 => .Remove { path: name },
+                5 => .Truncate { fd, len: t.below(300) },
+                6 => .Open { path: "/d", how: .Read },
+                7 => if t.below(3) == 0 { .ReadSome { fd } } else { .Close { fd } },
+                8 => .WriteFd { fd, bytes: [t.below(256).to_u8(); 9].to_vec() },
+                9 => .Link { from: name, to: "/d/f${t.below(4)}" },
+                10 => if t.below(3) == 0 { .Cut { at: t.below(60), before: t.below(2) == 0 } } else { .CutState },
+                11 => .Write { path: name, bytes: [7u8; 20].to_vec() },
+                12 => if t.below(8) == 0 { .RemoveTree { path: "/d" } } else { .Resolve { path: name } },
+                13 | 14 => .ReadAt { fd, at: t.below(300), len: t.below(100) },
+                15 | 16 | 17 | 18 => .Sync { fd },
+                _ => .WriteAt { fd, at: t.below(260), bytes: [t.below(256).to_u8(); 40][0..t.below(40)].to_vec() },
+            }
+            if step == 0 { op = .MakeDirAll { path: "/d" } }
+            if t.below(60) == 0 {
+                let cut = t.next()
+                a.crash(cut)
+                std.sim.sim_fs_crash(mut b.fs, cut)
+                let _ = (try a.run(.Cut { at: 0, before: false }), try std.sim.sim_fs_run(mut b.fs, .Cut { at: 0, before: false }))
+                fds = []
+            }
+            if op is .Sync { fd } && opened(a.fs, fd) is .Some((id, false, _)) && a.fresh.contains(id) { quick += 1 }
+            let x = try a.run(op)
+            let y = try std.sim.sim_fs_run(mut b.fs, op)
+            if x is .Ok(.Fd { raw }) { fds.push(raw) }
+            assert said(x) == said(y)
+            assert whole(a.fs) == whole(b.fs)
+        }
+    }
+    assert quick > 20
+}

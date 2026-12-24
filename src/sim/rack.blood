@@ -8,11 +8,10 @@ pub enum Lie {
     SyncFails
 }
 
-priv struct Shelf { fs: std.sim.SimFs, lie: Lie, under: str, after: u64, told: bool, paths: Map<i32, str> }
+priv struct Shelf { fs: fake.QuickFs, lie: Lie, under: str, after: u64, told: bool, paths: Map<i32, str> }
 priv struct RackState { shelves: Vec<Shelf>, at: u64, dice: u64, sloppy: bool }
 
-priv fn blank_fs() -> std.sim.SimFs { std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }) }
-priv fn blank_shelf() -> Shelf { Shelf { fs: blank_fs(), lie: .Honest, under: "", after: 0, told: false, paths: Map.new() } }
+priv fn blank_shelf() -> Shelf { Shelf { fs: fake.QuickFs.new(), lie: .Honest, under: "", after: 0, told: false, paths: Map.new() } }
 
 pub shareable service Rack {
     fn reset(machines: u64, seed: u64);
@@ -39,7 +38,7 @@ priv fn rack_run(mut r: RackState, op: std.sim.SimOp) -> std.sim.SimOut fails { 
             if r.shelves[s].after > 0 { r.shelves[s].after -= 1 }
             else {
                 r.shelves[s].told = true
-                if r.shelves[s].lie is .Torn { let _ = std.sim.sim_fs_run(mut r.shelves[s].fs, .WriteAt { fd, at, bytes: bytes.slice(0, bytes.len() / 2) })? }
+                if r.shelves[s].lie is .Torn { let _ = r.shelves[s].fs.run(.WriteAt { fd, at, bytes: bytes.slice(0, bytes.len() / 2) })? }
                 return .Done
             }
         }
@@ -51,16 +50,16 @@ priv fn rack_run(mut r: RackState, op: std.sim.SimOp) -> std.sim.SimOut fails { 
             else { r.shelves[s].told = true; fail std.sys.io_of(std.os.EIO, path) }
         }
     }
-    let out = std.sim.sim_fs_run(mut r.shelves[s].fs, op)?
+    let out = r.shelves[s].fs.run(op)?
     if op is .Open { path, .. } && out is .Fd { raw } { r.shelves[s].paths.insert(raw, path.clone()) }
     out
 }
 
 priv fn files(mut s: Shelf, under: str) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = []
-    for k in s.fs.disk.files.keys() {
+    for k in s.fs.fs.disk.files.keys() {
         if !k.starts_with(under) { continue }
-        if s.fs.disk.files.get_view(k) is .Some(b) && b.len() > 0 { out.push((k.clone(), b.len())) }
+        if s.fs.fs.disk.files.get_view(k) is .Some(b) && b.len() > 0 { out.push((k.clone(), b.len())) }
     }
     out
 }
@@ -75,13 +74,13 @@ priv fn rack_rot(mut r: RackState, under: str, pick: u64) -> bool {
     for f in all {
         if at >= f.1 { at -= f.1; continue }
         let ok = try {
-            let .Fd { raw } = std.sim.sim_fs_run(mut r.shelves[s].fs, .Open { path: f.0.clone(), how: .ReadWrite })? else { return false }
-            let got = std.sim.sim_fs_run(mut r.shelves[s].fs, .ReadAt { fd: raw, at, len: 1 })?
+            let .Fd { raw } = r.shelves[s].fs.run(.Open { path: f.0.clone(), how: .ReadWrite })? else { return false }
+            let got = r.shelves[s].fs.run(.ReadAt { fd: raw, at, len: 1 })?
             if got is .Bytes { bytes } && !bytes.is_empty() {
-                let _ = std.sim.sim_fs_run(mut r.shelves[s].fs, .WriteAt { fd: raw, at, bytes: [bytes[0] ^ 16] })?
-                let _ = std.sim.sim_fs_run(mut r.shelves[s].fs, .Sync { fd: raw })?
+                let _ = r.shelves[s].fs.run(.WriteAt { fd: raw, at, bytes: [bytes[0] ^ 16] })?
+                let _ = r.shelves[s].fs.run(.Sync { fd: raw })?
             }
-            let _ = std.sim.sim_fs_run(mut r.shelves[s].fs, .Close { fd: raw })?
+            let _ = r.shelves[s].fs.run(.Close { fd: raw })?
             true
         } catch { std.sys.IoError { .. } => false }
         return ok
@@ -102,13 +101,13 @@ pub layer Rack.Live(): Rack {
     }
     fn turn(machine: u64) { Shared.with_mutex(s) { mut r => { r.at = machine } } }
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } { Shared.with_mutex(s) { mut r => rack_run(mut r, op)? } }
-    fn cut(at: u64, before: bool) { Shared.with_mutex(s) { mut r => { let n = r.at; let _ = try std.sim.sim_fs_run(mut r.shelves[n].fs, .Cut { at, before }) } } }
-    fn is_cut() -> bool { Shared.with_mutex(s) { mut r => r.shelves[r.at].fs.cut_hit } }
+    fn cut(at: u64, before: bool) { Shared.with_mutex(s) { mut r => { let n = r.at; let _ = try r.shelves[n].fs.run(.Cut { at, before }) } } }
+    fn is_cut() -> bool { Shared.with_mutex(s) { mut r => r.shelves[r.at].fs.fs.cut_hit } }
     fn crash(seed: u64) {
         Shared.with_mutex(s) { mut r =>
             let n = r.at
-            std.sim.sim_fs_crash(mut r.shelves[n].fs, seed)
-            let _ = try std.sim.sim_fs_run(mut r.shelves[n].fs, .Cut { at: 0, before: false })
+            r.shelves[n].fs.crash(seed)
+            let _ = try r.shelves[n].fs.run(.Cut { at: 0, before: false })
             r.shelves[n].paths = Map.new()
         }
     }
@@ -117,7 +116,7 @@ pub layer Rack.Live(): Rack {
     }
     fn told() -> bool { Shared.with_mutex(s) { mut r => r.shelves[r.at].told } }
     fn rot(under: str, pick: u64) -> bool { Shared.with_mutex(s) { mut r => rack_rot(mut r, under, pick) } }
-    fn wipe(under: str) { Shared.with_mutex(s) { mut r => { let n = r.at; let _ = try std.sim.sim_fs_run(mut r.shelves[n].fs, .RemoveTree { path: under.clone() }); std.sim.sim_fs_crash(mut r.shelves[n].fs, 1) } } }
+    fn wipe(under: str) { Shared.with_mutex(s) { mut r => { let n = r.at; let _ = try r.shelves[n].fs.run(.RemoveTree { path: under.clone() }); r.shelves[n].fs.crash(1) } } }
     fn sloppy(on: bool) { Shared.with_mutex(s) { mut r => { r.sloppy = on } } }
     fn noise(n: u64) -> Vec<u8> { Shared.with_mutex(s) { mut r => { r.dice = mix(r.dice); std.rand.stream_bytes(r.dice, n) } } }
 }
