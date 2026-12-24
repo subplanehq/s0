@@ -269,6 +269,83 @@ test "blobs and the log can be written while machines are down" {
     } }
 }
 
+/// What the best group that takes writes without some machines can promise for the log: 2 it outlives all voters'
+/// disks, 1 all logs, 0 neither. Beside it, what the disks allow at all: one copy off those disks.
+priv fn log_without(c: base.Cluster, down: Vec<u32>, m: u32) -> (u64, u64) {
+    let votes: Vec<u32> = []
+    let logs: Vec<u32> = []
+    for v in c.voters { votes.push(v.log_disk); votes.push(v.note_disk); logs.push(v.log_disk) }
+    let best: u64 = 0
+    for g in c.groups {
+        let there: Vec<bool> = []
+        for d in g.disks { there.push(!down.contains(c.node_of(d))) }
+        if !safe(c, g.code, g.disks, there, m) { continue }
+        let set = avoids(c.voters, g)
+        let off: u64 = 0
+        for i in 0..g.disks.len() { if there[i] && !set.contains(g.disks[i]) { off += 1 } }
+        if set.is_empty() || off < g.code.data() { continue }
+        best = std.num.max(best, if set.len() == votes.len() { 2 } else { 1 })
+    }
+    let can: u64 = 0
+    for d in c.disks {
+        if down.contains(d.node) || logs.contains(d.id) { continue }
+        can = std.num.max(can, if votes.contains(d.id) { 1 } else { 2 })
+    }
+    (best, can)
+}
+/// Every set of up to `m` machines, each once.
+priv fn sets(n: u32, m: u32) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = [[]]
+    let last: Vec<Vec<u32>> = [[]]
+    for _ in 0..m {
+        let more: Vec<Vec<u32>> = []
+        for x in last { for h in (if x.is_empty() { 0 } else { x[x.len() - 1] + 1 })..n { let y = x.clone(); y.push(h); more.push(move y) } }
+        for y in more { out.push(y.clone()) }
+        last = move more
+    }
+    out
+}
+priv fn with_voters(per: Vec<u32>) -> base.Cluster {
+    let c = base.Cluster.empty()
+    // From 5 to 6 machines a higher promise can cost space.
+    apply(mut c, .Setting { name: "promise", value: "3" })
+    for n in 0..per.len() { add(mut c, n.to_u32(), "", per[n], 1 << 40) }
+    let p = plan_with(c, few([], .None))
+    let _ = publish(mut c, p, [])
+    arrive(mut c)
+    apply(mut c, .SetPromise { m: p.promise })
+    set_voters(mut c, choose_voters(c, [], p.voters))
+    c
+}
+test "the log outlives all its disks on small clusters, whichever machines are down" {
+    // Machines with one disk each, and how many of the sets of silent machines leave only disks that hold a log.
+    let bare: Vec<(u32, u64)> = []
+    for n in 3u32..13u32 { for d in 1u32..5u32 {
+        let c = with_voters(Vec.filled(n.to_u64(), d))
+        assert c.promise == promise_of(n.to_u64())
+        let none: u64 = 0
+        for down in sets(n, c.promise) {
+            let (got, can) = log_without(c, down, c.promise)
+            // As good as the disks allow. With two disks or more on each machine, that is never nothing.
+            assert (n, d, down.clone(), got) == (n, d, down.clone(), can) && (d == 1 || got > 0)
+            if got == 0 { none += 1 }
+        }
+        if none > 0 { bare.push((n, none)) }
+        assert log_outlives(c) == .Some(n > 3 || d > 1)
+    } }
+    // Only these can't have both. 3 machines never, 4 without the one that doesn't vote, 6 and 7 likewise.
+    assert bare == [(3, 4), (4, 1), (6, 6), (7, 1)]
+}
+test "the log outlives all its disks on machines with different numbers of disks" {
+    verify.property(.{ name: "uneven", trials: 60 }) { mut t =>
+        let per: Vec<u32> = []
+        for _ in 0..t.uint_span(3, 9) { per.push(t.uint_span(1, 4).to_u32()) }
+        let c = with_voters(per)
+        for down in sets(per.len().to_u32(), c.promise) { let (got, can) = log_without(c, down, c.promise); if got != can { return false } }
+        true
+    }
+}
+
 test "64 machines with 12 disks each" {
     let c = example(63, 12)
     add(mut c, 63, "", 12, 1 << 40)
