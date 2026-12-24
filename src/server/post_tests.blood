@@ -150,3 +150,46 @@ test "a client's read goes before the background reads that came earlier" {
         Post.close(move post)
     }
 }
+
+test "no read waits while a reader of its disk sleeps, and all other mail goes to its one seat" {
+    provide { std.sys.Host } {
+        let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1, 2], linked: false }
+        let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
+        let post = open_post(move seats, polls)
+        let id: u64 = 0
+        for round in 0..200 {
+            let free: Vec<bool> = []
+            for i in 0..post.boxes.len() { free.push(std.hash.mix64(round * 64 + i) % 3 == 0); post.sleeps(i, free[i]) }
+            let away: Vec<base.Mail> = []
+            let want: Vec<(u64, u64)> = []
+            for k in 0..std.hash.mix64(round) % 9 {
+                id += 1
+                let disk = 1 + (std.hash.mix64(id) % 2).to_u32()
+                let read = k % 3 != 2
+                let r = if read { base.DiskReq.Read { id: base.BlobId { session: 1, seq: id }, shard: 0, off: 0, len: 1 } } else { base.DiskReq.Free { ids: [] } }
+                away.push(base.Mail { from: base.at(0, .Blob), to: base.at_lane(0, .Disk, disk), id, class: .Read, msg: .DiskReq { r } })
+                want.push((id, if read { post.seats.reader(disk.to_u64() - 1, 0) } else { post.seats.writer(disk.to_u64() - 1) }))
+            }
+            post.deliver(mut away)
+            let counts: Vec<u64> = []
+            for i in 0..post.boxes.len() {
+                let got: Vec<base.Mail> = []
+                post.collect(i, mut got)
+                counts.push(got.len())
+                for m in got {
+                    let .Some((_, seat)) = want.find({ w => w.0 == m.id }) else { assert false; return }
+                    want.retain({ w => w.0 != m.id })
+                    let own = post.seats.of(m)
+                    assert i == own.unwrap_or(0) || (post.seats.readers_of(i) == .Some(seat) && free[i])
+                }
+            }
+            assert want.is_empty()
+            for i in 0..counts.len() {
+                let .Some(first) = post.seats.readers_of(i) else { continue }
+                if free[i] && counts[i] == 0 { for j in first..first + READERS { assert counts[j] <= if free[j] { 1 } else { 0 } } }
+            }
+        }
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+    }
+}
