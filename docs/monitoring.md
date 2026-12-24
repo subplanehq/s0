@@ -42,6 +42,7 @@ Each machine reports for itself. Worth an alert:
 | `s0_cluster_groups_moving` | above 0 for hours |
 | `s0_repair_unreadable_blobs_total` | goes up: objects can't be read until disks come back |
 | `s0_blob_wrong_shards_total`, `s0_repair_bad_shards_total` | goes up |
+| `s0_events_oldest_milliseconds` | keeps growing: a target is down, see `s0 target list` |
 | `s0_report_age_seconds` | above 30: a part of s0 hangs |
 
 There are no latency metrics yet, because no part reports times.

@@ -31,6 +31,9 @@ pub fn run_command(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, s
         let v = send(o)?
         if o.json { return if say("${v.encode()}\n") { exit_of(o, v) } else { FAILED } }
         let out = show(o.name, v, wall())
+        // Setting a target replaces all of it, so a token that was there before is gone.
+        if o.name == "target.set" && !o.args.any({ x => x.0 == "kind" && x.1 == "s3" }) && setting("S0_TARGET_TOKEN").is_none() { out.push("It has no token, because S0_TARGET_TOKEN isn't set.\n") }
+        if o.name == "target.drop" && o.dry { out.push("Events that still wait for it would be lost. `s0 target list` shows how many.\n") }
         if o.held { out.push("\nNothing has changed yet. To do it, run the same command with --yes.\n") }
         else if o.dry { out.push("\nNothing has changed, because of --dry-run.\n") }
         if say(out) { exit_of(o, v) } else { FAILED }
@@ -98,6 +101,7 @@ priv fn send(o: Order) -> std.json.Value needs { base.Outbound, std.sys.Env, std
         if access is .Some(x) && secret is .Some(y) { args.push(("access-key", x.clone())); args.push(("secret-key", y.clone())) }
         else { fail Misuse { why: "set S0_FROM_ACCESS_KEY and S0_FROM_SECRET_KEY to a key of the old server" } }
     }
+    if o.name == "target.set" { add_target_secrets(mut args)? }
     let body = object(args)
     let head = base.Head { method: "POST", path: "/s0/admin/v1/${o.name}", query: "", headers: [("host", p.host.clone()), ("content-type", "application/json")], length: .Some(body.len()), peer: "", tls: p.scheme == "https" }
     auth.sign(mut head, k, std.enc.hex_str(std.crypto.sha256(body)), base.Now { mono: 0, wall: wall() })
@@ -108,6 +112,24 @@ priv fn send(o: Order) -> std.json.Value needs { base.Outbound, std.sys.Env, std
     let said = std.text.from_utf8_lossy(r.body)
     if r.status == 200 { return std.json.decode_value_bytes(r.body, 16) ?? (fail Trouble { why: "$url gave an answer that isn't JSON. Is it s0?" }) }
     fail Trouble { why: refusal(o, r.status, said) }
+}
+
+/// Only what this kind of target uses is sent, so a leftover variable gives no key away.
+priv fn add_target_secrets(mut args: Vec<(str, str)>) needs { std.sys.Env } fails { Misuse } {
+    if !args.any({ x => x.0 == "url" && !x.1.is_empty() }) {
+        let .Some(url) = setting("S0_TARGET_URL") else { fail Misuse { why: "say where it is with --url, or with S0_TARGET_URL if the address is a secret" } }
+        args = args.filter({ x => x.0 != "url" })
+        args.push(("url", move url))
+    }
+    let kind = "webhook"
+    for x in args { if x.0 == "kind" { kind = x.1.clone() } }
+    if kind == "webhook" { if setting("S0_TARGET_TOKEN") is .Some(t) { args.push(("token", t.clone())) } }
+    else if kind == "s3" {
+        let access = setting("S0_TARGET_ACCESS_KEY")
+        let secret = setting("S0_TARGET_SECRET_KEY")
+        if access is .Some(x) && secret is .Some(y) { args.push(("access", x.clone())); args.push(("secret", y.clone())) }
+        else { fail Misuse { why: "set S0_TARGET_ACCESS_KEY and S0_TARGET_SECRET_KEY to a key of the other server" } }
+    } else { fail Misuse { why: "--kind is webhook or s3" } }
 }
 
 priv fn object(args: Vec<(str, str)>) -> Vec<u8> {
