@@ -70,6 +70,8 @@ pub struct Control {
     /// The newest state known here, from the log or from the leader. Everyone on this machine works with it.
     pub state: base.Cluster
     load: Option<Load>
+    /// This machine was elected in that term, and its log holds these changes, which aren't confirmed yet.
+    ahead: Option<(u64, Vec<base.Entry>)>
     fresh: bool
     /// What this machine promised to restores. Kept on disk apart from the log. Set by the server at the start.
     pub seal: restore.Seal
@@ -148,7 +150,7 @@ priv struct Look { short: bool, stuck: u64, usable: u64, could: Option<u32>, pro
 pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Control {
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
-        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, unlogged: .None, mine: .None, told: false, say: [], stop: false,
+        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, ahead: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, unlogged: .None, mine: .None, told: false, say: [], stop: false,
         beat: 0, beats: 0, stats: Map.new(), broken: [], offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
         settle_due: 0, news: [], woke: 0, gone: [], plan_due: 0, planned: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, lost: [], rested: [], hand_over: false,
@@ -337,12 +339,35 @@ priv fn on_blob(mut a: Control, id: u64, r: base.BlobRsp, mut out: base.Out) {
     let s = a.log.clone()
     learn(mut a, s, mut out)
     take_entries(mut a, l.later, mut out)
+    look_ahead(mut a, mut out)
+}
+
+/// Before a new leader can confirm anything, it stores a piece of its log. If the last leader confirmed a new group
+/// map and died before it could say so, the disks refuse writes by the older map that is known here. So `Blob` is told
+/// what the state will be, for these pieces only. Nobody else hears of it, because it may still not happen.
+priv fn look_ahead(mut a: Control, mut out: base.Out) {
+    if a.load.is_some() { return }
+    let .Some((term, entries)) = std.mem.replace(mut a.ahead, .None) else { return }
+    // `state` may come from another leader and hold some of these already, so they go onto the log's own.
+    let c = a.log.clone()
+    for e in entries {
+        if e.pos.index <= a.at.index { continue }
+        match e.op {
+            .Cluster { op } => place.apply(mut c, op),
+            .Voters { voters } => place.set_voters(mut c, voters),
+            _ => {}
+        }
+    }
+    if !newer(c, a.state) { return }
+    // The generation that Raft uses: the one it has been told.
+    out.send(base.at(a.me.node, .Blob), 0, .Read, .BlobReq { r: .Ahead { session: base.leader_session(a.state.generation, term), s: move c } })
 }
 
 priv fn on_log(mut a: Control, e: base.LogEv, mut out: base.Out) {
     match e {
         .Start { checkpoint, at } => {
             a.load = .None
+            a.ahead = .None
             if at.index > a.at.index && checkpoint is .Some(b) { start_load(mut a, b, at, mut out) }
         }
         .Committed { entries } => {
@@ -350,11 +375,13 @@ priv fn on_log(mut a: Control, e: base.LogEv, mut out: base.Out) {
             for x in entries { l.later.push(x.clone()) }
             a.load = .Some(move l)
         }
+        .Ahead { term, entries } => { a.ahead = .Some((term, entries.clone())); look_ahead(mut a, mut out) }
         .Led { term } => {
             lead(mut a, term)
             for r in LEADERS { out.send(base.at(a.me.node, r), 0, .Read, .LogEv { e: .Led { term } }) }
         }
         .Lost { term, hint } => {
+            a.ahead = .None
             yield_lead(mut a, hint, mut out)
             for r in LEADERS { out.send(base.at(a.me.node, r), 0, .Read, .LogEv { e: .Lost { term, hint } }) }
         }
