@@ -1,0 +1,162 @@
+/// Which objects go where, and how a copy says what it is a copy of. Pure.
+namespace replicate
+
+/// One enabled rule of a bucket's `replication` setting.
+@derive(Eq, Show)
+pub struct Route {
+    /// The operator's name for the other cluster, and the bucket there.
+    pub target: str
+    pub to: str
+    pub prefix: Vec<u8>
+    pub tags: Vec<(str, str)>
+    pub priority: u64
+    /// Copy delete marks, and deletes of single versions.
+    pub marks: bool
+    pub versions: bool
+}
+
+/// Rules whose destination isn't `arn:s0:replication::NAME:BUCKET` are left out: no other cluster is named.
+pub fn routes(b: base.Bucket) -> Vec<Route> {
+    let out: Vec<Route> = []
+    let .Some(n) = bucket.stored(b, "replication") else { return out }
+    for r in n.all("Rule") {
+        if r.get_text("Status") != .Some("Enabled") { continue }
+        let .Some(d) = r.kid("Destination") else { continue }
+        let .Some((target, to)) = notify.read_arn(d.get_text("Bucket") ?? "") else { continue }
+        // Rules without a Filter are the old kind, which always copies delete marks.
+        let x = Route { target, to, prefix: std.bytes.of_str(r.get_text("Prefix") ?? ""), tags: [], priority: std.num.parse_u64(r.get_text("Priority") ?? "0") ?? 0,
+            marks: !r.has("Filter") || says(r, "DeleteMarkerReplication"), versions: says(r, "DeleteReplication") }
+        if r.kid("Filter") is .Some(f) {
+            let inner = f.kid("And") ?? f.clone()
+            x.prefix = std.bytes.of_str(inner.get_text("Prefix") ?? "")
+            for t in inner.all("Tag") { x.tags.push((t.get_text("Key") ?? "", t.get_text("Value") ?? "")) }
+        }
+        out.push(move x)
+    }
+    out
+}
+priv fn says(r: bucket.Node, name: str) -> bool { if r.kid(name) is .Some(k) { k.get_text("Status") == .Some("Enabled") } else { false } }
+
+/// The rule for this key and destination. Of several, the one with the highest priority. `tags` are `None` if the
+/// object has none to look at, as a delete mark: then only rules without tags count.
+pub fn route_for(all: Vec<Route>, target: str, to: str, key: Vec<u8>, tags: Option<Vec<(str, str)>>) -> Option<Route> {
+    let best: Option<Route> = .None
+    for r in all {
+        if r.target != target || r.to != to || !std.bytes.starts_with(key, r.prefix) { continue }
+        let ok = true
+        for t in r.tags { if !(if tags is .Some(have) { have.contains(t) } else { false }) { ok = false } }
+        if ok && (if best is .Some(b) { r.priority > b.priority } else { true }) { best = .Some(r.clone()) }
+    }
+    best
+}
+
+// ---- What a copy carries
+
+/// `1.ORIGIN.POSITION.PLACE.VERSION`: the source bucket, where the version stands in its log, the bucket and key that
+/// this copy was made for, and the source's version ID.
+pub const MARK: str = "x-amz-meta-s0-source"
+
+@derive(Eq, Show)
+pub struct Mark { pub origin: str, pub pos: u64, pub place: str, pub vid: str }
+
+priv fn short(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)[0..8]) }
+/// A source bucket. One that is made anew with the old name counts as another.
+pub fn origin(cluster: [u8], bucket_id: u64) -> str {
+    let b = cluster.to_vec()
+    b.push_u64_be(bucket_id)
+    short(b)
+}
+pub fn place(to: str, key: [u8]) -> str { short(base.owner_of(to, key)) }
+
+pub fn Mark.text(m: Mark) -> str {
+    let v = ""
+    std.enc.push_percent(mut v, m.vid, .Component)
+    "1.${m.origin}.${m.pos}.${m.place}.$v"
+}
+pub fn read_mark(s: str) -> Option<Mark> {
+    let p = s.split(".")
+    if p.len() < 5 || p[0] != "1" || p[1].len() != 16 || p[3].len() != 16 { return .None }
+    let pos = std.num.parse_u64(p[2]) ?? (return .None)
+    // The version ID may hold a dot, which isn't encoded.
+    let coded = std.text.join(p.slice(4, p.len()), ".")
+    let vid = ""
+    try { std.enc.push_percent_decode(mut vid, coded)? } catch { std.Malformed { .. } => return .None }
+    .Some(Mark { origin: p[1].clone(), pos, place: p[3].clone(), vid })
+}
+pub fn mark_of(headers: Vec<(str, str)>) -> Option<Mark> {
+    for h in headers { if h.0 == MARK { return read_mark(h.1) } }
+    .None
+}
+
+// ---- What to do
+
+/// The newest version at the destination.
+@derive(Copy, Eq, Hash, Show)
+pub enum There {
+    /// No such key, or a delete mark.
+    Absent
+    /// A copy that s0 made of the version at this position.
+    Ours { pos: u64 }
+    /// Written by somebody else, or a copy of something else.
+    Foreign
+}
+@derive(Copy, Eq, Hash, Show)
+pub enum Act {
+    /// The destination has this change, or a newer one.
+    Nothing
+    /// Only if the key is still absent.
+    Create
+    /// Only if the newest version is still the one that was looked at.
+    Replace
+    Delete
+}
+
+/// What the change at `pos` needs. Changes of one key come in order, but may come again.
+pub fn decide(there: There, pos: u64, deleted: bool) -> Act {
+    match there {
+        .Absent => if deleted { .Nothing } else { .Create },
+        .Ours { pos: have } if have >= pos => .Nothing,
+        _ => if deleted { .Delete } else { .Replace },
+    }
+}
+
+/// Whether the copy's lock protects less than the source's.
+pub fn weaker(copy: base.Lock, source: base.Lock) -> bool { (source.hold && !copy.hold) || shorter(copy, source) }
+/// The same for the retention alone. S3 keeps whole seconds.
+pub fn shorter(copy: base.Lock, source: base.Lock) -> bool {
+    if source.mode is .None { return false }
+    (copy.mode is .None) || copy.until_ms / 1000 < source.until_ms / 1000 || ((source.mode is .Compliance) && !(copy.mode is .Compliance))
+}
+pub fn mode_name(m: base.LockMode) -> str { match m { .None => "", .Governance => "GOVERNANCE", .Compliance => "COMPLIANCE" } }
+
+/// Single requests up to this size, larger bodies in parts.
+pub const PART: u64 = 16777216
+/// Parts of the source up to this size are kept as they are, and with them the ETag.
+priv const KEEP: u64 = 67108864
+priv const SMALLEST: u64 = 5242880
+
+/// The parts to send, as offset and length. Empty for a single request.
+pub fn cuts(o: base.Object) -> Vec<(u64, u64)>
+    ensures { r => r.is_empty() || (r[r.len() - 1].0 + r[r.len() - 1].1 == o.size && r.len() <= 10000) }
+{
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let same = !o.parts.is_empty() && o.parts.len() <= 10000
+    for i in 0..o.parts.len() {
+        let n = o.parts[i].size
+        if n > KEEP || n == 0 || (n < SMALLEST && i + 1 < o.parts.len()) { same = false }
+        out.push((at, n))
+        at += n
+    }
+    if same && at == o.size { return out }
+    out = []
+    if o.size <= PART { return out }
+    let each = std.num.max(PART, (o.size + 9999) / 10000)
+    at = 0
+    while at < o.size {
+        let n = std.num.min(each, o.size - at)
+        out.push((at, n))
+        at += n
+    }
+    out
+}
