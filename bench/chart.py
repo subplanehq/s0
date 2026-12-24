@@ -60,10 +60,10 @@ L, R1, R2, R3 = 290, 814, 916, 1032
 # left column
 text(28, 50, 'FAST ON SMALL OBJECTS', WHITE, 16, track=.3)
 rough(28, 71, 58, 22, 1.1)
-text(39.5, 87, '8.8×', BG, weight=500)
+text(44, 87, '12×', BG, weight=500)
 text(95, 87, 'more small', GREY)
 text(28, 111, 'reads per second than', GREY)
-text(28, 135, 'RustFS, the next fastest.', GREY)
+text(28, 135, 'RustFS on the same machine.', GREY)
 text(28, 183, 'Bars show time,', RED)
 text(28, 207, 'so shorter is better.', RED)
 text(28, 372, '2 cores, 1 disk, 1 copy,', DIM, 13)
@@ -85,17 +85,17 @@ def row(y, label, a, b, unit, higher, seed):
 
 heading(50, 'THROUGHPUT')
 head(96, 'per second')
-row(132, '4 KB writes', 17645, 3206, '', True, 1)
-row(168, '4 KB reads', 72970, 8300, '', True, 3)
+row(132, '4 KB writes', 13797, 1865, '', True, 1)
+row(168, '4 KB reads', 57680, 4629, '', True, 3)
 heading(230, 'TAIL LATENCY')
 head(276, 'p99')
-row(312, '4 KB writes', 8.7, 32.8, ' ms', False, 5)
-row(348, '4 KB reads', 1.9, 15.3, ' ms', False, 2)
-row(384, 'reads mid-checkpoint', 18, 281, ' ms', False, 4)
+row(312, '4 KB writes', 13.7, 63.7, ' ms', False, 5)
+row(348, '4 KB reads', 2.8, 28.2, ' ms', False, 2)
+row(384, 'reads mid-checkpoint', 25, 352, ' ms', False, 4)
 
-desc = ('4 KB writes: s0 17,645 per second, RustFS 3,206. 4 KB reads: 72,970 and 8,300. '
-        '4 KB write p99: 8.7 ms and 32.8 ms. 4 KB read p99: 1.9 ms and 15.3 ms. '
-        'Small read p99 during a checkpoint: 18 ms and 281 ms.')
+desc = ('4 KB writes: s0 13,797 per second, RustFS 1,865. 4 KB reads: 57,680 and 4,629. '
+        '4 KB write p99: 13.7 ms and 63.7 ms. 4 KB read p99: 2.8 ms and 28.2 ms. '
+        'Small read p99 during a checkpoint: 25 ms and 352 ms.')
 open(out, 'w').write(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d">
 <title id="t">s0 against RustFS on small objects</title>
 <desc id="d">{desc}</desc>
