@@ -55,5 +55,5 @@ If no group could take new blobs without the lost machines, they lose their data
 
 - **Not in it yet:** encryption, uploads in parts and lifecycle rules.
 - **Not `server`'s own threads.** `machine.blood` passes mail between the crews by itself, so mistakes in how threads hand it on don't show here. `wire` isn't in it either: mail arrives whole or not at all.
-- **Last long run:** LONGRUN
+- **Last long run:** seeds 10,001 to 11,274 on main at `40643ca`, and 11,300 to 12,645, 12,700 to 13,891 and 14,000 to 15,050 at `5953863`, on 24 December 2026: 4,861 of 4,862 held. The other one, 10366, is the last row above. None of these had a restore. About 165 runs with one held after that. Seeds give other runs after each change, so these numbers hold for those states only.
 - **Runs are samples, not a proof.** A mistake in the parts that needs a rare order of events can stay unseen. Of the mistakes that can be planted in Raft (`raft.Flaw`), `ForgetVote`, `IgnoreDoubt` and `CountOldTerms` weren't noticed in 400 seeds. The model and the runs in `src/raft` cover those.
