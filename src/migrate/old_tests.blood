@@ -1,0 +1,84 @@
+namespace migrate
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+const NOW: base.Now = base.Now { mono: 0, wall: 1_798_000_000_000 }
+priv fn server() -> Server { Server { url: "http://old:9000", access: "key", secret: "word", aws_region: "us-east-1" } }
+
+/// From MinIO RELEASE.2025-10-15, shortened.
+const PAGE_OF_MINIO: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>ver</Name><Prefix></Prefix><KeyMarker></KeyMarker><NextKeyMarker>sp+ace%2B%5Bminio_cache%3Av2%2Creturn%3A%5D</NextKeyMarker><NextVersionIdMarker>850f</NextVersionIdMarker><MaxKeys>3</MaxKeys><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><DeleteMarker><Key>a</Key><LastModified>2026-12-24T03:55:02.900Z</LastModified><Owner><ID>02d6</ID></Owner><IsLatest>true</IsLatest><VersionId>m1</VersionId></DeleteMarker><Version><Key>a</Key><LastModified>2026-12-24T03:55:02.764Z</LastModified><ETag>&#34;0cc175b9c0f1b6a831c399e269772661&#34;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass><UserMetadata><X-Amz-Meta-Who>x</X-Amz-Meta-Who><x-amz-object-lock-legal-hold>ON</x-amz-object-lock-legal-hold><x-amz-object-lock-mode>GOVERNANCE</x-amz-object-lock-mode><x-amz-object-lock-retain-until-date>2030-01-01T00:00:00.000Z</x-amz-object-lock-retain-until-date></UserMetadata><UserTags>u=a%20b&amp;t=1</UserTags><Internal><K>2</K></Internal><IsLatest>false</IsLatest><VersionId>b43c</VersionId></Version><Version><Key>sp+ace%2B</Key><LastModified>2026-12-24T03:55:02.777Z</LastModified><ETag>&#34;8ca2ed590cf2ea2404f2e67641bcdf50&#34;</ETag><Size>3</Size><IsLatest>true</IsLatest><VersionId></VersionId></Version></ListVersionsResult>
+"""
+
+test "a page of MinIO is read whole" {
+    let p = read_page(bytes(PAGE_OF_MINIO.trim()))?
+    assert p.rows.len() == 3 && p.more && p.next == "sp ace+[minio_cache:v2,return:]" && p.next_vid == "850f"
+    assert p.rows[0].mark && p.rows[0].vid == "m1" && p.rows[0].modified_ms % 1000 == 900
+    let r = p.rows[1].clone()
+    assert !r.mark && r.told && r.etag == "0cc175b9c0f1b6a831c399e269772661" && r.size == 1
+    assert r.tags == [("t", "1"), ("u", "a b")]
+    assert r.lock.hold && (r.lock.mode is .Governance) && r.lock.until_ms == 1_893_456_000_000
+    assert p.rows[2].key == bytes("sp ace+") && p.rows[2].vid == "null" && !p.rows[2].told
+}
+
+test "a page out of order, or cut short, is refused" {
+    let row = "<Version><Key>KEY</Key><LastModified>2026-12-24T03:55:02Z</LastModified><Size>1</Size><VersionId>null</VersionId></Version>"
+    let page = "<ListVersionsResult>${row.replace("KEY", "b")}${row.replace("KEY", "a")}</ListVersionsResult>"
+    assert (try read_page(bytes(page))).is_err()
+    assert (try read_page(bytes(page.replace(">b<", ">a<")))).is_ok()
+    assert (try read_page(bytes("<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>"))).is_err()
+    assert (try read_page(bytes("<Error><Code>AccessDenied</Code></Error>"))).is_err()
+}
+
+test "random damage to an answer never traps" {
+    let whole = bytes(PAGE_OF_MINIO.trim())
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let b = whole.clone()
+        for _ in 0..1 + t.pick(4) {
+            let i = t.pick(b.len())
+            match t.pick(3) { 0 => { b[i] = t.draw<u8>() }, 1 => b.truncate(i + 1), _ => { b[i] = b[t.pick(b.len())] } }
+        }
+        let _ = (try read_page(b)).is_ok()
+        let _ = (try read_buckets(b)).is_ok()
+        let _ = (try read_tags(b)).is_ok()
+        let text = std.text.from_utf8_lossy(b)
+        let _ = (try read_object(base.HttpReply { status: 200, headers: [("etag", text.clone()), ("content-length", "5"), ("content-range", text.clone()), ("last-modified", text.clone()), ("x-amz-checksum-crc32", text)], body: [] })).is_ok()
+        true
+    }
+}
+
+test "what an answer says about an object" {
+    let h: Vec<(str, str)> = [("content-range", "bytes 0-9/20000000"), ("content-length", "10"), ("etag", "\"db95e2d2c1fcb10626bb0ab0b4381d35-4\""), ("last-modified", "Thu, 24 Dec 2026 03:55:02 GMT"),
+        ("server", "MinIO"), ("x-amz-meta-who", "x"), ("content-type", "text/plain"), ("x-amz-checksum-crc32", "MsnRFA==-4"), ("x-amz-checksum-type", "COMPOSITE"), ("x-amz-tagging-count", "2"),
+        ("x-amz-server-side-encryption", "AES256"), ("x-amz-version-id", "v")]
+    let t = read_object(base.HttpReply { status: 206, headers: h, body: [] })?
+    assert t.obj.size == 20000000 && parts_in(t.obj.etag) == 4 && t.sealed && t.tags == 2 && t.obj.vid == "v" && t.obj.owner == IMPORT
+    assert t.obj.headers == [("x-amz-meta-who", "x"), ("content-type", "text/plain")]
+    assert t.obj.sums.len() == 1 && !t.obj.sums[0].full && t.obj.sums[0].value.len() == 4
+    assert parts_in("0cc175b9c0f1b6a831c399e269772661") == 0 && is_md5("0cc175b9c0f1b6a831c399e269772661") && !is_md5("0cc1-1")
+}
+
+/// A server would accept each request: the signature covers what is really sent.
+test "requests carry a signature that s0's own check accepts" {
+    let docs: Vec<base.Doc> = []
+    let .Ok(first) = auth.first_docs("rootkey1", "rootsecret1", std.crypto.sha256(bytes("r"))) else { assert false; return }
+    for c in first {
+        if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) }
+    }
+    let dir = auth.Directory.load(move docs, 1)
+    let s = Server { access: "rootkey1", secret: "rootsecret1", ..server() }
+    verify.property(seed: 3, trials: 200) { mut t =>
+        let key: Vec<u8> = [97]
+        for _ in 0..t.pick(12) { key.push_bytes(bytes(["/", " ", "+", "%", "é", "&", "=", "~", "a", "?", "#", "'"][t.pick(12)].clone())) }
+        let w = want("GET", "box", key, [("versionId", "a/b+c d"), ("x", "")])
+        w.headers = [("range", "bytes=0-1"), ("x-amz-checksum-mode", "ENABLED")]
+        let c = call(s, w, NOW)
+        let who = auth.authenticate(dir, c.head, NOW)
+        if who is .Ok(x) { x.root } else { false }
+    }
+}
+
+test "only plain addresses are taken" {
+    assert bad_url("http://minio:9000").is_none() && bad_url("https://[::1]:9000").is_none()
+    for u in ["minio:9000", "http://", "http://a/b", "http://me:pw@a", "http://a\r\nx", "ftp://a"] { assert bad_url(u).is_some() }
+}
