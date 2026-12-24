@@ -1,0 +1,68 @@
+/// The way out of s0: one request to one address, without following redirects.
+namespace notify
+
+/// Put this into `HttpCall.head.peer` if the operator allowed private addresses and plain HTTP for the target.
+pub const INSIDE: str = "inside"
+
+/// The HTTP client's own limits are off, because `Outbound.Live` applies them target by target.
+///
+///     provide { std.sys.Host, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS), http.ClientFetch(notify.CLIENT), notify.Outbound.Live } { .. }
+///
+/// The cached lookup matters: it makes the address that is checked and the one that is called the same.
+pub const CLIENT: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+pub const NAMES_NS: u64 = 60_000_000_000
+/// Largest answer that is read.
+priv const ANSWER_MAX: u64 = 33554432
+
+/// The host of an address, without port and brackets.
+pub fn host_in(url: str) -> str {
+    let from = (url.find("://") ?? (return "")) + 3
+    let rest = url[from..].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { end = std.num.min(end, rest.find(mark) ?? end) }
+    let host = rest[0..end].clone()
+    if host.starts_with("[") { return host[1..(host.find("]") ?? (return ""))].clone() }
+    host[0..(host.find(":") ?? host.len())].clone()
+}
+
+/// Whether one of these addresses isn't on the open internet.
+pub fn any_private(addresses: Vec<str>) -> bool {
+    for a in addresses { if http.is_private(a) || http.parse_ip(a).is_none() { return true } }
+    false
+}
+
+/// The client sets these itself.
+priv fn own(name: str) -> bool { name == "host" || name == "content-length" || name == "connection" || name == "transfer-encoding" }
+
+priv fn check(c: base.HttpCall) needs { http.HostLookup } fails { base.Unreachable } {
+    if c.head.peer == INSIDE { return }
+    if !c.url.starts_with("https://") { fail base.Unreachable { why: "plain HTTP isn't allowed for this address" } }
+    let host = host_in(c.url)
+    let all = try { http.HostLookup.resolve(host)? } catch { _ => fail base.Unreachable { why: "the name $host can't be resolved" } }
+    if all.is_empty() || any_private(all) { fail base.Unreachable { why: "$host is a private address, and the operator didn't allow those for this target" } }
+}
+
+priv fn send(c: base.HttpCall) -> base.HttpReply needs { http.Client } fails { base.Unreachable } {
+    let method: http.Method = match c.head.method {
+        "GET" => .Get, "HEAD" => .Head, "PUT" => .Put, "POST" => .Post, "DELETE" => .Delete,
+        _ => fail base.Unreachable { why: "the method ${c.head.method} isn't supported" },
+    }
+    try {
+        let r = http.ClientRequest.new(method, c.url).with_max_response_bytes(ANSWER_MAX)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: c.timeout_ms, total_ms: c.timeout_ms, idle_ms: 30_000 })
+        for h in c.head.headers { if !own(h.0) { r = r.with_added_header(h.0, h.1)? } }
+        if !c.body.is_empty() || method == http.Method.Put || method == http.Method.Post { r = r.with_bytes_body(c.body.clone()) }
+        let a = http.Client.execute(r)?
+        let out: Vec<(str, str)> = []
+        for h in a.headers.entries() { out.push((std.text.ascii_lower_str(h.name), std.text.from_utf8_lossy(h.value.view_of()))) }
+        base.HttpReply { status: a.status.to_u32(), headers: move out, body: a.body.clone() }
+    } catch {
+        http.ClientError.Request { kind, .. } => fail base.Unreachable { why: "$kind" },
+        http.ClientError.Response { kind, .. } => fail base.Unreachable { why: "$kind" },
+        _ => fail base.Unreachable { why: "a header can't be sent" },
+    }
+}
+
+pub layer Outbound.Live: base.Outbound needs { http.Client, http.HostLookup } {
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { check(c)?; send(c)? }
+}

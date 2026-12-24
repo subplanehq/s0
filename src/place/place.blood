@@ -143,6 +143,49 @@ priv fn homes(c: base.Cluster) -> Map<u32, (u32, bool)> {
     out
 }
 
+/// A piece of the log has to outlive the loss of these disks, besides `safe`: enough of its synced shards for reading
+/// are on others. These are all disks that voters use, if the group has enough others. If it hasn't, the disks
+/// with a log, for the notes hold nothing that a restore needs. If it hasn't even that, none.
+/// Whoever writes pieces and whoever judges what a restore may miss have to agree on this.
+pub fn avoids(voters: Vec<base.Voter>, g: base.Group) -> Vec<u32> {
+    let logs: Vec<u32> = []
+    let all: Vec<u32> = []
+    for v in voters { logs.push(v.log_disk); all.push(v.log_disk); all.push(v.note_disk) }
+    for set in [all, logs] {
+        let n: u64 = 0
+        for d in g.disks { if !set.contains(d) { n += 1 } }
+        if n >= g.code.data() { return set.clone() }
+    }
+    []
+}
+
+/// Can the log go on now, and outlive the loss of all disks that hold it? Counts the machines that are up.
+/// `None` if no group takes writes.
+pub fn log_outlives(c: base.Cluster) -> Option<bool> {
+    let homes = homes(c)
+    let up: Set<u32> = Set.new()
+    for n in c.nodes { if (n.state is .Up) || (n.state is .Leaving) { let _ = up.insert(n.id) } }
+    let some: Option<bool> = .None
+    for g in c.groups {
+        if g.disks.len() != g.code.total() { continue }
+        let set = avoids(c.voters, g)
+        let on: Vec<u32> = []
+        let there: Vec<bool> = []
+        let off: u64 = 0
+        for d in g.disks {
+            let h = homes.lookup(d) ?? (base.NO_NODE, false)
+            let ok = h.1 && up.contains(h.0)
+            on.push(h.0)
+            there.push(ok)
+            if ok && !set.contains(d) { off += 1 }
+        }
+        if !safe_on(g.code, on, there, c.promise) { continue }
+        if !set.is_empty() && off >= g.code.data() { return .Some(true) }
+        some = .Some(false)
+    }
+    some
+}
+
 /// Every shard of the group is where the map says.
 pub fn settled(g: base.Group) -> bool { g.from == g.disks }
 
