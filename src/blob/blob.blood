@@ -2,7 +2,11 @@
 /// confirms every shard again.
 namespace blob
 
+/// What an upload may send ahead when only a few are open.
 pub const WINDOW: u64 = 4194304
+/// What all open uploads of one actor may hold together. The more there are, the smaller the pieces that go to the disks,
+/// so that thousands of slow uploads don't each fill a whole stripe in memory first.
+priv const HOLD: u64 = 16777216
 pub const AHEAD: u64 = 2097152
 
 // Microseconds.
@@ -69,6 +73,8 @@ pub struct Blob {
     heads: Map<(base.BlobId, u8), Known>
     heads_before: Map<(base.BlobId, u8), Known>
     heads_size: u64
+    /// `HOLD`, unless a test wants less.
+    hold: u64
     stats_at: u64
     stored: u64
     bytes_in: u64
@@ -81,7 +87,7 @@ pub struct Blob {
 pub fn Blob.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Blob {
     let a = Blob { me, state: base.Cluster.empty(), broad: false, homes: Map.new(), ranks: [], apart: [], voter_disks: [], ahead: .None, session: 0, leader: me.node, session_ask: 0,
         session_sent: 0, seq: 0, dice: seed ^ (me.node.to_u64() << 32) ^ me.lane.to_u64(), last: 0, names: Map.new(), writes: Map.new(), reads: Map.new(), frees: Map.new(),
-        asks: Map.new(), suspect: Map.new(), heard: Map.new(), quiet: Set.new(), probed: 0, heads: Map.new(), heads_before: Map.new(), heads_size: 0, stats_at: 0, stored: 0, bytes_in: 0, bytes_out: 0,
+        asks: Map.new(), suspect: Map.new(), heard: Map.new(), quiet: Set.new(), probed: 0, heads: Map.new(), heads_before: Map.new(), heads_size: 0, hold: HOLD, stats_at: 0, stored: 0, bytes_in: 0, bytes_out: 0,
         failed: 0, rebuilt: 0, wrong: 0 }
     learn(mut a, move state)
     a
@@ -92,6 +98,7 @@ pub fn Blob.held(a: Blob) -> u64 {
     for w in a.writes.values_view() { n += kept(w) }
     n
 }
+priv fn share(a: Blob) -> u64 { a.hold / (a.writes.len() + 1) }
 pub fn Blob.busy(a: Blob) -> u64 { a.writes.len() + a.reads.len() + a.frees.len() }
 
 priv fn next(mut a: Blob) -> u64 { a.last += 1; a.last }
@@ -368,8 +375,10 @@ impl base.Actor for Blob {
                 with_read(mut a, job, now, mut out, .Late { id })
             }
             if what is .Free && age > GIVE_UP { on_free(mut a, id, job, true, mut out) }
+            // Mail to a disk of this machine is never lost. Sending an upload's bytes again to one that is slow would only hold more of them.
+            let safe = (what is .Append { .. }) && node_of(a, disk) == a.me.node
             let again = false
-            if a.asks.get_view(id) is .Some(q) { again = now.mono - q.sent > AGAIN }
+            if a.asks.get_view(id) is .Some(q) { again = !safe && now.mono - q.sent > AGAIN }
             if again { ask_again(mut a, id, now, mut out) }
         }
         if now.mono - a.probed > AGAIN { probe(mut a, now, mut out) }
