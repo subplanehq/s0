@@ -80,13 +80,18 @@ test "folders: joining, and a voter with a new number" {
     let half = used("/a", 1)
     half.label = .Some(Label { cluster: ID.to_vec(), node: base.NO_NODE, disk: 1, ready: false, voter: 0, lost: 0, serial: "s", seed: SEED.to_vec() })
     assert judge([half, blank("/b")], [])? is .Fresh { joining: true }
-    // One label already names the voter, the other one doesn't: the crash came before the log was in use.
-    let a = used("/a", 1)
-    let b = used("/b", 2)
-    a.log = false
-    if b.label is .Some(x) { b.label = .Some(Label { voter: 0, ..x.clone() }) }
-    let .Again { vote: .Some(v), .. } = judge([a, b], [])? else { assert false; return }
-    assert v.blank
+    // Only the label beside the log says whether the log is the new one. The other may be older, because its disk
+    // couldn't be written for a while, or newer, because of a crash between the two.
+    for behind in [false, true] {
+        let a = used("/a", 1)
+        let b = used("/b", 2)
+        if (if behind { b.label } else { a.label }) is .Some(x) {
+            let old = Label { voter: 0, ..x.clone() }
+            if behind { b.label = .Some(old) } else { a.label = .Some(old) }
+        }
+        let .Again { vote: .Some(v), .. } = judge([a, b], [])? else { assert false; return }
+        assert v.blank == !behind && !v.lost
+    }
     // The state is older than the log.
     let c = used("/a", 1)
     let d = used("/b", 2)
@@ -280,4 +285,27 @@ test "a machine starts without a dead disk only if the operator says that it is 
     let .Again { dirs, vote: .Some(v), .. } = judge([a.clone()], ["/b"])? else { assert false; return }
     assert dirs == ["/a"] && v.lost && v.log == 0
     assert (try judge([a], ["/c"])).is_err()
+}
+
+test "a disk that the cluster has replaced stays unused, and doesn't stop the machine" {
+    let state = base.Cluster.empty()
+    state.id = ID.to_vec()
+    state.ver = 5
+    state.voters = [base.Voter { id: 1, node: 0, log_disk: 1, note_disk: 1 }]
+    state.nodes = [base.Node { id: 0, name: "m1", addr: "", key: [], zone: "", release: "0.1.0", state: .Up }]
+    state.disks = [base.Disk { id: 1, node: 0, path: "/a", serial: "s", size: 0, ssd: true, state: .Up }]
+    let a = used("/a", 1)
+    a.note = true
+    a.state = .Some(Saved.of(state))
+    let .Again { dirs, disks, aside, vote: .Some(v), .. } = judge([used("/b", 2), a.clone()], [])? else { assert false; return }
+    assert dirs == ["/a"] && disks == [1] && aside == ["/b"] && v.log == 0 && !v.lost && !v.blank
+    // But another disk belongs there, so the operator has mixed them up.
+    state.disks.push(base.Disk { id: 3, node: 0, path: "/b", serial: "t", size: 0, ssd: true, state: .Up })
+    a.state = .Some(Saved.of(state))
+    assert refusal([a, used("/b", 2)]).contains("has replaced")
+}
+
+test "an error blames the disk that it came from, and never a full one" {
+    assert folder_of(["/data/1", "/data/10"], "/data/10/log/x") == .Some("/data/10") && folder_of(["/data/1"], "/data/1") == .Some("/data/1") && folder_of(["/data/1"], "/data/10") == .None
+    assert faulty(.Other { code: 5 }) && faulty(.Other { code: 30 }) && faulty(.NotFound) && !faulty(.Other { code: 28 }) && !faulty(.Denied)
 }

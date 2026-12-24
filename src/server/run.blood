@@ -121,12 +121,17 @@ priv fn sort_in(c: Gateway, move mail: Vec<base.Mail>, mut todo: Vec<base.Mail>,
 }
 
 /// The seat behind the gateways. It also hears the operator's signal to stop, and goes on until the last of them is done.
-/// `dirs` are the data folders, which each keep a copy of the cluster state.
+/// `dirs` are the data folders, which each keep a copy of the cluster state. If one of them fails, `Control` hears that
+/// its disk is broken, and the others are enough.
 pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C, dirs: Vec<str>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
     let todo: Vec<base.Mail> = []
     let away: Vec<base.Mail> = []
     let next: u64 = 0
+    // Disks that couldn't take the state.
+    let broken: Vec<(u32, str)> = []
+    let full = false
+    let tell: u64 = 0
     while p.gates_open() > 0 {
         wait(mut poll, mut events, next)?
         let t = read_clock()
@@ -137,12 +142,34 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
             next = t.mono + TICK
             Crew.tick(mut c, t, mut todo)
         }
+        // Again and again, because `Control` forgets it when the disk still answers questions.
+        if !broken.is_empty() && t.mono >= tell {
+            tell = t.mono + 1_000_000
+            for b in broken { todo.push(base.Mail { from: base.at_lane(p.seats.node, .Disk, b.0), to: base.at(p.seats.node, .Control), id: 0, class: .Read, msg: .DiskRsp { r: .Broken { why: b.1.clone() } } }) }
+        }
         for r in move p.calls.take() { Crew.returned(mut c, t, move r, mut todo) }
         settle(mut c, t, mut todo, mut away)
         p.calls.send(Crew.errands(mut c))
         // Rare and small, so this thread may wait for it.
         if Crew.news(mut c) is .Some(x) {
-            for d in dirs { put_state(d, x)? }
+            let kept: u64 = 0
+            let last: Option<std.sys.IoError> = .None
+            for i in 0..dirs.len() {
+                if broken.any({ b => b.0 == p.seats.disks[i] }) { continue }
+                let done: Result<(), std.sys.IoError> = try put_state(dirs[i], x)
+                match move done {
+                    .Ok(_) => kept += 1,
+                    .Err(e) => {
+                        if faulty(e.kind) {
+                            std.sys.Stdio.eprintln("s0: can't write to ${dirs[i]}: ${e.kind}. This machine goes on without that disk")
+                            broken.push((p.seats.disks[i], "can't write to ${dirs[i]}: ${e.kind}"))
+                        } else if !full { full = true; std.sys.Stdio.eprintln("s0: can't save the cluster state in ${dirs[i]}: ${e.kind}") }
+                        last = .Some(move e)
+                    }
+                }
+            }
+            // The newest copy counts at a start, so one is enough. None at all is not.
+            if kept == 0 && !dirs.is_empty() { match move last { .Some(e) => fail e, .None => fail std.sys.io(.Other { code: 5 }, dirs[0]) } }
             Crew.kept(mut c)
             if p.seats.links() is .Some(i) {
                 let me = base.at(p.seats.node, .Control)
