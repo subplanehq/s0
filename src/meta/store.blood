@@ -4,21 +4,24 @@
 namespace meta
 
 pub struct Wait {}
-/// A table can't be read, though it was synced. Nothing may be concluded from it.
-pub struct Broken { pub blob: base.BlobId }
+/// A table or a row can't be read, though it was synced. Nothing may be concluded from it.
+pub struct Broken {}
 
 pub const INDEX: u64 = std.u64.MAX
 const AHEAD: u64 = 4
-const CHUNK: u64 = 32
+const AHEAD_MAX: u64 = 32
+const CHUNK: u64 = 64
 
 @derive(Copy, Eq, Hash)
 pub struct Want { pub blob: base.BlobId, pub block: u64 }
 
-priv struct Held { block: Option<table.Block>, size: u64, used: u64 }
+priv struct Held { block: Option<table.Block>, damaged: bool, used: u64 }
+priv struct Tab { id: base.BlobId, index: Option<table.Index>, held: Vec<Held> }
 
 pub struct Cache {
-    indexes: Map<base.BlobId, table.Index>
-    blocks: Map<Want, Held>
+    /// In the order of `State.tables`. `only` keeps it so.
+    tabs: Vec<Tab>
+    by: Map<base.BlobId, u64>
     size: u64
     pub limit: u64
     clock: u64
@@ -26,212 +29,294 @@ pub struct Cache {
     pub gone_from: Vec<u8>
     pub empty_to: Map<u64, Vec<u8>>
 }
-pub fn Cache.new(limit: u64) -> Cache { Cache { indexes: Map.new(), blocks: Map.new(), size: 0, limit, clock: 0, wants: [], gone_from: [], empty_to: Map.new() } }
+pub fn Cache.new(limit: u64) -> Cache { Cache { tabs: [], by: Map.new(), size: 0, limit, clock: 0, wants: [], gone_from: [], empty_to: Map.new() } }
 
 priv fn want(mut c: Cache, blob: base.BlobId, block: u64) {
     let w = Want { blob, block }
     if !c.wants.contains(w) { c.wants.push(w) }
 }
 
-pub fn Cache.has(c: Cache, w: Want) -> bool { if w.block == INDEX { c.indexes.contains(w.blob) } else { c.blocks.contains(w) } }
-pub fn Cache.add_index(mut c: Cache, blob: base.BlobId, move x: table.Index) { c.indexes.insert(blob, move x) }
-pub fn Cache.place(c: Cache, w: Want) -> Option<(u64, u64)> {
-    let .Some(x) = c.indexes.get_view(w.blob) else { return .None }
-    if w.block < x.blocks() { .Some(x.block(w.block)) } else { .None }
+pub fn Cache.index(c: Cache, blob: base.BlobId) -> Option<view table.Index> {
+    let .Some(i) = c.by.get_cloned(blob) else { return .None }
+    if c.tabs[i].index is .Some(x) { .Some(x) } else { .None }
+}
+pub fn Cache.add_index(mut c: Cache, blob: base.BlobId, move x: table.Index) {
+    let .Some(i) = c.by.get_cloned(blob) else { return }
+    if c.tabs[i].index.is_some() { return }
+    for _ in 0..x.blocks() { c.tabs[i].held.push(Held { block: .None, damaged: false, used: 0 }) }
+    c.tabs[i].index = .Some(move x)
 }
 pub fn Cache.add_block(mut c: Cache, w: Want, move bytes: Vec<u8>) {
+    let .Some(i) = c.by.get_cloned(w.blob) else { return }
+    if w.block >= c.tabs[i].held.len() { return }
     c.clock += 1
-    let block: Option<table.Block> = try { Option.Some(table.Block.open(move bytes)?) } catch { std.Malformed { .. } => .None }
-    let size = if block is .Some(b) { b.size() } else { 0 }
-    c.size += size
-    if c.blocks.replace(w, Held { block: move block, size, used: c.clock }) is .Some(old) { c.size -= old.size }
+    c.size -= size_of(c.tabs[i].held[w.block])
+    let x: Option<table.Block> = try { .Some(table.Block.open(move bytes)?) } catch { std.Malformed { .. } => .None }
+    c.tabs[i].held[w.block] = Held { damaged: x.is_none(), block: move x, used: c.clock }
+    c.size += size_of(c.tabs[i].held[w.block])
 }
+priv fn size_of(h: Held) -> u64 { if h.block is .Some(b) { b.size() } else { 0 } }
 
 /// Makes room. Blocks in `keep` are still being waited for: dropping them could go on for ever.
 pub fn Cache.trim(mut c: Cache, keep: Set<Want>) {
     if c.size <= c.limit { return }
     let ages: Vec<u64> = []
-    c.blocks.for_each { _, b => ages.push(b.used) }
+    for t in c.tabs { for h in t.held { if h.block.is_some() { ages.push(h.used) } } }
     ages.sort()
     let line = ages[ages.len() / 4]
-    let freed: u64 = 0
-    c.blocks.retain { w, b =>
-        let stays = b.used > line || keep.contains(w)
-        if !stays { freed += b.size }
-        stays
+    for i in 0..c.tabs.len() {
+        for k in 0..c.tabs[i].held.len() {
+            let old = c.tabs[i].held[k].block.is_some() && c.tabs[i].held[k].used <= line
+            if !old || keep.contains(Want { blob: c.tabs[i].id, block: k }) { continue }
+            c.size -= size_of(c.tabs[i].held[k])
+            c.tabs[i].held[k].block = .None
+        }
     }
-    c.size -= freed
 }
+/// Follows a change of the table list.
 pub fn Cache.only(mut c: Cache, tables: Vec<base.TableRef>) {
-    let live: Set<base.BlobId> = Set.new()
-    for t in tables { let _ = live.insert(t.blob.id) }
-    c.indexes.retain { k, _ => live.contains(k) }
-    let freed: u64 = 0
-    c.blocks.retain { w, b =>
-        let stays = live.contains(w.blob)
-        if !stays { freed += b.size }
-        stays
+    let old = std.mem.take(mut c.tabs)
+    let by: Map<base.BlobId, u64> = Map.new()
+    for i in 0..tables.len() {
+        let id = tables[i].blob.id
+        let t = Tab { id, index: .None, held: [] }
+        if c.by.get_cloned(id) is .Some(k) { std.mem.swap(mut t, mut old[k]) }
+        c.tabs.push(move t)
+        by.insert(id, i)
     }
-    c.size -= freed
+    for t in old { for h in t.held { c.size -= size_of(h) } }
+    c.by = move by
 }
 
-priv fn touch(mut c: Cache, blob: base.BlobId, block: u64) -> bool {
+/// Whether the block is here. If not, it is wanted, or known to be damaged.
+priv fn touch(mut c: Cache, tab: u64, block: u64) -> bool fails { Broken } {
     c.clock += 1
     let now = c.clock
-    if c.blocks.modify(Want { blob, block }, { b => b.used = now }) { return true }
-    want(mut c, blob, block)
+    if c.tabs[tab].held[block].damaged { fail Broken {} }
+    if c.tabs[tab].held[block].block.is_some() { c.tabs[tab].held[block].used = now; return true }
+    let id = c.tabs[tab].id
+    want(mut c, id, block)
     false
 }
+priv fn block_at(c: Cache, tab: u64, block: u64) -> Option<view table.Block> { if c.tabs[tab].held[block].block is .Some(b) { .Some(b) } else { .None } }
 
-priv fn row_of(key: [u8], c: Cell) -> table.Row { table.Row { key: key.to_vec(), pos: c.pos, dead: c.dead, val: c.val.clone() } }
+/// The first table from `at` to `end`, which are one run, that ends at `key` or later.
+priv fn seek_table(tables: Vec<base.TableRef>, at: u64, end: u64, key: [u8]) -> u64 {
+    let lo = at
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(tables[mid].hi, key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
 
-pub fn in_tables(s: State, mut c: Cache, key: Vec<u8>) -> Option<table.Row> fails { Wait, Broken } {
+pub fn in_tables<T>(s: State, mut c: Cache, key: [u8], read: |[u8]| -> Option<T>) -> Option<T> fails { Wait, Broken } {
+    if s.tables.is_empty() { return .None }
+    assert c.tabs.len() == s.tables.len()
     let missing = false
-    for t in s.tables {
-        if (std.bytes.cmp(key, t.lo) is .Less) || (std.bytes.cmp(key, t.hi) is .Greater) { continue }
+    let h = table.hash(key)
+    for r in s.runs {
+        let t = seek_table(s.tables, r.0, r.1, key)
+        if t == r.1 || (std.bytes.cmp(key, s.tables[t].lo) is .Less) { continue }
         let at: Option<u64> = .None
-        if c.indexes.get_view(t.blob.id) is .Some(x) {
-            if !x.may_have(key) { continue }
+        if c.tabs[t].index is .Some(x) {
+            if !x.may_have(h) { continue }
             at = x.seek(key)
         } else {
-            want(mut c, t.blob.id, INDEX)
+            want(mut c, s.tables[t].blob.id, INDEX)
             missing = true
-            continue
         }
         if missing { continue }
         let .Some(i) = at else { continue }
-        if !touch(mut c, t.blob.id, i) { missing = true; continue }
-        let .Some(b) = c.blocks.get_view(Want { blob: t.blob.id, block: i }) else { fail Wait {} }
-        let .Some(d) = b.block else { fail Broken { blob: t.blob.id } }
-        let r = d.find(key) catch { std.Malformed { .. } => fail Broken { blob: t.blob.id } }
-        if r.is_some() { return r }
+        if !touch(mut c, t, i)? { missing = true; continue }
+        let .Some(b) = block_at(c, t, i) else { fail Broken {} }
+        let f = b.find(key) catch { std.Malformed { .. } => fail Broken {} }
+        let .Some(y) = f else { continue }
+        if y.dead { return .None }
+        let .Some(z) = read(b.bytes()[y.from..y.to]) else { fail Broken {} }
+        return .Some(move z)
     }
     if missing { fail Wait {} }
     .None
 }
 
-pub fn get(s: State, mut c: Cache, key: Vec<u8>) -> Option<Vec<u8>> fails { Wait, Broken } {
-    if s.mem.rows.get_view(key) is .Some(x) { return if x.dead { .None } else { .Some(x.val.clone()) } }
-    if s.frozen is .Some(f) {
-        if f.mem.rows.get_view(key) is .Some(x) { return if x.dead { .None } else { .Some(x.val.clone()) } }
+/// Shows `read` the value of the newest row of `key`, where it is. It says `.None` if the value is damaged.
+pub fn look<T>(s: State, mut c: Cache, key: Vec<u8>, read: |[u8]| -> Option<T>) -> Option<T> fails { Wait, Broken } {
+    let x = s.mem.rows.get_view(key)
+    if x.is_none() && s.frozen is .Some(f) { x = f.mem.rows.get_view(key) }
+    if x is .Some(r) {
+        if r.dead { return .None }
+        let .Some(z) = read(r.val) else { fail Broken {} }
+        return .Some(move z)
     }
-    let r = in_tables(s, mut c, key)?
-    match move r {
-        .Some(x) => if x.dead { .None } else { .Some(move x.val) }
-        .None => .None
-    }
+    in_tables(s, mut c, key, read)?
 }
+pub fn get(s: State, mut c: Cache, key: Vec<u8>) -> Option<Vec<u8>> fails { Wait, Broken } { look(s, mut c, key) { v => .Some(v.to_vec()) }? }
 
-priv enum From { Mem, Frozen, Run { at: u64, end: u64, block: u64 } }
+@derive(Copy, Eq)
+priv enum From { Mem, Frozen, Run }
+/// `rows` holds a few rows of recent writes at a time. Rows of tables are walked in the cache.
+priv struct Source { what: From, tab: u64, end: u64, block: u64, next: Vec<u8>, passed: bool, some: u64, rows: std.bytes.Bytes }
 
 pub struct Scan {
     m: table.Merge
-    from: Vec<From>
-    next_key: Vec<Vec<u8>>
+    src: Vec<Source>
+    from: Vec<u8>
     to: Vec<u8>
+    here: Option<u64>
+    done: bool
     pub work: u64
     pub limit: u64
     pub tired: bool
-    pub at: Vec<u8>
+    /// Replaced rows too.
     pub old: bool
+    /// Rows of recent writes come without bodies.
+    pub bare: bool
+    /// How many rows will be asked for, if that is known.
+    pub hope: u64
 }
 
 pub fn Scan.new(s: State, from: Vec<u8>, to: Vec<u8>, limit: u64) -> Scan {
-    let src: Vec<From> = [From.Mem, From.Frozen]
-    for r in runs(s.tables) { src.push(.Run { at: r.0, end: r.1, block: INDEX }) }
-    let next: Vec<Vec<u8>> = []
-    for _ in 0..src.len() { next.push(from.clone()) }
-    Scan { m: table.Merge.new(src.len(), true), from: move src, next_key: move next, to: to.clone(), work: 0, limit, tired: false, at: [], old: false }
+    let src: Vec<Source> = []
+    for w in [From.Mem, From.Frozen] { src.push(Source { what: w, tab: 0, end: 0, block: 0, next: from.clone(), passed: false, some: 4, rows: std.bytes.Bytes.new() }) }
+    for r in s.runs { src.push(Source { what: .Run, tab: r.0, end: r.1, block: INDEX, next: [], passed: false, some: 0, rows: std.bytes.Bytes.new() }) }
+    Scan { m: table.Merge.new(src.len(), true), src: move src, from: from.clone(), to: to.clone(), here: .None, done: false, work: 0, limit, tired: false, old: false, bare: false, hope: 0 }
+}
+
+/// The key of the last row. Empty before the first one.
+pub fn Scan.key(sc: Scan) -> [u8] { sc.m.last() }
+pub fn Scan.val(sc: Scan, c: Cache) -> [u8] {
+    let .Some(i) = sc.here else { return [] }
+    let h = sc.m.head(i)
+    bytes_of(sc.src[i], c)[h.from..h.to]
+}
+priv fn bytes_of(x: Source, c: Cache) -> [u8] {
+    if !(x.what is .Run) { return x.rows.view_of() }
+    if block_at(c, x.tab, x.block) is .Some(b) { b.bytes() } else { [] }
 }
 
 priv fn beyond(key: [u8], to: [u8]) -> bool { !to.is_empty() && !(std.bytes.cmp(key, to) is .Less) }
 
-priv fn chunk(m: Mem, mut from: Vec<u8>, to: Vec<u8>) -> Vec<table.Row> {
-    let out: Vec<table.Row> = []
+priv fn chunk(m: Mem, mut x: Source, to: Vec<u8>, slim: bool) -> u64 {
+    let n: u64 = 0
+    x.rows.clear()
+    if beyond(x.next, to) { return 0 }
+    let last: Vec<u8> = []
+    let some = x.some
+    let lo: std.Bound<Vec<u8>> = if x.passed { .Excluded(x.next.clone()) } else { .Included(x.next.clone()) }
     let hi: std.Bound<Vec<u8>> = if to.is_empty() { .Unbounded } else { .Excluded(to.clone()) }
-    if !to.is_empty() && beyond(from, to) { return out }
     let full: Result<(), Wait> = try {
-        m.rows.for_each_range(.Included(from.clone()), hi) { k, c =>
-            if out.len() >= CHUNK { fail Wait {} }
-            out.push(row_of(k, c))
+        m.rows.for_each_range(lo, hi) { k, r =>
+            if n == some { fail Wait {} }
+            n += 1
+            if slim && !r.dead { table.push_row(mut x.rows, 0, k, r.pos, false, without_body(k[0], r.val)) } else { table.push_row(mut x.rows, 0, k, r.pos, r.dead, r.val) }
+            if n == some { last = k.clone() }
         }
     }
     let _ = full.is_ok()
-    if !out.is_empty() {
-        from = out[out.len() - 1].key.clone()
-        from.push(0)
-    }
-    out
+    if n == some { x.next = move last; x.passed = true } else { x.next = to.clone(); x.passed = true; x.some = 0 }
+    if x.some > 0 { x.some = std.num.min(x.some * 4, CHUNK) }
+    n
 }
 
 priv fn supply(mut sc: Scan, s: State, mut c: Cache, i: u64) fails { Wait, Broken } {
-    let to = sc.to.clone()
-    match sc.from[i].clone() {
-        .Mem => {
-            let rows = chunk(s.mem, mut sc.next_key[i], to)
-            if rows.is_empty() { sc.m.end(i) } else { sc.m.feed(i, move rows) }
+    if !(sc.src[i].what is .Run) {
+        let n: u64 = 0
+        if sc.src[i].some > 0 {
+            if sc.src[i].what is .Mem { n = chunk(s.mem, mut sc.src[i], sc.to, sc.bare) } else if s.frozen is .Some(f) { n = chunk(f.mem, mut sc.src[i], sc.to, sc.bare) }
         }
-        .Frozen => {
-            let rows: Vec<table.Row> = if s.frozen is .Some(f) { chunk(f.mem, mut sc.next_key[i], to) } else { [] }
-            if rows.is_empty() { sc.m.end(i) } else { sc.m.feed(i, move rows) }
-        }
-        .Run { at: at0, end, block: block0 } => {
-            let at = at0
-            let block = block0
-            let from = sc.next_key[i].clone()
-            if block == INDEX {
-                let hi = end
-                while at < hi {
-                    let mid = at + (hi - at) / 2
-                    if std.bytes.cmp(s.tables[mid].hi, from) is .Less { at = mid + 1 } else { hi = mid }
-                }
-            }
-            if at >= end || beyond(s.tables[at].lo, to) { sc.m.end(i); return }
-            let id = s.tables[at].blob.id
-            let blocks: u64 = 0
-            if c.indexes.get_view(id) is .Some(x) {
-                blocks = x.blocks()
-                if block == INDEX { block = x.seek(from) ?? blocks }
-            } else {
-                want(mut c, id, INDEX)
-                fail Wait {}
-            }
-            if block >= blocks {
-                sc.from[i] = From.Run { at: at + 1, end, block: INDEX }
-                sc.m.feed(i, [])
-                return
-            }
-            if !touch(mut c, id, block) {
-                for k in 1..AHEAD { if block + k < blocks { let _ = touch(mut c, id, block + k) } }
-                fail Wait {}
-            }
-            let .Some(b) = c.blocks.get_view(Want { blob: id, block }) else { fail Wait {} }
-            let .Some(d) = b.block else { fail Broken { blob: id } }
-            let rows = d.rows() catch { std.Malformed { .. } => fail Broken { blob: id } }
-            rows.retain { r => !(std.bytes.cmp(r.key, from) is .Less) && !beyond(r.key, to) }
-            sc.from[i] = From.Run { at, end, block: block + 1 }
-            sc.m.feed(i, move rows)
-        }
+        if n == 0 { sc.m.end(i); return }
+        let rows = std.mem.replace(mut sc.src[i].rows, std.bytes.Bytes.new())
+        sc.m.ready(i) { h => h.over(n); h.next(rows.view_of())? } catch { std.Malformed { .. } => fail Broken {} }
+        sc.src[i].rows = move rows
+        return
     }
+    let end = sc.src[i].end
+    let tab = sc.src[i].tab
+    let block = sc.src[i].block
+    let seeks = block == INDEX
+    if seeks { tab = seek_table(s.tables, tab, end, sc.from) } else {
+        let .Some(x) = c.tabs[tab].index else { fail Broken {} }
+        if beyond(x.last(block), sc.to) { sc.m.end(i); return }
+        block += 1
+        if block == x.blocks() { tab += 1; block = 0 }
+    }
+    if tab == end || beyond(s.tables[tab].lo, sc.to) { sc.m.end(i); return }
+    let blocks: u64 = 0
+    let ahead = AHEAD
+    if c.tabs[tab].index is .Some(x) {
+        blocks = x.blocks()
+        if seeks { block = x.seek(sc.from) ?? blocks }
+        if sc.hope > 0 { ahead = std.num.clamp(sc.hope * blocks / std.num.max(x.rows(), 1) + 1, 1, AHEAD_MAX) }
+        for k in 1..ahead { if block + k < blocks && beyond(x.last(block + k - 1), sc.to) { ahead = k; break } }
+    } else {
+        want(mut c, s.tables[tab].blob.id, INDEX)
+        fail Wait {}
+    }
+    if block >= blocks { fail Broken {} }
+    if !touch(mut c, tab, block)? {
+        for k in 1..ahead { if block + k < blocks { let _ = touch(mut c, tab, block + k)? } }
+        fail Wait {}
+    }
+    sc.src[i].tab = tab
+    sc.src[i].block = block
+    let .Some(b) = block_at(c, tab, block) else { fail Broken {} }
+    let from = std.mem.take(mut sc.from)
+    sc.m.ready(i) { h => if seeks { b.seek(from, mut h)? } else { b.start(mut h); h.next(b.bytes())? } } catch { std.Malformed { .. } => fail Broken {} }
+    sc.from = move from
 }
 
-pub fn Scan.next(mut sc: Scan, s: State, mut c: Cache) -> Option<table.Row> fails { Wait, Broken } {
+priv fn walk(mut sc: Scan, c: Cache, i: u64) fails { Broken } {
+    sc.m.step(i, bytes_of(sc.src[i], c)) catch { std.Malformed { .. } => fail Broken {} }
+}
+
+/// Goes to the next row. False behind the last one, or if the limit is reached: then `tired` is set.
+pub fn Scan.next(mut sc: Scan, s: State, mut c: Cache) -> bool fails { Wait, Broken } {
+    if sc.done { return false }
+    if sc.here is .Some(i) {
+        sc.here = .None
+        walk(mut sc, c, i)?
+    }
     while sc.work < sc.limit {
         match sc.m.pull() {
-            .Need { src } => supply(mut sc, s, mut c, src)?
-            .Drop { row } => {
-                sc.work += 1
-                sc.at = row.key.clone()
-                if sc.old && !row.dead { return .Some(row.clone()) }
+            .Need { .. } => {
+                // All of them, so that everything that isn't in memory is fetched at once.
+                let waits = false
+                for i in sc.m.needs() { supply(mut sc, s, mut c, i) catch { Wait { .. } => { waits = true }, _ => ? } }
+                if waits { fail Wait {} }
             }
-            .Keep { row } => {
+            .Again { src } => walk(mut sc, c, src)?,
+            .Drop { src } => {
+                if beyond(sc.m.last(), sc.to) { sc.done = true; return false }
                 sc.work += 1
-                sc.at = row.key.clone()
-                return .Some(row.clone())
+                if sc.old && !sc.m.head(src).dead { sc.here = .Some(src); return true }
+                walk(mut sc, c, src)?
             }
-            .Done => return .None
+            .Keep { src } => {
+                if beyond(sc.m.last(), sc.to) { sc.done = true; return false }
+                sc.work += 1
+                sc.here = .Some(src)
+                return true
+            }
+            .Done => { sc.done = true; return false }
         }
     }
     sc.tired = true
-    .None
+    false
+}
+
+/// Goes on from `key`, which must be behind the last row.
+pub fn Scan.skip(mut sc: Scan, key: Vec<u8>) {
+    if key.is_empty() { sc.done = true; return }
+    sc.from = key.clone()
+    if sc.here is .Some(i) { sc.m.again(i); again(mut sc.src[i], key) }
+    sc.here = .None
+    for i in sc.m.skip(key) { again(mut sc.src[i], key) }
+}
+priv fn again(mut x: Source, key: Vec<u8>) {
+    x.block = INDEX
+    x.next = key.clone()
+    x.passed = false
+    if !(x.what is .Run) { x.some = 4 }
 }

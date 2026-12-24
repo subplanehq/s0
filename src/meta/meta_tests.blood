@@ -122,15 +122,19 @@ test "a fenced session is refused, from the moment the fence is on its way" {
 test "without the lead nothing is answered, and questions wait for a round begun after them" {
     let w = with_bucket()
     let q = base.MetaReq.GetBucket { name: "x" }
-    send(mut w, 0, 2, q)
-    send(mut w, 0, 3, q)
-    assert w.confirms.len() == 1 && told(mut w, 2).is_none()
-    reads(mut w)
-    assert told(mut w, 2) is .Some(.Bucket { .. }) && told(mut w, 3).is_none() && w.confirms.len() == 1
+    for i in 0..ROUNDS + 2 { send(mut w, 0, i + 2, q) }
+    assert w.confirms.len() == ROUNDS && told(mut w, 2).is_none()
+    tell(mut w, w.confirms[1], .ReadOk { clock: w.now.wall })
+    assert told(mut w, 3) is .Some(.Bucket { .. }) && w.confirms.len() == ROUNDS + 1
+    for i in [0u64, 2, 3, 4, 5] { assert told(mut w, i + 2).is_none() }
+    // The last two share a round, because there was no room for one more each.
+    tell(mut w, w.confirms[ROUNDS], .ReadOk { clock: w.now.wall })
+    for i in [ROUNDS, ROUNDS + 1] { assert told(mut w, i + 2) is .Some(.Bucket { .. }) }
+    assert told(mut w, 2).is_none()
     tell(mut w, 0, .Lost { term: w.term, hint: 7 })
-    assert told(mut w, 3) is .Some(.Failed { fault: .NotLeader { hint: 7 } })
-    send(mut w, 0, 4, q)
-    assert told(mut w, 4) is .Some(.Failed { fault: .NotLeader { hint: 7 } })
+    assert told(mut w, 2) is .Some(.Failed { fault: .NotLeader { hint: 7 } })
+    send(mut w, 0, 99, q)
+    assert told(mut w, 99) is .Some(.Failed { fault: .NotLeader { hint: 7 } })
 }
 
 test "a lock ends by the clock of a majority, not by the leader's" {

@@ -1,13 +1,15 @@
 namespace meta
 
-priv struct Small { ref: base.TableRef, rows: Vec<table.Row> }
+@derive(Eq)
+priv struct Row { key: Vec<u8>, pos: u64, dead: bool, val: Vec<u8> }
+priv struct Small { ref: base.TableRef, rows: Vec<Row> }
 
 priv fn seen_in(all: Vec<Small>) -> std.BTreeMap<Vec<u8>, Vec<u8>> {
     let out: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new()
     for k in 0..all.len() { for r in all[all.len() - 1 - k].rows { lay(mut out, r.key, r.dead, r.val) } }
     out
 }
-priv fn rows_of(all: Vec<Small>, id: base.BlobId) -> Vec<table.Row> {
+priv fn rows_of(all: Vec<Small>, id: base.BlobId) -> Vec<Row> {
     for s in all { if s.ref.blob.id == id { return s.rows.clone() } }
     []
 }
@@ -17,8 +19,8 @@ priv fn merges_keep(mut t: std.Tape, forgets: bool) -> bool {
     let all: Vec<Small> = []
     let next: u64 = 0
     for round in 0..12 {
-        let rows: Vec<table.Row> = []
-        for k in 0..8 { if t.pick(3) == 0 { rows.push(table.Row { key: [1, k.to_u8()], pos: round + 1, dead: t.pick(3) == 0, val: [round.to_u8()] }) } }
+        let rows: Vec<Row> = []
+        for k in 0..8 { if t.pick(3) == 0 { rows.push(Row { key: [1, k.to_u8()], pos: round + 1, dead: t.pick(3) == 0, val: [round.to_u8()] }) } }
         if rows.is_empty() { continue }
         next += 1
         let grown = [small(next, 0, rows)].to_vec()
@@ -30,19 +32,28 @@ priv fn merges_keep(mut t: std.Tape, forgets: bool) -> bool {
             let .Some(p) = choose(refs, tune) else { break }
             let before = seen_in(all)
             let m = table.Merge.new(p.src.len(), p.forget || forgets)
+            let held: Vec<std.bytes.Bytes> = []
             for i in 0..p.src.len() {
-                let rs: Vec<table.Row> = []
+                let rs: Vec<Row> = []
                 for x in p.src[i] { rs.append_move(rows_of(all, x.blob.id)) }
-                m.feed(i, move rs)
+                let d = std.bytes.Bytes.new()
+                for x in rs { table.push_row(mut d, 0, x.key, x.pos, x.dead, x.val) }
+                m.ready(i) { c => c.over(rs.len()); c.next(d.view_of()) ?? false }
+                held.push(move d)
             }
-            let out: Vec<table.Row> = []
+            let out: Vec<Row> = []
             loop {
-                match m.pull() {
-                    .Need { src } => m.end(src),
-                    .Keep { row } => out.push(row.clone()),
-                    .Drop { .. } => {}
+                let on: u64 = match m.pull() {
+                    .Need { src } => { m.end(src); continue }
+                    .Keep { src } => {
+                        let h = m.head(src)
+                        out.push(Row { key: h.key.clone(), pos: h.pos, dead: h.dead, val: held[src].view_of()[h.from..h.to].to_vec() })
+                        src
+                    }
+                    .Drop { src } | .Again { src } => src,
                     .Done => break,
                 }
+                assert try { m.step(on, held[on].view_of())? } is .Ok(_)
             }
             let e = base.Edit { base: 0, flushed: base.LogPos { term: 0, index: 0 }, add: [], drop: [], packs: [], drop_packs: [], checkpoint: NO_BLOB }
             for s in p.src { for x in s { e.drop.push(x.blob.id) } }
@@ -75,7 +86,7 @@ priv fn pairs(m: std.BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
     m.for_each { k, v => out.push((k.clone(), v.clone())) }
     out
 }
-priv fn small(n: u64, level: u32, rows: Vec<table.Row>) -> Small {
+priv fn small(n: u64, level: u32, rows: Vec<Row>) -> Small {
     let blob = base.BlobRef { len: rows.len(), id: base.BlobId { session: 1, seq: n }, ..NO_BLOB }
     Small { ref: base.TableRef { blob, level, lo: rows[0].key.clone(), hi: rows[rows.len() - 1].key.clone(), rows: rows.len(), tag: base.FIRST_TAG }, rows: rows.clone() }
 }

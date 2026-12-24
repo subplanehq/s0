@@ -76,24 +76,35 @@ pub fn Xml.new() -> Xml {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     Xml { out: move out }
 }
-pub fn Xml.open(mut x: Xml, tag: str) { x.out.push_str("<$tag>") }
-pub fn Xml.close(mut x: Xml, name: str) { x.out.push_str("</$name>") }
+/// `s` is XML already.
+pub fn Xml.raw(mut x: Xml, s: str) { x.out.push_str(s) }
+pub fn Xml.open(mut x: Xml, tag: str) {
+    x.out.push_byte('<')
+    x.out.push_str(tag)
+    x.out.push_byte('>')
+}
+pub fn Xml.close(mut x: Xml, name: str) {
+    x.out.push_str("</")
+    x.out.push_str(name)
+    x.out.push_byte('>')
+}
 pub fn Xml.leaf(mut x: Xml, name: str, text: str) {
     x.open(name)
     x.text(text)
     x.close(name)
 }
-pub fn Xml.text(mut x: Xml, text: str) {
+pub fn Xml.text(mut x: Xml, text: str) { escape(mut x.out, text) }
+/// Text that may not be UTF-8.
+pub fn Xml.bytes(mut x: Xml, text: [u8]) { if std.bytes.is_valid_utf8(text) { escape(mut x.out, text) } else { x.text(std.text.from_utf8_lossy(text)) } }
+priv fn escape(mut out: std.bytes.Bytes, text: [u8]) {
+    let done: u64 = 0
     for i in 0..text.len() {
-        let c = text.byte(i)
-        match c {
-            '<' => x.out.push_str("&lt;"),
-            '>' => x.out.push_str("&gt;"),
-            '&' => x.out.push_str("&amp;"),
-            '"' => x.out.push_str("&quot;"),
-            '\r' => x.out.push_str("&#13;"),
-            _ => x.out.push_byte(c),
-        }
+        let c = text[i]
+        if c > '>' || (c != '<' && c != '>' && c != '&' && c != '"' && c != '\r') { continue }
+        out.push_bytes(text[done..i])
+        out.push_str(match c { '<' => "&lt;", '>' => "&gt;", '&' => "&amp;", '"' => "&quot;", _ => "&#13;" })
+        done = i + 1
     }
+    out.push_bytes(text[done..])
 }
 pub fn Xml.finish(move x: Xml) -> Vec<u8> { std.bytes.Bytes.into_vec(move x.out) }

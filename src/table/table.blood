@@ -10,13 +10,6 @@
 /// `CELL / 4` may reach across.
 namespace table
 
-@derive(Eq, bind.Pack)
-pub struct Row { pub key: Vec<u8>, pub pos: u64, pub dead: bool, pub val: Vec<u8> }
-
-pub fn before(a: Row, b: Row) -> bool {
-    match std.bytes.cmp(a.key, b.key) { .Less => true, .Greater => false, .Equal => a.pos > b.pos }
-}
-
 pub const CELL: u64 = 16384
 pub const KEY_LIMIT: u64 = 4096
 pub const FOOTER: u64 = 32
@@ -44,22 +37,18 @@ pub fn Builder.new() -> Builder {
     Builder { out: move out, start: HEAD, count: 0, last: [], last_pos: 0, lo: [], rows: 0, blocks: 0, ends: std.bytes.Bytes.new(), hashes: [] }
 }
 
-pub fn Builder.takes(b: Builder, key: [u8], pos: u64) -> bool {
-    let o = std.bytes.cmp(b.last, key)
-    b.rows == 0 || (o is .Less) || ((o is .Equal) && b.last_pos > pos)
-}
-
-pub fn Builder.add(mut b: Builder, move r: Row)
-    requires r.key.len() <= KEY_LIMIT && r.val.len() < TABLE_MAX && b.size() + r.val.len() < TABLE_MAX
+pub fn Builder.add(mut b: Builder, key: [u8], pos: u64, dead: bool, val: [u8])
+    requires key.len() <= KEY_LIMIT && val.len() < TABLE_MAX && b.size() + val.len() < TABLE_MAX
 {
     // Not in `requires`, which can't compare bytes. A table out of order would hide keys, so stop here.
-    assert b.takes(r.key, r.pos)
-    let tail = bind.varint_len(r.pos) + bind.varint_len(r.val.len() * 2) + r.key.len() + r.val.len()
-    let shared = if b.count == 0 { 0 } else { std.bytes.common_prefix_len(b.last, r.key) }
+    let same = std.bytes.common_prefix_len(b.last, key)
+    assert b.rows == 0 || (if same == key.len() { same == b.last.len() && b.last_pos > pos } else { same == b.last.len() || b.last[same] < key[same] })
+    let shared = if b.count == 0 { 0 } else { same }
     if b.count > 0 {
-        let end = b.out.len() + tail - shared + bind.varint_len(shared) + bind.varint_len(r.key.len() - shared)
+        let tail = bind.varint_len(pos) + bind.varint_len(val.len() * 2) + key.len() + val.len()
+        let end = b.out.len() + tail - shared + bind.varint_len(shared) + bind.varint_len(key.len() - shared)
         if (end - 1) / CELL != b.start / CELL {
-            let need = BLOCK_HEAD + 1 + bind.varint_len(r.key.len()) + tail
+            let need = BLOCK_HEAD + 1 + bind.varint_len(key.len()) + tail
             let at = b.out.len()
             let next = (at / CELL + 1) * CELL
             let crosses = (at + need - 1) / CELL != at / CELL
@@ -72,18 +61,26 @@ pub fn Builder.add(mut b: Builder, move r: Row)
         b.start = b.out.len()
         b.out.push_u64_le(0)
     }
-    push_varint(mut b.out, shared)
-    push_varint(mut b.out, r.key.len() - shared)
-    push_varint(mut b.out, r.pos)
-    push_varint(mut b.out, r.val.len() * 2 + (if r.dead { 1 } else { 0 }))
-    b.out.push_bytes(r.key.view_of()[shared..])
-    b.out.push_bytes(r.val)
-    if b.rows == 0 { b.lo = r.key.clone() }
-    if b.rows == 0 || !std.bytes.eq(b.last, r.key) { b.hashes.push(hash(r.key)) }
-    b.last = move r.key
-    b.last_pos = r.pos
+    push_row(mut b.out, shared, key, pos, dead, val)
+    if b.rows == 0 { b.lo = key.to_vec() }
+    if b.rows == 0 || same < key.len() { b.hashes.push(hash(key)) }
+    b.last.truncate(same)
+    b.last.push_bytes(key[same..])
+    b.last_pos = pos
     b.count += 1
     b.rows += 1
+}
+
+/// Also makes rows that never go into a block, for `Cursor.over`. There `shared` is 0.
+pub fn push_row(mut out: std.bytes.Bytes, shared: u64, key: [u8], pos: u64, dead: bool, val: [u8])
+    requires shared <= key.len()
+{
+    push_varint(mut out, shared)
+    push_varint(mut out, key.len() - shared)
+    push_varint(mut out, pos)
+    push_varint(mut out, val.len() * 2 + (if dead { 1 } else { 0 }))
+    out.push_bytes(key[shared..])
+    out.push_bytes(val)
 }
 
 priv fn close(mut b: Builder) {
@@ -201,7 +198,8 @@ pub fn Index.seek(x: Index, key: [u8]) -> Option<u64>
     }
     if lo < x.blocks() { .Some(lo) } else { .None }
 }
-pub fn Index.may_have(x: Index, key: [u8]) -> bool { in_filter(x.filter, hash(key)) }
+/// `h` is the `hash` of the key, which is the same for every table.
+pub fn Index.may_have(x: Index, h: u64) -> bool { in_filter(x.filter, h) }
 
 priv fn push_varint(mut out: std.bytes.Bytes, x: u64) {
     let v = x
@@ -212,7 +210,15 @@ priv fn push_varint(mut out: std.bytes.Bytes, x: u64) {
     out.push_byte(v.to_u8())
 }
 
+@inline
 priv fn varint(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if at < d.len() && d[at] < 128 {
+        at += 1
+        return d[at - 1].to_u64()
+    }
+    long_varint(d, mut at)?
+}
+priv fn long_varint(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
     let v: u64 = 0
     let shift: u64 = 0
     loop {
@@ -246,22 +252,46 @@ priv fn count(block: [u8]) -> u64 fails { std.Malformed } {
     n
 }
 
-pub fn rows(block: [u8]) -> Vec<Row> fails { std.Malformed } {
-    let n = count(block)?
-    rows_of(block, n)?
+/// Walks the rows of a block in place. It holds no bytes, so every call gets the same ones again.
+pub struct Cursor {
+    pub key: Vec<u8>
+    pub pos: u64
+    pub dead: bool
+    /// Where the value of the row is.
+    pub from: u64
+    pub to: u64
+    at: u64
+    left: u64
 }
-priv fn rows_of(block: [u8], n: u64) -> Vec<Row> fails { std.Malformed } {
-    let out = Vec.with_capacity<Row>(n)
-    let at = BLOCK_HEAD
-    for i in 0..n {
-        let c = cut(block, at, if i == 0 { 0 } else { out[i - 1].key.len() })?
-        let key = Vec.with_capacity<u8>(c.shared + c.val - c.key)
-        if c.shared > 0 { key.push_bytes(out[i - 1].key.view_of()[..c.shared]) }
-        key.push_bytes(block[c.key..c.val])
-        out.push(Row { key: move key, pos: c.pos, dead: c.dead, val: block[c.val..c.end].to_vec() })
-        at = c.end
-    }
-    move out
+pub fn Cursor.new() -> Cursor { Cursor { key: [], pos: 0, dead: false, from: 0, to: 0, at: 0, left: 0 } }
+
+/// Stands before the first row of a block, whose checksum it checks.
+pub fn Cursor.open(mut c: Cursor, block: [u8]) fails { std.Malformed } { c.open_at(block, 0, block.len())? }
+/// The same for the block from `from` to `end` of `d`. Then `next` gets `d`.
+pub fn Cursor.open_at(mut c: Cursor, d: [u8], from: u64, end: u64) fails { std.Malformed } {
+    c.left = count(d[from..end])?
+    c.at = from + BLOCK_HEAD
+    c.key.clear()
+}
+/// The same for `n` rows from `push_row`.
+pub fn Cursor.over(mut c: Cursor, n: u64) {
+    c.left = n
+    c.at = 0
+    c.key.clear()
+}
+/// False behind the last row. Then the fields still hold that row.
+pub fn Cursor.next(mut c: Cursor, d: [u8]) -> bool fails { std.Malformed } {
+    if c.left == 0 { return false }
+    let x = cut(d, c.at, c.key.len())?
+    c.left -= 1
+    c.key.truncate(x.shared)
+    c.key.push_bytes(d[x.key..x.val])
+    c.pos = x.pos
+    c.dead = x.dead
+    c.from = x.val
+    c.to = x.end
+    c.at = x.end
+    true
 }
 
 const STEP: u64 = 8
@@ -307,20 +337,51 @@ pub fn Block.open(move bytes: Vec<u8>) -> Block fails { std.Malformed } {
 
 pub fn Block.size(b: Block) -> u64 { b.bytes.len() + b.keys.len() + b.marks.len() * 12 }
 
-pub fn Block.rows(b: Block) -> Vec<Row> fails { std.Malformed } { rows_of(b.bytes, std.bytes.load_u32_le(b.bytes, 4).to_u64())? }
+pub fn Block.bytes(b: Block) -> [u8] { b.bytes.view_of() }
 
 priv fn Block.mark_key(b: Block, i: u64) -> [u8]
     requires i < b.marks.len()
 { b.keys.view_of()[(if i == 0 { 0 } else { b.marks[i - 1].key_end.to_u64() })..b.marks[i].key_end.to_u64()] }
 
-pub fn Block.find(b: Block, key: [u8]) -> Option<Row> fails { std.Malformed } {
-    // Behind the last mark with a smaller key. Not an equal one: a newer row of the key may come before it.
+/// The first mark whose key isn't smaller. An equal one may have a newer row of the key before it.
+priv fn Block.mark(b: Block, key: [u8]) -> u64
+    ensures { r => r <= b.marks.len() }
+{
     let lo: u64 = 0
     let hi = b.marks.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         if std.bytes.cmp(b.mark_key(mid), key) is .Less { lo = mid + 1 } else { hi = mid }
     }
+    lo
+}
+
+/// Before the first row. The checksum was checked by `open`.
+pub fn Block.start(b: Block, mut c: Cursor) {
+    c.key.clear()
+    c.at = BLOCK_HEAD
+    c.left = std.bytes.load_u32_le(b.bytes, 4).to_u64()
+}
+
+/// Puts `c` on the first row from `key` on. False if there is none.
+pub fn Block.seek(b: Block, key: [u8], mut c: Cursor) -> bool fails { std.Malformed } {
+    let i = b.mark(key)
+    b.start(mut c)
+    if i > 0 {
+        c.key.push_bytes(b.mark_key(i - 1))
+        c.at = b.marks[i - 1].next.to_u64()
+        c.left = b.marks[i - 1].left.to_u64()
+    }
+    while c.next(b.bytes)? { if !(std.bytes.cmp(c.key, key) is .Less) { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+pub struct Found { pub pos: u64, pub dead: bool, pub from: u64, pub to: u64 }
+
+/// The newest row of `key`. `from` and `to` say where its value is in `bytes`.
+pub fn Block.find(b: Block, key: [u8]) -> Option<Found> fails { std.Malformed } {
+    let lo = b.mark(key)
     let d = b.bytes.view_of()
     let at = BLOCK_HEAD
     let left = std.bytes.load_u32_le(d, 4).to_u64()
@@ -346,27 +407,8 @@ pub fn Block.find(b: Block, key: [u8]) -> Option<Row> fails { std.Malformed } {
         let more = std.bytes.common_prefix_len(d[c.key..c.val], key[fits..])
         fits += more
         if fits == len {
-            if len == key.len() { return .Some(Row { key: key.to_vec(), pos: c.pos, dead: c.dead, val: d[c.val..c.end].to_vec() }) }
+            if len == key.len() { return .Some(Found { pos: c.pos, dead: c.dead, from: c.val, to: c.end }) }
         } else if fits == key.len() || d[c.key + more] > key[fits] { return .None }
     }
     .None
-}
-
-pub fn check(t: [u8]) fails { std.Malformed } {
-    if t.len() < HEAD + INDEX_HEAD + FOOTER || std.bytes.load_u64_le(t, 0) != MAGIC { fail std.Malformed { at: 0 } }
-    let (off, n) = index_at(t[t.len() - FOOTER..], t.len())?
-    let x = Index.open(t[off..off + n])?
-    if x.offs[x.blocks()].to_u64() != off { fail std.Malformed { at: off } }
-    let seen: u64 = 0
-    let last = Row { key: [], pos: 0, dead: false, val: [] }
-    for i in 0..x.blocks() {
-        let (at, len) = x.block(i)
-        for r in rows(t[at..at + len])? {
-            if (seen > 0 && !before(last, r)) || !x.may_have(r.key) { fail std.Malformed { at } }
-            seen += 1
-            last = Row { key: r.key.clone(), pos: r.pos, dead: false, val: [] }
-        }
-        if !std.bytes.eq(last.key, x.last(i)) { fail std.Malformed { at } }
-    }
-    if seen != x.rows { fail std.Malformed { at: off } }
 }
