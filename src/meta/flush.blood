@@ -4,7 +4,7 @@
 namespace meta
 
 pub struct Tune {
-    pub flush_bytes: u64 = 268435456
+    pub flush_bytes: u64 = 67108864
     pub flush_after: u64 = 60_000_000
     pub keep_ms: u64 = 86_400_000
     pub table_bytes: u64 = 16777216
@@ -34,9 +34,11 @@ pub const OWN: base.ReqId = base.ReqId { session: 0, seq: std.u64.MAX, client: (
 @derive(Copy, Eq)
 priv enum Step { Resolve, Pack, Rows, Merge, Sum, Publish, Fetch, Repack, Done }
 
-priv struct Put { summed: u64, sum: u32, stored: Option<(base.BlobRef, u32)>, id: u64, kind: base.BlobKind, data: Vec<u8>, at: u64, idle: bool, lo: Vec<u8>, hi: Vec<u8>, rows: u64, live: u64 }
+/// `data` stays here until it is stored. `sent` is the copy that goes out, made and summed a piece at a time.
+priv struct Put { sent: Vec<u8>, sum: u32, checked: bool, stored: Option<(base.BlobRef, u32)>, id: u64, kind: base.BlobKind, data: Vec<u8>, at: u64, idle: bool, lo: Vec<u8>, hi: Vec<u8>, rows: u64, live: u64 }
 
-priv struct Source { tables: Vec<base.TableRef>, at: u64, block: u64 }
+/// `rows` has some blocks of table `at`, and `spots` says where each of them is. `now` is the next one to walk.
+priv struct Run { tables: Vec<base.TableRef>, at: u64, block: u64, rows: Vec<u8>, spots: Vec<(u64, u64)>, now: u64 }
 priv struct Span { id: u64, src: u64, blob: base.BlobRef, first: u64, end: u64, off: u64, len: u64, data: Vec<u8>, at: u64 }
 
 pub struct Job {
@@ -55,7 +57,7 @@ pub struct Job {
     spot: u64 = 0
     pack: Option<base.BlobRef> = .None
     m: table.Merge
-    src: Vec<Source> = []
+    src: Vec<Run> = []
     span: Option<Span> = .None
     old: base.BlobRef = NO_BLOB
     bytes: Vec<u8> = []
@@ -73,36 +75,48 @@ priv fn Job.new(s: State, step: Step, level: u32, flushed: base.LogPos) -> Job {
 
 pub struct Plan { pub src: Vec<Vec<base.TableRef>>, pub level: u32, pub forget: bool }
 
-priv fn overlaps(t: base.TableRef, lo: Vec<u8>, hi: Vec<u8>) -> bool { !(std.bytes.cmp(t.hi, lo) is .Less) && !(std.bytes.cmp(t.lo, hi) is .Greater) }
-priv fn of_level(tables: Vec<base.TableRef>, n: u32) -> Vec<base.TableRef> {
-    let out: Vec<base.TableRef> = []
-    for t in tables { if t.level == n { out.push(t.clone()) } }
-    out
+priv fn overlaps(t: base.TableRef, lo: [u8], hi: [u8]) -> bool { !(std.bytes.cmp(t.hi, lo) is .Less) && !(std.bytes.cmp(t.lo, hi) is .Greater) }
+
+/// The table of one level that costs least to push into the next, for its size. Both levels are in the order of their keys.
+priv fn cheapest(tables: Vec<base.TableRef>, here: (u64, u64), below: (u64, u64)) -> u64 {
+    let best = here.0
+    let cost = std.u64.MAX
+    let from = below.0
+    for i in here.0..here.1 {
+        while from < below.1 && (std.bytes.cmp(tables[from].hi, tables[i].lo) is .Less) { from += 1 }
+        let c: u64 = 0
+        let k = from
+        while k < below.1 && overlaps(tables[k], tables[i].lo, tables[i].hi) { c += tables[k].blob.len; k += 1 }
+        let per = c * 16 / std.num.max(tables[i].blob.len, 1)
+        if per < cost { cost = per; best = i }
+    }
+    best
 }
 
 pub fn choose(tables: Vec<base.TableRef>, tune: Tune) -> Option<Plan> {
+    // Where each level is in the list.
+    let at: Vec<(u64, u64)> = []
+    let size: Vec<u64> = []
+    let i: u64 = 0
+    for n in 0..LEVELS {
+        let from = i
+        let sum: u64 = 0
+        while i < tables.len() && tables[i].level == n { sum += tables[i].blob.len; i += 1 }
+        at.push((from, i))
+        size.push(sum)
+    }
     let src: Vec<Vec<base.TableRef>> = []
     let into: u32 = 0
-    for r in runs(tables) { if tables[r.0].level == 0 { src.push(tables[r.0..r.1].to_vec()) } }
-    if src.len() >= tune.fresh_runs { into = 1 } else {
-        src = []
+    let young = runs(tables[..at[0].1])
+    if young.len() >= tune.fresh_runs {
+        for r in young { src.push(tables[r.0..r.1].to_vec()) }
+        into = 1
+    } else {
         let room = tune.level_bytes
-        for n in 1..LEVELS - 1 {
-            let here = of_level(tables, n)
-            let size: u64 = 0
-            for t in here { size += t.blob.len }
-            if size > room {
-                let below = of_level(tables, n + 1)
-                let best: u64 = 0
-                let cost = std.u64.MAX
-                for i in 0..here.len() {
-                    let c: u64 = 0
-                    for t in below { if overlaps(t, here[i].lo, here[i].hi) { c += t.blob.len } }
-                    let per = c * 16 / std.num.max(here[i].blob.len, 1)
-                    if per < cost { cost = per; best = i }
-                }
-                src = [[here[best].clone()]]
-                into = n + 1
+        for n in 1..LEVELS.to_u64() - 1 {
+            if size[n] > room {
+                src.push([tables[cheapest(tables, at[n], at[n + 1])].clone()])
+                into = n.to_u32() + 1
                 break
             }
             room *= 10
@@ -146,7 +160,7 @@ priv fn begin(mut a: Meta, now: base.Now) fails { Wait, Broken } {
         j.m = table.Merge.new(p.src.len(), p.forget)
         for s in p.src {
             for t in s { j.edit.drop.push(t.blob.id) }
-            j.src.push(Source { tables: s.clone(), at: 0, block: 0 })
+            j.src.push(Run { tables: s.clone(), at: 0, block: 0, rows: [], spots: [], now: 0 })
         }
         a.job = .Some(move j)
         return
@@ -175,7 +189,7 @@ priv fn log_own(mut a: Meta, now: base.Now, effects: Vec<Effect>) {
     let pos = a.next_pos
     a.next_pos += 1
     let id = a.own
-    propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: [], effects: base.encode(effects) })
+    propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: [], effects: packed(effects) })
 }
 
 priv fn sweep(mut a: Meta, now: base.Now) fails { Wait, Broken } {
@@ -188,16 +202,16 @@ priv fn sweep(mut a: Meta, now: base.Now) fails { Wait, Broken } {
         if start[0] < kind { start = space(kind, id) }
         let sc = Scan.new(a.s, start.clone(), past(space(kind, id)), std.u64.MAX)
         while effects.len() < LOOK {
-            let r = sc.next(a.s, mut a.c) catch {
+            let more = sc.next(a.s, mut a.c) catch {
                 Wait { .. } => {
-                    if effects.is_empty() && !sc.at.is_empty() { a.swept = sc.at.clone() }
+                    if effects.is_empty() && !sc.key().is_empty() { a.swept = sc.key().to_vec() }
                     fail Wait {}
                 }
                 _ => ?
             }
-            let .Some(x) = r else { break }
-            if effects.is_empty() { a.swept = x.key.clone() }
-            effects.push(.Row { key: x.key.clone(), val: [], dead: true, born: false, old: .Dies })
+            if !more { break }
+            if effects.is_empty() { a.swept = sc.key().to_vec() }
+            effects.push(.Row { key: sc.key().to_vec(), val: [], dead: true, born: false, old: .Dies })
         }
     }
     if effects.is_empty() { effects.push(.Emptied { id }) }
@@ -237,14 +251,19 @@ priv fn turn(mut a: Meta, now: base.Now, mut out: base.Out) -> bool fails { Wait
 
 priv fn pause(mut a: Meta, now: base.Now) {
     a.job = .None
+    a.fresh = []
     a.rest_until = now.mono + PAUSE * 5
 }
 
 priv fn step(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
     if j.put is .Some(p) {
-        if p.summed < p.data.len() { sum_on(mut j, a.tune.bytes); return true }
-        if p.stored is .Some(s) { return on_stored(mut j, s.0, s.1, now) }
-        if (p.idle && now.mono - p.at > PAUSE) || now.mono - p.at > WRITING { send_put(mut a, mut j, now, mut out) }
+        if p.id == 0 {
+            if !copy_on(mut j, a.tune.bytes) { return true }
+            send_put(mut a, mut j, now, mut out)
+            return false
+        }
+        if p.stored is .Some(s) { return on_stored(mut a, mut j, s.0, s.1, now) }
+        if (p.idle && now.mono - p.at > PAUSE) || now.mono - p.at > WRITING { put_again(mut a, mut j, mut out); return true }
         return false
     }
     if j.span is .Some(x) {
@@ -253,15 +272,13 @@ priv fn step(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool 
     }
     match j.step {
         .Resolve => resolve(mut a, mut j, now)?
-        .Pack => pack(mut a, mut j, now, mut out)
-        .Rows => build(mut a, mut j, now, mut out)
+        .Pack => pack(mut a, mut j)
+        .Rows => build(mut a, mut j)
         .Merge => merge(mut a, mut j, now, mut out)?
         .Sum => {
-            let rest = if a.s.frozen is .Some(f) && j.edit.flushed.index > a.s.flushed.index { f.rest.clone() } else { if a.s.base is .Some(r) { r.clone() } else { a.s.rest() } }
-            let data = base.encode(a.s.sum(j.edit, rest))
-            save(mut a, mut j, .Checkpoint, move data, 0, now, mut out)
+            save(mut j, .Checkpoint, base.encode(a.s.sum(j.edit)), 0)
             j.step = Step.Publish
-            false
+            true
         }
         .Publish => {
             a.own = new_id(mut a)
@@ -296,9 +313,7 @@ priv fn move_out(mut a: Meta, bucket: u64, key: Vec<u8>) {
     let t = Task { id: new_id(mut a), who: [], q: .Lookup { bucket: n.clone(), key: key.clone(), vid: .None, docs: 0 }, moves: true }
     t.passes = one_key(n, key)
     a.moving += 1
-    let id = t.id
-    a.tasks.insert(id, move t)
-    advance(mut a, id)
+    advance(mut a, move t)
 }
 
 priv fn moved(s: State, mut c: Cache, bucket: str, key: Vec<u8>, blob: base.BlobId, bytes: Vec<u8>) -> Vec<Effect> fails { Wait, Broken } {
@@ -309,19 +324,22 @@ priv fn moved(s: State, mut c: Cache, bucket: str, key: Vec<u8>, blob: base.Blob
     end.push(0)
     for w in [(here, end), both(HISTORY, b.id, key), both(PART, b.id, key)] {
         let sc = Scan.new(s, w.0, w.1, std.u64.MAX)
-        while sc.next(s, mut c)? is .Some(r) {
-            let body = body_of(r.key, r.val)
+        while sc.next(s, mut c)? {
+            let (kind, val) = (sc.key()[0], sc.val(c))
+            let old = pieces(kind, val) catch { std.Malformed { .. } => fail Broken {} }
+            let new: Vec<Option<base.Extent>> = []
             let copied: Vec<u32> = []
-            for i in 0..body.len() {
-                let .Packed { pack: p, off, len, crc } = body[i].clone() else { continue }
+            for i in 0..old.len() {
+                new.push(.None)
+                let .Packed { pack: p, off, len, crc } = old[i].what else { continue }
                 if p.id != blob || off + len > bytes.len() { continue }
-                let data = bytes.slice(off, off + len)
+                let data = bytes[off..off + len]
                 // Never copy what is damaged. Repair may still save it where it is.
                 if !table.body_ok(data, len, crc) { continue }
-                body[i] = .Inline { data: move data }
+                new[i] = .Some(.Inline { data: data.to_vec() })
                 copied.push(i.to_u32())
             }
-            if !copied.is_empty() { out.push(.Row { key: r.key.clone(), val: with_body(r.key, r.val, body), dead: false, born: false, old: .Lives { copied: move copied } }) }
+            if !copied.is_empty() { out.push(.Row { key: sc.key().to_vec(), val: with_body(val, old, new), dead: false, born: false, old: .Lives { copied: move copied } }) }
         }
     }
     out
@@ -347,18 +365,18 @@ priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Br
     let waits = false
     let last: Vec<u8> = []
     for x in look {
-        if x.0[0] != CURRENT && x.0[0] != HISTORY && x.0[0] != PART {
+        if !has_body(x.0[0]) {
             if !waits { last = x.0.clone() }
             continue
         }
-        let r = in_tables(a.s, mut a.c, x.0) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+        let r = in_tables(a.s, mut a.c, x.0) { v => .Some(lost(x.0[0], v, x.1)) } catch { Wait { .. } => { waits = true; continue }, _ => ? }
         if waits { continue }
         last = x.0.clone()
-        let .Some(old) = r else { continue }
-        let w = lost(x.0, old.val, old.dead, x.1)
+        let .Some(w) = r else { continue }
         if w.objects > 0 {
-            let n = fewer.get_cloned(w.bucket) ?? (0, 0)
-            fewer.insert(w.bucket, (n.0 + w.objects, n.1 + w.bytes))
+            let bucket = std.bytes.load_u64_be(x.0, 1)
+            let n = fewer.get_cloned(bucket) ?? (0, 0)
+            fewer.insert(bucket, (n.0 + w.objects, n.1 + w.bytes))
         }
         for e in w.extents { dead.push(e.clone()) }
         if dead.len() >= EXTENTS { break }
@@ -375,45 +393,38 @@ priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Br
     false
 }
 
-priv fn body_of(key: [u8], val: Vec<u8>) -> Vec<base.Extent> {
-    if key[0] == CURRENT || key[0] == HISTORY { return (base.decode<base.Object>(val) catch { std.Malformed { .. } => return [] }).body.clone() }
-    if key[0] == PART { return (base.decode<base.Part>(val) catch { std.Malformed { .. } => return [] }).body.clone() }
-    []
-}
-
-priv fn pack(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool {
+priv fn pack(mut a: Meta, mut j: Job) -> bool {
     let bytes: u64 = 0
     let rows: u64 = 0
     let full = false
     let more = false
-    let tune = a.tune.clone()
+    let (most, room, big) = (a.tune.rows, a.tune.bytes, a.tune.pack_bytes)
     if a.s.frozen is .Some(f) {
         let r: Option<()> = try {
             f.mem.rows.for_each_range(.Excluded(j.packed.clone()), .Unbounded) { k, c =>
-                if rows >= tune.rows || bytes >= tune.bytes { more = true; fail Wait {} }
+                if rows >= most || bytes >= room { more = true; fail Wait {} }
                 rows += 1
                 bytes += c.val.len()
+                let body = if c.dead { [] } else { pieces(k[0], c.val) catch { std.Malformed { .. } => [] } }
                 let mine: u64 = 0
-                let spots: Vec<(u64, u32)> = []
-                if !c.dead {
-                    let body = body_of(k, c.val)
-                    for e in body { if e is .Inline { data } && data.len() >= SMALL { mine += data.len() } }
-                    if mine > 0 && j.pb.total() > 0 && j.pb.size() + j.owner_bytes + mine > tune.pack_bytes { full = true; fail Wait {} }
-                    for e in body {
-                        let .Inline { data } = e else { continue }
-                        spots.push(if data.len() >= SMALL && data.len() <= base.INLINE_MAX && j.pb.size() + data.len() + table.PACK_UNIT < base.BLOB_MAX { j.pb.add(data) } else { (STAYS, 0) })
-                    }
+                for e in body { if e.what is .Inline { from, to } && to - from >= SMALL { mine += to - from } }
+                if mine > 0 && j.pb.total() > 0 && j.pb.size() + j.owner_bytes + mine > big { full = true; fail Wait {} }
+                for e in body {
+                    let .Inline { from, to } = e.what else { continue }
+                    let len = to - from
+                    j.spots.push(if len >= SMALL && len <= base.INLINE_MAX && j.pb.size() + len + table.PACK_UNIT < base.BLOB_MAX { j.pb.add(c.val[from..to]) } else { (STAYS, 0) })
                 }
                 if mine > 0 {
                     let n = name(k) catch { std.Malformed { .. } => Name { kind: 0, bucket: 0, key: [], rest: [] } }
-                    let same = if j.owners.is_empty() { false } else { j.owners[j.owners.len() - 1].0 == n.bucket && j.owners[j.owners.len() - 1].1 == n.key }
+                    let k = j.owners.len()
+                    let same = k > 0 && j.owners[k - 1].0 == n.bucket && j.owners[k - 1].1 == n.key
                     if !same {
                         j.owner_bytes += n.key.len() + 16
                         j.owners.push((n.bucket, n.key.clone()))
                     }
                 }
-                j.spots.append_move(move spots)
-                j.packed = k.clone()
+                j.packed.clear()
+                j.packed.push_bytes(k)
             }
         }
         let _ = r
@@ -427,8 +438,8 @@ priv fn pack(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool 
     let data = std.mem.replace(mut j.pb, table.PackBuilder.new()).finish()
     close_pack(mut data, std.mem.take(mut j.owners))
     j.owner_bytes = 0
-    save(mut a, mut j, .Pack, move data, live, now, mut out)
-    false
+    save(mut j, .Pack, move data, live)
+    true
 }
 
 priv fn close_pack(mut data: Vec<u8>, owners: Vec<(u64, Vec<u8>)>) {
@@ -442,60 +453,53 @@ priv fn owners_of(data: Vec<u8>) -> Vec<(u64, Vec<u8>)> fails { std.Malformed } 
     if n < 8 { fail std.Malformed { at: 0 } }
     let len = std.bytes.load_u32_le(data, n - 8).to_u64()
     if len > n - 8 { fail std.Malformed { at: n - 8 } }
-    let list = data.view_of()[n - 8 - len..n - 8]
+    let list = data[n - 8 - len..n - 8]
     if std.hash.crc32(list) != std.bytes.load_u32_le(data, n - 4) { fail std.Malformed { at: n - 4 } }
     base.decode<Vec<(u64, Vec<u8>)>>(list)?
 }
 
-priv fn in_pack(mut j: Job, key: [u8], val: Vec<u8>) -> Vec<u8> {
-    let blob = j.pack ?? NO_BLOB
-    let body = body_of(key, val)
+/// The same row with its small bodies in the pack, if any of them went there. `spot` counts through `spots`.
+priv fn in_pack(spots: Vec<(u64, u32)>, mut spot: u64, pack: base.BlobRef, kind: u8, val: [u8]) -> Option<Vec<u8>> {
+    let body = pieces(kind, val) catch { std.Malformed { .. } => return .None }
+    let new: Vec<Option<base.Extent>> = []
     let moved = false
-    for i in 0..body.len() {
-        let len = if body[i] is .Inline { data } { data.len() } else { continue }
-        let (off, crc) = j.spots[j.spot]
-        j.spot += 1
+    for e in body {
+        new.push(.None)
+        let .Inline { from, to } = e.what else { continue }
+        let (off, crc) = spots[spot]
+        spot += 1
         if off == STAYS { continue }
-        body[i] = .Packed { pack: blob, off, len, crc }
+        new[new.len() - 1] = .Some(.Packed { pack, off, len: to - from, crc })
         moved = true
     }
-    if moved { with_body(key, val, body) } else { val.clone() }
-}
-priv fn with_body(key: [u8], val: Vec<u8>, body: Vec<base.Extent>) -> Vec<u8> {
-    if key[0] == PART {
-        let p = base.decode<base.Part>(val) catch { std.Malformed { .. } => return val.clone() }
-        p.body = body.clone()
-        return base.encode(p)
-    }
-    let o = base.decode<base.Object>(val) catch { std.Malformed { .. } => return val.clone() }
-    o.body = body.clone()
-    base.encode(o)
+    if moved { .Some(with_body(val, body, new)) } else { .None }
 }
 
-priv fn build(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool {
+priv fn build(mut a: Meta, mut j: Job) -> bool {
     let bytes: u64 = 0
     let rows: u64 = 0
-    let tune = a.tune.clone()
+    let (most, room, big) = (a.tune.rows, a.tune.bytes, a.tune.table_bytes)
     let acked = a.s.acked
-    let at = j.built.clone()
+    let pack = j.pack ?? NO_BLOB
     let more = false
-    if a.s.frozen is .Some(f) && (std.bytes.cmp(at, j.packed) is .Less) {
+    if a.s.frozen is .Some(f) && (std.bytes.cmp(j.built, j.packed) is .Less) {
         let r: Option<()> = try {
-            f.mem.rows.for_each_range(.Excluded(at.clone()), .Included(j.packed.clone())) { k, c =>
-                if rows >= tune.rows || bytes >= tune.bytes || j.b.size() >= tune.table_bytes { more = true; fail Wait {} }
+            f.mem.rows.for_each_range(.Excluded(j.built.clone()), .Included(j.packed.clone())) { k, c =>
+                if rows >= most || bytes >= room || j.b.size() >= big { more = true; fail Wait {} }
                 rows += 1
                 bytes += c.val.len()
-                j.built = k.clone()
+                j.built.clear()
+                j.built.push_bytes(k)
                 if handled(k, acked) { return }
-                j.b.add(table.Row { key: k.clone(), pos: c.pos, dead: c.dead, val: if c.dead { [] } else { in_pack(mut j, k, c.val) } })
+                if c.dead { j.b.add(k, c.pos, true, []); return }
+                if in_pack(j.spots, mut j.spot, pack, k[0], c.val) is .Some(v) { j.b.add(k, c.pos, false, v) } else { j.b.add(k, c.pos, false, c.val) }
             }
         }
         let _ = r
     }
     if more {
-        if j.b.size() < tune.table_bytes { return true }
-        close_table(mut a, mut j, now, mut out)
-        return false
+        if j.b.size() >= big { close_table(mut j) }
+        return true
     }
     j.spots = []
     let left = false
@@ -505,15 +509,14 @@ priv fn build(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool
     }
     if left { j.step = Step.Pack; return true }
     j.step = Step.Sum
-    if j.b.rows() == 0 { return true }
-    close_table(mut a, mut j, now, mut out)
-    false
+    if j.b.rows() > 0 { close_table(mut j) }
+    true
 }
 
-priv fn close_table(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
+priv fn close_table(mut j: Job) {
     let b = std.mem.replace(mut j.b, table.Builder.new())
     let (lo, hi, rows) = (b.lo(), b.hi(), b.rows())
-    save(mut a, mut j, .Table, b.finish(), 0, now, mut out)
+    save(mut j, .Table, b.finish(), 0)
     if std.mem.replace(mut j.put, .None) is .Some(p0) {
         let p = move p0
         p.lo = move lo
@@ -524,38 +527,53 @@ priv fn close_table(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
 }
 
 priv fn merge(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
+    let bytes: u64 = 0
     for _ in 0..a.tune.rows {
-        match j.m.pull() {
-            .Need { src } => return feed(mut a, mut j, src, now, mut out)?
+        let on: u64 = match j.m.pull() {
+            .Need { src } => {
+                if feed(mut a, mut j, src, now, mut out)? { continue }
+                return false
+            }
             // What it named was accounted for when the row that replaced it was flushed.
-            .Drop { .. } => {}
-            .Keep { row } => {
-                if handled(row.key, a.s.acked) { continue }
-                j.b.add(row.clone())
-                if j.b.size() >= a.tune.table_bytes {
-                    close_table(mut a, mut j, now, mut out)
-                    return false
+            .Drop { src } | .Again { src } => src,
+            .Keep { src } => {
+                let h = j.m.head(src)
+                if !handled(h.key, a.s.acked) {
+                    j.b.add(h.key, h.pos, h.dead, j.src[src].rows[h.from..h.to])
+                    bytes += h.to - h.from
                 }
+                src
             }
             .Done => {
                 j.step = Step.Sum
-                if j.b.rows() == 0 { return true }
-                close_table(mut a, mut j, now, mut out)
-                return false
+                if j.b.rows() > 0 { close_table(mut j) }
+                return true
             }
         }
+        j.m.step(on, j.src[on].rows) catch { std.Malformed { .. } => fail Broken {} }
+        if j.b.size() >= a.tune.table_bytes { close_table(mut j); return true }
+        if bytes >= a.tune.bytes { return true }
     }
     true
 }
 
-priv fn feed(mut a: Meta, mut j: Job, src: u64, now: base.Now, mut out: base.Out) -> bool fails { Wait } {
+/// Gives a source its next rows. False if they must be read first.
+priv fn feed(mut a: Meta, mut j: Job, src: u64, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
+    if j.src[src].now < j.src[src].spots.len() {
+        let (from, end) = j.src[src].spots[j.src[src].now]
+        j.src[src].now += 1
+        let rows = std.mem.take(mut j.src[src].rows)
+        j.m.ready(src) { h => h.open_at(rows, from, end)?; h.next(rows)? } catch { std.Malformed { .. } => fail Broken {} }
+        j.src[src].rows = move rows
+        return true
+    }
     if j.src[src].at >= j.src[src].tables.len() { j.m.end(src); return true }
     let id = j.src[src].tables[j.src[src].at].blob.id
     let first = j.src[src].block
     let end = first
     let from: u64 = 0
     let to: u64 = 0
-    if a.c.indexes.get_view(id) is .Some(x) {
+    if a.c.index(id) is .Some(x) {
         while end < x.blocks() {
             let (off, len) = x.block(end)
             if end == first { from = off }
@@ -594,31 +612,42 @@ priv fn blob_of(tables: Vec<base.TableRef>, id: base.BlobId) -> base.BlobRef {
     NO_BLOB
 }
 
-priv fn span_rows(c: Cache, x: Span) -> Vec<table.Row> fails { std.Malformed } {
-    let out: Vec<table.Row> = []
-    let .Some(i) = c.indexes.get_view(x.blob.id) else { fail std.Malformed { at: 0 } }
-    for b in x.first..x.end {
-        let (off, len) = i.block(b)
-        out.append_move(table.rows(x.data.view_of()[off - x.off..off - x.off + len])?)
-    }
-    out
+priv fn save(mut j: Job, kind: base.BlobKind, move data: Vec<u8>, live: u64) {
+    j.put = .Some(Put { sent: [], sum: 0, checked: false, stored: .None, id: 0, kind, data: move data, at: 0, idle: false, lo: [], hi: [], rows: 0, live })
 }
 
-priv fn save(mut a: Meta, mut j: Job, kind: base.BlobKind, move data: Vec<u8>, live: u64, now: base.Now, mut out: base.Out) {
-    j.put = .Some(Put { summed: 0, sum: 0, stored: .None, id: 0, kind, data: move data, at: 0, idle: false, lo: [], hi: [], rows: 0, live })
-    send_put(mut a, mut j, now, mut out)
+/// Copies some more of what is to be stored, and says whether that was the rest. All at once would hold up every request.
+priv fn copy_on(mut j: Job, bytes: u64) -> bool {
+    let .Some(p0) = std.mem.replace(mut j.put, .None) else { return false }
+    let p = move p0
+    let at = p.sent.len()
+    if at == 0 { p.sent.reserve(p.data.len()) }
+    let to = std.num.min(at + bytes, p.data.len())
+    if !p.checked { p.sum = std.hash.crc32_from(p.sum, p.data[at..to]) }
+    p.sent.push_bytes(p.data[at..to])
+    let all = to == p.data.len()
+    if all { p.checked = true }
+    j.put = .Some(move p)
+    all
 }
 
 priv fn send_put(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) {
     let .Some(p0) = std.mem.replace(mut j.put, .None) else { return }
     let p = move p0
-    if p.id != 0 && !p.idle { out.send(blob_at(a), p.id, .Background, .BlobReq { r: .Cancel }) }
     // A new number each time, so an answer to an earlier try can't be taken for this one's.
     p.id = new_id(mut a)
     p.at = now.mono
     p.idle = false
     let session = base.leader_session(a.s.cluster.generation, a.term ?? 0)
-    out.send(blob_at(a), p.id, .Upload, .BlobReq { r: .Put { session, kind: p.kind, owner: std.bytes.of_str(OWN_BLOB), data: p.data.clone() } })
+    out.send(blob_at(a), p.id, .Upload, .BlobReq { r: .Put { session, kind: p.kind, owner: std.bytes.of_str(OWN_BLOB), data: std.mem.take(mut p.sent) } })
+    j.put = .Some(move p)
+}
+
+priv fn put_again(mut a: Meta, mut j: Job, mut out: base.Out) {
+    let .Some(p0) = std.mem.replace(mut j.put, .None) else { return }
+    let p = move p0
+    if !p.idle { out.send(blob_at(a), p.id, .Background, .BlobReq { r: .Cancel }) }
+    p.id = 0
     j.put = .Some(move p)
 }
 
@@ -630,15 +659,6 @@ priv fn on_work(mut a: Meta, id: u64, r: base.BlobRsp, now: base.Now) -> bool {
     let ok = if j.put.is_some() { on_put(mut j, r, now); true } else { on_span(mut a, mut j, r, now) }
     if ok { a.job = .Some(move j) } else { pause(mut a, now) }
     true
-}
-
-priv fn sum_on(mut j: Job, bytes: u64) {
-    let .Some(p0) = std.mem.replace(mut j.put, .None) else { return }
-    let p = move p0
-    let to = std.num.min(p.summed + bytes, p.data.len())
-    p.sum = std.hash.crc32_from(p.sum, p.data.view_of()[p.summed..to])
-    p.summed = to
-    j.put = .Some(move p)
 }
 
 priv fn on_put(mut j: Job, r: base.BlobRsp, now: base.Now) {
@@ -653,7 +673,12 @@ priv fn on_put(mut j: Job, r: base.BlobRsp, now: base.Now) {
     j.put = .Some(move p)
 }
 
-priv fn on_stored(mut j: Job, blob: base.BlobRef, crc: u32, now: base.Now) -> bool {
+priv fn index_of(d: Vec<u8>) -> table.Index fails { std.Malformed } {
+    let (off, len) = table.index_at(d[d.len() - table.FOOTER..], d.len())?
+    table.Index.open(d[off..off + len])?
+}
+
+priv fn on_stored(mut a: Meta, mut j: Job, blob: base.BlobRef, crc: u32, now: base.Now) -> bool {
     let .Some(p0) = std.mem.replace(mut j.put, .None) else { return true }
     let p = move p0
     if blob.len != p.data.len() || crc != p.sum {
@@ -668,7 +693,11 @@ priv fn on_stored(mut j: Job, blob: base.BlobRef, crc: u32, now: base.Now) -> bo
             j.edit.packs.push(base.PackRef { blob, live: p.live, total: p.live })
             j.pack = .Some(blob)
         }
-        .Table => j.edit.add.push(base.TableRef { blob, level: j.level, lo: p.lo.clone(), hi: p.hi.clone(), rows: p.rows, tag: base.FIRST_TAG }),
+        .Table => {
+            let x: Option<table.Index> = try { .Some(index_of(p.data)?) } catch { std.Malformed { .. } => .None }
+            if move x is .Some(i) { a.fresh.push((blob.id, move i)) }
+            j.edit.add.push(base.TableRef { blob, level: j.level, lo: p.lo.clone(), hi: p.hi.clone(), rows: p.rows, tag: base.FIRST_TAG })
+        }
         _ => { j.edit.checkpoint = blob }
     }
     true
@@ -690,7 +719,14 @@ priv fn on_span(mut a: Meta, mut j: Job, r: base.BlobRsp, now: base.Now) -> bool
         j.bytes = std.mem.take(mut x.data)
         return true
     }
-    let rows = span_rows(a.c, x) catch { std.Malformed { .. } => return false }
-    j.m.feed(x.src, move rows)
+    let spots: Vec<(u64, u64)> = []
+    let .Some(i) = a.c.index(x.blob.id) else { return false }
+    for b in x.first..x.end {
+        let (off, len) = i.block(b)
+        spots.push((off - x.off, off + len - x.off))
+    }
+    j.src[x.src].rows = std.mem.take(mut x.data)
+    j.src[x.src].spots = move spots
+    j.src[x.src].now = 0
     true
 }

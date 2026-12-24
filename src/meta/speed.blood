@@ -1,6 +1,7 @@
+/// `speed.sh` runs this. Everything is on one core, and only the time inside `turn` and `tick` counts.
 namespace meta.speed
 
-priv struct World { a: meta.Meta, blobs: Map<base.BlobId, Vec<u8>>, seq: u64, index: u64, now: base.Now, flushes: u64, merges: u64, wrote: u64, got: u64, trim: Option<(base.LogPos, base.BlobRef)> }
+priv struct World { a: meta.Meta, blobs: Map<base.BlobId, Vec<u8>>, seq: u64, index: u64, now: base.Now, flushes: u64, merges: u64, wrote: u64, got: u64, bad: u64, rows: u64, next: Vec<u8>, next_id: str, trim: Option<(base.LogPos, base.BlobRef)>, spent: u64, longest: u64 }
 
 const ME: base.Addr = base.Addr { node: 0, role: base.Role.Meta, lane: 0 }
 priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
@@ -14,7 +15,8 @@ priv fn turn(mut w: World, move first: Vec<base.Mail>) {
         answer(mut w, move out.mail, mut queue)
     }
 }
-priv fn tick(mut w: World) {
+priv fn tick(mut w: World) needs { std.sys.Clock } {
+    w.now.mono = clock()
     let out = base.Out.new(ME)
     base.Actor.on_time(mut w.a, w.now, mut out)
     let queue: std.VecDeque<base.Mail> = std.VecDeque.new()
@@ -22,18 +24,21 @@ priv fn tick(mut w: World) {
     let v: Vec<base.Mail> = []
     while queue.pop_front() is .Some(m) { v.push(move m) }
     turn(mut w, move v)
+    let took = clock() - w.now.mono
+    w.spent += took
+    w.longest = std.num.max(w.longest, took)
 }
 priv fn answer(mut w: World, move mail: Vec<base.Mail>, mut queue: std.VecDeque<base.Mail>) {
     for m in move mail {
         let (to, id) = (m.to, m.id)
         match move m.msg {
-            .LogReq { r } => match r {
+            .LogReq { r } => match move r {
                 .Propose { ops } => {
                     let entries: Vec<base.Entry> = []
-                    for op in ops {
+                    for op in move ops {
                         w.index += 1
                         if op is .Edit { e } { if e.drop.is_empty() { w.flushes += 1 } else { w.merges += 1 } }
-                        entries.push(base.Entry { pos: base.LogPos { term: 1, index: w.index }, tag: base.FIRST_TAG, op: op.clone() })
+                        entries.push(base.Entry { pos: base.LogPos { term: 1, index: w.index }, tag: base.FIRST_TAG, op: move op })
                     }
                     queue.push_back(mail_to(to, 0, .LogEv { e: .Committed { entries: move entries } }))
                 }
@@ -41,13 +46,13 @@ priv fn answer(mut w: World, move mail: Vec<base.Mail>, mut queue: std.VecDeque<
                 .Trim { at, checkpoint } => { w.trim = .Some((at, checkpoint)) }
                 _ => {}
             },
-            .BlobReq { r } => match r {
+            .BlobReq { r } => match move r {
                 .Put { data, .. } => {
                     w.seq += 1
                     w.wrote += data.len()
                     let blob = base.BlobRef { id: base.BlobId { session: 1, seq: w.seq }, group: 0, code: .C44, unit: 0, len: data.len() }
                     let crc = std.hash.crc32(data)
-                    w.blobs.insert(blob.id, data.clone())
+                    w.blobs.insert(blob.id, move data)
                     queue.push_back(mail_to(to, id, .BlobRsp { r: .Stored { blob, crc } }))
                 }
                 .Read { blob, off, len, .. } => {
@@ -56,93 +61,138 @@ priv fn answer(mut w: World, move mail: Vec<base.Mail>, mut queue: std.VecDeque<
                 }
                 _ => {}
             },
-            .MetaRsp { r } => { if !(r is .Failed { .. } | .Early { .. }) { w.got += 1 } }
+            .MetaRsp { r } => match move r {
+                .Failed { .. } => w.bad += 1,
+                .Early { .. } => {}
+                .Page { page } => {
+                    w.got += 1
+                    w.rows += page.rows.len() + page.prefixes.len()
+                    w.next = if page.more { page.next.clone() } else { [] }
+                    w.next_id = if page.more { page.next_id.clone() } else { "" }
+                }
+                _ => w.got += 1,
+            },
             _ => {}
         }
     }
 }
 priv fn mail_to(from: base.Addr, id: u64, move msg: base.Msg) -> base.Mail { base.Mail { from, to: ME, id, class: .Read, msg: move msg } }
-priv fn ask(id: u64, r: base.MetaReq) -> base.Mail { mail_to(base.at(0, .S3), id, .MetaReq { r: r.clone() }) }
+priv fn ask(id: u64, move r: base.MetaReq) -> base.Mail { mail_to(base.at(0, .S3), id, .MetaReq { r: move r }) }
+priv fn change(id: u64, move c: base.Change) -> base.Mail { ask(id, .Commit { req: base.ReqId { session: 1, seq: id, client: (0, 0) }, docs: 0, change: move c }) }
 
-priv fn key(n: u64) -> Vec<u8> { std.bytes.of_str("photos/${n * 2654435761 % 4294967296}/image.jpg") }
+const COUNT: u64 = 200000
+const DIRS: u64 = 2000
+priv fn key(n: u64) -> Vec<u8> {
+    let x = n * 2654435761 % 4294967296
+    std.bytes.of_str("photos/${x % DIRS + 10000}/$x/image.jpg")
+}
+
+priv fn timed(mut w: World, move batch: Vec<base.Mail>) needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    turn(mut w, move batch)
+    w.spent += std.sys.Clock.now() - t
+}
+priv fn say(mut w: World, what: str, n: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$what: ${n * 1000000000 / std.num.max(w.spent, 1)}/s, ${w.spent / std.num.max(n, 1)} ns each${if w.bad > 0 { ", ${w.bad} REFUSED" } else { "" }}")
+    w.spent = 0
+    w.bad = 0
+    w.got = 0
+    w.rows = 0
+}
 
 priv fn fresh(flush: u64) -> World {
-    let w = World { a: meta.Meta.new(ME, 1), blobs: Map.new(), seq: 0, index: 0, now: base.Now { mono: 1, wall: 1_798_000_000_000 }, flushes: 0, merges: 0, wrote: 0, got: 0, trim: .None }
+    let w = World { a: meta.Meta.new(ME, 1), blobs: Map.new(), seq: 0, index: 0, now: base.Now { mono: 1, wall: 1_798_000_000_000 }, flushes: 0, merges: 0, wrote: 0, got: 0, bad: 0, rows: 0, next: [], next_id: "", trim: .None, spent: 0, longest: 0 }
     w.a.tune.flush_bytes = flush
+    w.a.tune.flush_after = std.u64.MAX
     w
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
-    run()
-    0
-}
-priv fn run() needs { std.sys.Clock, std.sys.Stdio } {
-    let count: u64 = 200000
-    let w = fresh(134217728)
-    turn(mut w, [mail_to(base.at(0, .Log), 0, .LogEv { e: .Start { checkpoint: .None, at: base.LogPos { term: 0, index: 0 } } }), mail_to(base.at(0, .Log), 0, .LogEv { e: .Led { term: 1 } })])
-    turn(mut w, [ask(1, .Commit { req: base.ReqId { session: 1, seq: 1, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "x", owner: "o", locks: false } })])
-    let data: Vec<u8> = []
-    for _ in 0..4096 { data.push(7) }
-    let start = clock()
-    let next_tick = start
-    let work: u64 = 0
-    let ticks: Vec<u64> = []
+priv fn puts(mut w: World, bucket: str, what: str, size: u64) needs { std.sys.Clock, std.sys.Stdio } {
     let i: u64 = 0
-    while i < count {
+    let first = w.index * 2 + 10
+    while i < COUNT {
         let batch: Vec<base.Mail> = []
         for _ in 0..64 {
-            batch.push(ask(i + 2, .Commit { req: base.ReqId { session: 1, seq: i + 2, client: (0, 0) }, docs: 0, change: .Put { bucket: "x", key: key(i), obj: base.Object.new(4096, "0123456789abcdef0123456789abcdef", [.Inline { data: data.clone() }]), cond: base.Cond.none(), import: false } }))
+            let body: base.Extent = if size > 0 { .Inline { data: Vec.filled(size, 7) } } else { .Whole { blob: base.BlobRef { id: base.BlobId { session: 9, seq: first + i }, group: 1, code: .C44, unit: 65536, len: 1048576 } } }
+            batch.push(change(first + i, .Put { bucket: bucket.clone(), key: key(i), obj: base.Object { owner: "o", headers: [("content-type", "image/jpeg")], ..base.Object.new(4096, "0123456789abcdef0123456789abcdef", [move body]) }, cond: base.Cond.none(), import: false }))
             i += 1
         }
-        turn(mut w, move batch)
-        w.now.mono = clock()
-        if w.now.mono >= next_tick {
-            let a = w.now.mono
-            tick(mut w)
-            let b = clock()
-            work += b - a
-            ticks.push(b - a)
-            next_tick = a + 10000
-        }
+        timed(mut w, move batch)
     }
-    let took = clock() - start
-    ticks.sort()
-    std.sys.Stdio.eprintln("PUT 4 KiB, 64 at a time: ${count * 1000000 / took}/s, ${w.flushes} flushes and ${w.merges} merges alongside")
-    std.sys.Stdio.eprintln("background turns: ${work * 100 / took}% of the time, half take under ${ticks[ticks.len() / 2]} us, 99% under ${ticks[ticks.len() * 99 / 100]} us, longest ${ticks[ticks.len() - 1]} us")
-    ask_tables(mut w, count)
+    say(mut w, what, i)
 }
 
-priv fn ask_tables(mut w: World, count: u64) needs { std.sys.Clock, std.sys.Stdio } {
-    w.a.tune.flush_bytes = 1
-    for _ in 0..20000 { w.now.mono = clock(); tick(mut w) }
-    w.a.tune.flush_bytes = 134217728
-    std.sys.Stdio.eprintln("then ${w.flushes} flushes, ${w.merges} merges, ${w.wrote / 1048576} MiB written for ${count * 4096 / 1048576} MiB of bodies, ${w.a.s.tables.len()} tables")
-    for round in 0..2 {
-        let how: str = if round == 0 { "cold" } else { "blocks in memory" }
-        let t = clock()
-        w.got = 0
-        for k in 0..count / 64 {
-            let batch: Vec<base.Mail> = []
-            for j in 0..64 { batch.push(ask(j + 1, .Lookup { bucket: "x", key: key((k * 64 + j) * 7919 % count), vid: .None, docs: 0 })) }
-            turn(mut w, move batch)
-        }
-        std.sys.Stdio.eprintln("GET lookups from tables, $how: ${w.got * 1000000 / (clock() - t)}/s, ${w.got} found")
+priv fn looks(mut w: World, what: str, there: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    for k in 0..COUNT / 64 {
+        let batch: Vec<base.Mail> = []
+        for j in 0..64 { batch.push(ask(j + 1, .Lookup { bucket: "x", key: key((k * 64 + j) * 7919 % COUNT + (if there { 0 } else { COUNT * 2 })), vid: .None, docs: 0 })) }
+        timed(mut w, move batch)
     }
-    pages(mut w)
+    if !there { w.bad = 0 }
+    say(mut w, what, COUNT / 64 * 64)
 }
 
-priv fn pages(mut w: World) needs { std.sys.Clock, std.sys.Stdio } {
-    let t = clock()
-    w.got = 0
-    let after: Vec<u8> = []
+priv fn lists(mut w: World, bucket: str, what: str, kind: base.ListKind, prefix: str, delimiter: str) needs { std.sys.Clock, std.sys.Stdio } {
+    w.next = []
+    w.next_id = ""
+    let rows: u64 = 0
     for _ in 0..100 {
-        turn(mut w, [ask(1, .List { q: base.ListReq { kind: .Keys, bucket: "x", prefix: [], delimiter: [], after: after.clone(), after_id: "", max: 1000 }, docs: 0 })])
-        after = key(w.got * 1777)
+        timed(mut w, [ask(1, .List { q: base.ListReq { kind, bucket: bucket.clone(), prefix: std.bytes.of_str(prefix), delimiter: std.bytes.of_str(delimiter), after: w.next.clone(), after_id: w.next_id.clone(), max: 1000 }, docs: 0 })])
+        rows += w.rows
+        w.rows = 0
     }
-    std.sys.Stdio.eprintln("list pages of 1000 keys: ${w.got * 1000000 / (clock() - t)}/s")
-    let .Some(c) = w.trim else { return }
+    say(mut w, what, rows)
+}
+
+/// Longer than the actor waits before it looks for work again.
+const IDLE: u64 = 150_000
+
+/// Background work until nothing is left to do.
+priv fn rest(mut w: World, what: str) needs { std.sys.Clock, std.sys.Stdio } {
+    w.a.tune.flush_bytes = 1
+    w.spent = 0
+    w.longest = 0
+    let (f, m, b) = (w.flushes, w.merges, w.wrote)
+    let n: u64 = 0
+    let busy = (clock(), w.wrote)
+    while clock() - busy.0 < IDLE {
+        tick(mut w)
+        n += 1
+        if n > 100 { w.a.tune.flush_bytes = std.u64.MAX }
+        if w.wrote != busy.1 || w.a.s.frozen.is_some() { busy = (clock(), w.wrote) }
+    }
+    std.sys.Stdio.eprintln("$what: ${w.spent / 1000} ms, longest turn ${w.longest} us, ${w.flushes - f} flushes, ${w.merges - m} merges, ${(w.wrote - b) / 1048576} MiB written, ${w.a.s.tables.len()} tables")
+    w.spent = 0
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let w = fresh(std.u64.MAX)
+    turn(mut w, [mail_to(base.at(0, .Log), 0, .LogEv { e: .Start { checkpoint: .None, at: base.LogPos { term: 0, index: 0 } } }), mail_to(base.at(0, .Log), 0, .LogEv { e: .Led { term: 1 } })])
+    turn(mut w, [change(1, .CreateBucket { name: "x", owner: "o", locks: false }), change(2, .CreateBucket { name: "v", owner: "o", locks: true })])
+    puts(mut w, "x", "PUT 4 KiB, new keys", 4096)
+    puts(mut w, "x", "PUT 4 KiB, over old ones", 4096)
+    looks(mut w, "GET from memory", true)
+    lists(mut w, "x", "list from memory, per key", .Keys, "", "")
+    rest(mut w, "flush 200,000 keys with bodies")
+    looks(mut w, "GET from tables, cold", true)
+    looks(mut w, "GET from tables", true)
+    looks(mut w, "GET missing keys", false)
+    lists(mut w, "x", "list from tables, per key", .Keys, "", "")
+    lists(mut w, "x", "list folders, per folder", .Keys, "photos/", "/")
+    puts(mut w, "v", "PUT versions, new keys", 0)
+    puts(mut w, "v", "PUT versions, over old ones", 0)
+    lists(mut w, "v", "list versions from memory, per version", .Versions, "", "")
+    rest(mut w, "flush 400,000 versions")
+    lists(mut w, "v", "list versions from tables, per version", .Versions, "", "")
+    puts(mut w, "x", "PUT large, over old ones in tables", 0)
+    rest(mut w, "flush 200,000 replaced keys")
+    w.a.tune.fresh_runs = 1
+    w.a.tune.level_bytes = 1
+    rest(mut w, "merge everything")
+    let .Some(c) = w.trim else { return 1 }
     let a = clock()
     w.a = meta.Meta.new(ME, 1)
     turn(mut w, [mail_to(base.at(0, .Log), 0, .LogEv { e: .Start { checkpoint: .Some(c.1), at: c.0 } })])
     std.sys.Stdio.eprintln("start from a checkpoint of ${c.1.len / 1024} KiB: ${clock() - a} us")
+    0
 }

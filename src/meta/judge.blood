@@ -19,70 +19,79 @@ pub fn has_setting(b: base.Bucket, name: str) -> bool {
     false
 }
 
-priv fn object(val: Option<Vec<u8>>) -> Option<base.Object> fails { Broken } {
-    let .Some(v) = val else { return .None }
-    .Some(base.decode<base.Object>(v) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
-}
+/// An object that is there: `val` is what is stored, and `obj` the same without its body.
+pub struct At { pub obj: base.Object, pub val: Vec<u8>, pub latest: bool }
+priv fn at(v: [u8], latest: bool) -> Option<At> { try { .Some(At { obj: bare_object(v)?, val: v.to_vec(), latest }) } catch { std.Malformed { .. } => .None } }
+pub fn whole(v: [u8]) -> base.Object fails { Broken } { base.decode<base.Object>(v) catch { std.Malformed { .. } => fail Broken {} } }
 
-pub fn newest(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> Option<base.Object> fails { Wait, Broken } { object(get(s, mut c, current(bucket, key))?)? }
+pub fn newest(s: State, mut c: Cache, bucket: u64, key: Vec<u8>) -> Option<At> fails { Wait, Broken } { look(s, mut c, current(bucket, key)) { v => at(v, true) }? }
 
-pub struct At { pub obj: base.Object, pub latest: bool }
-
-pub fn version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, top: Option<base.Object>, vid: Option<str>) -> Option<At> fails { Wait, Broken } {
+pub fn version(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, top: Option<At>, vid: Option<str>) -> Option<At> fails { Wait, Broken } {
     let .Some(t) = top else { return .None }
-    let .Some(v) = vid else { return .Some(At { obj: t.clone(), latest: true }) }
-    if t.vid == v { return .Some(At { obj: t.clone(), latest: true }) }
+    let .Some(v) = vid else { return top.clone() }
+    if t.obj.vid == v { return top.clone() }
     if v.len() > ID_MAX { return .None }
     if pos_of(v) is .Some(p) {
-        if object(get(s, mut c, history(bucket, key, p))?)? is .Some(o) && o.vid == v { return .Some(At { obj: move o, latest: false }) }
+        let o = look(s, mut c, history(bucket, key, p)) { x => at(x, false) }?
+        if o is .Some(x) && x.obj.vid == v { return o }
     }
-    let .Some(a) = get(s, mut c, alias(bucket, key, v))? else { return .None }
-    if a.len() != 8 { return .None }
-    if object(get(s, mut c, history(bucket, key, std.bytes.load_u64_be(a, 0)))?)? is .Some(o) { return .Some(At { obj: move o, latest: false }) }
-    .None
+    let p = look(s, mut c, alias(bucket, key, v)) { x => if x.len() == 8 { .Some(std.bytes.load_u64_be(x, 0)) } else { .None } }?
+    if p is .Some(i) { look(s, mut c, history(bucket, key, i)) { x => at(x, false) }? } else { .None }
 }
 
-priv fn put(mut v: Verdict, key: Vec<u8>, o: base.Object, born: bool, old: Fate) { v.effects.push(.Row { key: key.clone(), val: base.encode(o), dead: false, born, old: old.clone() }) }
-priv fn drop(mut v: Verdict, key: Vec<u8>, old: Fate) { v.effects.push(.Row { key: key.clone(), val: [], dead: true, born: false, old: old.clone() }) }
+priv fn put(mut v: Verdict, move key: Vec<u8>, move val: Vec<u8>, born: bool, move old: Fate) { v.effects.push(.Row { key: move key, val: move val, dead: false, born, old: move old }) }
+priv fn drop(mut v: Verdict, move key: Vec<u8>, move old: Fate) { v.effects.push(.Row { key: move key, val: [], dead: true, born: false, old: move old }) }
 
-priv fn lives(body: Vec<base.Extent>) -> Fate {
+/// Of a row that another one takes over.
+priv fn lives(kind: u8, val: [u8]) -> Fate fails { Broken } {
     let copied: Vec<u32> = []
-    for i in 0..body.len() { if body[i] is .Inline { .. } { copied.push(i.to_u32()) } }
+    let i: u32 = 0
+    for p in pieces(kind, val) catch { std.Malformed { .. } => fail Broken {} } {
+        if p.what is .Inline { .. } { copied.push(i) }
+        i += 1
+    }
     Fate.Lives { copied: move copied }
 }
 
 priv fn aliased(o: base.Object) -> bool { o.vid != vid_at(o.pos) }
-priv fn pos_bytes(pos: u64) -> Vec<u8> { let v: Vec<u8> = []; v.push_u64_be(pos); v }
 
-priv fn place_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, top: Option<base.Object>, o: base.Object) fails { Wait, Broken } {
+/// `val` is the new object, whose version ID is `vid`.
+priv fn place_newest(mut v: Verdict, s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, top: Option<At>, vid: str, move val: Vec<u8>) fails { Wait, Broken } {
     let here = current(b.id, key)
-    let .Some(t) = top else { put(mut v, here, o, true, .Dies); return }
-    if t.vid == o.vid { put(mut v, here, o, true, .Dies); return }
-    if version(s, mut c, b.id, key, top, .Some(o.vid.clone()))? is .Some(old) { drop_old(mut v, b.id, key, old.obj, .Dies) }
-    put(mut v, history(b.id, key, t.pos), t, false, .Dies)
-    if aliased(t) { v.effects.push(.Row { key: alias(b.id, key, t.vid), val: pos_bytes(t.pos), dead: false, born: false, old: .Dies }) }
-    put(mut v, here, o, true, lives(t.body))
+    let .Some(t) = top else { put(mut v, move here, move val, true, .Dies); return }
+    if t.obj.vid == vid { put(mut v, move here, move val, true, .Dies); return }
+    if version(s, mut c, b.id, key, top, .Some(vid.clone()))? is .Some(old) { drop_old(mut v, b.id, key, old.obj, .Dies) }
+    put(mut v, history(b.id, key, t.obj.pos), t.val.clone(), false, .Dies)
+    if aliased(t.obj) {
+        let pos: Vec<u8> = []
+        pos.push_u64_be(t.obj.pos)
+        put(mut v, alias(b.id, key, t.obj.vid), move pos, false, .Dies)
+    }
+    put(mut v, move here, move val, true, lives(CURRENT, t.val)?)
 }
 
-priv fn drop_old(mut v: Verdict, bucket: u64, key: Vec<u8>, o: base.Object, old: Fate) {
-    drop(mut v, history(bucket, key, o.pos), old)
+priv fn drop_old(mut v: Verdict, bucket: u64, key: Vec<u8>, o: base.Object, move old: Fate) {
+    drop(mut v, history(bucket, key, o.pos), move old)
     if aliased(o) { drop(mut v, alias(bucket, key, o.vid), .Dies) }
 }
 
 priv fn drop_newest(mut v: Verdict, s: State, mut c: Cache, bucket: u64, key: Vec<u8>) fails { Wait, Broken } {
     let all = of_key(HISTORY, bucket, key)
     let sc = Scan.new(s, all, past(all), std.u64.MAX)
-    let .Some(r) = sc.next(s, mut c)? else { drop(mut v, current(bucket, key), .Dies); return }
-    let .Some(o) = object(.Some(r.val.clone()))? else { return }
-    put(mut v, current(bucket, key), o, false, .Dies)
-    drop_old(mut v, bucket, key, o, lives(o.body))
+    sc.hope = 1
+    if !sc.next(s, mut c)? { drop(mut v, current(bucket, key), .Dies); return }
+    let .Some(next) = at(sc.val(c), true) else { fail Broken {} }
+    put(mut v, current(bucket, key), next.val.clone(), false, .Dies)
+    drop_old(mut v, bucket, key, next.obj, lives(CURRENT, next.val)?)
 }
 
-priv fn refused(top: Option<base.Object>, cond: base.Cond) -> Option<Verdict> {
-    let live: Option<base.Object> = if top is .Some(o) && !o.deleted { .Some(o.clone()) } else { .None }
-    let ok = if live is .Some(o) { cond.holds(.Some(o.etag.clone()), o.size, o.modified_ms) } else { cond.holds(.None, 0, 0) }
-    if ok { return .None }
-    .Some(no(if live.is_none() && !cond.if_match.is_empty() { "NoSuchKey" } else { "PreconditionFailed" }))
+priv fn refused(top: Option<At>, cond: base.Cond) -> Option<Verdict> {
+    let live = false
+    if top is .Some(t) && !t.obj.deleted {
+        live = true
+        if cond.holds(.Some(t.obj.etag.clone()), t.obj.size, t.obj.modified_ms) { return .None }
+    } else if cond.holds(.None, 0, 0) { return .None }
+    .Some(no(if !live && !cond.if_match.is_empty() { "NoSuchKey" } else { "PreconditionFailed" }))
 }
 
 priv fn runs_on(l: base.Lock, k: Case) -> bool fails { NoClock } {
@@ -96,11 +105,11 @@ priv fn locked(o: base.Object, bypass: bool, k: Case) -> bool fails { NoClock } 
     runs_on(o.lock, k)?
 }
 
-priv fn event(mut v: Verdict, name: str, b: base.Bucket, key: Vec<u8>, o: base.Object, k: Case) {
+priv fn event(mut v: Verdict, name: str, b: base.Bucket, key: Vec<u8>, vid: str, o: base.Object, k: Case) {
     for s in b.settings {
         let queue: base.Queue = if s.0 == "notification" { .Notify } else if s.0 == "replication" { .Replicate } else { continue }
         if (queue is .Notify) && name.starts_with("s0:") { continue }
-        v.effects.push(.Event { queue, event: base.Event { seq: k.pos, name: name.clone(), bucket: b.name.clone(), key: key.clone(), vid: o.vid.clone(), size: o.size, etag: o.etag.clone(), at_ms: k.wall } })
+        v.effects.push(.Event { queue, event: base.Event { seq: k.pos, name: name.clone(), bucket: b.name.clone(), key: key.clone(), vid: vid.clone(), size: o.size, etag: o.etag.clone(), at_ms: k.wall } })
     }
 }
 
@@ -113,11 +122,11 @@ priv fn change_setting(mut b: base.Bucket, name: str, doc: Vec<u8>) {
     }
 }
 
-pub fn bucket_of(c: base.Change) -> str {
+pub fn bucket_of(c: base.Change) -> view str {
     match c {
-        .DropBucket { name } | .SetBucket { name, .. } => name.clone(),
+        .DropBucket { name } | .SetBucket { name, .. } => name,
         .Put { bucket, .. } | .Delete { bucket, .. } | .SetTags { bucket, .. } | .SetLock { bucket, .. } | .StartUpload { bucket, .. } | .PutPart { bucket, .. }
-            | .Complete { bucket, .. } | .Abort { bucket, .. } | .SetRetention { bucket, .. } | .SetHold { bucket, .. } => bucket.clone(),
+            | .Complete { bucket, .. } | .Abort { bucket, .. } | .SetRetention { bucket, .. } | .SetHold { bucket, .. } => bucket,
         .CreateBucket { .. } | .PutDoc { .. } | .DropDoc { .. } | .AckEvents { .. } => "",
     }
 }
@@ -140,31 +149,31 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
         .AckEvents { queue, upto } => { v.effects.push(.Ack { queue, upto }); return v }
         _ => {}
     }
-    let .Some(b) = s.buckets.get_cloned(bucket_of(change)) else { return no("NoSuchBucket") }
+    let .Some(b) = s.buckets.get_view(bucket_of(change)) else { return no("NoSuchBucket") }
     match change {
         .DropBucket { .. } => {
             // Nobody else writes to the bucket now, so this can't miss one. A key with old versions has a newest one.
             let all = space(CURRENT, b.id)
             // There may be more delete marks than the cache holds, so don't start over each time a block is missing.
             let sc = Scan.new(s, c.empty_to.remove(b.id) ?? all, past(all), std.u64.MAX)
+            sc.bare = true
             let left = sc.next(s, mut c) catch {
                 Wait { .. } => {
-                    if !sc.at.is_empty() { c.empty_to.insert(b.id, sc.at.clone()) }
+                    if !sc.key().is_empty() { c.empty_to.insert(b.id, sc.key().to_vec()) }
                     fail Wait {}
                 }
                 _ => ?
             }
-            if left.is_some() { return no("BucketNotEmpty") }
+            if left { return no("BucketNotEmpty") }
             v.effects.push(.DropBucket { id: b.id })
         }
         .SetBucket { setting, doc, .. } => {
             if setting == "versioning" && b.locks && std.text.from_utf8_lossy(doc).contains("Suspended") { return no("InvalidBucketState") }
-            if setting == "object-lock" {
-                if !(b.versioning is .On) { return no("InvalidBucketState") }
-                if !doc.is_empty() { b.locks = true }
-            }
-            change_setting(mut b, setting, doc)
-            v.effects.push(.Bucket { bucket: move b })
+            if setting == "object-lock" && !(b.versioning is .On) { return no("InvalidBucketState") }
+            let new = b.to_owned()
+            if setting == "object-lock" && !doc.is_empty() { new.locks = true }
+            change_setting(mut new, setting, doc)
+            v.effects.push(.Bucket { bucket: move new })
         }
         .Put { key, obj, cond, import, .. } => {
             if key.len() > base.KEY_MAX { return no("KeyTooLongError") }
@@ -173,16 +182,13 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             // A bucket without versions has only `null` ones. That is why a plain PUT there needn't look.
             if keep && (b.versioning is .Never) { return no("InvalidBucketState") }
             let plain = (b.versioning is .Never) && !import && cond == base.Cond.none()
-            let top: Option<base.Object> = if plain { .None } else { newest(s, mut c, b.id, key)? }
+            let top: Option<At> = if plain { .None } else { newest(s, mut c, b.id, key)? }
             if refused(top, cond) is .Some(r) { return r }
             if import && cond.if_none_match == "*" && top.is_some() { return no("PreconditionFailed") }
-            let o = obj.clone()
-            if !import { o.modified_ms = k.wall }
-            if !keep { o.vid = if b.versioning is .On { vid_at(k.pos) } else { "null" } }
-            o.pos = k.pos
-            place_newest(mut v, s, mut c, b, key, top, o)?
-            event(mut v, "s3:ObjectCreated:Put", b, key, o, k)
-            v.answer = done(k, o.vid, .None)
+            let vid = if keep { obj.vid.clone() } else { new_vid(b, k) }
+            place_newest(mut v, s, mut c, b, key, top, vid, encode_as(obj, vid, k.pos, if import { obj.modified_ms } else { k.wall }))?
+            event(mut v, "s3:ObjectCreated:Put", b, key, vid, obj, k)
+            v.answer = done(k, vid, .None)
         }
         .Delete { key, vid, cond, bypass, .. } => {
             let top = newest(s, mut c, b.id, key)?
@@ -191,25 +197,25 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
                 let mark = base.Object.new(0, "", [])
                 mark.deleted = true
                 mark.modified_ms = k.wall
-                mark.vid = if b.versioning is .On { vid_at(k.pos) } else { "null" }
+                mark.vid = new_vid(b, k)
                 mark.pos = k.pos
-                place_newest(mut v, s, mut c, b, key, top, mark)?
-                event(mut v, "s3:ObjectRemoved:DeleteMarkerCreated", b, key, mark, k)
+                place_newest(mut v, s, mut c, b, key, top, mark.vid, base.encode(mark))?
+                event(mut v, "s3:ObjectRemoved:DeleteMarkerCreated", b, key, mark.vid, mark, k)
                 v.answer = done(k, mark.vid, .Some(mark.clone()))
                 return v
             }
             let .Some(old) = version(s, mut c, b.id, key, top, vid)? else { v.answer = done(k, vid.clone() ?? "", .None); return v }
             if locked(old.obj, bypass, k)? { return no("AccessDenied") }
             if old.latest { drop_newest(mut v, s, mut c, b.id, key)? } else { drop_old(mut v, b.id, key, old.obj, .Dies) }
-            event(mut v, "s3:ObjectRemoved:Delete", b, key, old.obj, k)
-            v.answer = done(k, old.obj.vid, .Some(bare(old.obj)))
+            event(mut v, "s3:ObjectRemoved:Delete", b, key, old.obj.vid, old.obj, k)
+            v.answer = done(k, old.obj.vid, .Some(old.obj.clone()))
         }
         .SetTags { key, vid, tags, .. } => {
-            let at = match target(s, mut c, b, key, vid)? { .Ok(x) => x.clone(), .Err(code) => return no(code) }
-            let o = at.obj.clone()
+            let old = match move target(s, mut c, b, key, vid)? { .Ok(x) => move x, .Err(code) => return no(code) }
+            let o = whole(old.val)?
             o.tags = tags.clone()
-            rewrite(mut v, b, key, at, o)
-            event(mut v, if tags.is_empty() { "s3:ObjectTagging:Delete" } else { "s3:ObjectTagging:Put" }, b, key, o, k)
+            rewrite(mut v, b, key, old, o)?
+            event(mut v, if tags.is_empty() { "s3:ObjectTagging:Delete" } else { "s3:ObjectTagging:Put" }, b, key, o.vid, o, k)
             v.answer = done(k, o.vid, .None)
         }
         .SetLock { key, vid, lock, bypass, .. } => return lock_version(s, mut c, k, b, key, vid, .Some((lock.mode, lock.until_ms)), .Some(lock.hold), bypass)?
@@ -220,19 +226,23 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             if id.is_empty() || id.len() > ID_MAX || id.contains("\0") { return no("InvalidArgument") }
             let o = obj.clone()
             o.modified_ms = k.wall
-            put(mut v, upload(b.id, key, id), o, false, .Dies)
+            put(mut v, upload(b.id, key, id), base.encode(o), false, .Dies)
         }
         .PutPart { key, upload: id, part: p0, .. } => {
-            if get(s, mut c, upload(b.id, key, id))?.is_none() { return no("NoSuchUpload") }
+            if !there(s, mut c, upload(b.id, key, id))? { return no("NoSuchUpload") }
             let p = p0.clone()
             p.modified_ms = k.wall
-            v.effects.push(.Row { key: part(b.id, key, id, p.n), val: base.encode(p), dead: false, born: false, old: .Dies })
+            put(mut v, part(b.id, key, id, p.n), base.encode(p), false, .Dies)
         }
         .Complete { key, upload: id, parts: list, etag, sums, cond, .. } => {
             let top = newest(s, mut c, b.id, key)?
-            let .Some(o) = object(get(s, mut c, upload(b.id, key, id))?)? else {
-                if top is .Some(t) && t.etag == etag { v.answer = done(k, t.vid, .Some(bare(t))); return v }
-                return no("NoSuchUpload")
+            let begun = look(s, mut c, upload(b.id, key, id)) { x => object(x) }?
+            let o = match move begun {
+                .Some(x) => move x,
+                .None => {
+                    if top is .Some(t) && t.obj.etag == etag { v.answer = done(k, t.obj.vid, .Some(t.obj.clone())); return v }
+                    return no("NoSuchUpload")
+                }
             }
             if list.is_empty() { return no("MalformedXML") }
             let have = parts_of(s, mut c, b.id, key, id)?
@@ -258,14 +268,14 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             if refused(top, cond) is .Some(r) { return r }
             close_upload(mut v, b.id, key, id, have, used)
             o.modified_ms = k.wall
-            o.vid = if b.versioning is .On { vid_at(k.pos) } else { "null" }
+            o.vid = new_vid(b, k)
             o.pos = k.pos
-            place_newest(mut v, s, mut c, b, key, top, o)?
-            event(mut v, "s3:ObjectCreated:CompleteMultipartUpload", b, key, o, k)
+            place_newest(mut v, s, mut c, b, key, top, o.vid, base.encode(o))?
+            event(mut v, "s3:ObjectCreated:CompleteMultipartUpload", b, key, o.vid, o, k)
             v.answer = done(k, o.vid, .Some(bare(o)))
         }
         .Abort { key, upload: id, .. } => {
-            if get(s, mut c, upload(b.id, key, id))?.is_none() { return no("NoSuchUpload") }
+            if !there(s, mut c, upload(b.id, key, id))? { return no("NoSuchUpload") }
             close_upload(mut v, b.id, key, id, parts_of(s, mut c, b.id, key, id)?, Set.new())
         }
         _ => return no("InternalError"),
@@ -277,33 +287,39 @@ pub fn parts_of(s: State, mut c: Cache, bucket: u64, key: Vec<u8>, id: str) -> V
     let all = parts(bucket, key, id)
     let sc = Scan.new(s, all, past(all), std.u64.MAX)
     let out: Vec<base.Part> = []
-    while sc.next(s, mut c)? is .Some(r) {
-        out.push(base.decode<base.Part>(r.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
-    }
+    while sc.next(s, mut c)? { out.push(base.decode<base.Part>(sc.val(c)) catch { std.Malformed { .. } => fail Broken {} }) }
     out
 }
 
 priv fn close_upload(mut v: Verdict, bucket: u64, key: Vec<u8>, id: str, have: Vec<base.Part>, used: Set<u32>) {
-    for p in have { drop(mut v, part(bucket, key, id, p.n), if used.contains(p.n) { lives(p.body) } else { .Dies }) }
+    for p in have {
+        let copied: Vec<u32> = []
+        for i in 0..p.body.len() { if p.body[i] is .Inline { .. } { copied.push(i.to_u32()) } }
+        drop(mut v, part(bucket, key, id, p.n), if used.contains(p.n) { .Lives { copied: move copied } } else { .Dies })
+    }
     drop(mut v, upload(bucket, key, id), .Dies)
 }
+
+priv fn there(s: State, mut c: Cache, key: Vec<u8>) -> bool fails { Wait, Broken } { look(s, mut c, key) { _ => .Some(true) }?.is_some() }
+priv fn new_vid(b: base.Bucket, k: Case) -> str { if b.versioning is .On { vid_at(k.pos) } else { "null" } }
 
 priv fn target(s: State, mut c: Cache, b: base.Bucket, key: Vec<u8>, vid: Option<str>) -> Result<At, str> fails { Wait, Broken } {
     let top = newest(s, mut c, b.id, key)?
     if top.is_none() { return .Err("NoSuchKey") }
-    let .Some(at) = version(s, mut c, b.id, key, top, vid)? else { return .Err("NoSuchVersion") }
-    if at.obj.deleted { return .Err("MethodNotAllowed") }
-    .Ok(move at)
+    match move version(s, mut c, b.id, key, top, vid)? {
+        .Some(x) => if x.obj.deleted { .Err("MethodNotAllowed") } else { .Ok(move x) },
+        .None => .Err("NoSuchVersion"),
+    }
 }
 
-priv fn rewrite(mut v: Verdict, b: base.Bucket, key: Vec<u8>, at: At, o: base.Object) {
-    put(mut v, if at.latest { current(b.id, key) } else { history(b.id, key, o.pos) }, o, false, lives(at.obj.body))
+priv fn rewrite(mut v: Verdict, b: base.Bucket, key: Vec<u8>, old: At, o: base.Object) fails { Broken } {
+    put(mut v, if old.latest { current(b.id, key) } else { history(b.id, key, o.pos) }, base.encode(o), false, lives(CURRENT, old.val)?)
 }
 
 priv fn lock_version(s: State, mut c: Cache, k: Case, b: base.Bucket, key: Vec<u8>, vid: Option<str>, retain: Option<(base.LockMode, u64)>, hold: Option<bool>, bypass: bool) -> Verdict fails { Wait, Broken, NoClock } {
     if !b.locks { return no("InvalidRequest") }
-    let at = match target(s, mut c, b, key, vid)? { .Ok(x) => x.clone(), .Err(code) => return no(code) }
-    let o = at.obj.clone()
+    let old = match move target(s, mut c, b, key, vid)? { .Ok(x) => move x, .Err(code) => return no(code) }
+    let o = whole(old.val)?
     if retain is .Some(r) {
         let weaker = r.1 < o.lock.until_ms || r.0 != o.lock.mode
         let firm = (o.lock.mode is .Compliance) || ((o.lock.mode is .Governance) && !bypass)
@@ -313,7 +329,7 @@ priv fn lock_version(s: State, mut c: Cache, k: Case, b: base.Bucket, key: Vec<u
     }
     if hold is .Some(h) { o.lock.hold = h }
     let v = Verdict { answer: done(k, o.vid, .None), effects: [] }
-    rewrite(mut v, b, key, at, o)
-    event(mut v, "s0:ObjectLock:Put", b, key, o, k)
+    rewrite(mut v, b, key, old, o)?
+    event(mut v, "s0:ObjectLock:Put", b, key, o.vid, o, k)
     v
 }

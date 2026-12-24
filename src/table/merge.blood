@@ -1,15 +1,22 @@
 namespace table
 
+/// `src` is where the row is: `Merge.head` has its key, and the caller has the bytes. Before the next `pull`,
+/// the caller moves that source on with `step`. After `Need` it gives it rows with `ready`, or ends it.
+@derive(Copy, Eq)
 pub enum Step {
-    Keep { row: Row }
-    Drop { row: Row }
+    Keep { src: u64 }
+    Drop { src: u64 }
+    /// The row before, once more: one write in two sources. The one that stays names the same blobs.
+    Again { src: u64 }
     Need { src: u64 }
     Done
 }
 
 pub struct Merge {
-    left: Vec<Vec<Row>>
-    ended: Vec<bool>
+    heads: Vec<Cursor>
+    /// Sources with a row, the one with the first row last.
+    order: Vec<u64>
+    empty: Vec<u64>
     forget: bool
     any: bool
     key: Vec<u8>
@@ -20,48 +27,78 @@ pub struct Merge {
 /// keys: the merge includes the oldest table and every one up to the newest it takes, or no other table overlaps
 /// its keys. Otherwise a deleted object comes back.
 pub fn Merge.new(sources: u64, forget: bool) -> Merge {
-    let m = Merge { left: [], ended: [], forget, any: false, key: [], pos: 0 }
-    for _ in 0..sources {
-        m.left.push([])
-        m.ended.push(false)
+    let m = Merge { heads: [], order: [], empty: [], forget, any: false, key: [], pos: 0 }
+    for i in 0..sources {
+        m.heads.push(Cursor.new())
+        m.empty.push(sources - 1 - i)
     }
     move m
 }
 
-pub fn Merge.feed(mut m: Merge, src: u64, move rows: Vec<Row>)
-    requires src < m.left.len() && m.left[src].is_empty() && !m.ended[src]
-{
-    rows.reverse()
-    m.left[src] = move rows
+pub fn Merge.head(m: Merge, src: u64) -> view Cursor { m.heads[src] }
+/// The key of the last row.
+pub fn Merge.last(m: Merge) -> [u8] { m.key.view_of() }
+
+priv fn first(a: Cursor, b: Cursor) -> bool {
+    match std.bytes.cmp(a.key, b.key) { .Less => true, .Greater => false, .Equal => a.pos > b.pos }
 }
 
-pub fn Merge.end(mut m: Merge, src: u64)
-    requires src < m.left.len() && m.left[src].is_empty()
-{ m.ended[src] = true }
+/// `src` has a row in its head. Among equal rows the lowest source goes first.
+priv fn place(mut m: Merge, src: u64) {
+    let i = m.order.len()
+    m.order.push(src)
+    while i > 0 {
+        let other = m.order[i - 1]
+        if first(m.heads[src], m.heads[other]) || (src < other && !first(m.heads[other], m.heads[src])) { break }
+        m.order[i] = other
+        i -= 1
+    }
+    m.order[i] = src
+}
+
+/// Moves a source on that `pull` named. `d` is what its cursor walks.
+pub fn Merge.step(mut m: Merge, src: u64, d: [u8]) fails { std.Malformed } {
+    if m.heads[src].next(d)? { place(mut m, src) } else { m.empty.push(src) }
+}
+/// A source that needed rows has them now: `move_to` puts its cursor on a row, or says false if there is none yet.
+pub fn Merge.ready(mut m: Merge, src: u64, move_to: |mut Cursor| -> bool fails E) fails E {
+    if move_to(mut m.heads[src])? {
+        m.empty.retain { x => x != src }
+        place(mut m, src)
+    }
+}
+pub fn Merge.needs(m: Merge) -> Vec<u64> { m.empty.clone() }
+pub fn Merge.end(mut m: Merge, src: u64) { m.empty.retain { x => x != src } }
+
+/// Every source whose row comes before `key` needs rows again.
+pub fn Merge.skip(mut m: Merge, key: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while !m.order.is_empty() {
+        let src = m.order[m.order.len() - 1]
+        if !(std.bytes.cmp(m.heads[src].key, key) is .Less) { break }
+        m.order.truncate(m.order.len() - 1)
+        m.empty.push(src)
+        out.push(src)
+    }
+    m.any = false
+    m.key.clear()
+    out
+}
+/// Instead of `step`: the source needs rows from another place.
+pub fn Merge.again(mut m: Merge, src: u64) { m.empty.push(src) }
 
 pub fn Merge.pull(mut m: Merge) -> Step {
-    loop {
-        let best: Option<u64> = .None
-        for i in 0..m.left.len() {
-            let n = m.left[i].len()
-            if n == 0 {
-                if !m.ended[i] { return .Need { src: i } }
-                continue
-            }
-            if best is .Some(b) && !before(m.left[i][n - 1], m.left[b][m.left[b].len() - 1]) { continue }
-            best = .Some(i)
-        }
-        let .Some(b) = best else { return .Done }
-        let row = m.left[b].pop() catch { NotFound => return .Done }
-        let same = m.any && std.bytes.eq(m.key, row.key)
-        // One write in two sources. Never a `Drop`: the row that stays names the same blobs.
-        if same && m.pos == row.pos { continue }
-        m.pos = row.pos
-        if same { return .Drop { row: move row } }
-        m.any = true
-        m.key.clear()
-        m.key.push_bytes(row.key)
-        if row.dead && m.forget { return .Drop { row: move row } }
-        return .Keep { row: move row }
-    }
+    if !m.empty.is_empty() { return .Need { src: m.empty[m.empty.len() - 1] } }
+    if m.order.is_empty() { return .Done }
+    let src = m.order[m.order.len() - 1]
+    m.order.truncate(m.order.len() - 1)
+    let h = m.heads.view_of()[src..src + 1]
+    let same = m.any && std.bytes.eq(m.key, h[0].key)
+    if same && m.pos == h[0].pos { return .Again { src } }
+    m.pos = h[0].pos
+    if same { return .Drop { src } }
+    m.any = true
+    m.key.clear()
+    m.key.push_bytes(h[0].key)
+    if h[0].dead && m.forget { .Drop { src } } else { .Keep { src } }
 }
