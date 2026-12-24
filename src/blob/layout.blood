@@ -94,18 +94,17 @@ priv fn part_size(code: base.Code, equal: bool, len: u64) -> u64 {
     coding.shard_size(b)
 }
 
-/// Codes the next stretch of a body and adds its checksums. Bytes go through the checksum once: the
+/// Codes the next stretch of a body and adds its checksums. `flat` is the stretch, `len` bytes, with zeros up to
+/// the end of the last data shard. Bytes go through the checksum once: the
 /// larger blocks and the CRC of the blob are joined from the 4 KiB ones.
 ///
 /// `None` if the parity doesn't give the data back. Then this machine's memory or processor can't be
 /// trusted, and nothing may be confirmed.
-pub fn Stripe.make(code: base.Code, equal: bool, off: u64, body: [u8], mut sums: Sums) -> Option<Stripe>
-    requires body.len() > 0 && sums.own.len() == code.total()
+pub fn Stripe.make(code: base.Code, equal: bool, off: u64, move flat: Vec<u8>, len: u64, mut sums: Sums) -> Option<Stripe>
+    requires len > 0 && len <= flat.len() && flat.len() == code.data() * part_size(code, equal, len) && sums.own.len() == code.total()
 {
     let k = code.data()
-    let size = part_size(code, equal, body.len())
-    let flat = Vec.zeroed_u8(k * size)
-    flat.copy_from_slice(0, body, 0, body.len())
+    let size = flat.len() / k
     let shift4 = coding.crc_shift(coding.CRC32, base.BLOCK)
     let shift16 = coding.crc_shift(coding.CRC32, WIDE)
     for s in 0..k {
@@ -113,7 +112,7 @@ pub fn Stripe.make(code: base.Code, equal: bool, off: u64, body: [u8], mut sums:
         // Joined over whole blocks. Where the body ends, the rest is computed directly.
         let at: u64 = 0
         while at < size {
-            let real = some_of(body.len(), s * size + at, std.num.min(WIDE, size - at))
+            let real = some_of(len, s * size + at, std.num.min(WIDE, size - at))
             if real == 0 { break }
             let sum: u32 = 0
             let done: u64 = 0
@@ -132,12 +131,12 @@ pub fn Stripe.make(code: base.Code, equal: bool, off: u64, body: [u8], mut sums:
     if code is .Copies { .. } {
         let own = sums.own[0].clone()
         for i in 1..code.total() { sums.own[i] = own.clone() }
-        return .Some(Stripe { off, size, real: body.len(), flat: move flat, parity: [] })
+        return .Some(Stripe { off, size, real: len, flat: move flat, parity: [] })
     }
     let parity = coding.parity(code, flat, size)
     if !parity_right(code, flat, parity, size, sums.own[0]) { return .None }
     for p in 0..4 { sums.own[k + p].append_copy(coding.block_sums(parity.view_of()[p * size..(p + 1) * size], base.BLOCK)) }
-    .Some(Stripe { off, size, real: body.len(), flat: move flat, parity: move parity })
+    .Some(Stripe { off, size, real: len, flat: move flat, parity: move parity })
 }
 
 /// Rebuilds the first data shard from all four parity shards and compares it with the checksums of what

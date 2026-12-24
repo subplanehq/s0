@@ -114,6 +114,7 @@ priv fn locked(o: base.Object, bypass: bool, k: Case) -> bool fails { NoClock } 
 priv fn event(mut v: Verdict, name: str, b: base.Bucket, key: Vec<u8>, o: base.Object, k: Case) {
     for s in b.settings {
         let queue: base.Queue = if s.0 == "notification" { .Notify } else if s.0 == "replication" { .Replicate } else { continue }
+        if (queue is .Notify) && name.starts_with("s0:") { continue }
         v.effects.push(.Event { queue, event: base.Event { seq: k.pos, name: name.clone(), bucket: b.name.clone(), key: key.clone(), vid: o.vid.clone(), size: o.size, etag: o.etag.clone(), at_ms: k.wall } })
     }
 }
@@ -225,6 +226,7 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
             let o = at.obj.clone()
             o.tags = tags.clone()
             rewrite(mut v, b, key, at, o)
+            event(mut v, if tags.is_empty() { "s3:ObjectTagging:Delete" } else { "s3:ObjectTagging:Put" }, b, key, o, k)
             v.answer = done(k, o.vid, .None)
         }
         .SetLock { key, vid, lock, bypass, .. } => return lock_version(s, mut c, k, b, key, vid, .Some((lock.mode, lock.until_ms)), .Some(lock.hold), bypass)?
@@ -335,5 +337,6 @@ priv fn lock_version(s: State, mut c: Cache, k: Case, b: base.Bucket, key: Vec<u
     if hold is .Some(h) { o.lock.hold = h }
     let v = Verdict { answer: done(k, o.vid, .None), effects: [] }
     rewrite(mut v, b, key, at, o)
+    event(mut v, "s0:ObjectLock:Put", b, key, o, k)
     v
 }
