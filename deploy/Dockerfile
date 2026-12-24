@@ -1,7 +1,8 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/s0 --shell /usr/sbin/nologin s0 \
+RUN addgroup -S -g 10001 s0 && adduser -S -D -H -u 10001 -G s0 -h /var/lib/s0 -s /bin/false s0 \
  && install -d -o s0 -g s0 -m 700 /data /data1 /data2 /var/lib/s0
+COPY ca-certificates.crt /etc/ssl/certs/
 COPY s0 caddy /usr/local/bin/
 COPY Caddyfile /etc/s0/Caddyfile
 COPY entrypoint.sh /usr/local/bin/s0-entrypoint

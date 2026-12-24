@@ -65,7 +65,7 @@ client verify
 say "the container is killed under load"
 client load & load=$!
 sleep 2; old="$(uid)"
-k exec s0-0 -- bash -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = s0 ] && kill -9 "${p#/proc/}"; done; true' || true
+k exec s0-0 -- sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = s0 ] && kill -9 "${p#/proc/}"; done; true' || true
 wait "$load"
 for _ in $(seq 100); do [ "$(uid)" != "$old" ] && break; sleep 0.2; done
 [ "$(uid)" != "$old" ]

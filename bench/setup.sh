@@ -14,7 +14,7 @@ done
 (cd bench/aiload && go build -o "$bin/aiload" .)
 (cd bench/slow && go build -o "$bin/slow" .)
 gcc -O3 -march=native -o "$bin/upload_ref" bench/upload_ref.c -lisal -lcrypto -lpthread
-blood pkg fetch && blood build server.main -o "$bin/s0"
+blood pkg fetch && blood build server.main --lto thin -o "$bin/s0"
 "$bin/aiload" gen -traces "$bin/traces" >"$bin/traces.sha256"
 # lane, start, verb, key, offset, length, part size, parts at once
 cd "$bin/traces"
