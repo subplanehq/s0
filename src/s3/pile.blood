@@ -1,0 +1,50 @@
+/// Stored bytes that wait for room in a blob, in the pieces in which they came. While the disks are the slow part,
+/// something always waits here, so a piece goes on without being joined to the others or cut.
+namespace s3
+
+/// Pieces shorter than this are joined, so that a client that sends single bytes doesn't cost memory for each.
+priv const TINY: u64 = 16384
+
+pub struct Pile { parts: std.VecDeque<Vec<u8>>, left: u64 }
+pub fn Pile.new() -> Pile { Pile { parts: std.VecDeque.new(), left: 0 } }
+pub fn Pile.len(p: Pile) -> u64 { p.left }
+pub fn Pile.is_empty(p: Pile) -> bool { p.left == 0 }
+
+pub fn Pile.add(mut p: Pile, move data: Vec<u8>) {
+    if data.is_empty() { return }
+    p.left += data.len()
+    if data.len() < TINY && p.parts.pop_back() is .Some(last) {
+        if last.len() < TINY { last.push_bytes(data); p.parts.push_back(move last); return }
+        p.parts.push_back(move last)
+    }
+    p.parts.push_back(move data)
+}
+
+/// The next bytes: at most `most`, and at most one piece. Only a piece that is longer than `most` is cut.
+pub fn Pile.next(mut p: Pile, most: u64) -> Vec<u8>
+    requires most > 0 && p.left > 0
+    ensures { r => r.len() > 0 && r.len() <= most }
+{
+    let .Some(data) = p.parts.pop_front() else { return [] }
+    if data.len() > most {
+        let rest = Vec.with_capacity<u8>(data.len() - most)
+        rest.push_bytes(data[most..])
+        p.parts.push_front(move rest)
+        data.truncate(most)
+    }
+    p.left -= data.len()
+    data
+}
+
+/// Everything, in one.
+pub fn Pile.all(mut p: Pile) -> Vec<u8> {
+    let out = p.parts.pop_front() ?? []
+    if out.len() < p.left {
+        let whole = Vec.with_capacity<u8>(p.left)
+        whole.push_bytes(out)
+        while p.parts.pop_front() is .Some(x) { whole.push_bytes(x) }
+        out = move whole
+    }
+    p.left = 0
+    out
+}

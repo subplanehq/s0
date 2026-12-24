@@ -23,7 +23,7 @@ priv struct Up {
     announced: Option<u64>
     /// Stored bytes, and those of them that aren't in a blob yet.
     total: u64
-    buf: Vec<u8>
+    buf: Pile
     /// The blob being written, or 0.
     cur: u64
     room: u64
@@ -41,7 +41,7 @@ priv struct Up {
     at_ms: u64
 }
 priv fn no_up() -> Up {
-    Up { seal: .None, envelope: [], md5: .None, plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0 }
+    Up { seal: .None, envelope: [], md5: .None, plain: 0, announced: .None, total: 0, buf: Pile.new(), cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0 }
 }
 
 priv fn part_number(o: Op) -> u32 fails { base.Fault } {
@@ -110,15 +110,17 @@ priv fn write(mut a: S3, mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
         k.add(clean)
         o.up.sum = .Some(move k)
     }
-    let before = o.up.buf.len()
     if o.up.seal.is_some() {
         // Moved, never cloned: a sealer that runs twice would encrypt twice with one nonce.
         let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
         let s = move s0
-        s.feed(clean, mut o.up.buf)
+        let made: Vec<u8> = []
+        s.feed(clean, mut made)
         o.up.seal = .Some(move s)
-    } else if before == 0 { o.up.buf = move clean } else { o.up.buf.push_bytes(clean) }
-    o.up.total += o.up.buf.len() - before
+        clean = move made
+    }
+    o.up.total += clean.len()
+    o.up.buf.add(move clean)
 }
 
 /// The MD5 is the ETag or goes into it, or it checks what the client claims.
@@ -152,9 +154,10 @@ priv fn close_upload(mut a: S3, mut o: Op, move sums: Vec<base.Sum>) fails { bas
     if o.up.seal.is_some() {
         let .Some(s0) = std.mem.replace(mut o.up.seal, .None) else { return }
         let s = move s0
-        let before = o.up.buf.len()
-        s.finish(mut o.up.buf)
-        o.up.total += o.up.buf.len() - before
+        let made: Vec<u8> = []
+        s.finish(mut made)
+        o.up.total += made.len()
+        o.up.buf.add(move made)
     }
     o.up.etag = if part_secret(o) is .Some(k) { part_etag(o, k, md5) } else if o.up.cover.is_empty() { std.enc.hex_str(md5) } else { o.up.cover.clone() }
     o.up.sums = move sums
@@ -185,7 +188,7 @@ priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
             let first = o.up.pieces.is_empty()
             if first && o.up.closing && o.up.total <= base.INLINE_MAX { break }
             if o.up.closing && o.up.buf.len() <= base.BLOB_MAX {
-                let data = std.mem.take(mut o.up.buf)
+                let data = o.up.buf.all()
                 let id = new_piece(mut a, mut o)
                 o.up.pieces.push(Piece { id, len: data.len(), crc: coding.crc32(0, data), blob: .None })
                 out.send(blob_actor(a), id, .Upload, .BlobReq { r: .Put { session: o.session, kind: .Data, owner, data: move data } })
@@ -202,17 +205,10 @@ priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
             o.up.crc = 0
             out.send(blob_actor(a), id, .Upload, .BlobReq { r: .Open { session: o.session, kind: .Data, owner: owner.clone(), size: std.num.min(rest, base.BLOB_MAX) } })
         }
-        let n = std.num.min(std.num.min(o.up.buf.len(), o.up.room), base.BLOB_MAX - o.up.sent)
-        if n == 0 { break }
-        let all = std.mem.take(mut o.up.buf)
-        let data: Vec<u8> = []
-        if n == all.len() { data = move all } else {
-            let rest: Vec<u8> = Vec.with_capacity<u8>(all.len() - n)
-            rest.push_bytes(all[n..])
-            o.up.buf = move rest
-            all.truncate(n)
-            data = move all
-        }
+        let most = std.num.min(o.up.room, base.BLOB_MAX - o.up.sent)
+        if most == 0 { break }
+        let data = o.up.buf.next(most)
+        let n = data.len()
         o.up.crc = coding.crc32(o.up.crc, data)
         o.up.sent += n
         o.up.room -= n
@@ -227,7 +223,7 @@ priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
         let .Some(b) = p.blob else { return }
         body.push(.Whole { blob: b })
     }
-    if !o.up.buf.is_empty() { body.push(.Inline { data: std.mem.take(mut o.up.buf) }) }
+    if !o.up.buf.is_empty() { body.push(.Inline { data: o.up.buf.all() }) }
     commit_upload(mut a, mut o, move body, now, mut out)?
 }
 
