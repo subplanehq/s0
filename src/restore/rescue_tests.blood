@@ -1,0 +1,136 @@
+namespace restore
+
+priv fn admin(mut w: World, i: u64, id: u64, name: str, args: Vec<(str, str)>) {
+    let o = base.Out.new(base.at(9, .Http))
+    o.send(base.at(w.machines[i].node, .Restore), id, .Read, .AdminReq { r: base.AdminReq { name: name.clone(), args: args.clone(), who: "test" } })
+    w.net.add(move o.mail)
+}
+
+priv struct Tried { good: u64, bad: u64, wrote: bool, last: str }
+
+/// A cluster at work with changing voters, checkpoints and cleanup. One machine tries a restore out, again and again.
+priv fn at_work(flaw: Flaw, mut t: std.Tape) -> Tried {
+    let w = world(Plan { calm: true, ..PLAN })
+    let r = Rescue.new(base.at(0, .Restore), w.machines[0].state, false, 1)
+    r.flaw = flaw
+    w.machines[0].rescues = [move r]
+    let out = Tried { good: 0, bad: 0, wrote: false, last: "" }
+    for n in 0..4000 {
+        step(mut w, mut t)
+        if n % 10 == 9 { tick(mut w, 50) }
+        if w.machines[0].rescues[0].bad > out.bad { out.bad += 1; out.last = "step $n: ${w.machines[0].rescues[0].last}" }
+        if n > 400 && w.truth.len() > 12 && w.machines[0].rescues[0].run.is_none() { w.machines[0].rescues[0].due = 0 }
+    }
+    out.wrote = w.wrote
+    out.good = w.machines[0].rescues[0].good
+    out
+}
+priv fn trials(name: str, flaw: Flaw, n: u64, mut good: u64, mut bad: u64) -> verify.Proof<()> {
+    verify.check(.{ name: name.clone(), seed: 41, trials: n, shrink_replays: 0 }) { mut t =>
+        let x = at_work(flaw, mut t)
+        good += x.good
+        bad += x.bad
+        t.show("last", x.last)
+        !x.wrote && x.bad == 0
+    }
+}
+test "trial runs beside a working cluster find everything, and only read" {
+    let good: u64 = 0
+    let bad: u64 = 0
+    trials("trials", .None, 60, mut good, mut bad).assert_ok()
+    often(good > 200, "good $good, bad $bad")
+}
+test "a trial that misses something says so" {
+    let good: u64 = 0
+    let bad: u64 = 0
+    verify.breaks("NoPieces", trials("NoPieces", .NoPieces, 60, mut good, mut bad), .{}).assert_caught()
+}
+
+/// Waits for the answer to an operator's question.
+priv fn wait(mut w: World, id: u64, mut t: std.Tape) -> base.AdminRsp {
+    for _ in 0..3000 {
+        for _ in 0..60 { if w.net.next(mut t) is .Some(m) { deliver(mut w, move m) } }
+        tick(mut w, 10)
+        for a in w.answers { if a.0 == id { return a.1.clone() } }
+    }
+    base.AdminRsp { status: 0, json: "" }
+}
+/// An operator brings a cluster back with the commands.
+priv fn by_hand(mut t: std.Tape) -> str {
+    let w = world(Plan { calm: true, ..PLAN })
+    for n in 0..4000 { if n > 600 && w.truth.len() > 12 { break }; step(mut w, mut t) }
+    w.net.lose = 0
+    w.machines[1].rescues = [Rescue.new(base.at(1, .Restore), w.machines[1].state, false, 1)]
+    admin(mut w, 1, 1, "restore.start", [])
+    if wait(mut w, 1, mut t).status != 409 { return "restored a running cluster" }
+    admin(mut w, 1, 2, "restore.check", [])
+    let seen = wait(mut w, 2, mut t)
+    if seen.status != 200 { return "the check of a running cluster failed: ${seen.json}" }
+    let had = w.truth.len()
+    for i in 0..4u64 { lose_log(mut w, i) }
+    w.dead = [3]
+    stop(mut w, 3)
+    w.machines[1].rescues = [Rescue.new(base.at(1, .Restore), w.machines[1].state, true, 1)]
+    admin(mut w, 1, 3, "restore.check", [])
+    let look = wait(mut w, 3, mut t)
+    if look.status != 200 || w.machines[0].seal.over != 0 { return "the check failed or changed something: ${look.json}" }
+    for (id, name) in [(4u64, "m9"), (5u64, "m1")] {
+        admin(mut w, 1, id, "restore.start", [("gone", name.clone())])
+        if wait(mut w, id, mut t).status != 409 { return "$name can't be gone" }
+    }
+    admin(mut w, 1, 6, "restore.start", [("gone", "m3")])
+    let end = wait(mut w, 6, mut t)
+    let .Some((s, v)) = w.machines[1].rescues[0].finished() else { return "not restored: ${end.json}" }
+    if end.status != 200 || s.generation != 1 || s.voters != [v] || w.machines[1].wal.start.index + w.machines[1].wal.entries.len() < had { return "restored wrongly: ${end.json}" }
+    ""
+}
+test "an operator restores with the commands" {
+    verify.check(.{ name: "commands", seed: 42, trials: 60, shrink_replays: 0 }) { mut t =>
+        let why = by_hand(mut t)
+        t.show("why", why)
+        why.is_empty()
+    }.assert_ok()
+}
+
+/// Whatever comes back, the actor neither crashes nor starts a cluster that doesn't have what it knew.
+test "nonsense from disks and machines does no harm" {
+    let far: u64 = 0
+    verify.check(.{ name: "nonsense", seed: 43, trials: 2000, shrink_replays: 0 }) { mut t =>
+        let c = four()
+        let r = Restore.new(base.at(1, .Restore), c, t.pick(2) == 0)
+        r.accept = t.pick(2) == 0
+        let now = base.Now { mono: 0, wall: 1 }
+        let todo: Vec<base.Mail> = []
+        let kept: Vec<base.Held> = []
+        for _ in 0..200 {
+            now = base.Now { mono: now.mono + 1 + t.pick(2_000_000), wall: now.wall + 1 }
+            let o = base.Out.new(r.me)
+            if todo.is_empty() || t.pick(8) == 0 { r.on_time(now, mut o) } else {
+                let k = t.pick(todo.len())
+                let m = todo[k].clone()
+                todo[k] = todo[todo.len() - 1].clone()
+                todo.truncate(todo.len() - 1)
+                let real = t.pick(4) != 0
+                let msg: base.Msg = match m.msg {
+                    .Control { .. } => .Control { m: if real { .Sealed { node: m.to.node, generation: r.generation - 1 } } else { .Sealed { node: m.to.node, generation: t.draw<u64>() } } },
+                    .DiskReq { r: q } => .DiskRsp { r: if real && (q is .SetMap { .. }) { .Ok } else if real && (q is .Holds { .. }) {
+                        // Some of it fits together, so that the later phases are reached as well.
+                        if kept.is_empty() { for i in 0..3u64 { kept.push(base.Held { blob: base.BlobRef { id: base.BlobId { session: base.leader_session(0, 1), seq: i + 1 }, ..t.draw<base.Held>().blob }, shard: 0, kind: if i == 0 { .Checkpoint } else { .Piece }, owner: [], bytes: 1 }) } }
+                        let some: Vec<base.Held> = []
+                        for h in kept { some.push(base.Held { shard: t.pick(6).to_u8(), ..h.clone() }) }
+                        .Holds { shards: move some, more: t.pick(9) == 0 }
+                    } else { t.draw<base.DiskRsp>() } },
+                    .BlobReq { .. } => .BlobRsp { r: t.draw<base.BlobRsp>() },
+                    .WalReq { .. } => .WalRsp { r: t.draw<base.WalRsp>() },
+                    _ => continue,
+                }
+                r.on_mail(now, base.Mail { from: m.to, to: m.from, id: if t.pick(9) == 0 { t.draw<u64>() } else { m.id }, class: .Read, msg: move msg }, mut o)
+            }
+            for m in o.mail { if todo.len() < 60 { todo.push(m.clone()) } }
+            let _ = r.report()
+        }
+        if r.phase is .Checkpoint | .Pieces | .Failed { far += 1 }
+        !(r.finished() is .Some(s) && s.generation <= c.generation)
+    }.assert_ok()
+    often(far > 500, "$far")
+}

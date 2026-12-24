@@ -31,6 +31,7 @@ priv struct Machine {
     /// None or one of each.
     rafts: Vec<raft.Raft>
     restores: Vec<Restore>
+    rescues: Vec<Rescue>
     blob: blob.Blob
     wal: Wal
     seal: Seal
@@ -41,8 +42,8 @@ priv struct Machine {
 }
 
 @derive(Copy)
-priv struct Plan { flaw: Flaw, steps: u64, moves: bool, two: bool, again: bool, wipe: bool, rounds: u64, early: bool, dead: u64, forgets: bool }
-priv const PLAN: Plan = Plan { flaw: Flaw.None, steps: 900, moves: true, two: true, again: true, wipe: false, rounds: 1, early: false, dead: 0, forgets: false }
+priv struct Plan { flaw: Flaw, steps: u64, moves: bool, two: bool, again: bool, wipe: bool, rounds: u64, early: bool, dead: u64, forgets: bool, calm: bool }
+priv const PLAN: Plan = Plan { flaw: Flaw.None, steps: 900, moves: true, two: true, again: true, wipe: false, rounds: 1, early: false, dead: 0, forgets: false, calm: false }
 
 priv struct World {
     plan: Plan
@@ -58,6 +59,10 @@ priv struct World {
     stamp: u64
     /// Machines that never come back.
     dead: Vec<u32>
+    /// A restore sent something that a dry run may not.
+    wrote: bool
+    /// What operators were told.
+    answers: Vec<(u64, base.AdminRsp)>
     bad: str
     last: str
     // How often things happened
@@ -97,10 +102,10 @@ priv fn world(plan: Plan) -> World {
         let v = voter(n.id + 1, n.id)
         let wal = no_wal()
         if n.id < 3 { wal.entries = log.clone(); wal.hard.term = 1 }
-        machines.push(Machine { node: n.id, on: true, voter: v, rafts: [raft.Raft.new(v, found(wal), c, n.id.to_u64() + 1)], restores: [], blob: blob.Blob.new(base.at(n.id, .Blob), c.clone(), n.id.to_u64() + 5),
+        machines.push(Machine { node: n.id, on: true, voter: v, rafts: [raft.Raft.new(v, found(wal), c, n.id.to_u64() + 1)], restores: [], rescues: [], blob: blob.Blob.new(base.at(n.id, .Blob), c.clone(), n.id.to_u64() + 5),
             wal: move wal, seal: Seal.new(), state: c.clone(), told: 0, led: 0 })
     }
-    World { plan, net: proof.Chaos.new(20, 20), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, disks: fake.Disks.new(), truth: [], kept: [], making: .None, stamp: 0, dead: [], bad: "", last: "",
+    World { plan, net: proof.Chaos.new(20, 20), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, disks: fake.Disks.new(), truth: [], kept: [], making: .None, stamp: 0, dead: [], wrote: false, answers: [], bad: "", last: "",
         done: 0, gave_up: 0, adopted: 0, after_seal: 0 }
 }
 
@@ -232,13 +237,18 @@ priv fn tell(mut w: World, disk: u32, move r: base.DiskReq) -> base.DiskRsp {
 
 priv fn deliver(mut w: World, move m: base.Mail) {
     let i = m.to.node.to_u64()
+    if m.msg is .AdminRsp { r } { w.answers.push((m.id, r.clone())) }
     if i >= w.machines.len() || !w.machines[i].on { return }
+    if m.from.role == .Restore && !(m.msg is .Stats { .. } | .AdminRsp { .. }) && !(m.msg is .DiskReq { r } && (r is .Holds { .. } | .Head { .. } | .Read { .. })) { w.wrote = true }
     let o = base.Out.new(m.to)
     let now = w.now
     // Answers go to the role that asked, and only a restore talks to disks and other machines as `Restore`.
     match m.to.role {
         .Log => { for r in mut w.machines[i].rafts { r.on_mail(now, m.clone(), mut o) } }
-        .Restore => { for r in mut w.machines[i].restores { r.on_mail(now, m.clone(), mut o) } }
+        .Restore => {
+            for r in mut w.machines[i].restores { r.on_mail(now, m.clone(), mut o) }
+            for r in mut w.machines[i].rescues { r.on_mail(now, m.clone(), mut o) }
+        }
         .Blob => w.machines[i].blob.on_mail(now, move m, mut o),
         .Disk => w.disks.on_mail(now, move m, mut o),
         .Wal => {
@@ -264,6 +274,7 @@ priv fn tick(mut w: World, ms: u64) {
     for x in mut w.machines {
         if !x.on { continue }
         for r in mut x.rafts { let o = base.Out.new(base.at(x.node, .Log)); r.on_time(now, mut o); sent.append_move(move o.mail) }
+        for r in mut x.rescues { r.confirmed(base.LogPos { term: 1, index: x.told }); let o = base.Out.new(base.at(x.node, .Restore)); r.on_time(now, mut o); sent.append_move(move o.mail) }
         for r in mut x.restores { let o = base.Out.new(base.at(x.node, .Restore)); r.on_time(now, mut o); sent.append_move(move o.mail) }
         let o = base.Out.new(base.at(x.node, .Blob))
         x.blob.on_time(now, mut o)
@@ -316,8 +327,8 @@ priv fn step(mut w: World, mut t: std.Tape) {
         0 | 1 | 2 => tick(mut w, 10),
         3 => tick(mut w, 100),
         4 | 5 | 6 => for i in 0..w.machines.len() { if w.machines[i].on && w.machines[i].led != 0 && t.pick(2) == 0 { write(mut w, i, 1 + t.pick(3)) } },
-        7 => if leading(w) is .Some(i) { flush(mut w, i, mut t) },
-        8 => match t.pick(12) {
+        7 => if leading(w) is .Some(i) && (!w.plan.calm || t.pick(12) == 0) { flush(mut w, i, mut t) },
+        8 => match if w.plan.calm { 9 } else { t.pick(12) } {
             0 | 1 => { let i = t.pick(4); if w.machines[i].on { stop(mut w, i) } }
             2 | 3 | 4 | 5 => for i in 0..4 { if !w.machines[i].on { start(mut w, i); break } },
             6 => { w.net.cut = if w.net.cut.is_empty() { [t.pick(4).to_u32()] } else { [] } }

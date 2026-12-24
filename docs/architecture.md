@@ -93,12 +93,19 @@ That is two round trips and one commit. The note adds one small sync, and the pi
 Med chose on 2026-12-23 that nothing confirmed may be lost, even if every voter's log disk dies at once. The voters alone can't promise that.
 
 - **An entry is confirmed** up to the lower of two positions: what a voter majority has, and what the synced pieces hold.
-- **A piece's shards** must survive any `m` machine losses, and also the loss of all voter log and note disks. So they go on other disks.
+- **A piece's shards** must survive any `m` machine losses, and also the loss of every voter's log disk at once. So enough of them go on other disks: off the note disks too where that is possible, otherwise only off the log disks. A note holds nothing that a restore needs.
 - **A new leader** first writes one piece with everything since the last checkpoint, through its own first entry. It counts as one unit, and nothing is confirmed or served before it is synced. Continuing where the old leader's pieces end looks cheaper, but a slow old leader can then replace a confirmed entry. The model found that.
 - **Each piece carries its term and start position.** A later piece counts only when all earlier ones have arrived.
 - **A restore** is the newest checkpoint plus the pieces after it, applied by term. Pieces are freed only when no kept checkpoint needs them.
 - **The price at failover:** up to 512 MB is sent again, about 0.3 s at 25 Gbit/s and 0.7 s at 10 (*derived*). On slower links the leader flushes earlier, so that this never takes more than about half a second (*unproven*).
-- **The limit:** if every disk in the cluster holds a voter's log, such as three machines with one disk each, no extra copy is possible. Install and status must say so.
+- **What is survived:**
+
+  | Lost at once | Two or more disks in each machine | One disk in each machine |
+  |---|---|---|
+  | Every log disk | Nothing confirmed is lost, also while up to `m` machines are down | Not with 3 machines. With 4, 6 or 7 not while the machines without a voter are down |
+  | Every log disk *and* every note disk | Only if there are enough other disks. With 3 machines of 2 disks, that is every disk there is | The same disks |
+
+  Checked for 3 to 12 machines with 1 to 4 disks each, on the placement rules alone. `status` says when there is no extra copy. Whether writes should stop then is open: today they go on.
 
 Both the parallel write and the restore held in models with three voters and two or three entries, and all their planted bugs were caught (*modelled*, [spike 7](spikes/07-lose-all-metadata.md)). The added delay is not measured.
 
