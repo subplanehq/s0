@@ -72,7 +72,9 @@ pub struct Web {
     scratch: std.bytes.Bytes
     date: [u8; 37]
     date_s: u64
+    /// The next connection of the round, and when the round began.
     sweep: u64
+    sweep_from: u64
 }
 
 /// Fails if an address in `proxies` can't be read.
@@ -81,7 +83,7 @@ pub fn Web.new(move cfg: Config) -> Web fails { std.Malformed } {
     for p in cfg.proxies { trusted.push(parse_net(p)?) }
     cfg.max_conns = std.num.clamp(cfg.max_conns, 1, CONNS_MAX)
     Web { cfg: move cfg, trusted: move trusted, listener: -1, conns: [], free: [], noted: [], scratch: std.bytes.Bytes.new(),
-        date: http.date_header(std.time.Timestamp { ns: 0 }), date_s: 0, sweep: 0 }
+        date: http.date_header(std.time.Timestamp { ns: 0 }), date_s: 0, sweep: 0, sweep_from: 0 }
 }
 
 priv fn words(ip: std.sys.IpAddr) -> (u64, u64, bool) {
@@ -183,11 +185,16 @@ pub fn Web.on_time(mut w: Web, mut poll: std.sys.Poller, now: base.Now, mut out:
     w.settle(mut poll, now, mut out)
     // Picks up after the system ran out of descriptors.
     if w.listener >= 0 { w.accept(mut poll, now, mut out) }
-    // Every connection about once a second.
+    // Every connection about once a second, a hundredth of them at a time.
     let n = w.conns.len()
     for _ in 0..(n + 99) / 100 {
-        w.sweep = if w.sweep + 1 >= n { 0 } else { w.sweep + 1 }
+        if w.sweep >= n {
+            if now.mono < w.sweep_from + 1_000_000 { return }
+            w.sweep = 0
+            w.sweep_from = now.mono
+        }
         let i = w.sweep
+        w.sweep += 1
         if w.conns[i].fd < 0 { continue }
         w.conns[i].flow.tick(now.mono)
         // Costs one refused call at most, and heals a missed event.
