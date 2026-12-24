@@ -53,9 +53,11 @@ client 1 write
 
 say "two more, by token"
 token="$(root 1 token create --count 2 | head -1)"
+on 1 cat /etc/s0/keys > "$work/keys"
 for i in 2 3; do
+    docker cp -q "$work/keys" "$net-$i:/root/keys"
     # shellcheck disable=SC2086
-    install $i $both --address "10.88.79.1$i" --internal "10.88.79.1$i" --join "$token"
+    install $i $both --address "10.88.79.1$i" --internal "10.88.79.1$i" --join "$token" --keys /root/keys
     on $i cat /etc/s0/ca.crt >> "$work/ca.crt"
     if on $i ls /etc/s0/join.env 2>/dev/null; then echo "the token is still there" >&2; exit 1; fi
     if on $i journalctl -u s0 --no-pager | grep -E 'secret key|s0j_'; then echo "a secret is in the journal" >&2; exit 1; fi
@@ -66,6 +68,15 @@ safe
 echo "all of that took $(($(date +%s) - t)) s"
 client 2 verify
 client 3 verify
+same_key() { # on all three, and their root secret key isn't on any disk
+    for i in 1 2 3; do
+        on $i journalctl -u s0 --no-pager -o cat | sed -n 's/^s0: encryption key .*print //p' | sort -u > "$work/print-$i"
+        [ "$(wc -l < "$work/print-$i")" = 1 ] && cmp "$work/print-1" "$work/print-$i"
+        if on $i grep -rqaF -e "$secret" /mnt/disk1 /mnt/disk2; then echo "the root secret key is on a disk of machine $i" >&2; return 1; fi
+    done
+    echo "one encryption key, print $(cat "$work/print-1")"
+}
+same_key
 
 say "machine 1 is cut off while machine 2 takes writes"
 LOAD_SECONDS=20 client 2 load & load=$!
@@ -106,6 +117,7 @@ for d in 2 1; do
     safe || { cat "$work/status" >&2; exit 1; }
     client 2 verify
 done
+same_key
 # Now the new disks have to carry their part.
 on 3 systemctl stop s0
 client 2 verify

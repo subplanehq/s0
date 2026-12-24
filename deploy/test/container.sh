@@ -25,6 +25,14 @@ export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 client write
 client verify
 
+say "the encryption key: made once, and no secret key on the disk"
+print() { dc logs --no-log-prefix s0 | sed -n 's/^s0: encryption key .*print //p' | sort -u; }
+[ "$(dc exec -T s0 stat -c '%a %u' /var/lib/s0/keys)" = "600 10001" ]
+sum="$(dc exec -T s0 sha256sum /var/lib/s0/keys)" first="$(print)"
+[ "$(wc -w <<< "$first")" = 1 ]
+unsealed() { if dc exec -T s0 grep -rqaF -e "$AWS_SECRET_ACCESS_KEY" /data; then echo "the root secret key is on the disk" >&2; exit 1; fi; }
+unsealed
+
 say "only the proxy can be reached, and nothing runs as root"
 ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(dc ps -q)")"
 (exec 3<>"/dev/tcp/$ip/9443") 2>/dev/null
@@ -51,6 +59,8 @@ say "a new container on the same volumes"
 dc up -d --force-recreate 2>/dev/null
 healthy
 client verify
+[ "$(dc exec -T s0 sha256sum /var/lib/s0/keys)" = "$sum" ] && [ "$(print)" = "$first" ]
+unsealed
 
 for dies in caddy s0; do
     say "$dies dies: the container ends, and Docker starts it again"
@@ -61,4 +71,28 @@ for dies in caddy s0; do
     healthy
     client verify
 done
+
+say "without its key file, s0 doesn't start"
+dc stop 2>/dev/null
+once() { timeout 20 docker compose -f compose.yaml run --rm --no-deps -T "$@" > "$work/said" 2>&1; }
+once --entrypoint mv s0 /var/lib/s0/keys /var/lib/s0/away
+if once s0; then exit 1; fi
+grep -q "key file /var/lib/s0/keys is missing" "$work/said"
+if once -e S0_KEYS_FILE=/nope s0; then exit 1; fi
+grep -q "can't read the key file /nope" "$work/said"
+if once s0 server --data /data --internal 127.0.0.1:9001 --join token; then exit 1; fi
+grep -q "needs the same encryption key file" "$work/said"
+once --entrypoint mv s0 /var/lib/s0/away /var/lib/s0/keys
+dc start 2>/dev/null
+healthy
+client verify
+[ "$(print)" = "$first" ]
+
+say "without encryption, when asked: the same search finds the secret key"
+dc down -v -t 1 2>/dev/null
+export MINIO_ROOT_USER=testroot MINIO_ROOT_PASSWORD=testroot-secret
+S0_KEYS=none dc up -d 2>/dev/null
+healthy
+dc exec -T s0 grep -rqaF -e "$MINIO_ROOT_PASSWORD" /data
+if dc exec -T s0 test -e /var/lib/s0/keys; then exit 1; fi
 echo "all passed"

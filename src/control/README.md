@@ -21,8 +21,9 @@
 8. **Joining:** a machine is known by its key. If it asks again, it hears its number again. Tokens are stored as hashes, and used ones are dropped.
 9. **New formats** go on a day after the last machine was upgraded, unless held back.
 10. **Every shard is read again** 30 days after the last scrub ended (`scrub-days`, 0 is never).
-11. **A new leader's first log pieces** go by the state that its log leads to, though it isn't confirmed yet. Otherwise the disks could refuse them for ever after a change of the group map. Only `Blob` on the same machine hears of that state, and only for these pieces.
-12. **After a restore** the old cluster is over for every machine that promised so. It takes in no older state, doesn't vote and doesn't lead. The job `restore` stays until every machine reports the new generation, and only then come more voters.
+11. **Objects that are damaged beyond repair** and hold up a move are named in `status`, with what to do. `Repair` on the leader repeats them every 3 seconds (`ControlMsg.Beyond`), and after 10 seconds of silence they are forgotten. They are never in cluster state.
+12. **A new leader's first log pieces** go by the state that its log leads to, though it isn't confirmed yet. Otherwise the disks could refuse them for ever after a change of the group map. Only `Blob` on the same machine hears of that state, and only for these pieces.
+13. **After a restore** the old cluster is over for every machine that promised so. It takes in no older state, doesn't vote and doesn't lead. The job `restore` stays until every machine reports the new generation, and only then come more voters.
 
 ## For the server
 
