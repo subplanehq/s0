@@ -17,6 +17,7 @@ priv fn lead(mut a: Control, term: u64) {
     a.rested = []
     a.lost = []
     a.planned = .None
+    a.whole = .None
     a.plan_due = 0
     a.voters_due = 0
     a.hand_over = false
@@ -292,6 +293,8 @@ priv fn progress(mut a: Control) -> Vec<base.ClusterOp> {
     for n in std.mem.take(mut a.news) {
         for j in a.state.jobs {
             if j.id != n.0 { continue }
+            // `promise` decides what follows from it.
+            if j.kind == place.RAISE { if n.4 { a.whole = .Some((j.id, n.1)) }; continue }
             if n.4 {
                 if j.kind == "scrub" { ops.push(.Setting { name: "scrub-last", value: "${a.now.wall}" }) }
                 ops.push(.DropJob { id: j.id })
@@ -466,14 +469,24 @@ priv fn layout(mut a: Control) -> Vec<base.ClusterOp> {
 priv fn promise(a: Control) -> Vec<base.ClusterOp> {
     let c = a.state
     let most = place.allowed(c)
+    let job: Option<base.Job> = .None
+    for j in c.jobs { if j.kind == place.RAISE { job = .Some(j.clone()) } }
     if c.promise > most { return [.SetPromise { m: most }] }
     let want = a.last.promise
+    if job is .Some(j) && (want <= c.promise || want > most || j.target != "$want") && a.planned is .Some(p) && p.0 == c.ver { return [.DropJob { id: j.id }] }
     if a.last.short || a.last.stuck > 0 || want <= c.promise || want > most { return [] }
     if a.planned is .Some(p) && p.0 == c.ver {} else { return [] }
     if a.flaw != .RaiseEarly {
         if c.groups.any({ g => !place.settled(g) }) || c.voters.len() < place.voters_of(want).to_u64() { return [] }
         let .Some(k) = place.kept(c) else { return [] }
         if k < want { return [] }
+        // That is only where the shards belong. What was written under the old promise may lack some, because a
+        // machine was away. So new writes keep the higher one first, then `Repair` looks at everything older.
+        // Not while a machine is silent, or nothing could be written any more, not even the end of the job.
+        if c.nodes.any({ n => (n.state is .Down) || !present(a, n.id) }) { return [] }
+        let .Some(j) = job else { return [.SetJob { job: base.Job { id: a.at.index + 1, kind: place.RAISE, target: "$want", done: 0, total: 0, paused: false, note: "" } }] }
+        if a.whole != .Some((j.id, c.map_ver)) { return [] }
+        return [.SetPromise { m: want }, .DropJob { id: j.id }]
     }
     [.SetPromise { m: want }]
 }
