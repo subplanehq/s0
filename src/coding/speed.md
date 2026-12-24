@@ -14,7 +14,7 @@
 | Rebuild one shard, 8+4 | 2,000 | 1,200–2,300 | not measured | bit by bit |
 
 - **Against spike 2:** CRC32, MD5 and parity are within the noise of spike 2's numbers, with the same code. CRC64NVME now uses tables in four lanes instead of carry-less folding, which ran at 750–820 MB/s in a default build (each `clmul` is a call behind a CPU check there) and 1,200–2,100 here with `BLOOD_CPU=native`. It is still about 30% of C (10,122 in spike 2).
-- **`Md5Many`** is 4–5x one stream, when eight streams arrive together in pieces of up to 128 KiB (the bench feeds 128 KiB per stream in turn). It holds at most 256 KiB per stream. With fewer streams, or one stream far ahead of the rest, it falls back to one stream's speed.
+- **`Md5Many`** is 4–5x one stream, when eight streams arrive together in pieces of up to 128 KiB (the bench feeds 128 KiB per stream in turn). It holds at most 256 KiB per stream, and a pool from `with_limit` at most its limit (4 MiB by default) for all streams together; streams open and close with `start`, `end` and `drop`. With fewer streams, or one stream far ahead of the rest, it falls back to one stream's speed.
 - **Rebuild** counts copying the eight 128 KiB shards into the call, as a reader would. Parity and rebuild use 64-byte nibble tables; Blood has no GFNI intrinsic, which ISA-L uses.
 - `s0` is built with the default settings today (`check.sh`), so the first column is what it gets.
 
