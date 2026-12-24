@@ -62,7 +62,8 @@ pub enum Flaw {
 pub struct Restore {
     pub me: base.Addr
     pub dry: bool
-    /// Machines that the operator says will never come back. They count as sealed.
+    /// Machines that the operator says will never come back. Nobody waits for them. If one does come back with its
+    /// log, the old cluster might go on there, so wipe it first.
     pub gone: Vec<u32>
     /// The operator accepts that something may be missing.
     pub accept: bool
@@ -160,6 +161,15 @@ priv fn begin(mut r: Restore, now: base.Now, mut out: base.Out) {
 
 priv fn old_voters(r: Restore) -> Vec<base.Voter> { if r.flaw == .FirstVoters { r.known.voters.clone() } else { r.state.voters.clone() } }
 
+/// Who has to agree. The old voters' machines, as far as they still exist.
+priv fn asked_of(r: Restore) -> Vec<u32> {
+    let voters: Vec<u32> = []
+    for v in old_voters(r) { voters.push(v.node) }
+    let machines: Vec<u32> = []
+    for n in r.state.nodes { machines.push(n.id) }
+    judges(voters, machines, r.gone)
+}
+
 /// Asks every old voter's machine, under a new round number, so that no late answer counts for it.
 priv fn seal(mut r: Restore, p: Phase, mut out: base.Out) {
     if r.generation >= GENERATIONS || r.round >= ROUNDS_MAX { give_up(mut r, "no agreement with the old voters' machines"); return }
@@ -171,9 +181,9 @@ priv fn seal(mut r: Restore, p: Phase, mut out: base.Out) {
 priv fn ask_seals(mut r: Restore, mut out: base.Out) {
     r.sent = r.now.mono
     let asked: Set<u32> = Set.new()
-    for v in old_voters(r) {
-        if r.gone.contains(v.node) || r.sealed.contains(v.node) || !asked.insert(v.node) { continue }
-        out.send(base.at(v.node, .Control), (r.name << ROUNDS) | r.round, .Read, .Control { m: .Seal { generation: r.generation - 1 } })
+    for n in asked_of(r) {
+        if r.sealed.contains(n) || !asked.insert(n) { continue }
+        out.send(base.at(n, .Control), (r.name << ROUNDS) | r.round, .Read, .Control { m: .Seal { generation: r.generation - 1 } })
     }
 }
 
@@ -188,7 +198,7 @@ priv fn on_seal(mut r: Restore, node: u32, id: u64, up_to: Option<u64>, mut out:
         return
     }
     if !r.sealed.contains(node) { r.sealed.push(node) }
-    if !is_most(old_voters(r), r.sealed, r.gone) { return }
+    if !is_most(asked_of(r), r.sealed) { return }
     r.won = true
     if r.phase is .Seal { look(mut r, mut out) } else { save(mut r, mut out) }
 }
@@ -219,7 +229,7 @@ priv fn conclude(mut r: Restore, mut out: base.Out) {
             return
         }
         // The log may name voters that this machine had never heard of. They could go on without the others.
-        if r.flaw != .FirstVoters && !is_most(r.state.voters, r.sealed, r.gone) { seal(mut r, .Seal, mut out); return }
+        if r.flaw != .FirstVoters && !is_most(asked_of(r), r.sealed) { seal(mut r, .Seal, mut out); return }
     }
     let unseen = newer && r.state.disks.any({ d => worth(r, d) && r.scans.find_index({ s => s.id == d.id }).is_none() })
     if r.looks < ROUNDS_MAX && (unseen || (!r.doubts.is_empty() && r.looks < LOOKS)) { look(mut r, mut out); return }
@@ -324,9 +334,9 @@ pub fn Restore.report(r: Restore) -> str {
     for s in r.scans { if s.lost { missing.push(s.id) } else if s.done { read += 1 } }
     let wait: Vec<str> = []
     if r.phase is .Seal | .Check {
-        for v in old_voters(r) {
-            if r.sealed.contains(v.node) || r.gone.contains(v.node) { continue }
-            for n in r.state.nodes { if n.id == v.node { wait.push(n.name.clone()) } }
+        for x in asked_of(r) {
+            if r.sealed.contains(x) { continue }
+            for n in r.state.nodes { if n.id == x { wait.push(n.name.clone()) } }
         }
     }
     let read_all = r.phase is .Write | .Check | .Save | .Done | .Failed
