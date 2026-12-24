@@ -68,7 +68,12 @@ priv struct Name { ip: Option<std.sys.IpAddr>, want: bool }
 @derive(Copy)
 priv struct Counts { sent: u64, received: u64, dropped: u64, unread: u64, refused: u64, lost: u64 }
 
+/// Mistakes for the simulator.
+@derive(Copy, Eq, Show)
+pub enum Flaw { None, NoRedial, OldState, OnlyOnce }
+
 pub struct Wire {
+    pub flaw: Flaw
     c: Config
     me: Me
     node: u32
@@ -92,7 +97,7 @@ pub struct Wire {
 pub fn Wire.new(move c: Config, state: base.Cluster) -> Wire {
     let key = std.crypto.ed25519_public(c.seed)
     let me = Me { seed: c.seed, key, card: Card { cluster: [], boot: 0, release: c.release.clone(), level: c.level }, secret: c.door.secret.clone() }
-    let t = Wire { c: move c, me: move me, node: base.NO_NODE, state: base.Cluster.empty(), listener: -1, listening: false, conns: [], free: [], peers: [], door: fresh_way(0), door_at: 0,
+    let t = Wire { flaw: .None, c: move c, me: move me, node: base.NO_NODE, state: base.Cluster.empty(), listener: -1, listening: false, conns: [], free: [], peers: [], door: fresh_way(0), door_at: 0,
         names: Map.new(), next_guest: 0, held: [false; 3], last: 0, counts: Counts { sent: 0, received: 0, dropped: 0, unread: 0, refused: 0, lost: 0 }, notes: [], fresh: [] }
     t.adopt(state)
     t
@@ -116,6 +121,14 @@ pub fn Wire.stats(t: Wire) -> Vec<(str, u64)> {
 pub fn Wire.linked(t: Wire, node: u32, class: base.Class) -> bool {
     for p in t.peers { if p.node == node { return p.ways[class_no(class)].live != NONE } }
     false
+}
+
+/// The member that this connection is with, or is being made to, and whether it is still being made.
+pub fn Wire.far_end(t: Wire, token: std.sys.Token) -> Option<(u32, bool)> {
+    let slot = (token.raw & 0xffffffff).to_u32()
+    if slot.to_u64() >= t.conns.len() { return .None }
+    for p in t.peers { for w in p.ways { if w.trying == slot { return .Some((p.node, true)) }; if w.live == slot { return .Some((p.node, false)) } } }
+    .None
 }
 
 priv enum Moved { Bytes(u64), Blocked, Ended }
@@ -275,6 +288,7 @@ priv fn Wire.flush(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { std
 }
 
 pub fn Wire.set_state(mut t: Wire, mut poll: std.sys.Poller, s: base.Cluster) needs { std.sys.Net, std.sys.Poll } {
+    if t.flaw == .OldState && !t.state.id.is_empty() { return }
     if !t.state.id.is_empty() && (s.id != t.state.id || (s.generation, s.ver) < (t.state.generation, t.state.ver)) { return }
     t.adopt(s)
     for i in 0..t.conns.len() {
@@ -365,6 +379,7 @@ priv fn Wire.on_proved(mut t: Wire, mut poll: std.sys.Poller, slot: u32, who: Wh
     match judge(t.state, t.me, dialer, t.conns[i].link.mode(), wanted, who) {
         .No { why } => t.turn_away(slot, why),
         .Guest => {
+            if t.flaw == .OnlyOnce && t.state.nodes.any({ n => n.key == who.key }) { t.turn_away(slot, "no join token is open"); return }
             let guests: u64 = 0
             for c in t.conns { if c.fd >= 0 && c.peer >= GUEST && c.peer != base.NO_NODE { guests += 1 } }
             if !dialer {
@@ -625,6 +640,7 @@ pub fn Wire.on_time(mut t: Wire, mut poll: std.sys.Poller, now: base.Now, mut ou
         return
     }
     for p in 0..t.peers.len() {
+        if t.flaw == .NoRedial && t.counts.lost > 0 { break }
         for k in 0..3u64 {
             let w = t.peers[p].ways[k]
             if w.live != NONE || w.trying != NONE || w.next > t.last { continue }

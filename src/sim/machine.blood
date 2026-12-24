@@ -18,7 +18,7 @@ pub struct Parts {
     pub mute_note: bool
 }
 
-pub enum Life { Member { p: Parts, dirs: Vec<str>, disks: Vec<u32>, state: base.Cluster }, Asks { c: control.Control } }
+pub enum Life { Member { p: Parts, dirs: Vec<str>, disks: Vec<u32>, state: base.Cluster, seed: Vec<u8> }, Asks { c: control.Control, seed: Vec<u8> } }
 
 pub struct Machine {
     pub node: u32
@@ -37,9 +37,13 @@ pub struct Machine {
     pub seats: server.Seats
     pub boxes: Vec<Vec<base.Mail>>
     pub busy: Vec<bool>
+    /// How it found the cluster, and what waits for the thread with the links.
+    pub door: wire.Door
+    pub post: Vec<base.Mail>
+    pub posting: bool
 }
 pub fn Machine.new(node: u32, disks: u64, skew: i64) -> Machine {
-    Machine { node, parts: [], asker: [], secret: [], dirs: [], disks: [], state: base.Cluster.empty(), life: 0, skew, frozen: 0, lost: false, seats: seats_of(node, Vec.filled(disks, 0)), boxes: [], busy: [] }
+    Machine { node, parts: [], asker: [], secret: [], dirs: [], disks: [], state: base.Cluster.empty(), life: 0, skew, frozen: 0, lost: false, seats: seats_of(node, Vec.filled(disks, 0)), boxes: [], busy: [], door: wire.Door { hosts: ["m0:7000"], keys: [], secret: Vec.filled(32, 9u8) }, post: [], posting: false }
 }
 fn seats_of(node: u32, disks: Vec<u32>) -> server.Seats { server.Seats { node, gates: GATES, blobs_at_gates: true, disks: disks.clone(), linked: false, lanes: 2 } }
 pub fn Machine.sit(mut m: Machine) {
@@ -54,7 +58,7 @@ pub struct Boot { pub node: u32, pub disks: u64, pub expect: Vec<str>, pub secre
 
 priv fn folders(n: u64) -> Vec<str> { ["/d$i" for i in 0..n] }
 priv fn describe(b: Boot, seed: [u8]) -> base.Node {
-    base.Node { id: 0, name: "m${b.node}", addr: "m${b.node}:7000", key: std.crypto.sha256(seed).to_vec(), zone: "", release: RELEASE, state: .Waiting }
+    base.Node { id: 0, name: "m${b.node}", addr: "m${b.node}:7000", key: std.crypto.ed25519_public(seed32(seed)).to_vec(), zone: "", release: RELEASE, state: .Waiting }
 }
 priv fn looks(b: Boot) -> Vec<server.Look> needs { std.sys.Fs } fails { std.sys.IoError } {
     let all: Vec<server.Look> = []
@@ -72,7 +76,7 @@ pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.
         for d in mut disks { d.size = disk_size(b).capacity }
         let c = control.Control.new(base.at(base.NO_NODE, .Control), base.Cluster.empty(), b.seed)
         c.join(control.Wish { secret: b.secret.clone(), node: describe(b, seed), disks: move disks })
-        return .Asks { c: move c }
+        return .Asks { c: move c, seed: move seed }
     }
     let disks = server.settle_in(seen, id, seed.clone(), 0, std.sys.Random.bytes(8 * b.disks)?)?
     for d in mut disks { d.size = disk_size(b).capacity }
@@ -167,7 +171,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
         gates.push(server.Gateway.new(node, lane, "", std.sys.Random.bytes(32)?, b.ring.clone(), .Some(saved.state.clone()), if shut { .Some(b.docs.clone()) } else { .None }))
         late.push(server.Late.new())
     }
-    .Member { p: Parts { wal: move logs, store: move store, gates: move gates, late: move late, doubt, last, mute: false, mute_note: false }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
+    .Member { p: Parts { wal: move logs, store: move store, gates: move gates, late: move late, doubt, last, mute: false, mute_note: false }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone(), seed: seed.clone() }
 }
 
 pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
