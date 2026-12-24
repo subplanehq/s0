@@ -2,11 +2,11 @@ namespace server
 
 const ID: [u8] = b"0123456789abcdef"
 
-priv fn blank(path: str) -> Look { Look { path: path.clone(), label: .None, state: .None, bad: false, strangers: false, log: false, note: false } }
+priv fn blank(path: str) -> Look { Look { path: path.clone(), label: .None, state: .None, bad: false, strangers: false, log: false, note: false, shards: false } }
 priv fn used(path: str, disk: u32) -> Look {
     let state = base.Cluster.empty()
     state.voters = [base.Voter { id: 1, node: 0, log_disk: 1, note_disk: 2 }]
-    Look { label: .Some(Label { cluster: ID.to_vec(), node: 0, disk, ready: true }), state: .Some(Saved { at: disk.to_u64(), state: move state }), strangers: true, log: disk == 1, note: disk == 2, ..blank(path) }
+    Look { label: .Some(Label { cluster: ID.to_vec(), node: 0, disk, ready: true }), state: .Some(Saved { at: disk.to_u64(), state: move state }), strangers: true, log: disk == 1, note: disk == 2, shards: true, ..blank(path) }
 }
 priv fn refusal(looks: Vec<Look>) -> str { try { let _ = judge(looks)?; "" } catch { BadSetting { why } => why } }
 
@@ -39,6 +39,9 @@ test "folders: nothing wrong passes as empty" {
     let gone = used("/a", 1)
     gone.log = false
     assert refusal([gone, used("/b", 2)]).contains("is missing")
+    let bare = used("/a", 1)
+    bare.shards = false
+    assert refusal([bare, used("/b", 2)]).contains("lost its shards")
     assert !refusal([]).is_empty()
 }
 
@@ -63,11 +66,17 @@ test "labels and states survive the trip, and no changed byte passes" {
     }
 }
 
+/// What opening the disks does, as far as `look` cares.
+priv fn fill() needs { std.sys.Fs } fails { std.sys.IoError } { for d in ["/a", "/b"] { std.sys.Fs.write("$d/shards/super", [1])? } }
+
 test "a crash at any point of the first start leaves folders that start" {
     let voter = base.Voter { id: 1, node: 0, log_disk: 1, note_disk: 2 }
     provide { std.sys.MemFs } {
         for d in ["/a", "/b"] { std.sys.Fs.make_dir_all(d)? }
         let s = settle_in([look("/a")?, look("/b")?], ID, 0, voter)?
+        assert judge([look("/a")?, look("/b")?])? is .Fresh
+        fill()?
+        make_ready(["/a", "/b"])?
         assert s.state.voters == [voter]
         let .Again { log, note, .. } = judge([look("/a")?, look("/b")?])? else { assert false; return }
         assert log == 0 && note == 1
@@ -78,6 +87,8 @@ test "a crash at any point of the first start leaves folders that start" {
         put_label("/a", Label { cluster: ID.to_vec(), node: 0, disk: 1, ready: false })?
         assert judge([look("/a")?, look("/b")?])? is .Fresh
         let _ = settle_in([look("/a")?, look("/b")?], b"another", 0, voter)?
+        fill()?
+        make_ready(["/a", "/b"])?
         let l = look("/a")?
         assert l.log && l.label == .Some(Label { cluster: ID.to_vec(), node: 0, disk: 1, ready: true })
     }

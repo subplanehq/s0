@@ -28,11 +28,17 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
     let paths: Vec<str> = []
     for d in DATA { std.sys.Fs.make_dir_all(d)?; looks.push(look(d)?); paths.push(d.clone()) }
     let (ops, voter) = found_cluster(ID, 0, paths)
-    let saved = match judge(looks)? { .Fresh => settle_in(looks, ID, 0, voter)?, .Again { saved, .. } => saved.clone() }
+    let saved = match judge(looks)? { .Fresh => {
+            let s = settle_in(looks, ID, 0, voter)?
+            fill()?
+            make_ready(paths)?
+            move s
+        }
+        .Again { saved, .. } => saved.clone() }
     let (w, found) = wal.open("/a/log", "/b/note")?
     let noise: Vec<u8> = ID.to_vec()
     noise.push_bytes(ID)
-    let gate = Gateway.new(0, 0, "", noise, .Some(saved.state.clone()))
+    let gate = Gateway.new(0, 0, "", noise, crypt.Ring.none(), .Some(saved.state.clone()))
     let r = raft.Raft.new(voter, found, saved.state, 5)
     let steward = Steward.new(0, 1, [1, 2], if saved.state.id.is_empty() { move ops } else { [] }, Root { docs: [], given: false, notice: "" }, saved.clone())
     let store = DiskStore.new(Probe { todo: todo.clone(), seen: [], term: 0, state: 0, pieces: 0 }, move r, move steward)
@@ -71,11 +77,12 @@ test "a cluster of one machine is made once, and confirmed entries survive every
     provide { std.sys.MemFs, fake.Drives.Memory } {
         let a = live([11, 12], 500)?
         assert a.term > 0 && a.seen == [11, 12] && a.state == 1
+        // The log heard of the groups too: from then on nothing is confirmed before its piece is in the blob store.
+        assert a.pieces > 0
         let s = look("/b")?.state ?? Saved { at: 0, state: base.Cluster.empty() }
         assert s.state.id == ID.to_vec() && s.state.disks.len() == 2 && s.state.map_ver == 1
         let b = live([13], 500)?
         assert b.term > a.term && b.seen == [11, 12, 13] && b.state == 1
-        // From now on nothing is confirmed before its log piece is in the blob store, so 13 went through there.
         assert b.pieces > 0
         let c = live([], 500)?
         assert c.seen == [11, 12, 13]
