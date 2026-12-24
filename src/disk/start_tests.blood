@@ -1,0 +1,74 @@
+namespace disk
+
+const NO: u64 = 9
+const KEY: u64 = 77
+const UNITS: u64 = 256
+
+priv fn scanned(b: [u8], piece: u64) -> Loaded {
+    let s = Scan { out: nothing(0, false), no: NO, key: KEY, units: UNITS, torn: [], gaps: [], late: 0, i: 8, lost: .None }
+    let w = std.bytes.Bytes.new()
+    let from = base.BLOCK
+    while from < b.len() {
+        let to = std.num.min(from + piece, b.len())
+        w.push_bytes(b[from..to])
+        from = to
+        let first = (from - w.len()) / UNIT
+        s.take(w.view_of(), first, from < b.len())
+        w.consume(std.num.min((s.i - first) * UNIT, w.len()))
+    }
+    s.end()
+}
+
+/// A batch of records, as a writer adds it after the unit `at`. Says where the next one begins, or nothing if it is full.
+priv fn add_batch(mut t: std.Tape, mut b: Vec<u8>, at: u64, batch: u32, mut n: u64) -> Option<u64> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..1 + t.pick(4) {
+        n += 1
+        let i = at + out.len() / UNIT
+        if t.pick(4) == 0 {
+            let dead = put_dead([Dead { id: base.BlobId { session: 1, seq: n }, place: n, no: 3 }])
+            put_rec(mut out, Rec { kind: .Freed, shard: 0, order: n, head: dead.len().to_u32(), len: 0, ext: 0, batch }, NO, i.to_u32(), KEY, dead, [])
+        } else {
+            let data = bytes_of(n, 1 + t.pick(6000))
+            let head = base.encode(head_of(n, 3, data))
+            put_rec(mut out, Rec { kind: .Small, shard: 3, order: n, head: head.len().to_u32(), len: data.len().to_u32(), ext: 0, batch }, NO, i.to_u32(), KEY, head, data)
+        }
+    }
+    out.resize(up(out.len(), base.BLOCK), 0)
+    if at * UNIT + out.len() > b.len() { return .None }
+    b.copy_from_slice(at * UNIT, out.view_of(), 0, out.len())
+    .Some(at + out.len() / UNIT)
+}
+
+priv fn same(a: Loaded, b: Loaded) -> bool {
+    a.entries == b.entries && a.end == b.end && a.batch == b.batch && a.holes == b.holes && a.from == b.from && a.again.view_of() == b.again.view_of()
+}
+
+test "damage in the last batch is gone once it is written again, and a segment says the same in pieces of any size" {
+    let hurt: u64 = 0
+    verify.property(seed: 15, trials: 1500) { mut t =>
+        let b: Vec<u8> = Vec.zeroed_u8(UNITS * UNIT)
+        let stale = t.bool()
+        if stale { for i in 8 * UNIT..b.len() { b[i] = (i * 31 / 7).to_u8() } }
+        let at: u64 = 8
+        let last: u64 = 8
+        let n: u64 = 0
+        let batch: u32 = 0
+        for _ in 0..1 + t.pick(6) { if add_batch(mut t, mut b, at, batch + 1, mut n) is .Some(to) { batch += 1; last = at; at = to } }
+        if batch == 0 { return true }
+        // Of the last batch any units can be missing, and of an earlier one a record can be damaged.
+        for _ in 0..t.pick(4) { let i = last + t.pick(at - last); for k in i * UNIT..(i + 1) * UNIT { b[k] = if stale { 5 } else { 0 } } }
+        if t.pick(3) == 0 && last > 8 { let i = (8 + t.pick(last - 8)) / 8 * 8; spoil(mut b, i * UNIT + t.pick(64), 1) }
+        let l = scanned(b, b.len())
+        if !same(l, scanned(b, (1 + t.pick(8)) * base.BLOCK)) { return false }
+        b.copy_from_slice(l.from * UNIT, l.again.view_of(), 0, l.again.len())
+        let again = scanned(b, b.len())
+        if !same(l, again) { return false }
+        // Only now is a hole in what was the last batch damage.
+        let .Some(_) = add_batch(mut t, mut b, l.end, l.batch + 1, mut n) else { return true }
+        let m = scanned(b, b.len())
+        hurt += l.holes
+        m.holes == l.holes && m.batch == l.batch + 1 && m.entries.slice(0, l.entries.len()) == l.entries
+    }
+    assert hurt > 50
+}

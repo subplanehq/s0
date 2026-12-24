@@ -13,6 +13,7 @@ pub struct Log {
     pub at: Place
     pub segs: Vec<Seg>
     pub slip: Slip
+    pub ver: u8
     /// Kept from batch to batch, so that it doesn't grow anew each time.
     pub room: buf<u8>
 }
@@ -61,7 +62,7 @@ pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { 
     if fresh {
         from = 0
         let no = l.at.seg + 1
-        let mark = put_head(mut out, Head { before: l.at, no, hard: l.hard, start: l.start, prev: l.end })
+        let mark = put_head(mut out, Head { before: l.at, no, hard: l.hard, start: l.start, prev: l.end }, l.ver)
         l.segs.push(Seg { no, prev: l.end.index })
         l.at = Place { seg: no, bytes: out.len(), mark }
     }
@@ -91,7 +92,7 @@ pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { 
                     l.end = e.pos
                 }
                 if hard != l.hard || cuts.is_some() || !entries.is_empty() {
-                    l.at.mark = put_rec(mut out, l.at.mark, hard, cuts, .None, false, entries)
+                    l.at.mark = put_rec(mut out, l.ver, l.at.mark, hard, cuts, .None, false, entries)
                     changed = true
                 }
                 l.hard = hard
@@ -108,7 +109,7 @@ pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { 
                         start = s
                         if !old.note.doubt { claim = at }
                     }
-                    l.at.mark = put_rec(mut out, l.at.mark, l.hard, .None, .Some(s), wipe, [])
+                    l.at.mark = put_rec(mut out, l.ver, l.at.mark, l.hard, .None, .Some(s), wipe, [])
                     changed = true
                 }
             }
@@ -142,13 +143,14 @@ pub struct Replay {
     want: Place
     pub reached: bool
     pub damaged: bool
+    ver: u8
     pub old: bool
 }
 
-pub fn Replay.new(want: Place) -> Replay {
+pub fn Replay.new(want: Place, ver: u8) -> Replay {
     Replay {
         hard: base.Hard { term: 0, vote: base.NO_NODE }, start: Start { at: NIL, checkpoint: .None }, base: NIL, entries: [],
-        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false, old: false,
+        at: Place { seg: 0, bytes: 0, mark: 0 }, segs: [], want, reached: false, damaged: false, ver, old: false,
     }
 }
 
@@ -183,9 +185,9 @@ priv fn Replay.apply(mut r: Replay, move rec: Rec) -> bool {
     true
 }
 
-pub fn Replay.segment(mut r: Replay, bytes: [u8], t: Top, next: Option<Top>) -> bool {
+pub fn Replay.begin(mut r: Replay, t: Top) {
     let h = t.head
-    r.old = t.ver != MAGIC[7]
+    r.old = t.ver != r.ver
     if r.segs.is_empty() {
         r.hard = h.hard
         r.start = h.start
@@ -194,21 +196,30 @@ pub fn Replay.segment(mut r: Replay, bytes: [u8], t: Top, next: Option<Top>) -> 
         if r.want.seg < h.no { r.reached = true }
     }
     r.segs.push(Seg { no: h.no, prev: h.prev.index })
-    let at = Place { seg: h.no, bytes: t.body, mark: t.mark }
+    r.at = Place { seg: h.no, bytes: t.body, mark: t.mark }
+}
+
+pub enum Step {
+    /// Go on with at least this many bytes from `r.at`.
+    More { bytes: u64 }
+    Over { whole: bool }
+}
+
+/// `bytes` are those of the segment after `first`. All that can be read of it are `size`.
+pub fn Replay.follow(mut r: Replay, bytes: [u8], first: u64, size: u64, t: Top, next: Option<Top>) -> Step {
     loop {
-        r.at = at
-        if at == r.want { r.reached = true }
-        if next is .Some(n) && n.head.before == at { return true }
-        let .Some((rec, end, crc)) = get_rec(bytes, at.bytes, at.mark, t.ver) else { break }
+        if r.at == r.want { r.reached = true }
+        if next is .Some(n) && n.head.before == r.at { return .Over { whole: true } }
+        let i = r.at.bytes - first
+        let need = frame_len(bytes[i..])
+        if bytes.len() - i < need && need <= size - r.at.bytes { return .More { bytes: need } }
+        let .Some((rec, end, crc)) = get_rec(bytes, i, r.at.mark, t.ver) else { break }
         if !r.apply(move rec) { break }
-        at = Place { seg: h.no, bytes: end, mark: crc }
+        r.at = Place { seg: r.at.seg, bytes: first + end, mark: crc }
     }
-    if next.is_some() {
-        r.damaged = true
-        return false
-    }
+    if next.is_some() { r.damaged = true }
     // Whatever follows was never confirmed, or is left from the file's last use. New records overwrite it.
-    true
+    .Over { whole: next.is_none() }
 }
 
 pub struct Opening {

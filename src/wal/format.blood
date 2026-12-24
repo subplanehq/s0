@@ -2,8 +2,8 @@
 /// from before, doesn't count. The note goes to the older of two slots, so a torn write leaves the note before it.
 namespace wal
 
-/// The last byte is the version. Version 1 had CRC32C, which is 3 times slower here than CRC32. It is still read, and a
-/// start goes on in a new segment.
+/// The last byte is the version. Version 1 has CRC32C, which is 3 times slower here than CRC32. A cluster below level 2 still
+/// writes it, so that s0 0.1 can take over again. A start that changes the version goes on in a new segment.
 const MAGIC: [u8; 8] = ['s', '0', 'w', 'a', 'l', 0, 0, 2]
 const NOTE_MAGIC: [u8; 8] = ['s', '0', 'n', 'o', 't', 'e', 0, 2]
 pub const SLOT: u64 = 4096
@@ -55,28 +55,29 @@ priv fn begin_frame(mut out: buf<u8>) -> u64 {
     out.push_le(0, 8)
     at
 }
-priv fn end_frame(mut out: buf<u8>, at: u64, mark: u32) -> u32 {
-    let crc = checked(out.slice(0, out.len()), at + 8, mark, MAGIC[7])
+priv fn end_frame(mut out: buf<u8>, at: u64, mark: u32, ver: u8) -> u32 {
+    let crc = checked(out.slice(0, out.len()), at + 8, mark, ver)
     std.bytes.store_u32_le(mut out, at, (out.len() - at - 8).to_u32())
     std.bytes.store_u32_le(mut out, at + 4, crc)
     crc
 }
 
-pub fn put_head(mut out: buf<u8>, h: Head) -> u32 {
-    for b in MAGIC { out.push(b) }
+pub fn put_head(mut out: buf<u8>, h: Head, ver: u8) -> u32 {
+    for b in MAGIC[0..7] { out.push(b) }
+    out.push(ver)
     let at = begin_frame(mut out)
     bind.Pack.pack(h, mut out)
-    end_frame(mut out, at, 0)
+    end_frame(mut out, at, 0, ver)
 }
 
-pub fn put_rec(mut out: buf<u8>, mark: u32, hard: base.Hard, cut: Option<u64>, start: Option<Start>, wipe: bool, entries: Vec<base.Entry>) -> u32 {
+pub fn put_rec(mut out: buf<u8>, ver: u8, mark: u32, hard: base.Hard, cut: Option<u64>, start: Option<Start>, wipe: bool, entries: Vec<base.Entry>) -> u32 {
     let at = begin_frame(mut out)
     bind.Pack.pack(hard, mut out)
     bind.Pack.pack(cut, mut out)
     bind.Pack.pack(start, mut out)
     bind.Pack.pack(wipe, mut out)
     bind.Pack.pack(entries, mut out)
-    end_frame(mut out, at, mark)
+    end_frame(mut out, at, mark, ver)
 }
 
 pub fn frame(bytes: [u8], at: u64, mark: u32, ver: u8) -> Option<(u64, u32)> {
@@ -87,6 +88,9 @@ pub fn frame(bytes: [u8], at: u64, mark: u32, ver: u8) -> Option<(u64, u32)> {
     let end = at + 8 + n
     if checked(bytes[0..end], at + 8, mark, ver) == crc { .Some((end, crc)) } else { .None }
 }
+
+/// How long the frame at the start of `bytes` says it is, or what it takes to know that.
+pub fn frame_len(bytes: [u8]) -> u64 { if bytes.len() < 8 { 8 } else { 8 + std.bytes.load_u32_le(bytes, 0).to_u64() } }
 
 priv fn unpack<T: bind.Pack>(bytes: [u8]) -> Option<T> {
     try {
@@ -120,12 +124,13 @@ pub fn get_rec(bytes: [u8], at: u64, mark: u32, ver: u8) -> Option<(Rec, u64, u3
     .Some((r, end, crc))
 }
 
-pub fn put_slip(s: Slip) -> Vec<u8> {
+pub fn put_slip(s: Slip, ver: u8) -> Vec<u8> {
     let out: buf<u8> = std.buf.new<u8>()
-    for b in NOTE_MAGIC { out.push(b) }
+    for b in NOTE_MAGIC[0..7] { out.push(b) }
+    out.push(ver)
     let at = begin_frame(mut out)
     bind.Pack.pack(s, mut out)
-    let _ = end_frame(mut out, at, 0)
+    let _ = end_frame(mut out, at, 0, ver)
     let slot = bind.derive.vec_from_buf(move out)
     slot.resize_u8(SLOT, 0)
     slot

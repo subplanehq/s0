@@ -68,6 +68,8 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
     let until: Option<u64> = .None
     let late = Late.new()
     let listening = false
+    let closed = false
+    defer if !closed { p.gate_closed() }
     while true {
         wait(p, seat, mut poll, mut events, if late.is_empty() { next } else { 0 })?
         let t = read_clock()
@@ -107,7 +109,11 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
             if todo.is_empty() { room = late.take(room, mut todo) }
         }
         p.leave(seat, web.Web.left(mut w))
-        if until is .Some(end) { if web.Web.busy(w) == 0 || t.mono >= end { return } }
+        // Raft, also of other machines, stores its log through the first gateway. So this one goes on until all are done.
+        if until is .Some(end) {
+            if !closed && (web.Web.busy(w) == 0 || t.mono >= end) { closed = true; p.gate_closed() }
+            if closed && p.gates_open() == 0 { return }
+        }
         else if p.stopping() {
             web.Web.stop(mut w, mut poll)
             until = .Some(t.mono + LAST_CALL_US)
@@ -130,11 +136,17 @@ pub fn run_store<C: Crew>(p: Post, seat: u64, mut poll: std.sys.Poller, mut c: C
     let broken: Vec<(u32, str)> = []
     let full = false
     let tell: u64 = 0
+    let leaving = false
     while p.gates_open() > 0 {
         wait(p, seat, mut poll, mut events, next)?
         let t = read_clock()
         for e in events { if e.token == SIGNALS { p.stop_for_good() } }
         p.collect(seat, mut todo)
+        if p.stopping() && !leaving {
+            leaving = true
+            let me = base.at(p.seats.node, .Control)
+            todo.push(base.Mail { from: me, to: base.at(p.seats.node, .Log), id: 0, class: .Read, msg: .LogReq { r: .Handoff } })
+        }
         if t.mono >= next {
             next = t.mono + TICK_US
             Crew.tick(mut c, t, mut todo)
@@ -243,7 +255,7 @@ pub fn run_watch(p: Post, seat: u64, mut poll: std.sys.Poller, move o: observe.O
 }
 
 @derive(Copy)
-pub enum Work { Log, Write { disk: u32 }, Read { disk: u32 } }
+pub enum Work { Log, Write { disk: u32 }, Load { disk: u32 }, Read { disk: u32 } }
 
 pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs { std.sys.Poll, base.Drives, base.LogStore } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = []
@@ -265,6 +277,7 @@ pub fn run_worker(p: Post, seat: u64, mut poll: std.sys.Poller, w: Work) needs {
         match w {
             .Log => write_log(move mail, mut away),
             .Write { disk } => { write_disk(disk, move mail, mut away); more = true }
+            .Load { disk } => { for m in move mail { write_disk(disk, [move m], mut away); p.deliver(mut away) } }
             .Read { disk } => {
                 for m in move mail {
                     if m.class is .Background { slow.push_back(move m); continue }

@@ -35,7 +35,7 @@ priv enum Mistake {
 }
 
 priv fn node(i: u64) -> base.Addr { base.at(i.to_u32(), .Meta) }
-priv fn tiny() -> Tune { Tune { flush_bytes: 1500, flush_after: 50_000, keep_ms: 300, table_bytes: 1500, pack_bytes: 4000, fresh_runs: 2, level_bytes: 4000, rows: 7, bytes: 600, steps: 2 } }
+priv fn tiny() -> Tune { Tune { flush_bytes: 1500, flush_after: 50_000, keep_ms: 300, table_bytes: 1500, pack_bytes: 4000, fresh_runs: 2, level_bytes: 4000, rows: 7, bytes: 600, steps: 2, piece: 500 } }
 
 priv fn group(voters: u64, tune: Tune, limit: u64, planted: Mistake) -> Group {
     let g = Group {
@@ -69,7 +69,7 @@ priv fn pump(mut g: Group, move queue: std.VecDeque<base.Mail>) {
                     .DropsNewer => if g.v[i].s.ver != ver { g.v[i].s.mem = Mem.new() },
                     .NewerRecords => if std.mem.replace(mut g.v[i].s.frozen, .None) is .Some(f0) {
                         let f = move f0
-                        f.rest.seen = g.v[i].s.rest().seen
+                        f.answered = g.v[i].s.answers.newest
                         g.v[i].s.frozen = .Some(move f)
                     },
                     .CountsTwice => if m.msg is .LogEv { e } && e is .Led { .. } && std.mem.replace(mut g.v[i].s.frozen, .None) is .Some(f0) {
@@ -353,7 +353,9 @@ priv fn print_of(s: State) -> Vec<u8> {
     for i in 0..r.kept.len() { r.kept[i].at_ms = 0 }
     r.usage.sort_by { a, b => a.bucket.cmp(b.bucket) }
     r.sessions.sort_by { a, b => a.n.cmp(b.n) }
+    r.floors = s.floors.entries()
     r.floors.sort_by { a, b => a.0.cmp(b.0) }
+    r.seen = s.answers.listed(s.answers.newest)
     r.packs.sort_by { a, b => a.blob.id.seq.cmp(b.blob.id.seq) }
     r.spent.sort_by { a, b => a.blob.id.seq.cmp(b.blob.id.seq) }
     let out = base.encode(r)
@@ -387,11 +389,12 @@ priv fn plain_change(mut t: std.Tape) -> base.Change {
 }
 
 @derive(Show)
-priv struct Reached { flushes: u64 = 0, merges: u64 = 0, deep: u64 = 0, packs: u64 = 0, dead: u64 = 0, expired: u64 = 0, freed: u64 = 0, moved: u64 = 0, leaders: u64 = 0 }
+priv struct Reached { flushes: u64 = 0, merges: u64 = 0, deep: u64 = 0, packs: u64 = 0, dead: u64 = 0, expired: u64 = 0, freed: u64 = 0, moved: u64 = 0, leaders: u64 = 0, raised: u64 = 0 }
 
 priv fn count(g: Group, mut c: Reached) {
     c.freed += g.freed.len()
     c.leaders += g.term
+    if g.v[g.lead].s.cluster.level == 2 { c.raised += 1 }
     for e in g.log {
         match e.op {
             .Edit { e: x } => {
@@ -423,7 +426,14 @@ priv fn long_session(mut t: std.Tape, steps: u64, planted: Mistake, mut reached:
         g.now.wall += t.pick(20)
         if t.pick(3) > 0 { tick(mut g) }
         let pos = g.o.pos
-        let q: Option<base.MetaReq> = match t.pick(21) {
+        let q: Option<base.MetaReq> = match t.pick(22) {
+            21 => {
+                if t.pick(8) == 0 {
+                    g.open.push((g.term, .Cluster { op: .SetLevel { level: 2 } }))
+                    confirm_open(mut g, std.u64.MAX)
+                }
+                .None
+            }
             20 => { if !clean_unlisted(mut g) { dbg("cleaning failed"); return false }; .None }
             0 | 1 | 2 | 3 => .Some(some_question(mut t, pos)),
             4 => last.clone(),
@@ -466,6 +476,7 @@ priv fn sound(seed: u64) needs { std.test.Asserts } {
     p.assert_ok()
     dbg("$c")
     assert c.flushes > 100 && c.merges > 100 && c.deep > 10 && c.packs > 100 && c.dead > 50 && c.expired > 50 && c.freed > 100 && c.moved > 10 && c.leaders > 100
+    assert c.raised > 10 && c.raised < 55
 }
 
 test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 1" { sound(1) }

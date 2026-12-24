@@ -115,7 +115,7 @@ priv fn read_on(mut a: Blob, mut r: Read, t: u64, now: base.Now, mut out: base.O
     for i in 0..r.parts.len() {
         if r.parts[i].ready.is_some() { continue }
         check(mut a, mut r, i)
-        finish(mut a, mut r, i)
+        finish(mut a, mut r, i, t, now, mut out)
         if r.parts[i].ready.is_some() { continue }
         if !fetch(mut a, mut r, i, t, now, mut out) {
             if a.state.map_ver > r.ver { restart(mut a, mut r); return read_on(mut a, mut r, t, now, mut out) }
@@ -351,7 +351,7 @@ priv fn check(mut a: Blob, mut r: Read, i: u64) {
     }
 }
 
-priv fn finish(mut a: Blob, mut r: Read, i: u64) {
+priv fn finish(mut a: Blob, mut r: Read, i: u64, t: u64, now: base.Now, mut out: base.Out) {
     let q = r.parts[i]
     let one = r.blob.code.data() == 1
     for j in 0..q.got.len() {
@@ -372,10 +372,16 @@ priv fn finish(mut a: Blob, mut r: Read, i: u64) {
         if !g.right || g.from > q.from || g.from + g.data.len() < q.to { continue }
         have.push((g.shard, part_of(g.data, q.from - g.from, q.to - g.from)))
     }
-    let data = coding.rebuild(r.blob.code, have, q.shard) ?? []
+    // Shards of this machine's disks need no head to be right, so they can be here before any head is.
+    let unknown: Vec<u8> = []
+    for h in have { if !known(a, r.blob.id, h.0) { unknown.push(h.0) } }
+    for s in unknown { ask_head(mut a, mut r, s.to_u64(), t, now, mut out) }
+    if unknown.len() == have.len() { return }
     let (from, at, len, shard) = (q.from, q.at, q.len, q.shard)
+    let data = coding.rebuild(r.blob.code, have, shard) ?? []
     a.rebuilt += 1
     if data.is_empty() || !check_rebuilt(r.blob, shard, from, data, agreed(a, r.blob.id, have)) {
+        if !unknown.is_empty() { return }
         // Every source was right by its own checksums, so the blob was wrong from the start.
         for v in mut r.views { v.health = .Damaged }
         r.parts[i].got = []

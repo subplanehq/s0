@@ -100,8 +100,9 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
         offers.push(move x)
     }
     let lost: Option<base.Voter> = .None
+    let level = if saved.state.id.is_empty() { control.LEVEL } else { saved.state.level }
     if vote is .Some(v) {
-        if v.blank { server.become_voter(dirs, v)? } else if v.lost { server.lose_log(dirs, v)?; lost = .Some(v.voter) } else { server.own_log(dirs, v)? }
+        if v.blank { server.become_voter(dirs, v, level)? } else if v.lost { server.lose_log(dirs, v)?; lost = .Some(v.voter) } else { server.own_log(dirs, v)? }
     }
     let shut = lost.is_some() || saved.sealed()
     for i in 0..disks.len() { cells.push_linear(disk.Cell.of(disk.open_with("${dirs[i]}/shards", disks[i], DISK_SIZE)?)) }
@@ -125,7 +126,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     let r: Option<raft.Raft> = .None
     let (doubt, last) = (false, server.NOWHERE)
     if vote is .Some(v) {
-        let (w, found) = wal.open_sized("${dirs[v.log]}/log", "${dirs[v.note]}/note", WAL_SEGMENT)?
+        let (w, found) = wal.open_sized("${dirs[v.log]}/log", "${dirs[v.note]}/note", WAL_SEGMENT, level)?
         logs.push(move w)
         let x = raft.Raft.new(v.voter, move found, saved.state, b.seed + 1)
         x.flaw = b.flaw
@@ -140,7 +141,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     let root = server.Root { docs: b.docs.clone(), given: false, notice: "", lost_keys: false }
     let m = meta.Meta.new(base.at(node, .Meta), b.seed + 2)
     // Longer than the 5 s after which `Control` tries a failed load again.
-    if b.brisk { m.tune = meta.Tune { flush_bytes: 16384, flush_after: 1_500_000, keep_ms: 8000, table_bytes: 2048, pack_bytes: 4096, fresh_runs: 2, level_bytes: 8192 } }
+    if b.brisk { m.tune = meta.Tune { flush_bytes: 16384, flush_after: 1_500_000, keep_ms: 8000, table_bytes: 2048, pack_bytes: 4096, fresh_runs: 2, level_bytes: 8192, piece: 1000 } }
     let store = server.DiskStore.new(move m, move r, move c, move root, crypt.Ring.none(), random, saved, lost, disks)
     store.offered = offers.clone()
     if b.brisk { store.gc.sweep.every = 3_000_000; store.gc.sweep.grace_ms = 4000 }

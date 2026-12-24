@@ -252,7 +252,31 @@ test "a client that doesn't read gets no more than a window" {
     let _ = open(mut r, head_of("GET", "/box/k", [], .Some(0), true))
     let sent: u64 = 0
     for m in r.b.taken(.Http) { if m is .HttpAct { a: .Answer { body, .. } } { sent += body.len() } else if m is .HttpAct { a: .Body { data, .. } } { sent += data.len() } }
-    assert sent == WINDOW
+    assert sent == AHEAD_MAX
+}
+
+test "a slow download goes on to its next part when others have started since" {
+    let r = rig_with_bucket(false)
+    let up = between(call(mut r, "POST", "/box/big?uploads", [], []).text(), "<UploadId>", "</UploadId>")
+    let part = noise(AHEAD_MAX + 2_000_000, 1)
+    let list = "<CompleteMultipartUpload>"
+    for i in 1..3 { list.push("<Part><PartNumber>$i</PartNumber><ETag>${call(mut r, "PUT", "/box/big?partNumber=$i&uploadId=$up", [], part).header("etag")}</ETag></Part>") }
+    list.push("</CompleteMultipartUpload>")
+    assert call(mut r, "POST", "/box/big?uploadId=$up", [], std.bytes.of_str(list)).status == 200
+    let slow = open(mut r, head_of("GET", "/box/big", [], .Some(0), true))
+    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: 2_000_000 } })
+    let others: Vec<u64> = []
+    // One more, and the share of each gets smaller.
+    for i in 0..AHEAD / AHEAD_MAX {
+        others.push(open(mut r, head_of("PUT", "/box/k$i", [], .Some(5_000_000), true)))
+        r.b.send(mut r.a, ME, WEB, others[i], .HttpEv { e: .Body { data: noise(100_000, 1) } })
+    }
+    assert r.a.blobs.len() == others.len()
+    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: 100_000 } })
+    assert r.a.blobs.len() == others.len() + 1
+    for id in others { r.b.send(mut r.a, ME, WEB, id, .HttpEv { e: .Gone }) }
+    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: AHEAD_MAX - 100_000 } })
+    assert finish(mut r, slow, []).done
 }
 
 test "new work moves to a new session long before the old one ends, and a running upload keeps its own" {

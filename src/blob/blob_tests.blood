@@ -76,6 +76,32 @@ test "a streamed blob gets room as it goes, and holds no more than its window" {
     assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
 }
 
+test "many slow uploads hold little together, and every one arrives whole" {
+    for (machines, per) in [(1u32, 1u32), (6, 2)] {
+        let b = fake.Bench.new()
+        let a = Blob.new(ME, place.example(machines, per), 1)
+        a.hold = 2000000
+        let data = noise(300000, 5)
+        let n: u64 = 60
+        for id in 1..n + 1 { b.send(mut a, ME, ASKER, id, .BlobReq { r: .Open { session: 7, kind: .Data, owner: [], size: if id % 2 == 0 { data.len() } else { 0 } } }) }
+        let most: u64 = 0
+        let at: u64 = 0
+        while at < data.len() {
+            let to = std.num.min(at + 6553, data.len())
+            for id in 1..n + 1 { b.send(mut a, ME, ASKER, id, .BlobReq { r: .Chunk { data: data.slice(at, to) } }) }
+            at = to
+            most = std.num.max(most, a.held())
+        }
+        // Without the shared limit it would be over 15 MB. Parity needs whole stripes, of 128 KiB here.
+        assert most <= if machines == 1 { 2000000 } else { n * 131072 + 1000000 }
+        for id in 1..n + 1 { b.send(mut a, ME, ASKER, id, .BlobReq { r: .Close }) }
+        let stored: Vec<base.BlobRef> = []
+        for m in b.taken(.S3) { if m is .BlobRsp { r } && r is .Stored { blob, crc } { assert crc == coding.crc32(0, data); stored.push(blob) } }
+        assert stored.len() == n && a.busy() == 0 && a.asks.is_empty()
+        for i in 0..3 { assert read(mut b, mut a, 100 + i, stored[i * 20], 1000, 250000) == Result<Vec<u8>, base.Fault>.Ok(data.slice(1000, 251000)) }
+    }
+}
+
 test "more than was granted is refused, and a cancelled write leaves nothing" {
     let b = fake.Bench.new()
     let a = Blob.new(ME, place.example(3, 4), 1)
