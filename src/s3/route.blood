@@ -8,7 +8,16 @@ priv const CHOICES: str = " location versions uploads uploadId delete retention 
 
 priv fn cut(s: str, from: u64, to: u64) -> str { s[from..to].clone() }
 
-priv fn listed(all: str, name: str) -> bool { !name.is_empty() && !name.contains(" ") && all.contains(" $name ") }
+/// Whether `name` is one of the words in `all`, which starts and ends with a space.
+priv fn listed(all: str, name: str) -> bool {
+    let at: u64 = 1
+    while at < all.len() {
+        let end = std.text.find_byte_in(all, at, all.len(), ' ')
+        if end - at == name.len() && end > at && all[at..end] == name { return true }
+        at = end + 1
+    }
+    false
+}
 
 priv fn refuse(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
 
@@ -30,16 +39,17 @@ priv fn split_query(q: str) -> Vec<(str, str)> fails { std.Malformed } {
     out
 }
 
+/// Bucket and key, still encoded.
 priv fn split_path(h: base.Head, domain: str) -> (str, str) {
-    let path: str = if h.path.starts_with("/") { cut(h.path, 1, h.path.len()) } else { h.path.clone() }
+    let from: u64 = if h.path.starts_with("/") { 1 } else { 0 }
     if !domain.is_empty() {
         let host = std.text.ascii_lower_str(h.header("host") ?? "")
         let end = std.text.rfind(host, ":") ?? host.len()
         let name = cut(host, 0, end)
-        if name.ends_with(".$domain") { return (cut(name, 0, name.len() - domain.len() - 1), path) }
+        if name.ends_with(".$domain") { return (cut(name, 0, name.len() - domain.len() - 1), cut(h.path, from, h.path.len())) }
     }
-    let at = std.text.find(path, "/") ?? path.len()
-    (cut(path, 0, at), if at < path.len() { cut(path, at + 1, path.len()) } else { "" })
+    let at = std.text.find_byte_in(h.path, from, h.path.len(), '/')
+    (cut(h.path, from, at), if at < h.path.len() { cut(h.path, at + 1, h.path.len()) } else { "" })
 }
 
 priv fn choose(method: str, bucket: bool, key: bool, sub: str, h: base.Head) -> Option<base.S3Op> {
@@ -48,7 +58,7 @@ priv fn choose(method: str, bucket: bool, key: bool, sub: str, h: base.Head) -> 
         return match method { "GET" => .Some(.ListBuckets), "POST" => .Some(.Iam), _ => .None }
     }
     let setting = listed(SETTINGS, sub)
-    let copy = h.header("x-amz-copy-source").is_some()
+    let copy = auth.seen(h, "x-amz-copy-source").is_some()
     if !key {
         return match method {
             "GET" => match sub {
@@ -146,7 +156,7 @@ priv fn touches_data(op: base.S3Op) -> bool {
 }
 
 priv fn known_header(op: base.S3Op, name: str) -> bool {
-    let n = cut(name, 6, name.len())
+    let n: view str = name[6..]
     if listed(" date content-sha256 security-token user-agent expected-bucket-owner request-payer sdk-checksum-algorithm ", n) { return true }
     if n.starts_with("meta-") { return stores(op) }
     if n.starts_with("copy-source-server-side-encryption-customer-") { return op is .CopyObject | .UploadPartCopy }
@@ -175,7 +185,7 @@ priv fn unsafe_header(op: base.S3Op, name: str) -> bool {
 priv fn check_headers(op: base.S3Op, h: base.Head) -> Option<base.Fault> {
     if bucket.no_acl(h) is .Some(f) { return .Some(f.clone()) }
     for i in 0..h.headers.len() {
-        let name = h.headers[i].0.clone()
+        let name: view str = h.headers[i].0
         if unsafe_header(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
         // `Head.header` sees only the first, so a second condition would be ignored.
         if name.starts_with("if-") { for j in 0..i { if h.headers[j].0 == name { return .Some(refuse("InvalidRequest", "The header $name came twice.")) } } }
@@ -187,14 +197,21 @@ priv fn check_headers(op: base.S3Op, h: base.Head) -> Option<base.Fault> {
     .None
 }
 
-priv fn join_meta(h: base.Head) -> base.Head {
+/// Several `x-amz-meta-` headers of one name count as one.
+priv fn join_meta(h: base.Head) -> Option<base.Head> {
+    let twice = false
+    for i in 0..h.headers.len() {
+        if !h.headers[i].0.starts_with("x-amz-meta-") { continue }
+        for j in 0..i { if h.headers[j].0 == h.headers[i].0 { twice = true } }
+    }
+    if !twice { return .None }
     let out: Vec<(str, str)> = []
     for x in h.headers {
         let at: Option<u64> = .None
         if x.0.starts_with("x-amz-meta-") { for i in 0..out.len() { if out[i].0 == x.0 { at = .Some(i) } } }
         if at is .Some(i) { out[i].1 = "${out[i].1},${x.1}" } else { out.push(x.clone()) }
     }
-    base.Head { method: h.method.clone(), path: h.path.clone(), query: h.query.clone(), headers: move out, length: h.length, peer: h.peer.clone(), tls: h.tls }
+    .Some(base.Head { method: h.method.clone(), path: h.path.clone(), query: h.query.clone(), headers: move out, length: h.length, peer: h.peer.clone(), tls: h.tls })
 }
 
 priv fn plain_bucket(name: str) -> bool {
@@ -212,31 +229,48 @@ priv fn op_name(op: base.S3Op) -> str {
     cut(s, "S3Op.".len(), s.len())
 }
 
-/// `head` of the result carries `x-amz-*` arguments of a presigned URL as headers, so `auth.authenticate` must get the
-/// original one.
+priv fn best(better: Option<base.Head>, h: base.Head) -> view base.Head from { better, h } { if better is .Some(x) { x } else { h } }
+
 pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
-    let head = join_meta(h)
-    let nobody = base.Identity.nobody()
+    match read_request(h, domain) {
+        .Err(f) => .Err(f.clone()),
+        .Ok(x) => {
+            let (r, changed) = move x
+            r.head = if move changed is .Some(better) { better } else { h.clone() }
+            .Ok(move r)
+        }
+    }
+}
+
+priv fn blank_req(op: base.S3Op) -> base.S3Req {
+    base.S3Req { op, bucket: "", key: [], vid: .None, args: [], head: base.Head { method: "", path: "", query: "", headers: [], length: .None, peer: "", tls: false }, who: base.Identity.nobody(), token: "" }
+}
+
+priv fn bad_uri() -> base.Fault { refuse("InvalidURI", "Couldn't parse the specified URI.") }
+
+/// Leaves `head` empty. A head comes along if it must differ from the original: it then carries the `x-amz-*` arguments of
+/// a presigned URL as headers. `auth` must get the original one.
+priv fn read_request(h: base.Head, domain: str) -> Result<(base.S3Req, Option<base.Head>), base.Fault> {
+    let better = join_meta(h)
     if h.path.starts_with(CONSOLE) && (h.path.len() == CONSOLE.len() || h.path.byte(CONSOLE.len()) == '/') {
         if h.method != "GET" && h.method != "HEAD" { return .Err(refuse("MethodNotAllowed", "")) }
-        return .Ok(base.S3Req { op: .Console, bucket: "", key: std.bytes.of_str(h.path[CONSOLE.len()..]), vid: .None, args: [], head: move head, who: move nobody, token: "" })
+        return .Ok((base.S3Req { key: std.bytes.of_str(h.path[CONSOLE.len()..]), ..blank_req(.Console) }, .None))
     }
     if h.path.starts_with(ADMIN) {
         if h.method != "POST" { return .Err(refuse("MethodNotAllowed", "")) }
         if !h.query.is_empty() { return .Err(refuse("InvalidArgument", "Arguments go into the body.")) }
-        if check_headers(.Admin, head) is .Some(f) { return .Err(f.clone()) }
-        return .Ok(base.S3Req { op: .Admin, bucket: "", key: std.bytes.of_str(h.path[ADMIN.len()..]), vid: .None, args: [], head: move head, who: move nobody, token: "" })
+        if check_headers(.Admin, best(better, h)) is .Some(f) { return .Err(f.clone()) }
+        return .Ok((base.S3Req { key: std.bytes.of_str(h.path[ADMIN.len()..]), ..blank_req(.Admin) }, move better))
     }
-    let uri = refuse("InvalidURI", "Couldn't parse the specified URI.")
-    let args = try { split_query(h.query)? } catch { std.Malformed { .. } => return .Err(move uri) }
+    let args = try { split_query(h.query)? } catch { std.Malformed { .. } => return .Err(bad_uri()) }
     let (raw, rest) = split_path(h, domain)
     let bucket = ""
-    try { std.enc.push_percent_decode(mut bucket, raw)? } catch { std.Malformed { .. } => return .Err(move uri) }
-    let key = try { std.enc.percent_decode_bytes(rest)? } catch { std.Malformed { .. } => return .Err(move uri) }
+    try { std.enc.push_percent_decode(mut bucket, raw)? } catch { std.Malformed { .. } => return .Err(bad_uri()) }
+    let key = try { std.enc.percent_decode_bytes(rest)? } catch { std.Malformed { .. } => return .Err(bad_uri()) }
     if (!bucket.is_empty() || !key.is_empty()) && !plain_bucket(bucket) { return .Err(refuse("InvalidBucketName", "The specified bucket is not valid.")) }
     if key.len() > base.KEY_MAX { return .Err(refuse("KeyTooLongError", "Your key is too long.")) }
     if h.method == "OPTIONS" {
-        return .Ok(base.S3Req { op: .Options, bucket, key, vid: .None, args, head: move head, who: move nobody, token: "" })
+        return .Ok((base.S3Req { bucket, key, args, ..blank_req(.Options) }, move better))
     }
 
     let sub = ""
@@ -253,8 +287,10 @@ pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
             if low.starts_with("x-amz-checksum-") && low != "x-amz-checksum-mode" && low != "x-amz-checksum-algorithm" && low != "x-amz-checksum-type" {
                 return .Err(refuse("NotImplemented", "Send $low as a header."))
             }
-            if head.header(low).is_some() { return .Err(refuse("InvalidArgument", "$low came as a header and in the query.")) }
-            head.headers.push((low, args[i].1.clone()))
+            if auth.seen(best(better, h), low).is_some() { return .Err(refuse("InvalidArgument", "$low came as a header and in the query.")) }
+            let more = std.mem.replace(mut better, .None) ?? h.clone()
+            more.headers.push((low, args[i].1.clone()))
+            better = .Some(move more)
             continue
         }
         if listed(SETTINGS, name) || listed(CHOICES, name) {
@@ -267,7 +303,7 @@ pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
         }
         kept.push(args[i].clone())
     }
-    let .Some(op) = choose(h.method, !bucket.is_empty(), !key.is_empty(), sub, head) else {
+    let .Some(op) = choose(h.method, !bucket.is_empty(), !key.is_empty(), sub, best(better, h)) else {
         let known = h.method is "GET" | "HEAD" | "PUT" | "POST" | "DELETE"
         return .Err(if sub.is_empty() && known { refuse("MethodNotAllowed", "The specified method is not allowed against this resource.") } else { refuse("NotImplemented", "") })
     }
@@ -277,6 +313,6 @@ pub fn route(h: base.Head, domain: str) -> Result<base.S3Req, base.Fault> {
     for a in kept {
         if a.0 != sub && !signing(a.0) && !listed(known_args(op), a.0) { return .Err(refuse("NotImplemented", "The argument ${a.0} isn't supported here.")) }
     }
-    if check_headers(op, head) is .Some(f) { return .Err(f.clone()) }
-    .Ok(base.S3Req { op, bucket, key, vid, args: move kept, head: move head, who: move nobody, token: "" })
+    if check_headers(op, best(better, h)) is .Some(f) { return .Err(f.clone()) }
+    .Ok((base.S3Req { bucket, key, vid, args: move kept, ..blank_req(op) }, move better))
 }

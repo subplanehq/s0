@@ -37,8 +37,8 @@ priv fn part_number(o: Op) -> u32 fails { base.Fault } {
 
 priv fn start_upload(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault } {
     let _ = claimed_md5(o.r.head)?
-    prepare_upload(mut a, mut o, if o.r.head.header("x-amz-decoded-content-length") is .Some(t) { number(t) } else { o.r.head.length })?
-    o.check = .Some(auth.Body.new(a.dir, o.raw, o.r.who)?)
+    prepare_upload(mut a, mut o, if auth.seen(o.r.head, "x-amz-decoded-content-length") is .Some(t) { number(t) } else { o.r.head.length })?
+    o.check = .Some(auth.Body.new(a.dir, raw(o), o.r.who)?)
     o.stage = .Upload
     if o.ended {
         o.ended = false
@@ -65,7 +65,7 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
         if !x.sums.is_empty() { u.sum = .Some(auth.Summer.new(x.sums[0].kind)) }
     } else {
         let _ = write_cond(o.r.head)?
-        let _ = describe(o, o.at)?
+        o.made = .Some(describe(o, o.at)?)
         if o.src.is_some() && copy_sum(o)? is .Some(k) { u.sum = .Some(auth.Summer.new(k)) }
         if crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) {
             u.envelope = s.envelope.clone()
@@ -105,7 +105,7 @@ priv fn write(mut a: S3, mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
     o.up.buf.add(move clean)
 }
 
-priv fn needs_md5(o: Op) -> bool { o.up.cover.is_empty() || part_secret(o).is_some() || o.r.head.header("content-md5").is_some() }
+priv fn needs_md5(o: Op) -> bool { o.up.cover.is_empty() || part_secret(o).is_some() || auth.seen(o.r.head, "content-md5").is_some() }
 
 priv fn part_secret(o: Op) -> Option<str> {
     if !(o.r.op is .UploadPart | .UploadPartCopy) || o.up.cover.is_empty() { return .None }
@@ -232,7 +232,10 @@ priv fn commit_upload(mut a: S3, mut o: Op, move body: Vec<base.Extent>, now: ba
         let part = base.Part { n: part_number(o)?, size: o.up.plain, etag: o.up.etag.clone(), modified_ms: now.wall, body: move body, sums: o.up.sums.clone(), crypt: o.up.envelope.clone() }
         .PutPart { bucket: o.r.bucket.clone(), key: o.r.key.clone(), upload: o.r.arg("uploadId") ?? "", part: move part }
     } else {
-        let x = describe(o, now)?
+        let x = std.mem.replace(mut o.made, .None) ?? describe(o, now)?
+        // How long a lock lasts counts from now.
+        if x.lock != base.NO_LOCK { x = describe(o, now)? }
+        x.modified_ms = now.wall
         x.size = o.up.plain
         x.etag = o.up.etag.clone()
         x.body = move body
@@ -261,7 +264,7 @@ priv fn expiry(o: Op, x: base.Object, mut h: Vec<(str, str)>) {
 
 priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
     let h: Vec<(str, str)> = crypt.headers(sealed_by(o))
-    if !(o.r.op is .UploadPart | .UploadPartCopy) {
+    if !(o.r.op is .UploadPart | .UploadPartCopy) && o.settings is .Some(b) && bucket.setting(b, "lifecycle").is_some() {
         let made: Result<base.Object, base.Fault> = try { describe(o, o.at)? }
         if made is .Ok(x0) {
             let x = x0.clone()

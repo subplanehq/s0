@@ -210,14 +210,17 @@ priv fn form_identity(mut f: Form, dir: Directory, bucket: str, now: base.Now) -
     else {
         let stamp = f.field("x-amz-date") ?? ""
         let at_ms = stamp_ms(stamp) ?? (fail bad("InvalidArgument", "x-amz-date must look like 20130524T000000Z"))
-        let c = claim_of(f.field("x-amz-credential") ?? "", "host", f.field("x-amz-signature") ?? "", stamp, at_ms, UNSIGNED, f.field("x-amz-security-token") ?? "", false, 0)?
+        let credential = f.field("x-amz-credential") ?? ""
+        let sig = f.field("x-amz-signature") ?? ""
+        let token = f.field("x-amz-security-token") ?? ""
+        let c = claim_of(credential, "host", sig, move stamp, at_ms, UNSIGNED, token, false, 0)?
         if c.service != "s3" { fail bad("InvalidArgument", "The service in the credential must be s3") }
         let holder = find_holder(dir, c.access)?
         let want = std.enc.hex_str(std.crypto.hmac_sha256(signing_key(holder.secret, c.date, c.aws_region, c.service), policy))
         if !std.crypto.ct_eq(want, c.sig) { fail bad("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method.") }
         if at_ms > now.wall + SKEW_MS { fail bad("AccessDenied", "Request is not yet valid") }
         check_token(holder, c.token, now)?
-        who = identity_of(dir, c.access, holder)?
+        who = identity_of(dir, c.access.to_owned(), holder)?
     }
     f.range = check_form_policy(f, policy, bucket, now)?
     if f.range is .Some(x) && f.size > x.1 { fail bad("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size") }
