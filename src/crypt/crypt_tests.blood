@@ -140,6 +140,36 @@ test "an object that isn't encrypted passes through" {
     assert o.feed(b"x", true, mut out) is .Some(.Damaged)
 }
 
+test "taking data that nobody else needs gives the same as feeding it, encrypted or not" {
+    verify.property(seed: 41, trials: 150) { mut t =>
+        let sealed = t.pick(2) == 0
+        let r = ring_of(KEYS)
+        let size = t.pick(2 * CHUNK) + 1
+        let s = begun(r, box(""), head([(SSE, "AES256")]), 1)
+        let envelope: Vec<u8> = if sealed { s.envelope.clone() } else { [] }
+        let data = noise(9, size)
+        let stored = if sealed { seal_all(mut s, data, size) } else { data }
+        let off = t.pick(size)
+        let .Ok(o0) = open(r, envelope, head([]), size, off, t.pick(size - off) + 1) else { return false }
+        let (x, y) = (o0.clone(), o0.clone())
+        let (at, len) = o0.span()
+        // Sometimes a byte too many or too few comes, which both must notice.
+        let end = std.num.min(at + len + 1 - t.pick(3), stored.len())
+        let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+        while at < end {
+            let n = std.num.min(t.pick(CHUNK) + 1, end - at)
+            let piece = stored[at..at + n].to_vec()
+            let p = x.feed(piece, at + n == end, mut a)
+            // As `s3` does it: what came out goes on at once, so `out` is empty again.
+            let fresh: Vec<u8> = []
+            let q = if t.pick(4) == 0 { y.take(move piece, at + n == end, mut b) } else { let q = y.take(move piece, at + n == end, mut fresh); b.push_bytes(fresh); q }
+            if p.is_some() != q.is_some() || a != b { return false }
+            at += n
+        }
+        true
+    }
+}
+
 // ---- Changed bytes
 
 /// Changes what is stored and reads all of it. True if that was noticed, and nothing wrong came out.
