@@ -251,6 +251,31 @@ test "the promise waits until everything older keeps it, and new writes keep it 
     calm(mut t)
     assert t.state().promise == 1 && t.state().jobs.is_empty()
 }
+test "a dead machine that should become a voter again doesn't stand in the way" {
+    let t = Town.new(29, 3, [], .None)
+    t.wait(3000)
+    let secret = t.token(3)
+    for n in ["m2", "m3", "m4"] { let _ = t.arrive(n, 3, 1 << 40, secret) }
+    for _ in 0..100 { if up(t.state()) == 4 { break }; t.wait(500) }
+    calm(mut t)
+    let c = t.state()
+    assert c.promise == 1 && c.voters.len() == 3
+    // The disk with a voter's note fails. It gets a new voter with another disk, but dies before that comes in.
+    let i: u64 = 0
+    let d: u32 = 0
+    for v in c.voters { if v.node != t.boxes[t.leader ?? 0].node { d = v.note_disk; for k in 0..4u64 { if t.boxes[k].node == v.node { i = k } } } }
+    t.slow = 1000000
+    t.dead.push(d)
+    t.lose_disk(d)
+    for _ in 0..100 { t.wait(500); if t.state().jobs.any({ j => j.kind == "voters" }) { break } }
+    assert t.state().jobs.any({ j => j.kind == "voters" })
+    t.boxes[i].up = false
+    t.slow = 0
+    t.wait(60_000)
+    let now = t.state()
+    assert now.voters.len() == 3 && !now.voters.any({ v => v.node == t.boxes[i].node }) && !now.jobs.any({ j => j.kind == "voters" })
+    assert t.run("machine.remove", [("machine", t.boxes[i].name.clone()), ("dead", "true")]).status == 200
+}
 test "a machine that dies while the promise is about to rise stops nothing" {
     let t = before_the_rise(27)
     t.boxes[2].up = false
