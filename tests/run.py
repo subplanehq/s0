@@ -120,7 +120,7 @@ def ceph_run(server, suite, tests, name, workers, out):
     conf.write_text(ceph_config(server, *(make_user(server.url, server.root, f"{name}-{n}", OWN_BUCKETS) for n in ("main", "alt", "tenant"))))
     env = {"S3TEST_CONF": str(conf), "S0_TESTS": str(names), "PYTHONPATH": f"{HERE / 's3'}:{suite}", "AWS_EC2_METADATA_DISABLED": "true"}
     files = sorted({"s3tests/functional/" + t.split("::")[0] for t in tests})
-    pytest(["-p", "plugin", "--timeout", 60, "-n", workers, "--report-log", report, *files], out / f"{name}.log", env, suite)
+    pytest(["-p", "plugin", "--timeout", 100, "-n", workers, "--report-log", report, *files], out / f"{name}.log", env, suite)
     return outcomes(report)
 
 

@@ -5,6 +5,7 @@ They start a real `s0 server --memory` on this machine and use it as clients do.
 ```sh
 tests/run.py                   # everything
 tests/run.py s3 -k versioning  # only tests or areas with this in their name
+tests/run.py --data               # with the data on disk instead of in memory
 tests/run.py --help
 ```
 
@@ -14,6 +15,7 @@ The first run fetches the Python packages and the Ceph suite into `~/.cache/s0-t
 |---|---|---|
 | `s3` | The [560 required tests](../docs/spikes/08-s3-compatibility/required-tests.txt) of the Ceph suite, unchanged | No failure that isn't in [known-failures.txt](s3/known-failures.txt) |
 | `security` | Attacks that worked on RustFS, SeaweedFS or MinIO, and a few more. Each has a control that shows the attack would have been seen. See [threat-model.md](../docs/threat-model.md) | No failure |
+| `planted.py` | Not a part of `run.py`: breaks s0 on purpose and checks that `security` notices | Every mistake caught |
 | `clients` | aws, mc, rclone, restic, s3cmd and boto3 doing their usual work | No failure |
 
 The exit status is 0 only if that holds, the server survived, and its log holds neither a trap nor the root secret.
