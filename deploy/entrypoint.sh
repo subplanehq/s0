@@ -3,16 +3,13 @@
 set -u
 
 if [ "${1:-}" = check ]; then
-    # Both ports take connections. `s0 health` replaces this once the server answers it.
-    for port in 9000 "${S0_HTTPS_PORT:-9443}"; do
-        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || exit 1
-    done
-    exit 0
+    # s0 can serve clients, and the proxy takes connections.
+    (exec 3<>"/dev/tcp/127.0.0.1/${S0_HTTPS_PORT:-9443}") 2>/dev/null || { echo "the TLS proxy doesn't answer"; exit 1; }
+    exec s0 health ready
 fi
-[ "${1:-}" = server ] || exec s0 "$@"
 
 # For Docker and Kubernetes secrets: NAME_FILE holds the value of NAME.
-for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD; do
+for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD S0_BOOTSTRAP_SECRET S0_METRICS_TOKEN; do
     file="${name}_FILE"
     if [ -n "${!file:-}" ]; then
         value="$(cat "${!file}")" || { echo "s0: can't read ${!file}, named by $file" >&2; exit 2; }
@@ -21,14 +18,19 @@ for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD; do
     fi
 done
 
+# Commands such as `s0-entrypoint status` use the root key as well.
+[ "${1:-}" = server ] || exec s0 "$@"
+shift
+
 s0=0 proxy=0 stopping=
 stop() { stopping=1; [ "$s0" = 0 ] || kill -TERM "$s0" 2>/dev/null; }
 trap stop TERM INT
 
-s0 "$@" &
+# The proxy says who the client is. It never passes on what a client claims about that.
+s0 server --proxy 127.0.0.1 "$@" &
 s0=$!
 # The proxy gets no keys: it needs none.
-env -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD caddy run --config /etc/s0/Caddyfile --adapter caddyfile &
+env -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD -u S0_BOOTSTRAP_SECRET -u S0_METRICS_TOKEN caddy run --config /etc/s0/Caddyfile --adapter caddyfile &
 proxy=$!
 
 # A signal ends `wait` early, so look again until one of the two is really gone.

@@ -17,6 +17,8 @@ namespace s3
 
 /// Bytes on their way per request and direction.
 pub const WINDOW: u64 = 1048576
+/// A client may send more in steps of this, the length of a piece from `web` and of one on a disk.
+priv const GRANT: u64 = 262144
 /// How long a request waits for the leader. A failover takes about 4 s at worst.
 priv const PATIENCE: u64 = 20_000_000
 /// After this long without an answer, ask again.
@@ -589,8 +591,9 @@ priv fn take_more(mut o: Op, waiting: u64, mut out: base.Out) {
     if o.ended { return }
     let busy = o.granted - o.got + waiting
     if busy >= WINDOW { return }
-    let n = WINDOW - busy
-    if o.granted > 0 && n < WINDOW / 4 { return }
+    // Whole pieces, so that they go through to the disks without being cut and joined.
+    let n = (WINDOW - busy) / GRANT * GRANT
+    if n == 0 { return }
     o.granted += n
     out.reply(o.http, o.id, .HttpAct { a: .Take { bytes: n } })
 }
@@ -618,7 +621,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
         .Upload => {
             feed(mut o, move data)?
             let clean = std.mem.take(mut o.body)
-            write(mut a, mut o, clean)?
+            write(mut a, mut o, move clean)?
             pump(mut a, mut o, now, mut out)?
             take_more(mut o, o.up.buf.len(), mut out)
         }

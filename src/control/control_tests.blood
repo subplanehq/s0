@@ -146,6 +146,103 @@ test "status promises a rebuild only if the others have room, and lists machines
     }
 }
 
+/// What `Blob` is told when machine 0 hears this from its log.
+priv fn foretold(mut a: Control, e: base.LogEv) -> Vec<(u64, base.Cluster)> { heard_by_blob(mut a, 0, .Log, 0, .LogEv { e: e.clone() }) }
+priv fn heard_by_blob(mut a: Control, id: u64, from: base.Role, ms: u64, msg: base.Msg) -> Vec<(u64, base.Cluster)> {
+    let out = base.Out.new(base.at(0, .Control))
+    base.Actor.on_mail(mut a, base.Now { mono: 5_000_000 + ms * 1000, wall: ms }, base.Mail { from: base.at(0, from), to: base.at(0, .Control), id, class: .Read, msg: msg.clone() }, mut out)
+    let told: Vec<(u64, base.Cluster)> = []
+    for m in out.mail { if m.msg is .BlobReq { r: .Ahead { session, s } } { assert m.to == base.at(0, .Blob); told.push((session, s.clone())) } }
+    told
+}
+test "a new leader tells Blob what its log leads to, and nobody else" {
+    let c = place.example(3, 3)
+    let at = base.LogPos { term: 1, index: 10 }
+    let g = base.Group { from: [0u32, 1, 2, 100, 101, 102, 200, 201], ..c.groups[0].clone() }
+    let ops: Vec<base.Op> = [.Cluster { op: .Setting { name: "x", value: "old" } }, .Cluster { op: .SetGroups { groups: [g.clone()] } }, .Voters { voters: [base.Voter { id: 9, node: 1, log_disk: 100, note_disk: 101 }] }]
+    let entries: Vec<base.Entry> = []
+    for i in 0..3u64 { entries.push(base.Entry { pos: base.LogPos { term: 1, index: 10 + i }, tag: base.FIRST_TAG, op: ops[i].clone() }) }
+    // The first one is in the state already.
+    let want = c.clone()
+    place.apply(mut want, .SetGroups { groups: [g.clone()] })
+    place.set_voters(mut want, [base.Voter { id: 9, node: 1, log_disk: 100, note_disk: 101 }])
+    assert want.map_ver > c.map_ver
+    let said: Vec<(u64, base.Cluster)> = [(base.leader_session(c.generation, 4), want.clone())]
+
+    let a = Control.resume(base.at(0, .Control), c.clone(), at, 1)
+    assert foretold(mut a, .Ahead { term: 4, entries: entries.clone() }) == said
+    assert a.state == c && a.log == c && a.at == at && !a.fresh
+    // Once it is confirmed, there is nothing to tell.
+    let _ = foretold(mut a, .Committed { entries: entries.clone() })
+    assert a.state == want && foretold(mut a, .Ahead { term: 5, entries: entries.clone() }).is_empty()
+
+    // The state came from a leader that was further than this log. Nothing is counted twice.
+    let b = Control.resume(base.at(0, .Control), c.clone(), at, 1)
+    let _ = heard_by_blob(mut b, 0, .Control, 0, .Control { m: .Newer { s: want.clone() } })
+    assert b.state == want && foretold(mut b, .Ahead { term: 4, entries: entries.clone() }).is_empty()
+
+    // The state is still being read from a checkpoint. Then it waits, unless this machine stops leading.
+    for lost in [false, true] {
+        let d = Control.new(base.at(0, .Control), base.Cluster.empty(), 1)
+        let blob = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C44, unit: 4096, len: 100 }
+        let _ = foretold(mut d, .Start { checkpoint: .Some(blob), at })
+        assert foretold(mut d, .Ahead { term: 4, entries: entries.clone() }).is_empty()
+        if lost { let _ = foretold(mut d, .Lost { term: 4, hint: 1 }) }
+        let .Some(l) = d.load else { assert false; return }
+        let k = base.Checkpoint { ver: 1, at, tag: base.FIRST_TAG, tables: [], packs: [], rest: [], kept: [], cluster: c.clone() }
+        let got = heard_by_blob(mut d, l.id, .Blob, 1, .BlobRsp { r: .Data { data: base.encode(k), last: true } })
+        assert d.state == c && got == (if lost { [] } else { said.clone() })
+    }
+}
+
+test "status says ok only once new machines hold data and the promise is there" {
+    let t = Town.new(24, 3, [], .None)
+    t.wait(3000)
+    assert t.run("status", []).json.contains("\"health\":\"ok\"")
+    let secret = t.token(2)
+    let _ = t.arrive("m2", 3, 1 << 40, secret)
+    t.wait(5000)
+    let two = t.run("status", []).json
+    assert two.contains("\"health\":\"working\"") && two.contains("m2 waits for a third machine")
+    t.pace = 5
+    let _ = t.arrive("m3", 3, 1 << 40, secret)
+    // Asked at every moment, before it does anything else.
+    let seen: u64 = 0
+    for _ in 0..200 {
+        if t.leader is .Some(l) {
+            let c = t.boxes[l].ctl.state.clone()
+            let s = status(t.boxes[l].ctl)
+            assert (s.health == "ok", s.line.clone()) == (c.promise == 1, s.line.clone()) || (c.promise == 1 && s.health == "working")
+            if c.promise == 0 { seen += 1 } else if s.health == "ok" { break }
+        }
+        t.wait(500)
+    }
+    assert seen > 3 && t.state().promise == 1 && t.run("status", []).json.contains("\"health\":\"ok\"")
+}
+
+test "status doesn't ask for a disk that was swapped already" {
+    let t = Town.new(25, 4, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 4)
+    write_some(mut t, 30)
+    let d: u32 = 0
+    for x in t.state().disks { if x.node == t.boxes[1].node { d = x.id } }
+    t.pace = 0
+    t.dead.push(d)
+    t.lose_disk(d)
+    t.wait(20_000)
+    let s = t.run("status", []).json
+    assert s.contains("Disk $d on m2 failed") && s.contains("trouble")
+    t.swap(1, d)
+    t.wait(5000)
+    let s = t.run("status", []).json
+    assert s.contains("Disk $d on m2 was replaced by disk 13") && !s.contains("Swap it") && s.contains("\"health\":\"working\"")
+    t.pace = 1000
+    calm(mut t)
+    let s = t.run("status", []).json
+    assert !s.contains("replaced") && s.contains("\"health\":\"ok\"")
+}
+
 test "a token works for its count, for an hour, and only as it was made" {
     let t = Town.new(3, 2, [], .None)
     t.wait(3000)

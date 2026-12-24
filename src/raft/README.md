@@ -24,6 +24,7 @@
 7. **The newest set in the log counts,** confirmed or not. A voter that isn't in it can still stand until that is confirmed, or a cluster could get stuck.
 8. **The log always names the voters.** Before a trim that would drop the last such entry, the leader writes it again.
 9. **A late message never cuts the log.** Only an entry with another term does.
+10. **A new leader first tells `Control` what its log holds:** every `Cluster` and `Voters` entry that isn't confirmed yet, as `Ahead`. The disks may already refuse an older group map than the newest one in the log, and no piece could be stored by the old one.
 
 ## For the parts around it
 
@@ -32,6 +33,7 @@
 - **`SetVoters`** is forgotten when the leader changes, so repeat it until `Voters` says it is done. Wipe a voter's disk only after its removal is confirmed. The same `Voters` can come more than once.
 - **Starting a cluster:** only a machine whose `state.voters` is itself alone starts by itself. All others start empty and wait to be asked.
 - **Pieces** are needed as soon as placement groups exist. Until then a single voter confirms on its own, up to the first `SetGroups`.
+- **`Ahead`** comes after every `Committed` that was sent before it. After a restart it covers everything since the checkpoint. It leaves before the leader's first piece, but `Blob` hears of it through `Control`, so the piece can get there first.
 - **Pieces' owner** is an encoded `Span`. A piece can go once no kept checkpoint is older than `last`.
 - **Mail between voters** has the ID `to_voter << 32 | from_voter`, so mail for a replaced voter is dropped.
 - **Tests** can start with several voters by passing `raft.first(voters)`.
@@ -54,12 +56,12 @@ These four take a minute and a half together, behind a command that the file nam
 **Random runs of the real actor** (`cluster_tests.blood`). Mail is lost, doubled, delayed and reordered. Machines crash and are cut off, pieces fail, voters change and logs are trimmed. Every run then has to recover, and `join` has to rebuild everything confirmed from the pieces alone.
 
 - **Sound runs:** none of 21,000 broke a rule, with 1, 3 and 5 voters, a log disk that lost its last writes, and an old log disk put back. The tests repeat 5,000 of them. Most runs have three leaders or more in a row.
-- **Planted mistakes:** 12, all caught. Random runs find nine of them. Three need an order of events too rare for that, so `raft_tests.blood` writes it out by hand.
+- **Planted mistakes:** 13, all caught. Random runs find ten of them. Three need an order of events too rare for that, so `raft_tests.blood` writes it out by hand.
 - **Nonsense from the network:** 2,000 runs of random messages. None made the actor stop.
 
 These runs are samples, not a proof.
 
-**Bugs found this way:** a piece retried after a trim read before the log's start, a leader stopped sending pieces after a trim, and a cluster got stuck when the only voter with the newest log was the one being removed.
+**Bugs found this way:** a piece retried after a trim read before the log's start, a leader stopped sending pieces after a trim, a machine that was joining kept raising the term of a one-voter cluster, and a cluster got stuck when the only voter with the newest log was the one being removed.
 
 ## Limits
 

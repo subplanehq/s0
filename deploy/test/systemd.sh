@@ -51,6 +51,9 @@ refused "same disk" --data /mnt/disk1 --data /mnt/disk1
 refused "public name" --data /mnt/disk1 --tls me@example.com
 refused "no usable certificate" --data /mnt/disk1 --tls /nope,/nope
 refused "not 9000" --data /mnt/disk1 --port 9000
+refused "private address" --data /mnt/disk1 --internal 8.8.8.8
+refused "address of this machine" --data /mnt/disk1 --internal 10.99.99.99
+refused "needs --internal" --data /mnt/disk1 --join token
 MINIO_ROOT_USER=only refused "or neither" --data /mnt/disk1
 if on sh -c 'id s0 || ls /etc/s0 /usr/local/bin/s0' >/dev/null 2>&1; then echo "a refusal left something behind" >&2; exit 1; fi
 
