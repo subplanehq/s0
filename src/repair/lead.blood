@@ -1,22 +1,14 @@
-/// The leader's side: what is missing in the cluster, and in which order it is fixed.
-///
-/// A sweep tells every disk the newest map first, so that nothing lands under an older one. Then it goes
-/// through what all disks hold, side by side in the order of blob IDs, so its memory doesn't grow with the number
-/// of blobs. The first pass fixes only blobs that no further loss may hit, the next one those with one loss
-/// to spare, and so on. A change of the map or of what works starts over.
+/// Every disk learns the newest map before it is asked what it holds, so that nothing lands under an older one
+/// afterwards. The blobs that are closest to being lost come first.
 namespace repair
 
 priv const PAGE: u32 = 1000
-/// Orders that are open for one machine, and orders that wait here.
 priv const LOAD: u64 = 32
 priv const SCRUBS: u64 = 4
 priv const TODO: u64 = 4096
-/// Blobs looked at in one go, so that nothing else waits long.
 priv const GULP: u64 = 5000
 priv const TRIES: u32 = 3
-/// Blobs in one question to metadata.
 priv const DOUBTS: u64 = 500
-/// Lost objects that `Control` hears of by name.
 priv const SHOWN: u64 = 20
 priv const REST_MIN: u64 = 10_000_000
 priv const REST_MAX: u64 = 3_600_000_000
@@ -25,17 +17,12 @@ priv const START: base.BlobId = base.BlobId { session: 0, seq: 0 }
 
 priv struct Lead {
     sweep: Option<Sweep>
-    /// When the next sweep starts, and how long after a failed one the next comes.
     due: u64
     rest: u64
-    /// Groups that have everything under map `done_ver`. Repeated until the state shows it.
     done: Vec<u32>
     done_ver: u64
-    /// The map under which every shard of every blob was found or built, on disks that all work.
     whole: Option<u64>
-    /// Lost blobs that metadata still names, as the last sweep found them: number and owner.
     beyond: Vec<(base.BlobId, Vec<u8>)>
-    /// The scrub in hand: its job, blobs done, and where to go on.
     job: u64
     checked: u64
     at: base.BlobId
@@ -49,22 +36,16 @@ priv enum Aim { Fix, Scrub }
 priv struct Sweep {
     aim: Aim
     ver: u64
-    /// Disks that haven't confirmed the new map.
     sealing: u64
-    /// Disks that should work and didn't answer.
     silent: Vec<u32>
-    /// A disk that is out didn't say what it holds. Nothing waits for that, but not everything is known to be there.
+    /// A disk that is out didn't say what it holds, so not everything is known to be there.
     deaf: bool
     lists: Vec<List>
     walked: bool
-    /// Blobs that survive more losses than this wait for a later pass. `next` is the least of those.
     level: u32
     next: Option<u32>
-    /// Groups in which something is still not where it belongs.
     left: Set<u32>
-    /// Blobs with a shard that can't be built any more, and the question whether anything still names them.
     lost: Map<base.BlobId, Lost>
-    /// Those that something names. `None` if nobody could say.
     named: Option<Vec<(base.BlobId, Vec<u8>)>>
     asked: u64
     asked_at: u64
@@ -75,7 +56,6 @@ priv struct Sweep {
     tossing: u64
 }
 
-/// What one disk holds, page by page.
 priv struct List { disk: u32, after: base.BlobId, page: Vec<base.Held>, at: u64, more: bool, asked: bool }
 
 priv struct Task { blob: base.BlobRef, owner: Vec<u8>, shard: u8, disk: u32, node: u32, from: Option<u32>, class: base.Class, tries: u32, sent: u64, not_before: u64 }
@@ -86,8 +66,6 @@ priv fn lead_new(now: base.Now) -> Lead {
     Lead { sweep: .None, due: now.mono, rest: REST_MIN, done: [], done_ver: 0, whole: .None, beyond: [], job: 0, checked: 0, at: START, over: false, said_at: 0 }
 }
 
-// ---- news ----
-
 priv fn on_log(mut a: Repair, e: base.LogEv, now: base.Now) {
     match e {
         .Led { .. } => { drop_sweep(mut a); a.lead = .Some(lead_new(now)) }
@@ -96,7 +74,6 @@ priv fn on_log(mut a: Repair, e: base.LogEv, now: base.Now) {
     }
 }
 
-/// The state changed. `before` says how things looked.
 priv fn lead_state(mut a: Repair, before: Looks, now: base.Now) {
     let after = looks(a)
     let settled = false
@@ -111,13 +88,11 @@ priv fn lead_state(mut a: Repair, before: Looks, now: base.Now) {
             let left: Vec<u32> = []
             for g in l.done { if a.groups.lookup(g) is .Some(i) && !place.settled(a.state.groups[i]) { left.push(g) } }
             l.done = move left
-            // The old copies can go now.
             l.due = std.num.min(l.due, now.mono + 1_000_000)
             a.lead = .Some(move l)
         }
     }
 }
-/// What a sweep depends on.
 @derive(Eq)
 priv struct Looks { generation: u64, map_ver: u64, promise: u32, paused: bool, disks: Vec<(u32, u32, bool)> }
 priv fn looks(a: Repair) -> Looks {
@@ -134,8 +109,6 @@ priv fn drop_sweep(mut a: Repair) {
     for id in open { let _ = a.asks.remove(id) }
     if a.lead.take() is .Some(l) { l.sweep = .None; a.lead = .Some(move l) }
 }
-
-// ---- time ----
 
 priv fn lead_time(mut a: Repair, now: base.Now, mut out: base.Out) {
     let .Some(l) = a.lead.take() else { return }
@@ -154,7 +127,6 @@ priv fn lead_time(mut a: Repair, now: base.Now, mut out: base.Out) {
     lead_on(mut a, now, mut out)
 }
 
-/// Tells `Control` what it has to pass on, until the state shows it.
 priv fn say_done(a: Repair, mut l: Lead, now: base.Now, mut out: base.Out) {
     if now.mono - l.said_at < 3_000_000 { return }
     l.said_at = now.mono
@@ -170,7 +142,6 @@ priv fn say_done(a: Repair, mut l: Lead, now: base.Now, mut out: base.Out) {
     }
 }
 
-/// An object can have many blobs, so it is counted once.
 priv fn beyond(blobs: Vec<(base.BlobId, Vec<u8>)>) -> base.ControlMsg {
     let seen: Set<Vec<u8>> = Set.new()
     let owners: Vec<Vec<u8>> = []
@@ -184,7 +155,6 @@ priv fn beyond(blobs: Vec<(base.BlobId, Vec<u8>)>) -> base.ControlMsg {
     .Beyond { owners: move owners, total: seen.len(), own }
 }
 
-/// The scrub to work on. A new leader goes on where the job's note says.
 priv fn scrub_job(a: Repair, mut l: Lead) -> Option<u64> {
     for j in a.state.jobs {
         if j.kind != "scrub" || (j.total > 0 && j.done >= j.total) { continue }
@@ -200,8 +170,6 @@ priv fn place_in(note: str) -> base.BlobId {
     base.BlobId { session: std.num.parse_u64(p[0]) ?? 0, seq: std.num.parse_u64(p[1]) ?? 0 }
 }
 
-// ---- a sweep ----
-
 priv fn sweep_new(mut a: Repair, aim: Aim, after: base.BlobId, now: base.Now, mut out: base.Out) -> Sweep {
     let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], walked: false, level: 0, next: .None, left: Set.new(), lost: Map.new(), named: .Some([]), asked: 0, asked_at: 0, todo: [], open: Map.new(), load: Map.new(),
         stray: Map.new(), tossing: 0 }
@@ -216,7 +184,6 @@ priv fn sweep_new(mut a: Repair, aim: Aim, after: base.BlobId, now: base.Now, mu
     s
 }
 
-/// A disk answered the leader, or will not.
 priv fn lead_heard(mut a: Repair, k: Ask, r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
     let .Some(l) = a.lead.take() else { return }
     if l.sweep.take() is .Some(s) {
@@ -236,7 +203,6 @@ priv fn lead_heard(mut a: Repair, k: Ask, r: Option<base.DiskRsp>, now: base.Now
                         good = true
                     }
                 }
-                // An older release may keep the order of IDs within a page to itself.
                 if !good { if usable(a, k.disk) { give_up_on(mut s, k.disk) } else { s.deaf = true; s.lists.retain { c => c.disk != k.disk } } }
             }
             _ => {}
@@ -251,7 +217,6 @@ priv fn give_up_on(mut s: Sweep, disk: u32) {
     s.lists.retain { c => c.disk != disk }
 }
 
-/// A machine finished an order.
 priv fn lead_built(mut a: Repair, id: u64, m: base.RepairMsg, now: base.Now) {
     let .Some(l) = a.lead.take() else { return }
     if l.sweep.take() is .Some(s) {
@@ -274,10 +239,8 @@ priv fn lead_built(mut a: Repair, id: u64, m: base.RepairMsg, now: base.Now) {
         }
         l.sweep = .Some(move s)
     }
-    // The next tick hands out more.
     a.lead = .Some(move l)
 }
-/// Has the shards that a scrub found wrong built again.
 priv fn add_bad(a: Repair, mut s: Sweep, b: base.BlobRef, bad: Vec<u8>) {
     let .Some(i) = a.groups.lookup(b.group) else { return }
     let n = a.state.groups[i].disks.len()
@@ -291,7 +254,6 @@ priv fn add_bad(a: Repair, mut s: Sweep, b: base.BlobRef, bad: Vec<u8>) {
     }
 }
 
-/// Everything that can be done now.
 priv fn lead_on(mut a: Repair, now: base.Now, mut out: base.Out) {
     let .Some(l) = a.lead.take() else { return }
     if l.sweep.take() is .Some(s) {
@@ -323,12 +285,10 @@ priv fn lead_on(mut a: Repair, now: base.Now, mut out: base.Out) {
     a.lead = .Some(move l)
 }
 
-/// Every blob up to here is checked.
 priv fn reached(s: Sweep, old: base.BlobId) -> base.BlobId {
     let least: Option<base.BlobId> = .None
     for t in s.todo { if least is .Some(x) && x <= t.blob.id { continue }; least = .Some(t.blob.id) }
     for t in s.open.values_view() { if least is .Some(x) && x <= t.blob.id { continue }; least = .Some(t.blob.id) }
-    // Something open: the last place that was sure stays.
     if least.is_some() { return old }
     let up: Option<base.BlobId> = .None
     for c in s.lists {
@@ -339,9 +299,8 @@ priv fn reached(s: Sweep, old: base.BlobId) -> base.BlobId {
     if up is .Some(x) && x > old { x } else { old }
 }
 
-/// Whether the sweep has to wait for metadata. A freed blob can leave a shard behind, where its group used to be.
-/// If that one is damaged too, it can't be moved, and would keep its old disk in use for ever.
-/// So metadata says which of the lost blobs anything still names. Only those hold up their groups.
+/// A freed blob can leave a damaged shard behind that can't be moved and would keep its old disk in use for ever. So
+/// metadata says which of the lost blobs anything still names, and only those hold up their groups.
 priv fn ask_named(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out) -> bool {
     if s.lost.is_empty() { return false }
     // Metadata isn't complete during a restore, and a disk that is away may have the missing shards.
@@ -355,7 +314,6 @@ priv fn ask_named(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out)
     out.send(base.at(a.me.node, .Meta), s.asked, .Background, .MetaReq { r: .Named { blobs: move blobs } })
     true
 }
-/// Lost blobs keep the old places of their groups: those in `keep`, or all if nobody could say.
 priv fn hold(mut s: Sweep, keep: Option<Vec<base.BlobId>>) {
     let named: Vec<(base.BlobId, Vec<u8>)> = []
     for id in s.lost.keys() {
@@ -379,7 +337,6 @@ priv fn on_named(mut a: Repair, id: u64, r: base.MetaRsp, now: base.Now, mut out
     if mine { lead_on(mut a, now, mut out) }
 }
 
-/// The last pass is over: which groups have everything?
 priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
     l.done = []
     l.done_ver = s.ver
@@ -393,7 +350,6 @@ priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
     if undone { l.due = std.num.min(l.due, now.mono + l.rest); l.rest = std.num.min(l.rest * 2, REST_MAX) } else { l.rest = REST_MIN }
 }
 
-/// Whether nothing is needed from the old places of a group any more.
 priv fn complete(a: Repair, s: Sweep, g: base.Group) -> bool {
     if s.left.contains(g.id) { return false }
     for d in g.disks { if !usable(a, d) || s.silent.contains(d) { return false } }
@@ -408,14 +364,11 @@ priv fn complete(a: Repair, s: Sweep, g: base.Group) -> bool {
     // A blob whose shards are all on machines that are away isn't in any list. Up to the promise, that can't be.
     if a.state.promise == 0 { places <= if g.code.total() > g.code.data() { 1 } else { 0 } } else { hosts.len() <= a.state.promise.to_u64() }
 }
-/// The disk is only away because its machine is.
 priv fn may_return(a: Repair, disk: u32) -> bool {
     if usable(a, disk) { return false }
     for d in a.state.disks { if d.id == disk { return (d.state is .Up) || (d.state is .Leaving) } }
     false
 }
-
-// ---- going through the lists ----
 
 priv fn walk(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out) {
     for _ in 0..GULP {
@@ -472,9 +425,7 @@ priv fn plan_scrub(a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     }
 }
 
-/// Everything that the disks hold of one blob: what is missing, and how bad is it?
 priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
-    // Whatever most of them say it is.
     let (b, owner) = (held[0].1.blob, held[0].1.owner.clone())
     let votes: u64 = 0
     for h in held { let same: u64 = 0; for x in held { if x.1.blob == h.1.blob { same += 1 } }; if same > votes { votes = same; b = h.1.blob; owner = h.1.owner.clone() } }
@@ -483,7 +434,6 @@ priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     let n = if sane(b) { shards_of(b, g) ?? 0 } else { 0 }
     if n == 0 { s.left.insert(b.group); return }
     let k = b.code.data()
-    // Where each shard is: in its place, in its old one, or in one that the map has forgotten.
     let spots: Vec<(Option<u32>, Option<u32>)> = []
     for _ in 0..n { spots.push((.None, .None)) }
     let astray: Vec<u32> = []
@@ -492,7 +442,6 @@ priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
         if i >= n || h.1.blob != b { continue }
         if g.disks[i] == h.0 { spots[i].0 = .Some(h.0) }
         else {
-            // The old place comes before any other, and a working disk before one that is out.
             let better = if spots[i].1 is .Some(o) { h.0 == g.from[i] || (o != g.from[i] && usable(a, h.0) && !usable(a, o)) } else { true }
             if better { spots[i].1 = .Some(h.0) }
             if !g.disks.contains(h.0) { astray.push(h.0) }
@@ -538,7 +487,6 @@ priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     }
 }
 
-/// Sends orders to the machines that have room for more, and repeats old ones: mail gets lost.
 priv fn hand_out(mut a: Repair, mut s: Sweep, now: base.Now, mut out: base.Out) {
     let wait: Vec<Task> = []
     let todo = std.mem.take(mut s.todo)

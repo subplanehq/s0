@@ -1,48 +1,26 @@
-/// Rebuilds, moves and scrubs shards. An `Actor` for `Role.Repair`, on every machine.
-///
-/// - **On every machine** it does what it is asked for the disks there: `Build` a shard, or `Scrub` a blob
-///   (`work.blood`). Orders come from the leader's `Repair` and from any `Blob` that found a shard wrong.
-/// - **On the leader** it finds what is missing in the whole cluster, and gives those orders (`lead.blood`).
-///
-/// Rules:
-/// 1. Nothing is written that wasn't checked against the checksums of the blob's data. Those come from most
-///    of the shards that are left.
-/// 2. A wrong shard is only thrown away once its replacement is ready in memory.
-/// 3. Before the leader lists what disks hold, every disk refuses writes under older maps.
-/// 4. The blob closest to being lost comes first.
-/// 5. An old copy is kept until every shard of its group is in place, and freed only if the blob is whole.
 namespace repair
 
-// Times in microseconds.
+// Microseconds.
 priv const AGAIN: u64 = 1_000_000
-/// After this long without an answer, another shard is read as well.
 priv const LATE: u64 = 500_000
-/// After this long, a disk isn't waited for.
 priv const GIVE_UP: u64 = 5_000_000
-/// For this long, builds go on without a disk that didn't answer, if there is enough without it.
 priv const SUSPECT: u64 = 30_000_000
 
 pub struct Repair {
     pub me: base.Addr
     state: base.Cluster
-    /// By disk: its machine, and whether it should answer.
     homes: Map<u32, (u32, bool)>
-    /// Place of a group in `state.groups`.
     groups: Map<u32, u64>
     last: u64
     jobs: Map<u64, Job>
-    /// The job that builds this shard, or that scrubs this blob (shard 255).
     keys: Map<(base.BlobId, u8), u64>
     queue: Vec<Order>
     asks: Map<u64, Ask>
-    /// Answers to the latest orders, in case one got lost.
     told: Vec<(base.Addr, u64, base.RepairMsg)>
     told_at: u64
-    /// Bytes that unhurried work may still read now. Goes below 0 by one stretch.
     purse: i64
     purse_at: u64
     lead: Option<Lead>
-    /// Disks that didn't answer lately, until when.
     suspect: Map<u32, u64>
     stats_at: u64
     count: Counts
@@ -59,7 +37,6 @@ pub fn Repair.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Repair 
     r
 }
 
-/// Orders that aren't finished, for tests and stats.
 pub fn Repair.busy(r: Repair) -> u64 { r.jobs.len() + r.queue.len() }
 
 priv fn next(mut r: Repair) -> u64 { r.last += 1; r.last }
@@ -74,7 +51,6 @@ priv fn learn(mut r: Repair, move s: base.Cluster) {
     for i in 0..r.state.groups.len() { r.groups.insert(r.state.groups[i].id, i) }
 }
 priv fn usable(r: Repair, disk: u32) -> bool { if r.homes.lookup(disk) is .Some(h) { h.1 } else { false } }
-/// A disk that is out can often still be read, so its shards needn't be worked out from others.
 priv fn readable(r: Repair, disk: u32) -> bool {
     if usable(r, disk) { return true }
     let out = false
@@ -109,7 +85,6 @@ impl base.Actor for Repair {
                 lead_state(mut a, before, now)
             }
             .MetaRsp { r } => on_named(mut a, id, r, now, mut out),
-            // `Control` passes on who leads.
             .LogEv { e } => on_log(mut a, e, now),
             _ => {}
         }

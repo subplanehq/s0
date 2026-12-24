@@ -1,17 +1,10 @@
-/// Erasure codes, checksums and blob geometry. Pure: nothing here needs a service.
-///
-/// The code is fixed for ever, because it is on every disk: GF(2^8) with polynomial 0x11d, and
-/// parity shard `p` is the sum of `data[d] / ((8 + p) ^ d)`, a Cauchy code. 4+4 is 8+4 with data
-/// shards 4 to 7 empty. The stand-in this replaced is kept in `oracle_tests.blood`, and the tests
-/// compare the two on random input.
+/// Fixed for ever, because it is on every disk: GF(2^8) with polynomial 0x11d, and parity shard `p` is the sum of
+/// `data[d] / ((8 + p) ^ d)`. 4+4 is 8+4 with data shards 4 to 7 empty.
 namespace coding
 
-/// Fewer usable shards than the code needs. Shards count only once each, and only if they have the
-/// size of the first.
 @derive(Copy)
 pub struct TooFew { pub have: u64, pub need: u64 }
 
-/// The factor of data shard `d` in parity shard `p`: `1 / ((8 + p) ^ d)`.
 pub fn coefficient(p: u64, d: u64) -> u64
     requires p < 4 && d < 8
     ensures { r => r > 0 && r < 256 }
@@ -19,8 +12,6 @@ pub fn coefficient(p: u64, d: u64) -> u64
     gf_inv((8 + p) ^ d)
 }
 
-/// The parity shards, back to back. `data` holds the data shards back to back, `size` bytes each.
-/// With copies there is no parity, and the answer is empty.
 pub fn parity(code: base.Code, data: [u8], size: u64) -> Vec<u8>
     requires data.len() == code.data() * size
     ensures { r => r.len() == (code.total() - code.data()) * size || code.data() == 1 }
@@ -31,9 +22,6 @@ pub fn parity(code: base.Code, data: [u8], size: u64) -> Vec<u8>
     out
 }
 
-/// Shard `want`, from any `code.data()` others of equal size. `have` pairs shard number and bytes.
-/// Shards that repeat, that don't exist in this code, or whose size differs from the first are
-/// passed over.
 pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> fails { TooFew }
     requires want.to_u64() < code.total()
 {
@@ -61,15 +49,10 @@ pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> f
     out
 }
 
-// ---- geometry ----
-
 priv fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
-/// The `unit` for a blob of `len` bytes: equal shards up to 1 MiB, above that stripes of 128 KiB per shard.
-/// Packs, tables, checkpoints and log pieces use stripes too.
 pub fn unit_for(kind: base.BlobKind, len: u64) -> u32 { if (kind is .Data) && len <= 1048576 { 0 } else { 131072 } }
 
-/// Bytes of every shard of this blob, parity included. The last data shards are padded with zeros.
 pub fn shard_size(b: base.BlobRef) -> u64 {
     let k = b.code.data()
     if k == 1 { return b.len }
@@ -80,7 +63,6 @@ pub fn shard_size(b: base.BlobRef) -> u64 {
     whole * b.unit.to_u64() + up(if rest < b.unit.to_u64() { rest } else { b.unit.to_u64() }, base.BLOCK)
 }
 
-/// Where byte `off` of the blob is: data shard, offset in it, and how many bytes follow there in one run.
 pub fn locate(b: base.BlobRef, off: u64) -> (u8, u64, u64)
     requires off < b.len
     ensures { r => r.2 > 0 && off + r.2 <= b.len }
@@ -94,7 +76,6 @@ pub fn locate(b: base.BlobRef, off: u64) -> (u8, u64, u64)
     ((nth % k).to_u8(), nth / k * unit + off % unit, if run < left { run } else { left })
 }
 
-/// All shards of a whole blob, in order.
 pub fn split(b: base.BlobRef, data: [u8]) -> Vec<Vec<u8>>
     requires data.len() == b.len
     ensures { r => r.len() == b.code.total() }
@@ -106,7 +87,6 @@ pub fn split(b: base.BlobRef, data: [u8]) -> Vec<Vec<u8>>
         return shards
     }
     let size = shard_size(b)
-    // The data shards back to back, zero padded, then the parity from them in one pass.
     let flat = Vec.zeroed_u8(k * size)
     let off: u64 = 0
     while off < b.len {
@@ -121,26 +101,18 @@ pub fn split(b: base.BlobRef, data: [u8]) -> Vec<Vec<u8>>
     shards
 }
 
-// ---- checksums ----
-
-/// CRC32 as in zlib and S3. `so_far` is the CRC of what came before, or 0. Blood's std runs it with
-/// `pclmulqdq`.
 pub fn crc32(so_far: u32, data: [u8]) -> u32 { std.hash.crc32_from(so_far, data) }
 pub fn crc32c(so_far: u32, data: [u8]) -> u32 { std.hash.crc32c_from(so_far, data) }
 
-/// CRC-64/NVME, as S3's `x-amz-checksum-crc64nvme`.
 pub fn crc64nvme(so_far: u64, data: [u8]) -> u64 { ~crc64_raw(~so_far, data) }
 
-/// The CRC of A followed by B, from the CRC of each and the length of B. `poly` is the reflected one:
-/// `CRC32`, `CRC32C` or `CRC64NVME`, which also says the width.
+/// `poly` is the reflected one, which also says the width.
 pub fn crc_join(poly: u64, a: u64, b: u64, b_len: u64) -> u64
     requires poly == CRC32 || poly == CRC32C || poly == CRC64NVME
 {
     crc_join_by(poly, crc_shift(poly, b_len), a, b)
 }
 
-/// x^(8 * len) mod the polynomial, for joining many CRCs of pieces of the same length with
-/// `crc_join_by`, at one multiply each.
 pub fn crc_shift(poly: u64, len: u64) -> u64
     requires poly == CRC32 || poly == CRC32C || poly == CRC64NVME
 {
@@ -156,7 +128,6 @@ pub fn crc_shift(poly: u64, len: u64) -> u64
     sum
 }
 
-/// `crc_join(poly, a, b, len)`, with `shift = crc_shift(poly, len)`.
 pub fn crc_join_by(poly: u64, shift: u64, a: u64, b: u64) -> u64
     requires poly == CRC32 || poly == CRC32C || poly == CRC64NVME
 {
@@ -168,7 +139,6 @@ pub const CRC32: u64 = 0xedb88320
 pub const CRC32C: u64 = 0x82f63b78
 pub const CRC64NVME: u64 = 0x9a6c9329ac4bc9b5
 
-/// Product of two polynomials modulo `poly`, all reflected, with `top` the bit of x^0.
 priv fn pmul(poly: u64, top: u64, a: u64, b: u64) -> u64 {
     let r: u64 = 0
     let x = b
@@ -181,7 +151,6 @@ priv fn pmul(poly: u64, top: u64, a: u64, b: u64) -> u64 {
     r
 }
 
-/// CRC32 of each `block` bytes. The last block may be short.
 pub fn block_sums(data: [u8], block: u64) -> Vec<u32>
     requires block > 0
     ensures { r => r.len() == (data.len() + block - 1) / block }

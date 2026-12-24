@@ -1,16 +1,10 @@
-/// Pure rules of the layout: which checksum covers which bytes, and how a stretch of a body becomes
-/// shards. The `repair` part uses `check_rebuilt` too.
 namespace blob
 
-/// Data that can't be checked against its shard's own checksums, because it was rebuilt, is checked
-/// in blocks of this size against `ShardHead.all`.
+/// Rebuilt data can't be checked against its shard's own checksums, so `ShardHead.all` covers blocks of this size.
 pub const WIDE: u64 = 16384
 
-/// Where bytes `off` and on of data shard `shard` are checked: the entry of `ShardHead.all`, and how many
-/// real bytes it covers. Zeros that only pad the shard aren't covered.
-///
-/// `all` goes through the blob in order, shard part by shard part, in blocks of 16 KiB. In a blob with
-/// equal shards (`unit` 0) each shard starts a new block.
+/// `all` goes through the blob in order, shard part by shard part. With equal shards (`unit` 0) each shard starts a new
+/// block. Zeros that only pad a shard are not covered.
 @derive(Copy, Eq, Show)
 pub struct Covered { pub entry: u64, pub real: u64 }
 
@@ -31,11 +25,8 @@ pub fn covered(b: base.BlobRef, shard: u8, off: u64) -> Covered
     Covered { entry: at / WIDE, real: some_of(b.len, at, WIDE) }
 }
 
-/// How many bytes there are from `off` on, up to `most`.
 priv fn some_of(end: u64, off: u64, most: u64) -> u64 { if off >= end { 0 } else { std.num.min(end - off, most) } }
 
-/// Whether `data`, bytes `off` and on of data shard `shard`, is what the blob was stored with. `off` is a
-/// multiple of 16 KiB, and `data` ends at one too or at the end of the shard.
 pub fn check_rebuilt(b: base.BlobRef, shard: u8, off: u64, data: [u8], all: [u32]) -> bool
     requires shard.to_u64() < b.code.data() && off % WIDE == 0
 {
@@ -51,7 +42,7 @@ pub fn check_rebuilt(b: base.BlobRef, shard: u8, off: u64, data: [u8], all: [u32
     true
 }
 
-/// A copy of a part, in one move. `Vec.slice` goes byte by byte.
+/// `Vec.slice` goes byte by byte.
 priv fn part_of(v: [u8], from: u64, to: u64) -> Vec<u8>
     requires from <= to && to <= v.len()
 {
@@ -60,19 +51,14 @@ priv fn part_of(v: [u8], from: u64, to: u64) -> Vec<u8>
     out
 }
 
-/// A stretch of a body in shards of `size` bytes each: the data shards back to back and zero padded, and
-/// the parity shards the same way.
 pub struct Stripe {
-    /// Where it starts in every shard.
     pub off: u64
     pub size: u64
-    /// Bytes of the body in it.
     pub real: u64
     flat: Vec<u8>
     parity: Vec<u8>
 }
 
-/// Checksums collected while a blob is written.
 pub struct Sums { pub own: Vec<Vec<u32>>, pub all: Vec<u32>, pub crc: u32 }
 pub fn Sums.new(shards: u64) -> Sums {
     let own: Vec<Vec<u32>> = []
@@ -80,13 +66,10 @@ pub fn Sums.new(shards: u64) -> Sums {
     Sums { own: move own, all: [], crc: 0 }
 }
 
-/// Largest part of a shard that is sent at once.
 pub const PIECE: u64 = 262144
 
-/// Bytes of a body in a full stripe.
 pub fn stripe_len(code: base.Code) -> u64 { if code.data() == 1 { PIECE } else { code.data() * 131072 } }
 
-/// Bytes of every shard in a stripe of `len` body bytes. `equal` is the layout with `unit` 0.
 priv fn part_size(code: base.Code, equal: bool, len: u64) -> u64 {
     let k = code.data()
     if k == 1 { return len }
@@ -94,12 +77,8 @@ priv fn part_size(code: base.Code, equal: bool, len: u64) -> u64 {
     coding.shard_size(b)
 }
 
-/// Codes the next stretch of a body and adds its checksums. `flat` is the stretch, `len` bytes, with zeros up to
-/// the end of the last data shard. Bytes go through the checksum once: the
-/// larger blocks and the CRC of the blob are joined from the 4 KiB ones.
-///
-/// `None` if the parity doesn't give the data back. Then this machine's memory or processor can't be
-/// trusted, and nothing may be confirmed.
+/// `None` if the parity doesn't give the data back. Then this machine's memory or processor can't be trusted, and
+/// nothing may be confirmed.
 pub fn Stripe.make(code: base.Code, equal: bool, off: u64, move flat: Vec<u8>, len: u64, mut sums: Sums) -> Option<Stripe>
     requires len > 0 && len <= flat.len() && flat.len() == code.data() * part_size(code, equal, len) && sums.own.len() == code.total()
 {
@@ -109,7 +88,6 @@ pub fn Stripe.make(code: base.Code, equal: bool, off: u64, move flat: Vec<u8>, l
     let shift16 = coding.crc_shift(coding.CRC32, WIDE)
     for s in 0..k {
         let own = coding.block_sums(flat.view_of()[s * size..(s + 1) * size], base.BLOCK)
-        // Joined over whole blocks. Where the body ends, the rest is computed directly.
         let at: u64 = 0
         while at < size {
             let real = some_of(len, s * size + at, std.num.min(WIDE, size - at))
@@ -139,8 +117,7 @@ pub fn Stripe.make(code: base.Code, equal: bool, off: u64, move flat: Vec<u8>, l
     .Some(Stripe { off, size, real: len, flat: move flat, parity: move parity })
 }
 
-/// Rebuilds the first data shard from all four parity shards and compares it with the checksums of what
-/// was coded. Every parity shard has a factor other than 0 in it, so one that is wrong always shows.
+/// Every parity shard has a factor other than 0 in the first data shard, so one that is wrong always shows.
 pub fn parity_right(code: base.Code, flat: Vec<u8>, parity: Vec<u8>, size: u64, first: [u32]) -> bool
     requires code.data() >= 4 && flat.len() == code.data() * size && parity.len() == 4 * size && first.len() >= size / base.BLOCK
 {
@@ -149,12 +126,10 @@ pub fn parity_right(code: base.Code, flat: Vec<u8>, parity: Vec<u8>, size: u64, 
     for p in 0..4 { have.push(((k + p).to_u8(), part_of(parity, p * size, (p + 1) * size))) }
     for d in 4..k { have.push((d.to_u8(), part_of(flat, d * size, (d + 1) * size))) }
     let got = coding.rebuild(code, have, 0) ?? []
-    // `first` may hold earlier stripes as well.
     let sums = coding.block_sums(got, base.BLOCK)
     got.len() == size && first[first.len() - sums.len()..] == sums.view_of()
 }
 
-/// The bytes of shard `i`.
 pub fn Stripe.shard(s: Stripe, code: base.Code, i: u64) -> Vec<u8>
     requires i < code.total()
 {
@@ -163,8 +138,6 @@ pub fn Stripe.shard(s: Stripe, code: base.Code, i: u64) -> Vec<u8>
     if i < k { part_of(s.flat, i * s.size, (i + 1) * s.size) } else { part_of(s.parity, (i - k) * s.size, (i - k + 1) * s.size) }
 }
 
-/// Do the synced shards survive the loss of any `m` machines? `nodes[i]` is the machine of shard `i`.
-/// The same answer as `place.safe`, without searching the whole cluster for each confirmation.
 pub fn enough(code: base.Code, nodes: [u32], synced: [bool], m: u32) -> bool
     requires nodes.len() == code.total() && synced.len() == nodes.len()
 {

@@ -1,13 +1,7 @@
-/// MD5, for one stream and for several at once.
-///
-/// One stream: the block function of Blood's std (v0.0.19, std/crypto/md5.blood), in the streaming
-/// form of spike 2, which matched OpenSSL. Several streams: eight lanes of 32 bits in AVX2 registers,
-/// from the runtime benchmarks (docs/research/bench/cpub). MD5 is the largest cost of an upload, and
-/// S3 needs it for the ETag of a plain PUT.
 namespace coding
 
-// Each round freezes `a + x + k` (ready 3 steps ahead of `b`) via `black_box` so LLVM does not
-// reassociate `+ k` after `+ f` onto `b`'s serial critical path.
+// Each round freezes `a + x + k` via `black_box` so LLVM does not reassociate `+ k` after `+ f` onto `b`'s serial
+// critical path.
 @inline(always) @overflow(wrap)
 priv fn md5_f(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
     b + ((a + x + k).black_box() + (d ^ (b & (c ^ d)))).rotate_left(s)
@@ -104,9 +98,6 @@ priv fn md5_compress_blocks(mut h: [u32; 4], blocks: [u8]) {
     }
 }
 
-
-
-/// MD5 over a stream. `update` as often as you like, then `finish`.
 pub struct Md5 { h: [u32; 4], blk: [u8; 64], fill: u64, total: u64 }
 
 pub fn Md5.new() -> Md5 {
@@ -136,7 +127,6 @@ pub fn Md5.finish(move s: Md5) -> [u8; 16] {
     md5_digest(s.h, s.blk[0..s.fill], s.total)
 }
 
-/// Pads the last `rest` bytes (fewer than 64) of a stream of `total` bytes and gives the digest.
 @overflow(wrap)
 priv fn md5_digest(h: [u32; 4], rest: [u8], total: u64) -> [u8; 16]
     requires rest.len() < 64
@@ -153,52 +143,34 @@ priv fn md5_digest(h: [u32; 4], rest: [u8], total: u64) -> [u8; 16]
     out
 }
 
-// ---- several streams ----
-
-/// Bytes a stream may hold back while it waits for others to hash alongside. `web` reads up to 1 MiB
-/// from one connection at a time, so a stream must hold that much for others to catch up. With
-/// 256 KiB, 97% of a real 2 GiB upload was hashed alone (measured by the S3 part, 2026-12-24).
+/// `web` reads up to 1 MiB from one connection at a time, so a stream must hold that much for others to catch up. With
+/// 256 KiB, 97% of a real 2 GiB upload was hashed alone.
 priv const MANY_HOLD: u64 = 1048576
 
-/// What all streams of a pool from `with_limit` may hold together, unless told otherwise.
 pub const MD5_MANY_LIMIT: u64 = 8388608
 
 priv struct Lane { h: [u32; 4], buf: Vec<u8>, at: u64, total: u64, open: bool }
 
 priv fn Lane.fresh() -> Lane { Lane { h: MD5_INIT, buf: [], at: 0, total: 0, open: true } }
 
-/// MD5 of many streams, such as the parts of one upload or all uploads of one gateway core, hashed
-/// eight at a time when their data arrives together. The digests are the same as `Md5` gives each
-/// stream alone.
-///
-/// A stream holds back at most 1 MiB, and all streams together at most `limit`: over it, the
-/// fullest eight are hashed together, or the fullest alone when no other stream has data. Buffers
-/// start empty and grow with the data, so tiny streams cost little.
 pub struct Md5Many { lanes: Vec<Lane>, free: Vec<u64>, held: u64, limit: u64 }
 
-/// `n` streams, numbered 0 to n - 1, all open. Ended with `finish`.
 pub fn Md5Many.new(n: u64) -> Md5Many {
     let lanes: Vec<Lane> = []
     for _ in 0..n { lanes.push(Lane.fresh()) }
     Md5Many { lanes, free: [], held: 0, limit: std.num.max(MD5_MANY_LIMIT, n * MANY_HOLD) }
 }
 
-/// No streams yet: open them with `start` and close them with `end` or `drop`. All streams together
-/// hold at most `limit` bytes.
 pub fn Md5Many.with_limit(limit: u64) -> Md5Many
     requires limit >= 64
 {
     Md5Many { lanes: [], free: [], held: 0, limit }
 }
 
-/// Places, open or free.
 pub fn Md5Many.len(h: Md5Many) -> u64 { h.lanes.len() }
 
-/// Bytes that all streams hold back now. Once a call returns, never more than the limit, or than
-/// 63 bytes for each open stream.
 pub fn Md5Many.held(h: Md5Many) -> u64 { h.held }
 
-/// Opens a stream, in a free place if there is one, and gives its number.
 pub fn Md5Many.start(mut h: Md5Many) -> u64 {
     if (try h.free.pop()).ok() is .Some(i) {
         h.lanes[i] = Lane.fresh()
@@ -208,7 +180,6 @@ pub fn Md5Many.start(mut h: Md5Many) -> u64 {
     h.lanes.len() - 1
 }
 
-/// Adds bytes to stream `lane`.
 pub fn Md5Many.update(mut h: Md5Many, lane: u64, d: [u8])
     requires lane < h.lanes.len() && h.lanes[lane].open
 {
@@ -219,8 +190,6 @@ pub fn Md5Many.update(mut h: Md5Many, lane: u64, d: [u8])
     while h.held > h.limit && many_shed(mut h) {}
 }
 
-/// The digest of stream `lane`, which frees its place. What it still holds is hashed together with
-/// other streams that have whole blocks, then alone.
 pub fn Md5Many.end(mut h: Md5Many, lane: u64) -> [u8; 16]
     requires lane < h.lanes.len() && h.lanes[lane].open
 {
@@ -230,16 +199,13 @@ pub fn Md5Many.end(mut h: Md5Many, lane: u64) -> [u8; 16]
     d
 }
 
-/// Frees the place of a stream that broke off, without hashing what it holds.
 pub fn Md5Many.drop(mut h: Md5Many, lane: u64)
     requires lane < h.lanes.len() && h.lanes[lane].open
 {
     many_close(mut h, lane)
 }
 
-/// The digest of every place, in order. Places freed by `end` or `drop` give the digest of nothing.
 pub fn Md5Many.finish(move h: Md5Many) -> Vec<[u8; 16]> {
-    // Hash together what can be, then each stream alone.
     loop {
         if !many_round(mut h, 64, h.lanes.len()) { break }
     }
@@ -262,7 +228,6 @@ priv fn many_close(mut h: Md5Many, lane: u64) {
     h.free.push(lane)
 }
 
-/// Hashes stream `lane` alone, down to fewer than 64 bytes.
 priv fn many_alone(mut h: Md5Many, lane: u64) {
     let l = h.lanes[lane].buf.len() - h.lanes[lane].at
     let full = l & ~63u64
@@ -276,14 +241,11 @@ priv fn many_alone(mut h: Md5Many, lane: u64) {
     many_compact(mut h.lanes[lane])
 }
 
-/// Stream `lane` holds `over` bytes or more: hash it with the fullest others, then alone what is left.
 priv fn many_pump(mut h: Md5Many, lane: u64, over: u64) {
     let _ = many_round(mut h, MANY_HOLD / 4, lane)
     if h.lanes[lane].buf.len() - h.lanes[lane].at >= over { many_alone(mut h, lane) }
 }
 
-/// All streams hold too much: hash the fullest eight together, or the fullest alone. Answers false
-/// when every stream holds less than a block, so nothing more can go.
 priv fn many_shed(mut h: Md5Many) -> bool {
     if many_round(mut h, 64, h.lanes.len()) { return true }
     let best: u64 = 0
@@ -297,7 +259,6 @@ priv fn many_shed(mut h: Md5Many) -> bool {
     true
 }
 
-/// Moves what is left to the front, once it is no more than what was used up.
 priv fn many_compact(mut l: Lane) {
     let left = l.buf.len() - l.at
     if l.at == 0 || l.at < left { return }
@@ -306,9 +267,6 @@ priv fn many_compact(mut l: Lane) {
     l.at = 0
 }
 
-/// One pass of up to eight streams that each hold at least `min` bytes, by as many whole blocks as
-/// all of them have. Stream `must`, if it is a place and holds a block, is always among them.
-/// Answers whether it hashed anything.
 @overflow(wrap)
 priv fn many_round(mut h: Md5Many, min: u64, must: u64) -> bool {
     let n = h.lanes.len()
@@ -319,7 +277,6 @@ priv fn many_round(mut h: Md5Many, min: u64, must: u64) -> bool {
         used[must] = true
         pick.push(must)
     }
-    // Then the fullest streams.
     while pick.len() < 8 {
         let best: u64 = n
         let most: u64 = 0
@@ -337,7 +294,6 @@ priv fn many_round(mut h: Md5Many, min: u64, must: u64) -> bool {
         let left = (h.lanes[i].buf.len() - h.lanes[i].at) / 64
         if left < blocks { blocks = left }
     }
-    // Missing lanes repeat the first stream, and their results are dropped.
     let idx: [u64; 8] = [pick[0]; 8]
     for j in 0..pick.len() { idx[j] = pick[j] }
     let st = md5x8_state(h.lanes, idx)
@@ -367,7 +323,6 @@ priv fn md5x8_state(lanes: [Lane], idx: [u64; 8]) -> [simd<u32, 8>; 4] {
 
 @inline(always) priv fn sp(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
 
-/// `blocks` blocks of eight streams, from each stream's `at`.
 @overflow(wrap)
 priv fn md5x8(mut h: [simd<u32, 8>; 4], lanes: [Lane], idx: [u64; 8], blocks: u64) {
     let b0: [u8] = lanes[idx[0]].buf
@@ -464,7 +419,6 @@ priv fn md5x8(mut h: [simd<u32, 8>; 4], lanes: [Lane], idx: [u64; 8], blocks: u6
     }
 }
 
-// The transpose of runtime benchmarks: 32 bytes of each of eight streams to one word per vector.
 @inline(always) priv fn zip32(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
     let x: [u32; 8] = std.simd.u32x8.to_array(a)
     let y: [u32; 8] = std.simd.u32x8.to_array(b);

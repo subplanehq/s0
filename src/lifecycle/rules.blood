@@ -1,8 +1,5 @@
-/// What a bucket's lifecycle rules say. Pure: `s3` uses it for the `x-amz-expiration` header, and the
-/// `Lifecycle` actor to decide what goes.
-///
-/// `bucket.check` has already refused bad documents. Still, a rule that this code doesn't understand
-/// completely does nothing at all: keeping too much can be repaired, deleting too much can't.
+/// A rule that this code doesn't understand completely does nothing at all: keeping too much can be repaired, deleting
+/// too much can't.
 namespace lifecycle
 
 pub const DAY_MS: u64 = 86_400_000
@@ -10,24 +7,17 @@ pub const DAY_MS: u64 = 86_400_000
 pub struct Rule {
     pub id: str
     pub prefix: Vec<u8>
-    /// An object needs all of these.
     pub tags: Vec<(str, str)>
-    /// Sizes strictly over and under these.
     pub over: Option<u64>
     pub under: Option<u64>
-    /// Days after the current version was written.
     pub days: Option<u64>
     pub date_ms: Option<u64>
-    /// Removes delete marks with no older versions behind them.
     pub marks: bool
-    /// Days after a version was replaced, and how many replaced versions stay whatever their age.
     pub old_days: Option<u64>
     pub keep: u64
-    /// Days after a multipart upload was started.
     pub abort_days: Option<u64>
 }
 
-/// The enabled rules of a bucket. Reading them parses XML, so keep them for a run of objects.
 pub fn rules(b: base.Bucket) -> Vec<Rule> {
     let .Some(doc) = bucket.setting(b, "lifecycle") else { return [] }
     let n = try { bucket.read(doc)? } catch { std.Malformed { .. } => return [] }
@@ -37,7 +27,6 @@ pub fn rules(b: base.Bucket) -> Vec<Rule> {
     out
 }
 
-/// A number that is there but unreadable makes the whole rule unusable.
 priv fn number(n: bucket.Node, name: str) -> Option<u64> fails { std.Malformed } {
     if !n.has(name) { return .None }
     let v = std.num.parse_u64(n.get_text(name) ?? "") catch { _ => fail std.Malformed { at: 0 } }
@@ -92,8 +81,7 @@ priv fn read_rule(n: bucket.Node) -> Rule fails { std.Malformed } {
     r
 }
 
-/// Whether the rule looks at more than the key. Such a rule never touches delete marks or uploads,
-/// which have neither tags nor a size.
+/// Such a rule never touches delete marks or uploads, which have neither tags nor a size.
 pub fn Rule.picky(r: Rule) -> bool { !r.tags.is_empty() || r.over.is_some() || r.under.is_some() }
 
 pub fn Rule.covers(r: Rule, key: [u8], o: base.Object) -> bool {
@@ -104,15 +92,13 @@ pub fn Rule.covers(r: Rule, key: [u8], o: base.Object) -> bool {
     true
 }
 
-/// When `days` after `from` are over. Real days end at midnight UTC, as in S3. `day_ms` is shorter only in tests,
-/// and then nothing is rounded.
+/// Real days end at midnight UTC, as in S3. `day_ms` is shorter only in tests, and then nothing is rounded.
 pub fn after(from: u64, days: u64, day_ms: u64) -> u64 {
     let t = from + days * day_ms
     if day_ms == DAY_MS { (t + DAY_MS - 1) / DAY_MS * DAY_MS } else { t }
 }
 
-/// When the current version `o` of `key` expires, in milliseconds since 1970, and the ID of the rule that comes
-/// first. The time may be in the past, if the rule hasn't run yet. Call it only for the newest version.
+/// Call it only for the newest version.
 pub fn expires(all: Vec<Rule>, key: [u8], o: base.Object, day_ms: u64) -> Option<(u64, str)> {
     let best: Option<(u64, str)> = .None
     if o.deleted { return best }
@@ -125,9 +111,6 @@ pub fn expires(all: Vec<Rule>, key: [u8], o: base.Object, day_ms: u64) -> Option
     best
 }
 
-/// The value of `x-amz-expiration` for the current version `o` of `key`, or `None` if no rule will expire it.
-/// It needs `modified_ms`, `size` and `tags` of `o`, and always counts in real days.
-/// Buckets without rules cost one look at their settings.
 pub fn expiration(b: base.Bucket, key: [u8], o: base.Object) -> Option<str> {
     let .Some(x) = expires(rules(b), key, o, DAY_MS) else { return .None }
     // S3 percent-encodes the ID. That also keeps quotes and line ends out of the header.

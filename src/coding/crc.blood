@@ -1,8 +1,4 @@
-/// CRC-64/NVME by tables: slicing by 8, in four lanes at once.
-///
-/// Spike 2 folded with carry-less multiplies instead. Blood's `clmul` gives only the low 64 bits of a
-/// product, so each 64x64 product took three, and in a default build each one is a call behind a CPU
-/// check: 0.8 GB/s, or 1.2 to 2.1 GB/s with BLOOD_CPU=native. The tables give 2 to 3 GB/s in both.
+/// Tables and no carry-less multiply: in a default build each `clmul` is a call behind a CPU check, and 3 times slower.
 namespace coding
 
 priv const CRC64_T: [u64; 256] = crc64_table()
@@ -17,7 +13,6 @@ priv const CRC64_T: [u64; 256] = crc64_table()
     t
 }
 
-/// `CRC64_S[k][b]`: byte `b` followed by `k` zero bytes.
 priv const CRC64_S: [[u64; 256]; 8] = crc64_slices()
 
 @overflow(wrap) priv fn crc64_slices() -> [[u64; 256]; 8] {
@@ -33,12 +28,10 @@ priv const CRC64_S: [[u64; 256]; 8] = crc64_slices()
     a
 }
 
-/// Moves a state past 1024 zero bytes: `CRC64_Z[k][b]` for byte `k` of the state being `b`.
 priv const CRC64_Z: [[u64; 256]; 8] = crc64_zeros()
 
 @overflow(wrap) priv fn crc64_zeros() -> [[u64; 256]; 8] {
     let t = crc64_table()
-    // Where each bit of the state goes after 1024 zero bytes.
     let img: [u64; 64] = [0; 64]
     for bit in 0..64 {
         let c: u64 = 1 << bit
@@ -69,9 +62,6 @@ priv const CRC64_Z: [[u64; 256]; 8] = crc64_zeros()
         ^ CRC64_Z[4][(c >> 32) & 255] ^ CRC64_Z[5][(c >> 40) & 255] ^ CRC64_Z[6][(c >> 48) & 255] ^ CRC64_Z[7][c >> 56]
 }
 
-/// Four lanes of 1024 bytes each, so the table lookups of one don't wait for the others, joined by
-/// moving each lane's state past the bytes after it. No carry-less multiply, so the speed doesn't
-/// depend on how the binary is built. Takes and gives the state before the final inversion.
 @overflow(wrap) priv fn crc64_raw(start: u64, d: [u8]) -> u64 {
     let c = start
     let n = d.len()
