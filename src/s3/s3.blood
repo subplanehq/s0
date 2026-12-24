@@ -2,6 +2,13 @@ namespace s3
 
 pub const WINDOW: u64 = 1048576
 priv const GRANT: u64 = 262144
+/// What all requests of one gateway may have waiting together. Each gets an equal part, but at most `WINDOW`.
+priv const HOLD: u64 = 33554432
+priv const WINDOW_MIN: u64 = 65536
+/// The same for what is read ahead of the clients.
+priv const AHEAD: u64 = 8388608
+priv const AHEAD_MIN: u64 = 131072
+priv const AHEAD_MAX: u64 = 4194304
 priv const PATIENCE_US: u64 = 20_000_000
 priv const RESEND_US: u64 = 1_000_000
 priv const SESSION_AGE_US: u64 = 43_200_000_000
@@ -394,7 +401,9 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, move h: base.Head, now: base
         }
     }
     r.token = std.enc.hex_str(draw(mut a)[..16])
-    let b: Vec<Op> = [Op { id, http, came: move came, r: move r, at: now, stage: .Start, session: 0, moved: now.mono, ended }]
+    // `[...]` would make room for four, 5 KB each.
+    let b = Vec.with_capacity<Op>(1)
+    b.push(Op { id, http, came: move came, r: move r, at: now, stage: .Start, session: 0, moved: now.mono, ended })
     if bad is .Some(f) {
         b[0].sure = true
         let why = f.clone()
@@ -460,7 +469,7 @@ priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { ba
                 if raw(o).length is .Some(n) && n > SMALL { fail refuse("RequestEntityTooLarge", "The form is too long") }
                 if !o.ended {
                     o.stage = .Body
-                    return take_more(mut o, 0, mut out)
+                    return take_more(a, mut o, 0, mut out)
                 }
                 o.whole = true
             }
@@ -538,7 +547,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
             o.check = .Some(auth.Body.new(a.dir, raw(o), o.r.who)?)
             if o.r.head.length is .Some(n) && n > 2 * body_max(o.r.op) { fail too_big(o.r.op) }
             o.stage = .Body
-            take_more(mut o, 0, mut out)
+            take_more(a, mut o, 0, mut out)
         }
     }
 }
@@ -548,11 +557,32 @@ priv fn too_big(op: base.S3Op) -> base.Fault {
     if op is .DeleteObjects | .CompleteMultipartUpload { refuse("MalformedXML", "The document is too long") } else { refuse("EntityTooLarge", "The document is too long") }
 }
 
-priv fn take_more(mut o: Op, waiting: u64, mut out: base.Out) {
+priv fn window(a: S3) -> u64
+    ensures { r => r >= WINDOW_MIN && r <= WINDOW && r % WINDOW_MIN == 0 }
+{
+    std.num.clamp(HOLD / (a.ops.len() + 1) / WINDOW_MIN * WINDOW_MIN, WINDOW_MIN, WINDOW)
+}
+
+priv fn ahead(a: S3) -> u64
+    ensures { r => r >= AHEAD_MIN && r <= AHEAD_MAX && r % AHEAD_MIN == 0 }
+{
+    std.num.clamp(AHEAD / std.num.max(a.blobs.len(), 1) / AHEAD_MIN * AHEAD_MIN, AHEAD_MIN, AHEAD_MAX)
+}
+
+priv fn take_more(a: S3, mut o: Op, waiting: u64, mut out: base.Out) {
     if o.ended { return }
     let busy = o.granted - o.got + waiting
-    if busy >= WINDOW { return }
-    let n = (WINDOW - busy) / GRANT * GRANT
+    let window = window(a)
+    if busy >= window { return }
+    if window < WINDOW && o.up.cur != 0 {
+        // With many at once, nobody sends what the blob store has no room for yet.
+        let most = std.num.min(window, o.up.room)
+        if busy >= most || busy > window / 2 { return }
+        o.granted += most - busy
+        return out.reply(o.http, o.id, .HttpAct { a: .Take { bytes: most - busy } })
+    }
+    let grant = std.num.min(GRANT, window / 2)
+    let n = (window - busy) / grant * grant
     if n == 0 { return }
     o.granted += n
     out.reply(o.http, o.id, .HttpAct { a: .Take { bytes: n } })
@@ -574,7 +604,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
         .Body => {
             if is_api(o.r.op) { o.body.push_bytes(data) } else { feed(mut o, move data)? }
             if o.body.len() > body_max(o.r.op) { fail too_big(o.r.op) }
-            take_more(mut o, 0, mut out)
+            take_more(a, mut o, 0, mut out)
         }
         .Form => open_file(mut a, mut o, data, now, mut out)?,
         .Upload => {
@@ -582,7 +612,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
             let clean = std.mem.take(mut o.body)
             write(mut a, mut o, move clean)?
             pump(mut a, mut o, now, mut out)?
-            take_more(mut o, o.up.buf.len(), mut out)
+            take_more(a, mut o, o.up.buf.len(), mut out)
         }
         _ => {}
     }
@@ -905,7 +935,7 @@ priv fn blob_said(mut a: S3, mut o: Op, id: u64, move r: base.BlobRsp, now: base
         .Room { bytes } => {
             if o.up.cur == id { o.up.room += bytes }
             pump(mut a, mut o, now, mut out)?
-            if o.stage == Stage.Upload { take_more(mut o, o.up.buf.len(), mut out) }
+            if o.stage == Stage.Upload { take_more(a, mut o, o.up.buf.len(), mut out) }
             if o.stage == Stage.Copy {
                 fetch_next(mut a, mut o, now, mut out)?
                 allow_more(a, mut o, now, mut out)
