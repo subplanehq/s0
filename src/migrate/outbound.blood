@@ -1,0 +1,37 @@
+/// The real layer for `base.Outbound`, over Blood's HTTP client.
+///
+/// STAND-IN for `notify.Outbound.Live`, which doesn't exist yet. It opens a connection for each call. It may call
+/// private addresses and plain HTTP, because the operator typed the address: an old server is mostly next door.
+namespace migrate
+
+/// The client sets these itself, or they would be there twice.
+priv fn own(name: str) -> bool { name == "host" || name == "content-length" || name == "connection" || name == "transfer-encoding" }
+
+priv fn send(c: base.HttpCall) -> base.HttpReply needs { http.Client } fails { base.Unreachable } {
+    let method: http.Method = match c.head.method {
+        "GET" => .Get, "HEAD" => .Head, "PUT" => .Put, "POST" => .Post, "DELETE" => .Delete,
+        _ => fail base.Unreachable { why: "the method ${c.head.method} isn't supported" },
+    }
+    try {
+        let r = http.ClientRequest.new(method, c.url).with_max_response_bytes(ANSWER_MAX)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: c.timeout_ms, total_ms: c.timeout_ms, idle_ms: 30_000 })
+        for h in c.head.headers { if !own(h.0) { r = r.with_added_header(h.0, h.1)? } }
+        if !c.body.is_empty() || method == http.Method.Put { r = r.with_bytes_body(c.body.clone()) }
+        let a = http.Client.execute(r)?
+        let out: Vec<(str, str)> = []
+        for h in a.headers.entries() {
+            let value = std.text.from_utf8_slice(h.value.view_of()) ?? (fail base.Unreachable { why: "the header ${h.name} in its answer isn't UTF-8" })
+            out.push((std.text.ascii_lower_str(h.name), value))
+        }
+        base.HttpReply { status: a.status.to_u32(), headers: move out, body: a.body.clone() }
+    } catch {
+        base.Unreachable { why } => fail base.Unreachable { why },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail base.Unreachable { why: "a header can't be sent" },
+        http.ClientError.Request { kind, .. } => fail base.Unreachable { why: "$kind" },
+        http.ClientError.Response { kind, .. } => fail base.Unreachable { why: "$kind" },
+    }
+}
+
+pub layer Outbound.Live: base.Outbound needs { http.Client } {
+    fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { send(c)? }
+}
