@@ -27,16 +27,6 @@ pub struct Stream {
 }
 pub fn Stream.new() -> Stream { Stream { seg: .None, fill: 0, buf: std.bytes.Bytes.new(), entries: [], batch: 0 } }
 
-pub struct Coming {
-    pub id: base.BlobId
-    pub shard: u8
-    pub size: u64
-    pub got: u64
-    pub ext: Option<(u64, u64)>
-    pub tail: std.bytes.Bytes
-    pub sums: Vec<u32>
-}
-
 pub struct Writer {
     pub site: Site
     pub paths: Paths
@@ -49,7 +39,6 @@ pub struct Writer {
     pub order: u64
     pub space: Space
     pub share: Share
-    pub coming: Vec<Coming>
     pub victim: Option<Victim>
     /// Older copies that are still in a segment. Whoever frees the shard must name these too, or a start could take one
     /// for the shard once the newest copy's segment is reused.
@@ -182,7 +171,6 @@ priv fn ids_of(r: base.DiskReq) -> Vec<base.BlobId> {
         .Put { head, .. } => [head.blob.id],
         .Seal { head } => [head.blob.id],
         .Open { id, .. } => [id],
-        .Append { id, .. } => [id],
         .Drop { id, .. } => [id],
         .Free { ids } => ids.clone(),
         _ => [],
@@ -197,15 +185,14 @@ priv fn size_of(r: base.DiskReq) -> u64 {
     }
 }
 
-priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
-    let out: Vec<base.DiskRsp> = []
-    let i: u64 = 0
-    while i < reqs.len() {
+priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, from: u64, to: u64, mut out: Vec<base.DiskRsp>) needs { std.sys.Fs } {
+    let i = from
+    while i < to {
         if is_read(reqs[i]) { out.push(read(c, reqs[i])); i += 1; continue }
         let seen: Set<base.BlobId> = Set.new()
         let size: u64 = 0
         let j = i
-        while j < reqs.len() && !is_read(reqs[j]) {
+        while j < to && !is_read(reqs[j]) {
             let ids = ids_of(reqs[j])
             size += size_of(reqs[j])
             if j > i && (size > w.site.segment / 4 || ids.any({ x => seen.contains(x) })) { break }
@@ -225,7 +212,6 @@ priv fn serve(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskR
         }
         i = j
     }
-    out
 }
 
 priv fn has_space(w: Writer, len: u64) -> bool { (w.used() + len) / 4 <= w.cfg.capacity / 5 }
@@ -317,55 +303,48 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
             }
             .Open { id, shard, size, map_ver } => {
                 if old_map(w, map_ver) { out.push(.OldMap { ver: w.sup.map_ver }); continue }
-                if coming_at(w, id, shard) is .Some(n) { out.push(.Got { upto: w.coming[n].got }); continue }
+                if c.begun(id, shard) is .Some(r) { out.push(r); continue }
                 if !has_space(w, size) { out.push(.Full); continue }
                 let ext: Option<(u64, u64)> = .None
                 if size >= w.cfg.large {
                     let .Some(at) = find_large(mut w, blocks(size)) else { out.push(.Full); continue }
                     ext = .Some((at, blocks(size)))
                 }
-                w.coming.push(Coming { id, shard, size, got: 0, ext, tail: std.bytes.Bytes.new(), sums: [] })
+                c.begin(Coming { id, shard, size, got: 0, ext, tail: std.bytes.Bytes.new(), sums: [], stage: .Waits })
                 out.push(.Got { upto: 0 })
             }
-            .Append { id, shard, off, data } => {
-                let .Some(n) = coming_at(w, id, shard) else { out.push(.Missing); continue }
-                if off == w.coming[n].got && data.len() <= w.coming[n].size - off { more(mut w, n, big, data)? }
-                out.push(.Got { upto: w.coming[n].got })
-            }
             .Seal { head } => {
-                let n = coming_at(w, head.blob.id, head.shard)
+                let here = c.pull(head.blob.id, head.shard)
                 if old_map(w, head.map_ver) {
-                    if n is .Some(n) { give_up(mut w, n) }
+                    if here is .Some(x) { give_up(mut w, x) }
                     out.push(.OldMap { ver: w.sup.map_ver })
                     continue
                 }
                 if already(mut w, c, log, head.blob.id, head.shard, mut kill) {
-                    if n is .Some(n) { give_up(mut w, n) }
+                    if here is .Some(x) { give_up(mut w, x) }
                     out.push(.Stored)
                     continue
                 }
-                let .Some(n) = n else { out.push(.Missing); continue }
-                if free < 3 { out.push(.Full); continue }
-                last_piece(mut w, n, big)?
-                if w.coming[n].sums != head.own { give_up(mut w, n); out.push(.Damaged); continue }
-                w.order += 1
+                let .Some(x) = move here else { out.push(.Missing); continue }
+                if free < 3 { c.begin(move x); out.push(.Full); continue }
+                last_piece(mut x, big)?
                 let packed = base.encode(head)
-                let got = w.coming[n].got
-                if !fits_index(w, packed.len(), if w.coming[n].ext.is_some() { w.cfg.large } else { got }) { give_up(mut w, n); out.push(.Damaged); continue }
-                let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: got.to_u32(), ext: 0, batch: 0 }
+                if x.sums != head.own || !fits_index(w, packed.len(), if x.ext.is_some() { w.cfg.large } else { x.got }) { give_up(mut w, x); out.push(.Damaged); continue }
+                w.order += 1
+                let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: x.got.to_u32(), ext: 0, batch: 0 }
                 let data: Vec<u8> = []
-                if w.coming[n].ext is .Some((at, size)) {
-                    if blocks(got) < size { w.space.give(at + blocks(got), size - blocks(got)) }
+                if x.ext is .Some((at, size)) {
+                    w.counts.shards += x.got
+                    if blocks(x.got) < size { w.space.give(at + blocks(x.got), size - blocks(x.got)) }
                     r.kind = .Large
                     r.ext = at
                     dirty = true
-                } else { data = std.bytes.Bytes.into_vec(std.mem.replace(mut w.coming[n].tail, std.bytes.Bytes.new())) }
-                let _ = try w.coming.swap_remove(n)
+                } else { data = std.bytes.Bytes.into_vec(std.mem.replace(mut x.tail, std.bytes.Bytes.new())) }
                 todo.push(Todo { id: head.blob.id, rec: r, head: move packed, from: .None, data: move data })
                 out.push(.Stored)
             }
             .Drop { id, shard } => {
-                if coming_at(w, id, shard) is .Some(n) { give_up(mut w, n) }
+                if c.drop(id, shard) is .Some(x) { give_up(mut w, x) }
                 out.push(.Ok)
             }
             .Free { ids } => {
@@ -445,42 +424,6 @@ priv fn put_big(big: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails 
         b.resize(base.BLOCK, 0)
         put_at(big, at + whole, b.view_of())?
     }
-}
-
-priv fn coming_at(w: Writer, id: base.BlobId, shard: u8) -> Option<u64> {
-    for i in 0..w.coming.len() { if w.coming[i].id == id && w.coming[i].shard == shard { return .Some(i) } }
-    .None
-}
-
-priv fn more(mut w: Writer, n: u64, big: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let from = w.coming[n].got - w.coming[n].tail.len()
-    w.coming[n].got += data.len()
-    let .Some((at, _)) = w.coming[n].ext else { w.coming[n].tail.push_bytes(data); return }
-    if w.coming[n].tail.is_empty() {
-        let whole = data.len() / base.BLOCK * base.BLOCK
-        w.coming[n].sums.append_move(coding.block_sums(data[0..whole], base.BLOCK))
-        put_at(big, at * base.BLOCK + from, data[0..whole])?
-        w.coming[n].tail.push_bytes(data[whole..])
-    } else {
-        w.coming[n].tail.push_bytes(data)
-        let whole = w.coming[n].tail.len() / base.BLOCK * base.BLOCK
-        w.coming[n].sums.append_move(coding.block_sums(w.coming[n].tail.view_of()[0..whole], base.BLOCK))
-        put_at(big, at * base.BLOCK + from, w.coming[n].tail.view_of()[0..whole])?
-        w.coming[n].tail.consume(whole)
-    }
-    w.counts.shards += data.len()
-}
-
-priv fn last_piece(mut w: Writer, n: u64, big: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    // A second `Seal` after "full" must not count the tail twice.
-    if w.coming[n].sums.len() == blocks(w.coming[n].got) { return }
-    w.coming[n].sums.append_move(coding.block_sums(w.coming[n].tail.view_of(), base.BLOCK))
-    if w.coming[n].ext is .Some((at, _)) { put_big(big, at * base.BLOCK + w.coming[n].got - w.coming[n].tail.len(), w.coming[n].tail.view_of())? }
-}
-
-priv fn give_up(mut w: Writer, n: u64) {
-    if w.coming[n].ext is .Some((at, size)) { w.space.give(at, size) }
-    let _ = try w.coming.swap_remove(n)
 }
 
 priv fn save_super(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
