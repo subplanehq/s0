@@ -1,0 +1,138 @@
+/// One key on its way from the old server to s0 and perhaps back, searched to the end. It follows `Migrate.tla` of
+/// spike 7, brought up to what was built: whole passes that compare, a client's request for a key, and a way back
+/// that sends the newest state. Any step may wait as long as the others like. The model is apart from the code:
+/// `move_tests.blood` runs the real actor with the same mistakes.
+namespace migrate
+
+@derive(Copy, Eq, Show)
+priv enum Slip {
+    None, OldStoreStillWritable, DeleteLeavesNoMark, CopyOverwrites, TrustEarlyCopy, NoFinalCompare, RollBackEarly
+    /// Not mistakes: the search must be able to reach these.
+    DeleteBeatsCopy, LateRequestRefused, FetchedOnDemand
+}
+/// In a pass: nothing yet, looked at the old server, done with the key.
+@derive(Copy, Eq, Hash, Show)
+priv enum Eye { Off, Begun, Looked, Settled }
+/// Values are numbers, and 0 means that there is no object.
+priv const NONE: u8 = 99
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Way {
+    phase: Phase
+    /// MinIO doesn't list the key, and nobody named it.
+    hidden: bool
+    old: u8
+    new: u8
+    /// A client of s0 wrote or deleted it, so there is a version or a mark that is not an import.
+    theirs: bool
+    /// The newest value that any client was told is safe.
+    last: u8
+    n: u8
+    /// A request to the old server that is still on its way.
+    late: u8
+    eye: Eye
+    /// The pass began after the freeze, it changed something, and what it saw.
+    frozen: bool
+    dirty: bool
+    saw: u8
+    fetch: u8
+    /// A client's change isn't on the old server yet, and the value that is being sent there.
+    behind: bool
+    push: u8
+}
+@derive(Copy, Eq, Hash, Show)
+priv enum Turn { WriteOld { v: bool }, SendOld, LandOld, Begin, Look, Act, End, Crash, Freeze, WriteNew { v: bool }, FetchRead, FetchWrite, PushRead, PushWrite, Back, WentBack, Cutover }
+
+@derive(Copy)
+priv struct Journey { slip: Slip, writes: u8 }
+
+priv fn moving(p: Phase) -> bool { p is .Copy | .Final }
+priv fn seen(w: Way) -> u8 { if w.theirs || w.new != 0 { w.new } else { w.old } }
+
+impl verify.Model<Way, Turn> for Journey {
+    fn init(m: Self, mut out: Vec<Way>) {
+        let _ = m.slip
+        for h in [false, true] {
+            out.push(Way { phase: .Copy, hidden: h, old: 1, new: 0, theirs: false, last: 1, n: 1, late: NONE, eye: .Off, frozen: false, dirty: false, saw: 0, fetch: NONE, behind: false, push: NONE })
+        }
+    }
+    fn actions(_m: Self, _w: Way, mut out: Vec<Turn>) {
+        for v in [false, true] { out.push(.WriteOld { v }); out.push(.WriteNew { v }) }
+        out.push(.SendOld); out.push(.LandOld); out.push(.Begin); out.push(.Look); out.push(.Act); out.push(.End); out.push(.Crash)
+        out.push(.Freeze); out.push(.FetchRead); out.push(.FetchWrite); out.push(.PushRead); out.push(.PushWrite); out.push(.Back); out.push(.WentBack); out.push(.Cutover)
+    }
+    fn step(m: Self, w: Way, t: Turn) -> Option<Way> {
+        let more = w.n < m.writes
+        match t {
+            .WriteOld { v } => { if !(w.phase is .Copy) || !more { return .None }; let x: u8 = if v { w.n + 1 } else { 0 }; .Some(Way { old: x, last: x, n: w.n + 1, ..w }) }
+            .SendOld => if !(w.phase is .Copy) || !more || w.late != NONE { .None } else { .Some(Way { late: w.n + 1, n: w.n + 1, ..w }) },
+            .LandOld => {
+                if w.late == NONE { return .None }
+                // After the freeze the old server refuses it, and the client knows.
+                if !(w.phase is .Copy) && !(m.slip == .OldStoreStillWritable && (w.phase is .Final | .Ready)) { return .Some(Way { late: NONE, ..w }) }
+                .Some(Way { old: w.late, last: w.late, late: NONE, ..w })
+            }
+            .Begin => if !moving(w.phase) || w.eye != Eye.Off { .None } else { .Some(Way { eye: .Begun, frozen: w.phase is .Final, dirty: false, ..w }) },
+            .Look => if w.eye != Eye.Begun { .None } else if w.hidden { .Some(Way { eye: .Settled, ..w }) } else { .Some(Way { eye: .Looked, saw: w.old, ..w }) },
+            .Act => {
+                if w.eye != Eye.Looked { return .None }
+                if w.saw == w.new || w.theirs { return .Some(Way { eye: .Settled, saw: 0, ..w }) }
+                .Some(Way { eye: .Settled, new: w.saw, saw: 0, dirty: true, ..w })
+            }
+            .End => {
+                if w.eye != Eye.Settled { return .None }
+                let ready = (w.phase is .Final) && w.frozen && !w.dirty
+                .Some(Way { phase: if ready { .Ready } else { w.phase }, eye: .Off, dirty: false, frozen: false, ..w })
+            }
+            // What was sent to the old server may have arrived, or may still be on its way until the next pass.
+            .Crash => if w.eye == Eye.Off && w.push == NONE && w.fetch == NONE { .None } else { .Some(Way { eye: .Off, saw: 0, dirty: false, frozen: false, fetch: NONE, behind: w.behind || w.push != NONE, push: NONE, ..w }) },
+            .Freeze => {
+                if !(w.phase is .Copy) { return .None }
+                let skip = m.slip == .NoFinalCompare || (m.slip == .TrustEarlyCopy && w.eye == Eye.Settled)
+                .Some(Way { phase: if skip { .Ready } else { .Final }, eye: .Off, saw: 0, dirty: false, frozen: false, ..w })
+            }
+            .WriteNew { v } => {
+                if !(w.phase is .Ready | .Done) || !more { return .None }
+                let x: u8 = if v { w.n + 1 } else { 0 }
+                .Some(Way { new: x, last: x, theirs: v || m.slip != .DeleteLeavesNoMark, behind: w.phase is .Ready, n: w.n + 1, ..w })
+            }
+            .FetchRead => if !(w.phase is .Ready) || w.theirs || w.new != 0 || w.old == 0 || w.fetch != NONE { .None } else { .Some(Way { fetch: w.old, ..w }) },
+            .FetchWrite => {
+                if w.fetch == NONE { return .None }
+                if (w.theirs || w.new != 0) && m.slip != .CopyOverwrites { return .Some(Way { fetch: NONE, ..w }) }
+                .Some(Way { new: w.fetch, fetch: NONE, ..w })
+            }
+            .PushRead => if !(w.phase is .Ready | .Back) || !w.behind || w.push != NONE { .None } else { .Some(Way { push: w.new, behind: false, ..w }) },
+            .PushWrite => if w.push == NONE { .None } else { .Some(Way { old: w.push, push: NONE, ..w }) },
+            .Back => if !(w.phase is .Ready) { .None } else { .Some(Way { phase: .Back, fetch: NONE, ..w }) },
+            .WentBack => if !(w.phase is .Back) || ((w.behind || w.push != NONE) && m.slip != .RollBackEarly) { .None } else { .Some(Way { phase: .WentBack, push: NONE, behind: false, ..w }) },
+            .Cutover => if !(w.phase is .Ready) || w.fetch != NONE { .None } else { .Some(Way { phase: .Done, push: NONE, behind: false, ..w }) },
+        }
+    }
+    fn check(m: Self, w: Way, mut broken: Vec<verify.FailureId>) {
+        // What only the operator could have named may be missing after the end, see docs.
+        let missed = w.hidden && !w.theirs && w.new == 0
+        if (w.phase is .Ready) && seen(w) != w.last { broken.push(wrong("read")) }
+        if (w.phase is .Done) && w.new != w.last && !missed { broken.push(wrong("lost")) }
+        if (w.phase is .WentBack) && w.old != w.last { broken.push(wrong("not back")) }
+        if m.slip == .DeleteBeatsCopy && (w.phase is .Done) && w.last == 0 && w.old != 0 { broken.push(wrong("reached")) }
+        if m.slip == .LateRequestRefused && (w.phase is .Ready) && w.late != NONE { broken.push(wrong("reached")) }
+        if m.slip == .FetchedOnDemand && w.hidden && w.new != 0 && !w.theirs { broken.push(wrong("reached")) }
+    }
+}
+impl verify.Named<Turn> for Journey { fn action_name(_m: Self, t: Turn) -> str { "$t" } }
+priv fn wrong(move why: str) -> verify.FailureId { verify.FailureId.invariant("move", .Custom(why)) }
+
+priv fn way(slip: Slip) -> verify.Proof<Turn> { verify.spec<Journey, Way, Turn>(Journey { slip, writes: 4 }).try_explore(.{ name: "move", max_states: .Some(3_000_000) }).verdict }
+priv fn slips(slip: Slip, move why: str) -> verify.BreakVerdict { verify.breaks("$slip", way(slip), op: .Some("move"), kind: .Some(.Custom(why))) }
+
+test "model: a key on its way loses nothing" { way(.None).assert_proved() }
+test "model: every mistake of spike 7 is caught" {
+    verify.assert_all_break([
+        slips(.OldStoreStillWritable, "read"), slips(.DeleteLeavesNoMark, "read"), slips(.CopyOverwrites, "read"),
+        slips(.TrustEarlyCopy, "read"), slips(.NoFinalCompare, "lost"), slips(.RollBackEarly, "not back"),
+    ])
+}
+test "model: the search gets to the hard cases" {
+    verify.assert_all_break([slips(.DeleteBeatsCopy, "reached"), slips(.LateRequestRefused, "reached"), slips(.FetchedOnDemand, "reached")])
+}

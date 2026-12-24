@@ -1,0 +1,457 @@
+/// Moving here from MinIO or another S3 server, while clients go on. An `Actor` for `Role.Migrate`.
+///
+/// Every machine has one. The leader's does the work, the others hand it what they are asked.
+///
+/// ```text
+/// Copy ──freeze──► Final ──nothing differs──► Ready ──► Cutover ──► Done
+///                                               └──► Back ──► WentBack
+/// pass: save ─► buckets ─► for each: settings, compare both listings, hidden keys ─► rest
+/// key:  plan ─► copy, drop, tags, lock ─► next key
+/// ```
+///
+/// ## What keeps it from losing an object
+///
+/// 1. Nothing about progress is remembered. Every pass compares everything, so a crash costs only time.
+/// 2. Clients are let in only after a pass that began after the freeze and found nothing to do.
+/// 3. What clients of s0 write or delete always wins: imported versions have the owner `IMPORT`, every write here
+///    has a condition that the leader judges, and deletes leave marks while the bucket has the setting `migrate`.
+/// 4. A key that the old server doesn't list is asked for by name before its copy is dropped, because MinIO hides
+///    `a/b` when there is an object `a`.
+/// 5. Data is checked against the ETag of the old server, and against the blob store's checksum.
+///
+/// It does no I/O. Calls to the old server come out of `jobs`, and their results go into `finished`.
+namespace migrate
+
+/// Keys that are worked on at the same time. Each holds at most one chunk.
+priv const WINDOW: u64 = 16
+priv const PAGE: u32 = 1000
+/// Microseconds.
+priv const SECOND: u64 = 1_000_000
+/// An answer from inside s0 that takes longer isn't coming.
+priv const SILENT: u64 = 60_000_000
+/// How often a call to the old server is repeated.
+priv const TRIES: u32 = 5
+/// Problems that are kept word for word. The others are counted.
+priv const SHOWN: u64 = 100
+/// `who` of a question: the pass, the look at the saved state, the session, and nobody.
+priv const PASS: u64 = 0
+priv const LOOK: u64 = 1
+priv const SESSION: u64 = 2
+priv const NOBODY: u64 = 3
+
+/// Planted mistakes, for tests only.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Copies over whatever is there.
+    CopyOverwrites
+    /// Leaves out the setting that makes deletes leave marks.
+    NoMarks
+    /// A pass from before the freeze counts.
+    TrustEarlyCopy
+    /// Lets clients in without comparing at all.
+    NoFinalCompare
+    /// Calls the way back done without a last look.
+    RollBackEarly
+    /// Believes the old server's listing.
+    TrustListing
+}
+
+/// A call to the old server, for a thread that may wait. `Done` brings back the answer.
+pub struct Job { pub id: u64, pub call: base.HttpCall }
+pub struct Done { pub id: u64, pub reply: Result<base.HttpReply, base.Unreachable> }
+pub fn work(j: Job) -> Done needs { base.Outbound } { Done { id: j.id, reply: try { base.Outbound.call(j.call)? } } }
+
+priv enum What { Old { w: Want }, Meta { r: base.MetaReq }, Blob }
+/// A question that is open. With `due`, it waits to be asked again.
+priv struct Ask { who: u64, what: What, since: u64, due: Option<u64>, tries: u32 }
+
+/// Why work on a key ended early.
+priv enum Stop {
+    /// The next pass may have more luck.
+    Later { why: str }
+    /// Something changed meanwhile. The next pass looks again.
+    Moved
+    /// It can't move as it is.
+    Never { why: str }
+}
+priv fn never(why: str) -> Stop { Stop.Never { why: why.clone() } }
+priv fn later(why: str) -> Stop { Stop.Later { why: why.clone() } }
+
+priv enum Kind { Compare, Late, Push, Cut, Check }
+priv enum Stage {
+    Rest
+    /// Saves, and learns the place in the log where the pass begins.
+    Save
+    Hidden
+    Names
+    /// The settings of one bucket.
+    Locks
+    Here
+    Empty
+    Create
+    Set
+    Merge
+}
+
+/// One side of the comparison: the rows that are here, from `at` on.
+priv struct Side { at: u64, done: bool, asked: bool, next: str, next_key: Vec<u8>, next_id: str }
+priv fn no_side() -> Side { Side { at: 0, done: false, asked: false, next: "", next_key: [], next_id: "" } }
+
+priv struct Pass {
+    kind: Kind
+    began: u64
+    /// This pass began after the freeze.
+    frozen: bool
+    pos: u64
+    names: Vec<str>
+    name: str
+    /// The buckets that really move, once they are compared.
+    ours: Vec<str>
+    /// Hidden keys by bucket, and the lists of them that are still to be read.
+    hidden: Vec<(str, Vec<u8>)>
+    lists: Vec<str>
+    hidden_at: u64
+    /// The bucket at hand. `old_locks` is what the old server says.
+    b: Option<base.Bucket>
+    old_locks: bool
+    lock_doc: Vec<u8>
+    sets: Vec<str>
+    old: Side
+    olds: Vec<Row>
+    here: Side
+    heres: Vec<base.ListRow>
+    /// What it had to change, what went wrong for now, and what can't move.
+    acts: u64
+    faults: u64
+    stuck: u64
+    problems: Vec<str>
+    keys: u64
+    theirs: u64
+}
+priv fn no_pass(move kind: Kind) -> Pass {
+    Pass { kind, began: 0, frozen: false, pos: 0, names: [], name: "", ours: [], hidden: [], lists: [], hidden_at: 0, b: .None, old_locks: false, lock_doc: [], sets: [], old: no_side(), olds: [], here: no_side(), heres: [],
+        acts: 0, faults: 0, stuck: 0, problems: [], keys: 0, theirs: 0 }
+}
+
+/// Totals since this machine leads.
+@derive(Copy)
+priv struct Totals { passes: u64, copied: u64, bytes: u64, dropped: u64, unverified: u64, fetched: u64, pushed: u64 }
+
+pub struct Migrate {
+    me: base.Addr
+    ring: crypt.Ring
+    pub flaw: Flaw
+    /// Bytes of an object that one call brings. Smaller only in tests.
+    pub chunk: u64
+    pool: [u8; 32]
+    drawn: u64
+    last_id: u64
+    leads: bool
+    leader: u32
+    look_at: u64
+    session: u64
+    /// The confirmed state, and the one that is being saved.
+    saved: Option<Saved>
+    next: Option<Saved>
+    /// The saved state can't be read. Then nothing may be done about it by itself.
+    broken: str
+    asks: Map<u64, Ask>
+    jobs: Vec<Job>
+    /// Calls that change the old server and are still under way, also those that nobody waits for any more.
+    writes: Set<u64>
+    tasks: Map<u64, Task>
+    stage: Stage
+    /// The pass can go on, see `drive`.
+    go: bool
+    due: u64
+    pass: Pass
+    /// The pass before this one, for the status.
+    last: Pass
+    trouble: str
+    /// Commands that are answered when the state is saved.
+    waiting: Vec<(base.Addr, u64)>
+    /// A `migrate.check` that is under way.
+    trial: Option<(Server, base.Addr, u64)>
+    /// What was handed to the leader: who asked, their number, since when, and whether it was a command.
+    relays: Map<u64, (base.Addr, u64, u64, bool)>
+    n: Totals
+}
+
+pub fn Migrate.new(me: base.Addr, ring: crypt.Ring, random: [u8; 32]) -> Migrate {
+    Migrate { me, ring: ring.clone(), flaw: .None, chunk: CHUNK, pool: random, drawn: 0, last_id: 100, leads: false, leader: base.NO_NODE, look_at: 0, session: 0, saved: .None, next: .None, broken: "",
+        asks: Map.new(), jobs: [], writes: Set.new(), tasks: Map.new(), stage: .Rest, go: false, due: 0, pass: no_pass(.Compare), last: no_pass(.Compare), trouble: "", waiting: [], trial: .None, relays: Map.new(),
+        n: Totals { passes: 0, copied: 0, bytes: 0, dropped: 0, unverified: 0, fetched: 0, pushed: 0 } }
+}
+
+/// Calls to make. Any number may run at once, in any order.
+pub fn jobs(mut a: Migrate) -> Vec<Job> {
+    let out = std.mem.take(mut a.jobs)
+    for j in out { if j.call.head.method != "GET" && j.call.head.method != "HEAD" { let _ = a.writes.insert(j.id) } }
+    out
+}
+
+/// 32 bytes nobody can guess.
+priv fn draw(mut a: Migrate) -> [u8; 32] {
+    a.drawn += 1
+    std.crypto.hmac_sha256(a.pool, std.bytes.of_str("${a.drawn}"))
+}
+priv fn new_id(mut a: Migrate) -> u64 { a.last_id += 1; a.last_id }
+
+priv fn server(a: Migrate) -> Server {
+    if a.trial is .Some(t) { return t.0.clone() }
+    if a.saved is .Some(s) { return s.server.clone() }
+    Server { url: "", access: "", secret: "", aws_region: "" }
+}
+priv fn phase(a: Migrate) -> Option<Phase> { if a.saved is .Some(s) { .Some(s.phase) } else { .None } }
+priv fn accepts(a: Migrate) -> bool { if a.saved is .Some(s) { s.accept } else { false } }
+priv fn plain(a: Migrate) -> bool { if a.saved is .Some(s) { s.plain } else { false } }
+
+// ---- Questions
+
+priv fn ask_old(mut a: Migrate, who: u64, move w: Want, now: base.Now) -> u64 {
+    let id = new_id(mut a)
+    a.jobs.push(Job { id, call: call(server(a), w, now) })
+    a.asks.insert(id, Ask { who, what: .Old { w: move w }, since: now.mono, due: .None, tries: 0 })
+    id
+}
+priv fn ask_meta(mut a: Migrate, who: u64, r: base.MetaReq, now: base.Now, mut out: base.Out) -> u64 {
+    let id = new_id(mut a)
+    out.send(base.at(a.me.node, .Meta), id, .Background, .MetaReq { r: r.clone() })
+    a.asks.insert(id, Ask { who, what: .Meta { r: r.clone() }, since: now.mono, due: .None, tries: 0 })
+    id
+}
+priv fn commit(mut a: Migrate, who: u64, move change: base.Change, now: base.Now, mut out: base.Out) -> u64 {
+    // The number of the question makes it unique in this session, so asking again does it only once.
+    let req = base.ReqId { session: a.session, seq: a.last_id + 1, client: (0, 0) }
+    ask_meta(mut a, who, .Commit { req, docs: 0, change: move change }, now, mut out)
+}
+priv fn blob_ask(mut a: Migrate, who: u64, now: base.Now) -> u64 {
+    let id = new_id(mut a)
+    a.asks.insert(id, Ask { who, what: .Blob, since: now.mono, due: .None, tries: 0 })
+    id
+}
+priv fn blobs(a: Migrate) -> base.Addr { base.at_lane(a.me.node, .Blob, 0) }
+
+/// The answer to a call.
+pub fn finished(mut a: Migrate, now: base.Now, move d: Done, mut out: base.Out) {
+    let _ = a.writes.remove(d.id)
+    let .Some(k0) = a.asks.remove(d.id) else { return }
+    let k = move k0
+    let bad = match d.reply { .Ok(r) => r.status >= 500 || r.status == 429, .Err(_) => true }
+    if bad && k.tries < TRIES {
+        k.due = .Some(now.mono + (SECOND / 2 << k.tries.to_u64()))
+        k.tries += 1
+        a.asks.insert(d.id, move k)
+        return
+    }
+    let why = match d.reply { .Err(u) => "the old server doesn't answer: ${u.why}", .Ok(r) => "the old server answers ${r.status}: ${refusal(r)}" }
+    if bad { a.trouble = why.clone() }
+    let got: Got = match move d.reply { .Ok(r) => if bad { .Lost { why } } else { .Old { r: move r } }, .Err(_) => .Lost { why } }
+    dispatch(mut a, k.who, d.id, got, now, mut out)
+    drive(mut a, now, mut out)
+}
+
+priv enum Got {
+    Old { r: base.HttpReply }
+    /// Nobody answered.
+    Lost { why: str }
+    Meta { r: base.MetaRsp }
+    Blob { r: base.BlobRsp }
+}
+
+priv fn dispatch(mut a: Migrate, who: u64, id: u64, got: Got, now: base.Now, mut out: base.Out) {
+    match who {
+        PASS => on_pass(mut a, got, now, mut out),
+        LOOK => looked(mut a, got, now),
+        SESSION => { if got is .Meta { r } && r is .Session { n } { a.session = n } }
+        NOBODY => {}
+        _ => {
+            let .Some(t0) = a.tasks.remove(who) else { return }
+            let t = move t0
+            // An open blob answers more than once.
+            if a.asks.get_view(id) is .None { t.asks.retain { x => x != id } }
+            let went: Result<(), Stop> = try { on_task(mut a, who, mut t, id, got, now, mut out)? }
+            settle(mut a, who, move t, went, mut out)
+        }
+    }
+}
+
+/// Puts a task back, or ends it.
+priv fn settle(mut a: Migrate, id: u64, move t: Task, went: Result<(), Stop>, mut out: base.Out) {
+    if went is .Ok(_) && !t.done { a.tasks.insert(id, move t); return }
+    let fault: Option<base.Fault> = .None
+    if went is .Err(s) {
+        t.done = true
+        fault = .Some(base.Fault.Busy)
+        for x in t.asks { drop_ask(mut a, x, mut out) }
+        // A client that asked is told now. Only the pass keeps books.
+        if t.waiters.is_empty() {
+            match s {
+                .Later { why } => { a.pass.faults += 1; a.trouble = why.clone() }
+                .Moved => { a.pass.faults += 1 }
+                .Never { why } => problem(mut a, "${t.bucket.name}/${std.text.from_utf8_lossy(t.key)}: $why"),
+            }
+        } else if s is .Never { why } { a.trouble = "${t.bucket.name}/${std.text.from_utf8_lossy(t.key)}: $why" }
+    }
+    for w in t.waiters { out.reply(w.0, w.1, .Fetched { found: t.found, fault: fault.clone() }) }
+    a.go = true
+}
+priv fn drop_ask(mut a: Migrate, id: u64, mut out: base.Out) {
+    if a.asks.remove(id) is .Some(k) && k.what is .Blob { out.send(blobs(a), id, .Upload, .BlobReq { r: .Cancel }) }
+}
+priv fn problem(mut a: Migrate, text: str) {
+    a.pass.stuck += 1
+    if a.pass.problems.len() < SHOWN { a.pass.problems.push(text.clone()) }
+}
+
+// ---- Who leads
+
+priv fn looked(mut a: Migrate, got: Got, now: base.Now) {
+    let .Meta { r } = got else { return }
+    match r {
+        .Docs { docs, .. } => {
+            a.look_at = now.mono + 5 * SECOND
+            if a.leads { return }
+            a.leads = true
+            a.leader = a.me.node
+            a.broken = ""
+            a.saved = .None
+            if !docs.is_empty() {
+                match crypt.open_doc(a.ring, SPACE, NAME, docs[0].body) {
+                    .Ok(d) => { a.saved = try { .Some(Saved.decode(d)?) } catch { std.Malformed { .. } => .None } }
+                    .Err(_) => {}
+                }
+                if a.saved.is_none() { a.broken = "the saved state of the move can't be read. Is the encryption key of s0 missing?" }
+            }
+            rest(mut a, now, 0)
+        }
+        .Failed { fault } => {
+            if fault is .NotLeader { hint } { step_down(mut a, hint) }
+            a.look_at = now.mono + SECOND
+        }
+        _ => {}
+    }
+}
+/// Another machine leads. It finds out by itself what is left to do.
+priv fn step_down(mut a: Migrate, hint: u32) {
+    a.leader = hint
+    if !a.leads { return }
+    a.leads = false
+    a.session = 0
+    a.saved = .None
+    a.next = .None
+    a.trial = .None
+    a.asks = Map.new()
+    a.jobs = []
+    a.tasks = Map.new()
+    a.waiting = []
+    a.stage = .Rest
+    a.pass = no_pass(.Compare)
+}
+priv fn rest(mut a: Migrate, now: base.Now, pause: u64) {
+    a.stage = .Rest
+    a.due = now.mono + pause
+}
+
+impl base.Actor for Migrate {
+    fn on_mail(mut a: Migrate, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        match m.msg {
+            .MetaRsp { r } => on_meta(mut a, m.id, r, now, mut out),
+            .BlobRsp { r } => {
+                let .Some(k) = a.asks.get_view(m.id) else { return }
+                let who = k.who
+                // Room and data can come many times. Everything else is the end.
+                if r is .Room { .. } { touch(mut a, m.id, now) } else if r is .Data { last, .. } && !last { touch(mut a, m.id, now) } else { let _ = a.asks.remove(m.id) }
+                dispatch(mut a, who, m.id, .Blob { r: r.clone() }, now, mut out)
+            }
+            .Fetch { bucket: b, key } => {
+                if a.leads { fetch(mut a, m.from, m.id, b, key, now, mut out) }
+                else { relay(mut a, m, false, now, mut out) }
+            }
+            .AdminReq { r } => { if a.leads { command(mut a, m.from, m.id, r, now, mut out) } else { relay(mut a, m, true, now, mut out) } }
+            .Fetched { .. } | .AdminRsp { .. } => { if a.relays.remove(m.id) is .Some(w) { out.reply(w.0, w.1, m.msg.clone()) } }
+            _ => {}
+        }
+        drive(mut a, now, mut out)
+    }
+
+    fn on_time(mut a: Migrate, now: base.Now, mut out: base.Out) {
+        if now.mono >= a.look_at {
+            a.look_at = now.mono + SILENT
+            let _ = ask_meta(mut a, LOOK, .GetDoc { space: SPACE, name: NAME }, now, mut out)
+        }
+        sweep(mut a, now, mut out)
+        if !a.leads { return }
+        if a.session == 0 {
+            // The second half of the lanes, so that no S3 gateway has the same one.
+            if !waits_for(a, SESSION) { let _ = ask_meta(mut a, SESSION, .OpenSession { node: a.me.node, lane: 0x30000000 }, now, mut out) }
+            return
+        }
+        // A write from an earlier pass must not land on top of a newer one.
+        if a.stage is .Rest && now.mono >= a.due && a.writes.is_empty() { begin(mut a, now, mut out) }
+        drive(mut a, now, mut out)
+    }
+}
+priv fn waits_for(a: Migrate, who: u64) -> bool { for x in a.asks.keys_view() { let .Some(k) = a.asks.get_view(x) else { continue }; if k.who == who { return true } }; false }
+priv fn touch(mut a: Migrate, id: u64, now: base.Now) { if a.asks.remove(id) is .Some(k0) { let k = move k0; k.since = now.mono; a.asks.insert(id, move k) } }
+
+priv fn relay(mut a: Migrate, m: base.Mail, admin: bool, now: base.Now, mut out: base.Out) {
+    // Only one step, or two machines that take each other for the leader would play ball.
+    if m.from.role is .Migrate || a.leader == base.NO_NODE || a.leader == a.me.node { return no_answer(m.from, m.id, admin, mut out) }
+    let id = new_id(mut a)
+    a.relays.insert(id, (m.from, m.id, now.mono, admin))
+    out.send(base.at(a.leader, .Migrate), id, .Read, m.msg.clone())
+}
+priv fn no_answer(to: base.Addr, id: u64, admin: bool, mut out: base.Out) {
+    if admin { out.reply(to, id, .AdminRsp { r: refused(503, "No machine leads right now. Try again in a moment.") }) } else { out.reply(to, id, .Fetched { found: false, fault: .Some(.Busy) }) }
+}
+
+/// Repeats what is due, and gives up on what never comes.
+priv fn sweep(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    let again: Vec<u64> = []
+    let lost: Vec<u64> = []
+    for id in a.asks.keys_view() { let .Some(k) = a.asks.get_view(id) else { continue }
+        if k.due is .Some(t) { if now.mono >= t { again.push(id) } }
+        // The thread that calls the old server has its own limit.
+        else if !(k.what is .Old { .. }) && now.mono - k.since > SILENT { lost.push(id) }
+    }
+    for id in again {
+        let .Some(k0) = a.asks.remove(id) else { continue }
+        let k = move k0
+        k.due = .None
+        k.since = now.mono
+        match k.what {
+            .Old { w } => a.jobs.push(Job { id, call: call(server(a), w, now) }),
+            .Meta { r } => out.send(base.at(a.me.node, .Meta), id, .Background, .MetaReq { r: r.clone() }),
+            .Blob => {}
+        }
+        a.asks.insert(id, move k)
+    }
+    for id in lost {
+        let .Some(k) = a.asks.get_view(id) else { continue }
+        let who = k.who
+        if who == LOOK { a.look_at = now.mono }
+        drop_ask(mut a, id, mut out)
+        dispatch(mut a, who, id, .Lost { why: "s0 itself doesn't answer" }, now, mut out)
+    }
+    let old: Vec<u64> = []
+    for id in a.relays.keys_view() { let .Some(w) = a.relays.get_view(id) else { continue }; if now.mono - w.2 > SILENT { old.push(id) } }
+    for id in old { if a.relays.remove(id) is .Some(w) { no_answer(w.0, w.1, w.3, mut out) } }
+}
+
+priv fn on_meta(mut a: Migrate, id: u64, r: base.MetaRsp, now: base.Now, mut out: base.Out) {
+    if r is .Early { .. } { return }
+    let .Some(k0) = a.asks.remove(id) else { return }
+    let k = move k0
+    if r is .Failed { fault } {
+        match fault {
+            // It may have happened. The same number again does it only once.
+            .Unknown | .Busy => { k.due = .Some(now.mono + SECOND / 5); a.asks.insert(id, move k); return }
+            .NotLeader { hint } if k.who != LOOK => { step_down(mut a, hint); a.look_at = now.mono + SECOND; return }
+            .Fenced => a.session = 0,
+            _ => {}
+        }
+    }
+    dispatch(mut a, k.who, id, .Meta { r: r.clone() }, now, mut out)
+}

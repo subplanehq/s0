@@ -17,6 +17,8 @@ priv fn grow(mut t: Town, n: u64, disks: u32) {
     let secret = t.token(n - t.boxes.len())
     assert secret.len() == 32
     while t.boxes.len() < n { let _ = t.arrive("m${t.boxes.len() + 1}", disks, 1 << 40, secret) }
+    // `calm` could be over before the first one has joined.
+    for _ in 0..60 { t.wait(500); if up(t.state()) == n { break } }
     calm(mut t)
 }
 
@@ -374,6 +376,19 @@ test "the answer to a restore waits until the promise is on disk" {
     a.seal_saved()
     base.Actor.on_time(mut a, now, mut out)
     assert out.mail.any({ m => m.to.node == 9 && m.id == 256 && (m.msg is .Control { m: .Sealed { generation: 0, .. } }) }) && a.take_seal().is_none()
+}
+
+test "status says so when the log has no copy apart from its own disks" {
+    for disks in [1u32, 2] {
+        let t = Town.new(16, disks, [], .None)
+        t.wait(3000)
+        grow(mut t, 4, disks)
+        assert t.state().voters.len() == 3
+        assert !t.run("status", []).json.contains("no copy apart")
+        for i in 0..4u64 { if !t.votes(i) { t.boxes[i].up = false } }
+        t.wait(15_000)
+        assert t.run("status", []).json.contains("no copy apart") == (disks == 1)
+    }
 }
 
 test "news of a restored cluster stops the old one before anyone else hears it" {
