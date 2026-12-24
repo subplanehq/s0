@@ -56,7 +56,8 @@ priv fn signatures_bind(m: Mistake) -> verify.Proof<()> {
         let h = request(["GET", "PUT"][t.pick(2)], "/b/${escaped(some_name(mut t), false)}", query, [("host", "h"), ("x-amz-meta-n", some_name(mut t).trim().clone())], 0)
         let seen = blind(h, m)
         sign(mut seen, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }, EMPTY_SHA, at_time(THEN))
-        if !(authenticate(d, seen, at_time(THEN)) is .Ok(_)) { return false }
+        let known = Memo.new()
+        if !(known.authenticate(d, seen, at_time(THEN)) is .Ok(_)) { return false }
         let auth_line = seen.header("authorization") ?? ""
         let full = h.clone()
         full.headers.retain { a => a.0 == "x-amz-meta-n" }
@@ -74,7 +75,7 @@ priv fn signatures_bind(m: Mistake) -> verify.Proof<()> {
                 for i in 0..bad.headers.len() { if bad.headers[i].0 == "authorization" { bad.headers[i].1 = "${auth_line[..at]}$digit${auth_line[at + 1..]}" } }
             }
         }
-        authenticate(d, blind(bad, m), at_time(THEN)) is .Err(_)
+        known.authenticate(d, blind(bad, m), at_time(THEN)) is .Err(_)
     }
 }
 test "one change anywhere breaks a signature" {
@@ -82,6 +83,8 @@ test "one change anywhere breaks a signature" {
     verify.breaks("query not signed", signatures_bind(.SkipsQuery), .{}).assert_caught()
     verify.breaks("extra headers not signed", signatures_bind(.SkipsHeaders), .{}).assert_caught()
 }
+
+priv fn shown(r: Result<base.Identity, base.Fault>) -> str { match r { .Ok(w) => "${w.user} ${w.access} ${w.root}", .Err(f) => f.code() } }
 
 test "spoiled requests get an answer, and never another name" {
     let d = example_directory()
@@ -99,7 +102,11 @@ test "spoiled requests get an answer, and never another name" {
                 h.headers[i].1 = spoil_text(mut t, h.headers[i].1)
             }
         }
-        if authenticate(d, h, at_time(THEN)) is .Ok(who) { (who.user == "ann" || who.user.is_empty()) && !who.root } else { true }
+        let known = Memo.new()
+        for x in [signed.clone(), linked.clone()] { if !(known.authenticate(d, x, at_time(THEN)) is .Ok(_)) { return false } }
+        let got = known.authenticate(d, h, at_time(THEN))
+        if shown(got) != shown(authenticate(d, h, at_time(THEN))) { return false }
+        if got is .Ok(who) { (who.user == "ann" || who.user.is_empty()) && !who.root } else { true }
     }
 }
 
@@ -268,24 +275,26 @@ test "F-SIG-UNSIGNED-TRAILER: unsigned chunks still need a signed request" {
 }
 
 test "F-ANON-LIST-FALLBACK: every kind of listing obeys RestrictPublicBuckets" {
+    let m = Memo.new()
     let open = one("Allow", "s3:*", "*", EVERYONE)
     let shut = "<PublicAccessBlockConfiguration><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>"
     for op in [base.S3Op.ListObjects, base.S3Op.ListObjectsV2, base.S3Op.ListObjectVersions, base.S3Op.ListMultipartUploads, base.S3Op.GetObject] {
         let r = ask_of(op, [], [])
         r.who = base.Identity.nobody()
-        assert permit(Directory.empty(), r, .Some(bucket_with(open, "")), [], NOW)
-        assert !permit(Directory.empty(), r, .Some(bucket_with(open, shut)), [], NOW)
+        assert permit(mut m, r, .Some(bucket_with(open, "")), [], NOW)
+        assert !permit(mut m, r, .Some(bucket_with(open, shut)), [], NOW)
     }
 }
 
 test "F-UPLOADPARTCOPY-CROSS: a copy needs the right to read its source" {
+    let m = Memo.new()
     let writer = person("ann", [one("Allow", "s3:PutObject", "*", ""), one("Allow", "s3:GetObject", "arn:aws:s3:::mine/*", "")])
     for op in [base.S3Op.CopyObject, base.S3Op.UploadPartCopy] {
         let r = ask_of(op, [], [])
         r.who = writer.clone()
-        assert permit(Directory.empty(), r, .None, [], NOW)
-        assert permit_source(Directory.empty(), r, "mine", b"k".to_vec(), .None, .None, [], NOW)
-        assert !permit_source(Directory.empty(), r, "theirs", b"k".to_vec(), .None, .None, [], NOW)
-        assert !permit_source(Directory.empty(), r, "mine", b"k".to_vec(), .Some("v1"), .None, [], NOW)
+        assert permit(mut m, r, .None, [], NOW)
+        assert permit_source(mut m, r, "mine", b"k".to_vec(), .None, .None, [], NOW)
+        assert !permit_source(mut m, r, "theirs", b"k".to_vec(), .None, .None, [], NOW)
+        assert !permit_source(mut m, r, "mine", b"k".to_vec(), .Some("v1"), .None, [], NOW)
     }
 }

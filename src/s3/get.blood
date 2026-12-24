@@ -6,19 +6,17 @@ priv enum Fetch {
     Blob { blob: base.BlobRef, off: u64, len: u64, crc: Option<u32> }
 }
 
-priv fn plan(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
+priv fn plan(move body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
     let out: Vec<Fetch> = []
-    let at: u64 = 0
     let left = len
     let skip = from
-    for e in body {
+    for e in move body {
         let n = e.len()
-        at += n
         if skip >= n { skip -= n; continue }
         let take = std.num.min(n - skip, left)
         if take == 0 { break }
-        match e {
-            .Inline { data } => out.push(.Here { data: data.slice(skip, skip + take) }),
+        match move e {
+            .Inline { data } => out.push(.Here { data: if take == n { move data } else { data[skip..skip + take].to_vec() } }),
             .Packed { pack, off, crc, .. } => out.push(.Blob { blob: pack, off: off + skip, len: take, crc: if take == n { .Some(crc) } else { .None } }),
             .Whole { blob } => out.push(.Blob { blob, off: skip, len: take, crc: .None }),
         }
@@ -52,13 +50,13 @@ priv fn no_down() -> Down {
     Down { legs: [], leg: 0, envelope: [], head: .None, fetch: [], next: 0, cur: 0, coming: 0, later: 0, crc: 0, unsent: 0, open: .None, status: 200, headers: [], length: 0, given: 0 }
 }
 
-priv fn aim(a: S3, mut d: Down, x: base.Object, h: base.Head, from: u64, len: u64) fails { base.Fault } {
+priv fn aim(a: S3, mut d: Down, move x: base.Object, h: base.Head, from: u64, len: u64) fails { base.Fault } {
     let whole = x.crypt.is_empty() || x.parts.is_empty()
     let opener = crypt.open(a.ring, x.crypt, h, x.size, if whole { from } else { 0 }, if whole { len } else { 0 })?
     if len == 0 { return }
     if whole {
         let (s_from, s_len) = opener.span()
-        d.fetch = plan(x.body, s_from, s_len)
+        d.fetch = plan(move x.body, s_from, s_len)
         d.open = .Some(move opener)
         if d.fetch.is_empty() { fail .Damaged }
         return
@@ -90,12 +88,12 @@ priv fn aim(a: S3, mut d: Down, x: base.Object, h: base.Head, from: u64, len: u6
 }
 
 priv fn next_leg(a: S3, mut d: Down) fails { base.Fault } {
-    let l = d.legs[d.leg].clone()
+    let l = std.mem.replace(mut d.legs[d.leg], Leg { envelope: [], size: 0, off: 0, len: 0, body: [] })
     let .Some(h) = d.head else { fail base.s3("InternalError") }
     let opener = crypt.open_part(a.ring, d.envelope, l.envelope, h, l.size, l.off, l.len)?
     let (from, len) = opener.span()
     d.leg += 1
-    d.fetch = plan(l.body, from, len)
+    d.fetch = plan(move l.body, from, len)
     d.next = 0
     d.open = .Some(move opener)
     if d.fetch.is_empty() { fail .Damaged }
@@ -104,8 +102,9 @@ priv fn next_leg(a: S3, mut d: Down) fails { base.Fault } {
 priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = [("etag", "\"${x.etag}\""), ("last-modified", http_date(x.modified_ms)), ("accept-ranges", "bytes")]
     let typed = false
+    let asked = o.r.args.any { q => q.0.starts_with("response-") }
     for s in x.headers {
-        if o.r.arg("response-${s.0}").is_some() { continue }
+        if asked && o.r.arg("response-${s.0}").is_some() { continue }
         if s.0 == "content-type" { typed = true }
         h.push(s.clone())
     }
@@ -127,11 +126,11 @@ priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
     h
 }
 
-priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
+priv fn send_object(mut a: S3, mut o: Op, move x: base.Object, latest: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
     if x.deleted {
         let h: Vec<(str, str)> = [("x-amz-delete-marker", "true"), ("x-amz-version-id", x.vid.clone())]
         if o.r.vid.is_some() { h.push(("last-modified", http_date(x.modified_ms))) }
-        let e = base.error_answer(if o.r.vid.is_some() { base.s3("MethodNotAllowed") } else { base.s3("NoSuchKey") }, o.raw.path, o.r.token)
+        let e = base.error_answer(if o.r.vid.is_some() { base.s3("MethodNotAllowed") } else { base.s3("NoSuchKey") }, raw(o).path, o.r.token)
         h.append_move(move e.headers)
         return reply(mut a, mut o, base.Answer { status: e.status, headers: move h, body: move e.body }, mut out)
     }
@@ -150,7 +149,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: bas
     let from: u64 = 0
     let len = x.size
     let status: u32 = 200
-    let sums_wanted = (o.r.head.header("x-amz-checksum-mode") ?? "") == "ENABLED"
+    let sums_wanted = if auth.seen(o.r.head, "x-amz-checksum-mode") is .Some(v) { v == "ENABLED" } else { false }
     if o.r.arg("partNumber") is .Some(_) {
         if o.r.head.header("range").is_some() { fail refuse("InvalidRequest", "Cannot specify both Range header and partNumber query parameter") }
         let n = part_number(o)?.to_u64()
@@ -178,7 +177,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: bas
             .Whole => {}
             .Part { from: f, len: n } => { from = f; len = n; status = 206 }
             .Outside => {
-                let e = base.error_answer(refuse("InvalidRange", "The requested range is not satisfiable"), o.raw.path, o.r.token)
+                let e = base.error_answer(refuse("InvalidRange", "The requested range is not satisfiable"), raw(o).path, o.r.token)
                 e.headers.push(("content-range", "bytes */${x.size}"))
                 return reply(mut a, mut o, e, mut out)
             }
@@ -191,9 +190,9 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: bas
     d.status = status
     d.headers = move h
     d.length = len
-    aim(a, mut d, x, o.r.head, from, if o.r.op is .HeadObject { 0 } else { len })?
+    aim(a, mut d, move x, o.r.head, from, if o.r.op is .HeadObject { 0 } else { len })?
     if o.r.op is .HeadObject {
-        out.reply(o.http, o.id, .HttpAct { a: .Answer { status, headers: all_headers(o, d.headers), length: .Some(len), body: [], last: true } })
+        out.reply(o.http, o.id, .HttpAct { a: .Answer { status, headers: all_headers(o, move d.headers), length: .Some(len), body: [], last: true } })
         o.done = true
         return
     }
@@ -219,11 +218,13 @@ priv fn waiting(o: Op) -> u64 { if o.stage == Stage.Copy { o.up.buf.len() } else
 priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
     while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && waiting(o) < WINDOW {
         let i = o.down.next
-        match o.down.fetch[i].clone() {
-            .Here { data } => {
-                o.down.next += 1
-                opened(mut a, mut o, data, now, mut out)?
-            }
+        if o.down.fetch[i] is .Here { .. } {
+            o.down.next += 1
+            match std.mem.replace(mut o.down.fetch[i], .Here { data: [] }) { .Here { data } => opened(mut a, mut o, move data, now, mut out)?, _ => {} }
+            continue
+        }
+        match o.down.fetch[i] {
+            .Here { .. } => {}
             .Blob { blob, off, len, .. } => {
                 let id = new_piece(mut a, mut o)
                 let room = std.num.min(WINDOW - waiting(o), len)
@@ -283,7 +284,7 @@ priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, now: base.No
     if o.started { out.reply(o.http, o.id, .HttpAct { a: .Body { data: move plain, last } }) }
     else {
         o.started = true
-        out.reply(o.http, o.id, .HttpAct { a: .Answer { status: o.down.status, headers: all_headers(o, o.down.headers), length: .Some(o.down.length), body: move plain, last } })
+        out.reply(o.http, o.id, .HttpAct { a: .Answer { status: o.down.status, headers: all_headers(o, std.mem.take(mut o.down.headers)), length: .Some(o.down.length), body: move plain, last } })
     }
     if last { o.done = true }
 }

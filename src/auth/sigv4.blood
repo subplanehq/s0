@@ -6,19 +6,20 @@ priv const EMPTY_SHA: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca49
 priv const SKEW_MS: u64 = 900_000
 priv const MAX_EXPIRES_S: u64 = 604_800
 
+/// Points into the request it was read from.
 priv struct Claim {
-    access: str
-    scope: str
-    date: str
-    aws_region: str
-    service: str
-    signed: Vec<str>
-    signed_text: str
-    sig: str
+    credential: view str
+    access: view str
+    scope: view str
+    date: view str
+    aws_region: view str
+    service: view str
+    signed: view str
+    sig: view str
     stamp: str
     at_ms: u64
-    payload: str
-    token: str
+    payload: view str
+    token: view str
     presigned: bool
     expires_s: u64
 }
@@ -59,31 +60,35 @@ priv fn unescape_bytes(s: str, plus: bool) -> Vec<u8> fails { base.Fault } {
     out
 }
 
+priv fn is_plain(c: u8, slash: bool) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slash && c == '/') }
+
 priv fn escape(mut out: std.bytes.Bytes, d: [u8], slash: bool) {
-    for c in d {
-        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slash && c == '/') { out.push_byte(c) }
-        else {
-            out.push_byte('%')
-            out.push_byte(std.enc.hex_digit_upper(c.to_u64() / 16))
-            out.push_byte(std.enc.hex_digit_upper(c.to_u64() % 16))
-        }
+    let done: u64 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        if is_plain(c, slash) { continue }
+        out.push_bytes(d[done..i])
+        out.push_byte('%')
+        out.push_byte(std.enc.hex_digit_upper(c.to_u64() / 16))
+        out.push_byte(std.enc.hex_digit_upper(c.to_u64() % 16))
+        done = i + 1
     }
+    out.push_bytes(d[done..])
 }
 
-priv fn one_arg(args: Vec<(str, str)>, name: str) -> str fails { base.Fault } {
-    let got: Option<str> = .None
-    for a in args {
-        if a.0 == name {
+priv fn one_arg(args: Vec<(str, str)>, name: str) -> view str from { args } fails { base.Fault } {
+    let got: Option<u64> = .None
+    for i in 0..args.len() {
+        if args[i].0 == name {
             if got.is_some() { fail bad("AuthorizationQueryParametersError", "$name is there twice") }
-            got = .Some(a.1.clone())
+            got = .Some(i)
         }
     }
-    got ?? ""
+    if got is .Some(i) { args[i].1 } else { "" }
 }
 
 /// Any sign of an attempt to authenticate that isn't Signature V4 fails: it must never fall back to anonymous.
-priv fn read_claim(h: base.Head) -> Option<Claim> fails { base.Fault } {
-    let args = query_args(h.query)?
+priv fn read_claim(h: base.Head, args: Vec<(str, str)>) -> Option<Claim> from { h, args } fails { base.Fault } {
     let in_query = false
     for a in args {
         if a.0 == "X-Amz-Algorithm" || a.0 == "X-Amz-Credential" || a.0 == "X-Amz-Signature" { in_query = true }
@@ -93,58 +98,65 @@ priv fn read_claim(h: base.Head) -> Option<Claim> fails { base.Fault } {
     for x in h.headers { if x.0 == "authorization" { headers += 1 } }
     if headers + (if in_query { 1 } else { 0 }) > 1 { fail bad("InvalidArgument", "Only one auth mechanism allowed") }
     if in_query { return .Some(claim_from_query(h, args)?) }
-    let .Some(a) = h.header("authorization") else { return .None }
+    let .Some(a) = seen(h, "authorization") else { return .None }
     .Some(claim_from_header(h, a)?)
 }
 
-priv fn claim_from_header(h: base.Head, a: str) -> Claim fails { base.Fault } {
+priv fn claim_from_header(h: base.Head, a: view str) -> Claim from { h, a } fails { base.Fault } {
     if !a.starts_with("AWS4-HMAC-SHA256 ") { fail bad("InvalidRequest", "The authorization mechanism you have provided is not supported. Please use AWS4-HMAC-SHA256.") }
-    let credential = ""
-    let signed = ""
-    let sig = ""
-    let rest = a[ALGORITHM.len()..].clone()
-    for piece in rest.split(",") {
-        let p = piece.trim()
-        let eq = p.find("=") ?? 0
-        let slot = p[..eq].clone()
-        let value: str = if eq > 0 { p[eq + 1..].clone() } else { "" }
-        match slot {
-            "Credential" if credential.is_empty() => { credential = move value }
-            "SignedHeaders" if signed.is_empty() => { signed = move value }
-            "Signature" if sig.is_empty() => { sig = move value }
-            _ => fail bad("AuthorizationHeaderMalformed", "The authorization header is malformed"),
-        }
+    let credential: view str = ""
+    let signed: view str = ""
+    let sig: view str = ""
+    let at = ALGORITHM.len()
+    while at <= a.len() {
+        let end = std.text.find_byte_in(a, at, a.len(), ',')
+        let p: view str = a[at..end]
+        at = end + 1
+        let from: u64 = 0
+        while from < p.len() && std.text.is_ascii_space(p.byte(from)) { from += 1 }
+        let eq = std.text.find_byte_in(p, from, p.len(), '=')
+        let slot: view str = if eq == p.len() { "" } else { p[from..eq] }
+        let to = p.len()
+        while to > eq && std.text.is_ascii_space(p.byte(to - 1)) { to -= 1 }
+        let value: view str = if eq < to { p[eq + 1..to] } else { "" }
+        if slot == "Credential" && credential.is_empty() { credential = value }
+        else if slot == "SignedHeaders" && signed.is_empty() { signed = value }
+        else if slot == "Signature" && sig.is_empty() { sig = value }
+        else { fail bad("AuthorizationHeaderMalformed", "The authorization header is malformed") }
     }
     let stamp = ""
     let at_ms: u64 = 0
-    if h.header("x-amz-date") is .Some(d) {
+    if seen(h, "x-amz-date") is .Some(d) {
         at_ms = stamp_ms(d) ?? (fail bad("AccessDenied", "x-amz-date must look like 20130524T000000Z"))
-        stamp = d.clone()
+        stamp = d.to_owned()
     } else {
-        let .Some(d) = h.header("date") else { fail bad("AccessDenied", "AWS authentication requires a valid Date or x-amz-date header") }
+        let .Some(d) = seen(h, "date") else { fail bad("AccessDenied", "AWS authentication requires a valid Date or x-amz-date header") }
         at_ms = any_date_ms(d) ?? (fail bad("AccessDenied", "AWS authentication requires a valid Date or x-amz-date header"))
         stamp = stamp_text(at_ms)
     }
-    let payload = h.header("x-amz-content-sha256") ?? ""
-    let token = h.header("x-amz-security-token") ?? ""
-    claim_of(credential, signed, sig, stamp, at_ms, payload, token, false, 0)?
+    let payload: view str = seen(h, "x-amz-content-sha256") ?? ""
+    let token: view str = seen(h, "x-amz-security-token") ?? ""
+    claim_of(credential, signed, sig, move stamp, at_ms, payload, token, false, 0)?
 }
 
-priv fn claim_from_query(h: base.Head, args: Vec<(str, str)>) -> Claim fails { base.Fault } {
+priv fn claim_from_query(h: base.Head, args: Vec<(str, str)>) -> Claim from { h, args } fails { base.Fault } {
     let code = "AuthorizationQueryParametersError"
     if one_arg(args, "X-Amz-Algorithm")? != ALGORITHM { fail bad(code, "X-Amz-Algorithm only supports AWS4-HMAC-SHA256") }
-    let stamp = one_arg(args, "X-Amz-Date")?
+    let stamp = one_arg(args, "X-Amz-Date")?.to_owned()
     let at_ms = stamp_ms(stamp) ?? (fail bad(code, "X-Amz-Date must look like 20130524T000000Z"))
     let lasts = one_arg(args, "X-Amz-Expires")?
     if lasts.starts_with("-") && number(lasts[1..]).is_some() { fail bad("AccessDenied", "Request has expired") }
     let expires = number(lasts) ?? (fail bad(code, "X-Amz-Expires must be a number"))
     if expires < 1 || expires > MAX_EXPIRES_S { fail bad(code, "X-Amz-Expires must be between 1 second and 7 days") }
-    let payload = one_arg(args, "X-Amz-Content-Sha256")?
-    if h.header("x-amz-content-sha256") is .Some(x) { payload = x.clone() }
-    if payload.is_empty() { payload = UNSIGNED }
-    if h.header("x-amz-security-token").is_some() { fail bad(code, "The security token belongs in the query") }
-    claim_of(one_arg(args, "X-Amz-Credential")?, one_arg(args, "X-Amz-SignedHeaders")?, one_arg(args, "X-Amz-Signature")?, stamp, at_ms, payload,
-        one_arg(args, "X-Amz-Security-Token")?, true, expires)?
+    let asked: view str = one_arg(args, "X-Amz-Content-Sha256")?
+    let said: view str = seen(h, "x-amz-content-sha256") ?? asked
+    let payload: view str = if said.is_empty() { "UNSIGNED-PAYLOAD" } else { said }
+    if seen(h, "x-amz-security-token").is_some() { fail bad(code, "The security token belongs in the query") }
+    let credential: view str = one_arg(args, "X-Amz-Credential")?
+    let signed: view str = one_arg(args, "X-Amz-SignedHeaders")?
+    let sig: view str = one_arg(args, "X-Amz-Signature")?
+    let token: view str = one_arg(args, "X-Amz-Security-Token")?
+    claim_of(credential, signed, sig, move stamp, at_ms, payload, token, true, expires)?
 }
 
 priv fn number(s: str) -> Option<u64> {
@@ -158,39 +170,64 @@ priv fn number(s: str) -> Option<u64> {
     .Some(n)
 }
 
-priv fn claim_of(credential: str, signed_text: str, sig: str, stamp: str, at_ms: u64, payload: str, token: str, presigned: bool, expires_s: u64) -> Claim fails { base.Fault } {
+/// The start of the last part of `s[..end]`, split at slashes.
+priv fn last_part(s: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 && s.byte(i - 1) != '/' { i -= 1 }
+    i
+}
+
+priv fn claim_of(credential: view str, signed: view str, sig: view str, move stamp: str, at_ms: u64, payload: view str, token: view str, presigned: bool, expires_s: u64) -> Claim from { credential, signed, sig, payload, token } fails { base.Fault } {
     let code = if presigned { "AuthorizationQueryParametersError" } else { "AuthorizationHeaderMalformed" }
-    let c = credential.split("/")
-    let n = c.len()
-    if n < 5 || c[n - 1] != "aws4_request" || c[n - 3].is_empty() { fail bad(code, "The Credential is malformed. Expecting \"<access key>/YYYYMMDD/REGION/SERVICE/aws4_request\".") }
-    if c[n - 2] != "s3" && c[n - 2] != "sts" && c[n - 2] != "iam" { fail bad(code, "The service in the Credential must be s3") }
-    if !stamp.starts_with(c[n - 4]) || c[n - 4].len() != 8 { fail bad(code, "The date in the Credential isn't the date of the request") }
-    let scope = "${c[n - 4]}/${c[n - 3]}/${c[n - 2]}/${c[n - 1]}"
-    let access: str = credential[..credential.len() - scope.len() - 1].clone()
+    let ends = last_part(credential, credential.len())
+    let service_at = if ends > 0 { last_part(credential, ends - 1) } else { 0 }
+    let region_at = if service_at > 0 { last_part(credential, service_at - 1) } else { 0 }
+    let date_at = if region_at > 0 { last_part(credential, region_at - 1) } else { 0 }
+    if date_at == 0 || credential[ends..] != "aws4_request" || region_at + 1 == service_at { fail bad(code, "The Credential is malformed. Expecting \"<access key>/YYYYMMDD/REGION/SERVICE/aws4_request\".") }
+    let service: view str = credential[service_at..ends - 1]
+    if service != "s3" && service != "sts" && service != "iam" { fail bad(code, "The service in the Credential must be s3") }
+    let date: view str = credential[date_at..region_at - 1]
+    if !stamp.starts_with(date) || date.len() != 8 { fail bad(code, "The date in the Credential isn't the date of the request") }
+    let access: view str = credential[..date_at - 1]
     if access.is_empty() || !std.enc.is_lower_hex(sig) || sig.len() != 64 { fail bad(code, "The Signature must be 64 hex digits") }
-    let signed = signed_text.split(";")
     let host = false
-    for i in 0..signed.len() {
-        if signed[i].is_empty() || signed[i] != std.text.ascii_lower_str(signed[i]) || (i > 0 && !(signed[i - 1] < signed[i])) { fail bad(code, "SignedHeaders must be lower-case and in order") }
-        if signed[i] == "host" { host = true }
+    let before: view str = ""
+    let at: u64 = 0
+    while at <= signed.len() {
+        let end = std.text.find_byte_in(signed, at, signed.len(), ';')
+        let name: view str = signed[at..end]
+        at = end + 1
+        for i in 0..name.len() { if std.text.is_ascii_upper(name.byte(i)) { fail bad(code, "SignedHeaders must be lower-case and in order") } }
+        if !(before < name) { fail bad(code, "SignedHeaders must be lower-case and in order") }
+        if name == "host" { host = true }
+        before = name
     }
     if !host { fail if presigned { bad(code, "The host header must be signed") } else { bad("AccessDenied", "The host header must be signed") } }
-    Claim { access: move access, scope: move scope, date: c[n - 4].clone(), aws_region: c[n - 3].clone(), service: c[n - 2].clone(), signed: move signed,
-        signed_text: signed_text.clone(), sig: sig.clone(), stamp: stamp.clone(), at_ms, payload: payload.clone(), token: token.clone(), presigned, expires_s }
+    Claim { credential, access, scope: credential[date_at..], date, aws_region: credential[region_at..service_at - 1], service, signed, sig, stamp: move stamp, at_ms, payload, token, presigned, expires_s }
+}
+
+priv fn names(signed: str, name: str) -> bool {
+    let at: u64 = 0
+    while at <= signed.len() {
+        let end = std.text.find_byte_in(signed, at, signed.len(), ';')
+        if end - at == name.len() && signed[at..end] == name { return true }
+        at = end + 1
+    }
+    false
 }
 
 /// Otherwise whoever holds a presigned URL could add a copy source to it. The payload's hash is signed anyway, as the last
 /// line of the canonical request.
-priv fn all_signed(h: base.Head, signed: Vec<str>) -> bool {
-    for x in h.headers { if x.0.starts_with("x-amz-") && x.0 != "x-amz-content-sha256" && !signed.contains(x.0) { return false } }
+priv fn all_signed(h: base.Head, signed: str) -> bool {
+    for x in h.headers { if x.0.starts_with("x-amz-") && x.0 != "x-amz-content-sha256" && !names(signed, x.0) { return false } }
     true
 }
 
-priv fn canonical(h: base.Head, signed: Vec<str>, signed_text: str, payload: str) -> std.bytes.Bytes fails { base.Fault } {
+priv fn canonical(h: base.Head, signed: str, payload: str) -> std.bytes.Bytes fails { base.Fault } {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str(h.method)
     out.push_byte('\n')
-    escape(mut out, unescape_bytes(h.path, false)?, true)
+    if std.text.find_byte_in(h.path, 0, h.path.len(), '%') == h.path.len() { escape(mut out, h.path, true) } else { escape(mut out, unescape_bytes(h.path, false)?, true) }
     out.push_byte('\n')
     let args: Vec<(str, str)> = []
     for a in query_args(h.query)? {
@@ -209,7 +246,11 @@ priv fn canonical(h: base.Head, signed: Vec<str>, signed_text: str, payload: str
         out.push_str(args[i].1)
     }
     out.push_byte('\n')
-    for name in signed {
+    let at: u64 = 0
+    while at <= signed.len() {
+        let end = std.text.find_byte_in(signed, at, signed.len(), ';')
+        let name: view str = signed[at..end]
+        at = end + 1
         out.push_str(name)
         out.push_byte(':')
         let many = false
@@ -223,22 +264,22 @@ priv fn canonical(h: base.Head, signed: Vec<str>, signed_text: str, payload: str
         out.push_byte('\n')
     }
     out.push_byte('\n')
-    out.push_str(signed_text)
+    out.push_str(signed)
     out.push_byte('\n')
     out.push_str(payload)
     out
 }
 
 priv fn push_squeezed(mut out: std.bytes.Bytes, s: str) {
-    let gap = false
+    let at: u64 = 0
     let any = false
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == ' ' || c == '\t' { gap = true; continue }
-        if gap && any { out.push_byte(' ') }
-        gap = false
+    while at < s.len() {
+        if s.byte(at) == ' ' || s.byte(at) == '\t' { at += 1; continue }
+        let from = at
+        while at < s.len() && s.byte(at) != ' ' && s.byte(at) != '\t' { at += 1 }
+        if any { out.push_byte(' ') }
         any = true
-        out.push_byte(c)
+        out.push_str_range(s, from, at - from)
     }
 }
 
@@ -250,22 +291,53 @@ priv fn signing_key(secret: str, date: str, aws_region: str, service: str) -> [u
 }
 
 priv fn signature(key: [u8; 32], stamp: str, scope: str, canon: [u8]) -> str {
-    let text = "$ALGORITHM\n$stamp\n$scope\n${std.enc.hex_str(std.crypto.sha256(canon))}"
-    std.enc.hex_str(std.crypto.hmac_sha256(key, text))
+    let k = std.crypto.HmacSha256.new(key)
+    std.enc.hex_32(sign_with(k, stamp, scope, canon))
 }
 
-priv fn verify_claim(d: Directory, h: base.Head, c: Claim, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
-    let holder = find_holder(d, c.access)?
-    let said = if c.payload.is_empty() { payload } else { c.payload }
-    if !all_signed(h, c.signed) { fail bad("AccessDenied", "There were headers present in the request which were not signed") }
-    let canon = canonical(h, c.signed, c.signed_text, said)?
-    let want = signature(signing_key(holder.secret, c.date, c.aws_region, c.service), c.stamp, c.scope, canon)
-    if !std.crypto.ct_eq(want, c.sig) {
-        fail bad("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method.")
+priv fn sign_with(key: std.crypto.HmacSha256, stamp: str, scope: str, canon: [u8]) -> [u8; 32] {
+    let text = std.bytes.Bytes.with_capacity(256)
+    text.push_str("AWS4-HMAC-SHA256\n")
+    text.push_str(stamp)
+    text.push_byte('\n')
+    text.push_str(scope)
+    text.push_byte('\n')
+    text.push_str(std.enc.hex_32(std.crypto.sha256(canon)))
+    let k = key.fork()
+    k.update(text)
+    k.finish()
+}
+
+priv const KNOWN_MAX: u64 = 1024
+
+priv fn verify_claim(mut m: Memo, d: Directory, h: base.Head, c: Claim, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
+    if m.known.get_view_str(c.credential) is .Some(k) {
+        check_signature(k.key, h, c, payload)?
+        check_time(c, now)?
+        check_token(k.holder, c.token, now)?
+        return k.who.clone()
     }
+    let holder = find_holder(d, c.access)?
+    let key = std.crypto.HmacSha256.new(signing_key(holder.secret, c.date, c.aws_region, c.service))
+    check_signature(key, h, c, payload)?
     check_time(c, now)?
     check_token(holder, c.token, now)?
-    identity_of(d, c.access, holder)?
+    let who = identity_of(d, c.access.to_owned(), holder)?
+    // Only what has signed correctly gets in, so strangers can't fill it.
+    if c.credential.len() <= 256 {
+        if m.known.len() >= KNOWN_MAX { m.known = Map.new() }
+        m.known.insert(c.credential.to_owned(), Known { key: move key, holder: move holder, who: who.clone() })
+    }
+    who
+}
+
+priv fn check_signature(key: std.crypto.HmacSha256, h: base.Head, c: Claim, payload: str) fails { base.Fault } {
+    if !all_signed(h, c.signed) { fail bad("AccessDenied", "There were headers present in the request which were not signed") }
+    let hash: view str = if c.payload.is_empty() { payload } else { c.payload }
+    let canon = canonical(h, c.signed, hash)?
+    if !std.crypto.ct_eq(std.enc.hex_32(sign_with(key, c.stamp, c.scope, canon)), c.sig) {
+        fail bad("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method.")
+    }
 }
 
 priv fn check_time(c: Claim, now: base.Now) fails { base.Fault } {
