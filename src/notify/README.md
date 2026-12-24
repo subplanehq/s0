@@ -5,10 +5,11 @@
 ## For operators
 
 1. Name the address. Only operators may, so bucket owners can't make s0 call an address of their choice:
-   `target.set` with `name`, `url`, and if needed `token` (sent as `Authorization: Bearer`), and `inside=true` for private addresses or plain HTTP.
+   `S0_TARGET_TOKEN=.. s0 target set NAME --url URL --yes`. The token is optional and is sent as `Authorization: Bearer`. Add `--inside` for private addresses or plain HTTP.
+   This replaces the whole target, so give the token again when only the address changes.
 2. In the bucket's notification configuration, use the ARN `arn:s0:sqs::NAME:webhook`. MinIO's `arn:minio:sqs::NAME:webhook` works too.
 
-`target.list` shows what waits and the last failure, never a secret. `target.drop` ends a target, **and the events that wait for it are gone**.
+`s0 target list` shows what waits and the last failure, never a secret. `s0 target drop NAME` ends a target, **and the events that wait for it are gone**.
 
 ## What receivers can rely on
 
