@@ -17,6 +17,9 @@ pub struct Box {
     pub release: str
     level: u32
     pub says: Vec<str>
+    pub seal: restore.Seal
+    /// Where others reach it from its next start on.
+    pub addr: str
 }
 
 /// `at[i]` are the disks with a good copy of shard `i`.
@@ -73,7 +76,7 @@ pub fn Town.new(seed: u64, disks: u32, expect: Vec<str>, flaw: Flaw) -> Town {
     let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, used_voters: [1], voters_reused: false }
     dress(mut c, t, "1.0.0", 1)
     c.create(move ops, expect.clone())
-    t.boxes.push(Box { name: "m1", key: move key, node: 0, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [] })
+    t.boxes.push(Box { name: "m1", key: move key, node: 0, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [], seal: restore.Seal.new(), addr: "" })
     t.elect(0)
     t
 }
@@ -100,7 +103,25 @@ pub fn Town.elect(mut t: Town, i: u64) {
     t.hand(i, local(t.boxes[i].node, .Log, .LogEv { e: .Led { term: t.term } }))
 }
 
-pub fn Town.votes(t: Town, i: u64) -> bool { t.boxes[i].node != base.NO_NODE && t.voters.any({ v => v.node == t.boxes[i].node }) }
+pub fn Town.votes(t: Town, i: u64) -> bool { !t.boxes[i].ctl.sealed() && t.boxes[i].node != base.NO_NODE && t.voters.any({ v => v.node == t.boxes[i].node }) }
+
+/// What a restore does on machine `i` once a majority is sealed: a new generation with one voter, at the end of the log.
+pub fn Town.restored(mut t: Town, i: u64, generation: u64) {
+    let c = t.state()
+    let v = restore.seat(c, t.boxes[i].node, (generation.to_u32() << 20) | 1, []) ?? c.voters[0]
+    t.voters = [v]
+    t.used_voters.push(v.id)
+    t.term = restore.first_term(generation)
+    let last = t.log[t.log.len() - 1].pos
+    for e in restore.opening(last, generation, c.jobs, v) {
+        match e.op { .Cluster { op } => place.apply(mut c, op), .Voters { voters } => place.set_voters(mut c, voters), _ => {} }
+        t.log.push(e.clone())
+    }
+    t.boxes[i].saved = (move c, t.log[t.log.len() - 1].pos)
+    t.leader = .None
+    t.restart(i)
+    t.elect(i)
+}
 
 /// Gives every voter that is up what it hasn't seen of the log.
 priv fn Town.feed(mut t: Town) {
@@ -230,6 +251,8 @@ pub fn Town.wait(mut t: Town, ms: u64) {
 /// What the server does around `Control`: saves its state, starts a new member, stops, and erases disks.
 priv fn Town.house(mut t: Town, i: u64) {
     if t.boxes[i].ctl.take_saved() is .Some(s) { t.boxes[i].saved = s.clone() }
+    if t.boxes[i].ctl.take_seal() is .Some(x) { t.boxes[i].seal = move x; t.boxes[i].ctl.seal_saved() }
+    if t.boxes[i].ctl.restored() { t.restart(i); return }
     for x in t.boxes[i].ctl.take_notices() { t.boxes[i].says.push(x.clone()) }
     if t.boxes[i].ctl.take_joined() is .Some(n) {
         t.boxes[i].node = n
@@ -246,6 +269,12 @@ pub fn Town.restart(mut t: Town, i: u64) {
     let node = t.boxes[i].node
     let c = Control.resume(base.at(node, .Control), t.boxes[i].saved.0.clone(), t.boxes[i].saved.1, seed)
     dress(mut c, t, t.boxes[i].release, t.boxes[i].level)
+    c.seal = t.boxes[i].seal.clone()
+    if t.boxes[i].addr != "" {
+        let n = person(t.boxes[i].name, t.boxes[i].key, t.boxes[i].release)
+        n.addr = t.boxes[i].addr.clone()
+        c.here(move n)
+    }
     t.boxes[i].ctl = move c
     t.boxes[i].up = true
     t.boxes[i].fed = 0
@@ -280,7 +309,7 @@ pub fn Town.arrive(mut t: Town, name: str, disks: u32, size: u64, secret: Vec<u8
     let c = Control.new(base.at(base.NO_NODE, .Control), base.Cluster.empty(), i)
     dress(mut c, t, "1.0.0", 1)
     c.join(Wish { secret: secret.clone(), node: person(name, key, "1.0.0"), disks: blanks(name, disks, size) })
-    t.boxes.push(Box { name: name.clone(), key: move key, node: base.NO_NODE, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [] })
+    t.boxes.push(Box { name: name.clone(), key: move key, node: base.NO_NODE, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [], seal: restore.Seal.new(), addr: "" })
     i
 }
 

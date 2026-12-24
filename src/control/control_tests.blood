@@ -321,6 +321,80 @@ test "every shard is read again after 30 days" {
     assert scrubbing(t) == .None
 }
 
+test "a restore stops the old cluster, and all machines join the new one before it grows" {
+    let t = Town.new(14, 4, [], .None)
+    t.wait(3000)
+    let secret = t.token(3)
+    for i in 2..5u64 { let _ = t.arrive("m$i", 4, 1 << 40, secret) }
+    for _ in 0..60 { t.wait(500); if t.voters.len() == 3 { break } }
+    write_some(mut t, 20)
+    let map = t.state().map_ver
+    let asker = base.at_lane(900, .Client, 1)
+    // A change of voters was under way. Its numbers belong to the old cluster.
+    assert t.state().jobs.any({ j => j.kind == "voters" })
+    // Two of the three voters, and the fourth machine is away.
+    let away: u64 = 0
+    for i in 0..4u64 { if !t.votes(i) { away = i } }
+    t.boxes[away].up = false
+    t.wait(12_000)
+    let two: Vec<u64> = []
+    for i in 0..4u64 { if i != away && two.len() < 2 { two.push(i) } }
+    for i in two { t.hand(i, base.Mail { from: asker, to: base.at(t.boxes[i].node, .Control), id: 256, class: .Read, msg: .Control { m: .Seal { generation: 0 } } }) }
+    t.wait(5000)
+    for i in two { assert t.boxes[i].ctl.sealed() && !t.boxes[i].seal.allows(0) }
+    // Nobody can lead the old cluster, also not after a restart, and what is left of it isn't believed.
+    assert t.leader.is_none()
+    for i in two { t.restart(i) }
+    t.wait(5000)
+    assert t.leader.is_none() && t.run("status", []).status == 503
+    t.restored(two[0], 1)
+    t.wait(20_000)
+    let c = t.state()
+    assert c.generation == 1 && c.map_ver >= 1 << 32 && map < 1 << 32
+    // The machine that is away could still go on with the old one.
+    assert c.voters.len() == 1 && c.jobs.any({ j => j.kind == "restore" })
+    t.restart(away)
+    calm(mut t)
+    let c = t.state()
+    assert !c.jobs.any({ j => j.kind == "restore" }) && c.voters.len() == 3 && !t.voters_reused
+    for v in c.voters { assert v.id > 1 << 20 }
+    for b in t.boxes { assert b.ctl.state.generation == 1 && !b.ctl.sealed() }
+    assert t.broken(1, false) == .None
+}
+test "the answer to a restore waits until the promise is on disk" {
+    let a = Control.new(base.at(0, .Control), place.example(3, 2), 1)
+    let now = base.Now { mono: 5_000_000, wall: 1 }
+    let out = base.Out.new(base.at(0, .Control))
+    base.Actor.on_mail(mut a, now, base.Mail { from: base.at(9, .Client), to: base.at(0, .Control), id: 256, class: .Read, msg: .Control { m: .Seal { generation: 0 } } }, mut out)
+    base.Actor.on_time(mut a, now, mut out)
+    assert !out.mail.any({ m => m.msg is .Control { m: .Sealed { .. } } })
+    assert a.take_seal() is .Some(s) && !s.allows(0) && s.allows(1)
+    base.Actor.on_time(mut a, now, mut out)
+    assert !out.mail.any({ m => m.msg is .Control { m: .Sealed { .. } } })
+    a.seal_saved()
+    base.Actor.on_time(mut a, now, mut out)
+    assert out.mail.any({ m => m.to.node == 9 && m.id == 256 && (m.msg is .Control { m: .Sealed { generation: 0, .. } }) }) && a.take_seal().is_none()
+}
+
+test "a member that starts with another address tells the cluster" {
+    let t = Town.new(15, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    t.boxes[1].up = false
+    t.wait(5000)
+    let s = t.run("status", [])
+    assert s.json.contains("m2 hasn't answered for") && s.json.contains("A machine doesn't answer")
+    t.boxes[1].addr = "elsewhere:7000"
+    t.restart(1)
+    t.wait(5000)
+    let c = t.state()
+    assert c.nodes.any({ n => n.name == "m2" && n.addr == "elsewhere:7000" && n.key == t.boxes[1].key }) && c.nodes.len() == 3
+    // Nothing is said twice.
+    let ver = c.ver
+    t.wait(10_000)
+    assert t.state().ver == ver
+}
+
 test "a lost token text is noticed" {
     let k = Ticket { cluster: [1, 2], hosts: ["a:1"], keys: [Vec.filled(32, 7u8)], secret: Vec.filled(32, 9u8) }
     let s = k.text()
