@@ -235,3 +235,22 @@ test "a client that doesn't read gets no more than a window" {
     for m in r.b.taken(.Http) { if m is .HttpAct { a: .Answer { body, .. } } { sent += body.len() } else if m is .HttpAct { a: .Body { data, .. } } { sent += data.len() } }
     assert sent == WINDOW
 }
+
+test "new work moves to a new session long before the old one ends, and a running upload keeps its own" {
+    let r = rig_with_bucket(false)
+    let old = r.a.session
+    let id = open(mut r, head_of("PUT", "/box/slow", [], .Some(3), true))
+    r.b.now.mono += 11 * 3_600_000_000
+    r.b.wait(mut r.a, ME, 100)
+    assert r.a.session == old
+    r.b.now.mono += 2 * 3_600_000_000
+    r.b.wait(mut r.a, ME, 100)
+    let young = r.a.session
+    assert young != old && young != 0
+    let .Some(o) = r.a.ops.get_view(id) else { assert false; return }
+    assert o.session == old
+    assert finish(mut r, id, [1, 2, 3]).status == 200
+    // The old one may go now.
+    let _ = r.b.ask(.Fence { session: old })
+    assert call(mut r, "PUT", "/box/new", [], [4]).status == 200 && r.a.session == young
+}
