@@ -1,0 +1,130 @@
+/// Microseconds that `Repair` itself takes on the thread it shares with metadata. The disks answer at once.
+namespace repair.speed
+
+priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv struct World { r: Vec<repair.Repair>, c: base.Cluster, now: base.Now, pages: Map<u32, Vec<base.Held>>, shards: Map<(u32, base.BlobId), (base.ShardHead, Vec<u8>)>, spent: u64, worst: u64, done: u64, settled: u64 }
+
+priv fn world(c: base.Cluster) -> World {
+    let r: Vec<repair.Repair> = []
+    for n in c.nodes { r.push(repair.Repair.new(base.at(n.id, .Repair), c.clone(), n.id.to_u64() + 1)) }
+    World { r: move r, c: c.clone(), now: base.Now { mono: 1_000_000, wall: 0 }, pages: Map.new(), shards: Map.new(), spent: 0, worst: 0, done: 0, settled: 0 }
+}
+
+priv fn told(mut w: World, t: u64) { w.spent += t; w.worst = std.num.max(w.worst, t) }
+
+priv fn disk(mut w: World, d: u32, r: base.DiskReq) -> base.DiskRsp {
+    match r {
+        .Holds { after, max } => {
+            let .Some(all) = w.pages.get_view(d) else { return .Holds { shards: [], more: false } }
+            let (lo, hi): (u64, u64) = (0, all.len())
+            while lo < hi { let m = (lo + hi) / 2; if all[m].blob.id <= after { lo = m + 1 } else { hi = m } }
+            let end = std.num.min(lo + max.to_u64(), all.len())
+            .Holds { shards: all.slice(lo, end), more: end < all.len() }
+        }
+        .Head { id, .. } => if w.shards.get_view((d, id)) is .Some(x) { .Head { head: x.0.clone() } } else { .Missing },
+        .Check { id, .. } => if w.shards.contains((d, id)) { .Ok } else { .Missing },
+        .Read { id, off, len, .. } => if w.shards.get_view((d, id)) is .Some(x) { .Data { off, data: x.1.view_of()[off..off + len].to_vec() } } else { .Missing },
+        .Open { .. } => .Got { upto: 0 },
+        .Append { off, data, .. } => .Got { upto: off + data.len() },
+        .Put { .. } | .Seal { .. } => { w.done += 1; .Stored }
+        _ => .Ok,
+    }
+}
+
+priv fn turn(mut w: World) needs { std.sys.Clock } {
+    w.now.mono += 10_000
+    let queue: std.VecDeque<base.Mail> = std.VecDeque.new()
+    for i in 0..w.r.len() {
+        let out = base.Out.new(w.r[i].me)
+        let t = clock()
+        base.Actor.on_time(mut w.r[i], w.now, mut out)
+        let took = clock() - t
+        told(mut w, took)
+        for m in move out.mail { queue.push_back(move m) }
+    }
+    while queue.pop_front() is .Some(m) {
+        let (from, to, id) = (m.from, m.to, m.id)
+        if to.role is .Repair {
+            let out = base.Out.new(to)
+            let t = clock()
+            base.Actor.on_mail(mut w.r[to.node.to_u64()], w.now, move m, mut out)
+            let took = clock() - t
+            told(mut w, took)
+            for x in move out.mail { queue.push_back(move x) }
+        }
+        else if m.msg is .DiskReq { r } { queue.push_back(base.Mail { from: to, to: from, id, class: .Read, msg: .DiskRsp { r: disk(mut w, to.lane, r) } }) }
+        else if m.msg is .Control { m: .Settled { .. } } { w.settled += 1 }
+    }
+}
+
+priv fn lead(mut w: World) needs { std.sys.Clock } {
+    let me = w.r[0].me
+    let out = base.Out.new(me)
+    base.Actor.on_mail(mut w.r[0], w.now, base.Mail { from: base.at(0, .Control), to: me, id: 0, class: .Read, msg: .LogEv { e: .Led { term: 1 } } }, mut out)
+}
+
+priv fn put(mut w: World, seq: u64, len: u64, skip: u32, real: bool) {
+    let g = w.c.groups[seq % w.c.groups.len()].clone()
+    let b = base.BlobRef { id: base.BlobId { session: 7, seq }, group: g.id, code: g.code, unit: coding.unit_for(.Data, len), len }
+    let owner = base.owner_of("bucket", std.bytes.of_str("some/longer/path/to/an/object-$seq"))
+    let parts: Vec<Vec<u8>> = []
+    let sums = blob.Sums.new(g.disks.len())
+    if real {
+        let (at, stripe): (u64, u64) = (0, blob.stripe_len(g.code))
+        let k = g.code.data()
+        for _ in 0..g.disks.len() { parts.push([]) }
+        while at < len {
+            let n = if b.unit == 0 { len } else { std.num.min(stripe, len - at) }
+            let size = coding.shard_size(base.BlobRef { len: n, ..b })
+            let flat = Vec.zeroed_u8(k * size)
+            for i in 0..n { flat[i] = ((i * 7 + i / 251 + seq) & 255).to_u8() }
+            let .Some(s) = blob.Stripe.make(g.code, b.unit == 0, at, move flat, n, mut sums) else { return }
+            for i in 0..g.disks.len() { parts[i].push_bytes(s.shard(g.code, i)) }
+            at += n
+        }
+    }
+    for i in 0..g.disks.len() {
+        let d = g.disks[i]
+        if d == skip { continue }
+        w.pages.push_entry(d, base.Held { blob: b, shard: i.to_u8(), kind: .Data, owner: owner.clone(), bytes: coding.shard_size(b) })
+        if real { w.shards.insert((d, b.id), (base.ShardHead { blob: b, shard: i.to_u8(), kind: .Data, owner: owner.clone(), map_ver: 1, own: sums.own[i].clone(), all: sums.all.clone() }, parts[i].clone())) }
+    }
+}
+
+priv fn say(name: str, w: World, per: str, n: u64, turns: u64) needs { std.sys.Stdio } {
+    let ns = w.spent / std.num.max(n, 1)
+    let line = "$name: $ns ns per $per, longest ${w.worst / 1000} us, ${w.spent / 1_000_000} ms in $turns ticks"
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn sweep(name: str, machines: u32, per: u32, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let w = world(place.example(machines, per))
+    for i in 0..n { put(mut w, i + 1, 100000, 0xffffffff, false) }
+    lead(mut w)
+    let turns: u64 = 0
+    while turns < 100000 && !w.r[0].rested() { turn(mut w); turns += 1 }
+    say(name, w, "blob", n, turns)
+}
+
+priv fn refill(name: str, machines: u32, per: u32, n: u64, len: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let w = world(place.example(machines, per))
+    let gone = w.c.disks[1].id
+    for i in 0..n { put(mut w, i + 1, len, gone, true) }
+    let want: u64 = 0
+    for i in 0..n { if w.c.groups[(i + 1) % w.c.groups.len()].disks.contains(gone) { want += 1 } }
+    lead(mut w)
+    let turns: u64 = 0
+    while w.done < want && turns < 100000 { turn(mut w); turns += 1 }
+    say("$name ($want shards)", w, "shard", want, turns)
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    sweep("look, 1 machine of 4 disks", 1, 4, 50000)
+    sweep("look, 7 machines of 3 disks", 7, 3, 50000)
+    sweep("look, 12 machines of 8 disks", 12, 8, 50000)
+    refill("rebuild 4 KiB", 7, 3, 20000, 4096)
+    refill("rebuild 100 KB", 7, 3, 5000, 100000)
+    refill("rebuild 32 MiB", 7, 3, 20, 33554432)
+    refill("rebuild 100 KB, 3 machines", 3, 2, 3000, 100000)
+}

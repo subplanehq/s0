@@ -51,9 +51,13 @@ priv fn ask_disk(mut r: Restore, i: u64, fresh: bool, mut out: base.Out) {
     out.send(base.at_lane(s.node, .Disk, s.id), s.ask, .Read, .DiskReq { r: move q })
 }
 
-priv fn on_disk(mut r: Restore, id: u64, disk: u32, m: base.DiskRsp, mut out: base.Out) {
+priv fn on_disk(mut r: Restore, id: u64, disk: u32, move m: base.DiskRsp, mut out: base.Out) {
     if r.phase is .Checkpoint | .Pieces {
-        for f in mut r.fetches { if hear(mut f, id, disk, m, mut r.desk, mut out) { break } }
+        if r.fetches.find_index({ f => waits(f, id, disk).is_some() }) is .Some(i) {
+            let .Ok(f) = try r.fetches.swap_remove(i) else { return }
+            hear(mut f, id, disk, move m, mut r.desk, mut out)
+            r.fetches.push(move f)
+        }
         settle(mut r, mut out)
         return
     }
@@ -64,17 +68,18 @@ priv fn on_disk(mut r: Restore, id: u64, disk: u32, m: base.DiskRsp, mut out: ba
         if m is .Ok | .Broken { .. } { r.scans[i].fenced = true; ask_disk(mut r, i, true, mut out) }
         return
     }
-    match m {
+    match move m {
         .Holds { shards, more } => {
-            for h in shards {
+            let last = if shards.is_empty() { FROM } else { shards[shards.len() - 1].blob.id }
+            for h in move shards {
                 if h.blob.id <= FROM || !repair.sane(h.blob) { continue }
                 let at = Place { disk, shard: h.shard }
                 if r.blobs.contains(h.blob.id) {
                     let _ = r.blobs.modify(h.blob.id) { s => if s.blob == h.blob && !s.at.contains(at) { s.at.push(at) } }
-                } else { r.blobs.insert(h.blob.id, Seen { blob: h.blob, kind: h.kind, owner: h.owner.clone(), at: [at] }) }
+                } else { r.blobs.insert(h.blob.id, Seen { blob: h.blob, kind: h.kind, owner: move h.owner, at: [at] }) }
             }
-            if more && !shards.is_empty() && shards[shards.len() - 1].blob.id > r.scans[i].after {
-                r.scans[i].after = shards[shards.len() - 1].blob.id
+            if more && last > r.scans[i].after {
+                r.scans[i].after = last
                 ask_disk(mut r, i, true, mut out)
             } else { r.scans[i].done = true }
         }

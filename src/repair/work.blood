@@ -2,12 +2,14 @@ namespace repair
 
 priv const SCRUB: u8 = 255
 priv const TOO_FEW: str = "too few good shards"
-priv const JOBS: u64 = 16
+priv const JOBS: u64 = 32
 priv const MEMORY: u64 = 67108864
 /// More are dropped: the leader repeats its own, and finds what a `Blob` missed.
 priv const WAITING: u64 = 4096
 /// Bytes per second. A guess: a quarter of a 25 GbE link.
 priv const PACE: u64 = 780_000_000
+/// What a shard costs of that besides its bytes, or many small ones would keep metadata waiting.
+priv const EACH: u64 = 32768
 
 priv struct Order { who: base.Addr, id: u64, class: base.Class, blob: base.BlobRef, shard: u8, disk: u32, from: Option<u32> }
 
@@ -15,7 +17,7 @@ priv struct Order { who: base.Addr, id: u64, class: base.Class, blob: base.BlobR
 priv enum What { Head { src: u64 }, Read { src: u64, off: u64 }, Check, Clear, Reset, Write { upto: u64 }, Seal,
     Map, List, Toss { n: u64 } }
 
-priv struct Ask { job: u64, disk: u32, what: What, class: base.Class, req: base.DiskReq, first: u64, sent: u64 }
+priv struct Ask { job: u64, disk: u32, what: What, class: base.Class, again: Option<base.DiskReq>, first: u64, sent: u64 }
 
 @derive(Copy, Eq)
 priv enum Health {
@@ -27,7 +29,6 @@ priv enum Health {
 }
 priv struct Source { shard: u8, disk: u32, health: Health, head: Option<base.ShardHead>, mine: bool }
 
-priv struct Got { src: u64, data: Vec<u8> }
 @derive(Copy)
 priv struct Wait { src: u64, ask: u64, since: u64 }
 
@@ -51,16 +52,21 @@ priv struct Job {
     size: u64
     off: u64
     paid: bool
-    got: Vec<Got>
+    /// Which sources have answered with bytes, and those bytes by shard.
+    got: Vec<u64>
+    have: Vec<(u8, Vec<u8>)>
+    /// This very shard, from another disk.
+    copy: Option<Vec<u8>>
     waits: Vec<Wait>
     failed: Vec<u64>
     extra: u64
     made: Vec<u8>
+    own: Vec<u32>
     bad: Vec<u8>
 }
 
 priv fn order(mut a: Repair, who: base.Addr, id: u64, class: base.Class, m: base.RepairMsg, now: base.Now, mut out: base.Out) {
-    for t in a.told { if t.0 == who && t.1 == id { out.reply(who, id, .Repair { m: t.2.clone() }); return } }
+    if a.told.lookup((who, id)) is .Some(x) { out.reply(who, id, .Repair { m: x }); return }
     let o = match m {
         .Build { blob, shard, disk, from } => Order { who, id, class, blob, shard, disk, from },
         .Scrub { blob } => Order { who, id, class, blob, shard: SCRUB, disk: base.NO_NODE, from: .None },
@@ -76,20 +82,18 @@ priv fn order(mut a: Repair, who: base.Addr, id: u64, class: base.Class, m: base
         if hurry { go(mut a, t, now, mut out) }
         return
     }
-    for q in a.queue { if q.who == who && q.id == id { return } }
-    if a.queue.len() >= WAITING { return }
-    a.queue.push(move o)
+    if a.queued.len() >= WAITING || !a.queued.insert((who, id)) { return }
+    if class is .Upload { a.urgent.push_back(move o) } else { a.queue.push_back(move o) }
     begin(mut a, now, mut out)
 }
 
 priv fn begin(mut a: Repair, now: base.Now, mut out: base.Out) {
-    while !a.queue.is_empty() && a.jobs.len() < JOBS {
-        let i: u64 = 0
-        for j in 0..a.queue.len() { if a.queue[j].class is .Upload { i = j; break } }
-        let used: u64 = 0
-        for j in a.jobs.values_view() { if j.shard != SCRUB { used += j.size } }
-        if used > 0 && used + (if sane(a.queue[i].blob) { coding.shard_size(a.queue[i].blob) } else { 0 }) > MEMORY { return }
-        let o = a.queue.remove(i) catch { NotFound { .. } => return }
+    while a.jobs.len() < JOBS {
+        let hot = !a.urgent.is_empty()
+        let size: u64 = if (if hot { a.urgent.front() } else { a.queue.front() }) is .Some(o) { if sane(o.blob) { coding.shard_size(o.blob) } else { 0 } } else { return }
+        if a.held > 0 && a.held + size > MEMORY { return }
+        let .Some(o) = (if hot { a.urgent.pop_front() } else { a.queue.pop_front() }) else { return }
+        let _ = a.queued.remove((o.who, o.id))
         start(mut a, move o, now, mut out)
     }
 }
@@ -121,12 +125,13 @@ priv fn start(mut a: Repair, move o: Order, now: base.Now, mut out: base.Out) {
     }
     let t = next(mut a)
     let j = Job { who: [(o.who, o.id)], class: o.class, blob: o.blob, shard: o.shard, disk: o.disk, copied: false, phase: .Heads, since: now.mono, srcs: move srcs,
-        here: if scrub { .Nothing } else { .Unknown }, truth: .None, size: coding.shard_size(o.blob), off: 0, paid: false, got: [], waits: [], failed: [], extra: 0, made: [], bad: [] }
+        here: if scrub { .Nothing } else { .Unknown }, truth: .None, size: coding.shard_size(o.blob), off: 0, paid: false, got: [], have: [], copy: .None, waits: [], failed: [], extra: 0, made: [], own: [], bad: [] }
     for i in 0..j.srcs.len() {
         let (disk, shard) = (j.srcs[i].disk, j.srcs[i].shard)
         let _ = ask(mut a, t, disk, .Head { src: i }, j.class, .Head { id: o.blob.id, shard }, now, mut out)
     }
     if !scrub { let _ = ask(mut a, t, o.disk, .Check, j.class, .Check { id: o.blob.id, shard: o.shard }, now, mut out) }
+    if !scrub { a.held += j.size }
     a.keys.insert((o.blob.id, o.shard), t)
     a.jobs.insert(t, move j)
 }
@@ -139,42 +144,44 @@ priv fn add(a: Repair, mut srcs: Vec<Source>, shard: u8, disk: u32, target: u32)
 
 priv fn ask(mut a: Repair, job: u64, disk: u32, what: What, class: base.Class, move req: base.DiskReq, now: base.Now, mut out: base.Out) -> u64 {
     let id = next(mut a)
-    out.send(base.at_lane(node_of(a, disk), .Disk, disk), id, class, .DiskReq { r: req.clone() })
-    a.asks.insert(id, Ask { job, disk, what, class, req: move req, first: now.mono, sent: now.mono })
+    let node = node_of(a, disk)
+    // Mail within a machine is never lost.
+    let again: Option<base.DiskReq> = if node == a.me.node { .None } else { .Some(req.clone()) }
+    out.send(base.at_lane(node, .Disk, disk), id, class, .DiskReq { r: move req })
+    a.asks.insert(id, Ask { job, disk, what, class, again: move again, first: now.mono, sent: now.mono })
     id
 }
 
 priv fn work_time(mut a: Repair, now: base.Now, mut out: base.Out) {
     fill_purse(mut a, now)
-    if now.mono - a.told_at > 60_000_000 { a.told_at = now.mono; a.told = [] }
-    let old: Vec<u64> = []
-    let again: Vec<u64> = []
-    for id in a.asks.keys_view() {
-        let .Some(k) = a.asks.get_view(id) else { continue }
-        if now.mono - k.first > GIVE_UP { old.push(id) } else if now.mono - k.sent > AGAIN { again.push(id) }
-    }
-    for id in again {
-        let .Some(k) = a.asks.remove(id) else { continue }
-        k.sent = now.mono
-        out.send(base.at_lane(node_of(a, k.disk), .Disk, k.disk), id, k.class, .DiskReq { r: k.req.clone() })
-        a.asks.insert(id, move k)
-    }
-    for id in old {
-        if a.asks.remove(id) is .Some(k) { tell(mut a, id, move k, .None, now, mut out) }
-    }
+    if now.mono - a.told_at > 60_000_000 { a.told_at = now.mono; a.told = Map.new() }
+    if now.mono - a.asked_at >= 100_000 { a.asked_at = now.mono; ask_again(mut a, now, mut out) }
     for t in a.jobs.keys() { go(mut a, t, now, mut out) }
     begin(mut a, now, mut out)
 }
-
-priv fn pace(a: Repair, copied: bool) -> u64 {
-    let n = std.num.parse_u64(setting(a, "repair-limit") ?? "") ?? PACE
-    if !copied { return n }
-    std.num.min(n, std.num.parse_u64(setting(a, "rebalance-limit") ?? "") ?? n)
+priv fn ask_again(mut a: Repair, now: base.Now, mut out: base.Out) {
+    let old: Vec<u64> = []
+    for id in a.asks.keys_view() {
+        if a.asks.get_view(id) is .Some(k) && (now.mono - k.first > GIVE_UP || (k.job != 0 && !a.jobs.contains(k.job))) { old.push(id) }
+    }
+    for id in old {
+        let .Some(k) = a.asks.remove(id) else { continue }
+        if k.job == 0 || a.jobs.contains(k.job) { tell(mut a, id, move k, .None, now, mut out) }
+    }
+    let asks = std.mem.replace(mut a.asks, Map.new())
+    asks.for_each_mut { id, mut k =>
+        if now.mono - k.sent > AGAIN && k.again is .Some(r) {
+            k.sent = now.mono
+            out.send(base.at_lane(node_of(a, k.disk), .Disk, k.disk), id, k.class, .DiskReq { r: r.clone() })
+        }
+    }
+    a.asks = move asks
 }
+
 priv fn fill_purse(mut a: Repair, now: base.Now) {
     let moving = false
     for j in a.jobs.values_view() { if j.copied { moving = true } }
-    let most = std.num.min(pace(a, moving), 1 << 40)
+    let most = std.num.min(if moving { a.pace.1 } else { a.pace.0 }, 1 << 40)
     let gone = std.num.min(now.mono - a.purse_at, 1_000_000)
     a.purse_at = now.mono
     a.purse = std.num.min(a.purse + (most * gone / 1_000_000).to_i64(), std.num.max(most / 10, STRETCH).to_i64())
@@ -186,26 +193,26 @@ priv fn on_disk(mut a: Repair, id: u64, disk: u32, move r: base.DiskRsp, now: ba
     tell(mut a, id, move k, .Some(move r), now, mut out)
 }
 
-priv fn tell(mut a: Repair, id: u64, move k: Ask, r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
+priv fn tell(mut a: Repair, id: u64, move k: Ask, move r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
     let t = k.job
     if r is .None { a.suspect.insert(k.disk, now.mono + SUSPECT) } else { let _ = a.suspect.remove(k.disk) }
-    if t == 0 { lead_heard(mut a, k, r, now, mut out); return }
+    if t == 0 { lead_heard(mut a, k, move r, now, mut out); return }
     let .Some(j) = a.jobs.remove(t) else { return }
-    let why = heard(mut j, id, k, r)
+    let why = heard(mut j, id, k, move r)
     if why != "" { finish(mut a, t, move j, why, mut out); begin(mut a, now, mut out); return }
     a.jobs.insert(t, move j)
     go(mut a, t, now, mut out)
 }
 
-priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
+priv fn heard(mut j: Job, id: u64, k: Ask, move r: Option<base.DiskRsp>) -> str {
     match k.what {
         .Head { src } => {
-            j.srcs[src].health = match r {
+            j.srcs[src].health = match move r {
                 .Some(.Head { head }) => {
                     let blocks = (j.size + base.BLOCK - 1) / base.BLOCK
                     let fits = head.blob == j.blob && head.shard == j.srcs[src].shard && head.own.len() == blocks
-                    j.srcs[src].head = .Some(head.clone())
                     let agreed = if j.truth is .Some(t) { t.kind == head.kind && t.owner == head.owner && t.all == head.all } else { true }
+                    j.srcs[src].head = .Some(move head)
                     if fits && agreed { .Good } else { .Wrong }
                 }
                 .Some(.Missing) => .Missing,
@@ -228,14 +235,19 @@ priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
             if off != j.off { return "" }
             let len = std.num.min(STRETCH, j.size - off)
             let right = false
-            match r {
+            let (shard, k) = (j.srcs[src].shard, j.blob.code.data())
+            let direct = shard == j.shard && !j.srcs[src].mine
+            let data_shard = k == 1 || shard.to_u64() < k
+            match move r {
                 .Some(.Data { off: at, data }) => {
-                    if at == off && data.len() == len && j.srcs[src].head is .Some(h) {
-                        let sums = coding.block_sums(data, base.BLOCK)
-                        let first = off / base.BLOCK
-                        right = h.own.view_of()[first..first + sums.len()] == sums.view_of()
+                    if at == off && data.len() == len {
+                        // Data is checked against the blob, later if it isn't used as it is. A parity shard only has its own checksums.
+                        right = if data_shard && j.shard != SCRUB { !direct || blob.check_rebuilt(j.blob, if k == 1 { 0 } else { shard }, off, data, all_of(j)) } else { fits(j.srcs[src], off, data) }
                     }
-                    if right { j.got.push(Got { src, data: data.clone() }) }
+                    if right {
+                        j.got.push(src)
+                        if direct { j.copy = .Some(move data) } else { j.have.push((shard, move data)) }
+                    }
                 }
                 .Some(.Damaged) => {}
                 .Some(.Missing) => { j.srcs[src].health = .Missing }
@@ -254,6 +266,12 @@ priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
         .Map | .List | .Toss { .. } => "",
     }
 }
+priv fn fits(s: Source, off: u64, data: [u8]) -> bool {
+    let .Some(h) = s.head else { return false }
+    let first = off / base.BLOCK
+    let sums = coding.block_sums(data, base.BLOCK)
+    h.own.view_of()[first..first + sums.len()] == sums.view_of()
+}
 priv fn refused(r: Option<base.DiskRsp>) -> str {
     match r {
         .Some(.Full) => "the disk is full",
@@ -265,9 +283,8 @@ priv fn refused(r: Option<base.DiskRsp>) -> str {
 
 priv fn finish(mut a: Repair, t: u64, move j: Job, why: str, mut out: base.Out) {
     let _ = a.keys.remove((j.blob.id, j.shard))
-    let open: Vec<u64> = []
-    for id in a.asks.keys_view() { if a.asks.get_view(id) is .Some(k) && k.job == t { open.push(id) } }
-    for id in open { let _ = a.asks.remove(id) }
+    let _ = t
+    if j.shard != SCRUB { a.held -= j.size }
     let ok = why == ""
     let m: base.RepairMsg = if j.shard == SCRUB { .Scrubbed { blob: j.blob.id, bad: if ok { j.bad.clone() } else { [] } } }
         else { .Built { blob: j.blob.id, shard: j.shard, ok, why: why.clone() } }
@@ -276,8 +293,8 @@ priv fn finish(mut a: Repair, t: u64, move j: Job, why: str, mut out: base.Out) 
     else if j.copied { a.count.moved += 1 } else { a.count.built += 1 }
     for w in j.who {
         out.reply(w.0, w.1, .Repair { m: m.clone() })
-        if a.told.len() >= 1024 { a.told = [] }
-        a.told.push((w.0, w.1, m.clone()))
+        if a.told.len() >= WAITING { a.told = Map.new() }
+        a.told.insert(w, m.clone())
     }
 }
 
@@ -315,12 +332,13 @@ priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out
         if j.shard == SCRUB { if !compare(mut j) { return read_more(mut a, mut j, t, now, mut out) } }
         else {
             let .Some(data) = result(mut j) else { return read_more(mut a, mut j, t, now, mut out) }
-            j.made.append_copy(data)
+            j.made.append_move(move data)
         }
         for w in j.waits { let _ = a.asks.remove(w.ask) }
         j.off += STRETCH
         j.paid = false
         j.got = []
+        j.have = []
         j.waits = []
         j.failed = []
         j.extra = 0
@@ -369,47 +387,24 @@ priv fn same_blob(x: Source, y: Source) -> bool {
 
 priv fn all_of(j: Job) -> Vec<u32> { if j.truth is .Some(h) { h.all.clone() } else { [] } }
 
-priv fn solved(j: Job) -> Option<Vec<Vec<u8>>> {
-    let have: Vec<(u8, Vec<u8>)> = []
-    for g in j.got { have.push((j.srcs[g.src].shard, g.data.clone())) }
-    if have.is_empty() { return .None }
-    solve(j.blob, j.off, have, all_of(j))
-}
-
 priv fn result(mut j: Job) -> Option<Vec<u8>> {
+    if j.copy.take() is .Some(data) { j.copied = true; return .Some(move data) }
     let k = j.blob.code.data()
-    for g in j.got {
-        let s = j.srcs[g.src]
-        if s.shard != j.shard || s.mine { continue }
-        // Data is checked against the blob. A copied parity shard only has its own checksums.
-        let place: u8 = if k == 1 { 0 } else { s.shard }
-        if place.to_u64() >= k || blob.check_rebuilt(j.blob, place, j.off, g.data, all_of(j)) { j.copied = true; return .Some(g.data.clone()) }
-    }
-    if j.got.len() < k + j.extra { return .None }
-    if solved(j) is .Some(data) { return .Some(derive(j.blob.code, data, j.shard)) }
-    j.extra = j.got.len() + 1 - k
+    if j.have.len() < k + j.extra { return .None }
+    let all = all_of(j)
+    if solve(j.blob, j.off, mut j.have, all) { return .Some(derive(j.blob.code, mut j.have, j.shard)) }
+    j.extra = j.have.len() + 1 - k
     .None
 }
 
 priv fn compare(mut j: Job) -> bool {
-    for i in 0..j.srcs.len() {
-        if !(j.srcs[i].health is .Good) || j.failed.contains(i) { continue }
-        let there = false
-        for g in j.got { if g.src == i { there = true } }
-        if !there { return false }
-    }
+    for i in 0..j.srcs.len() { if (j.srcs[i].health is .Good) && !j.failed.contains(i) && !j.got.contains(i) { return false } }
     let wrong: Vec<u8> = []
     // One that was there a moment ago and is missing now is being freed.
     for i in j.failed { if j.srcs[i].health is .Good { wrong.push(j.srcs[i].shard) } }
-    match solved(j) {
-        .Some(data) => {
-            for g in j.got {
-                let s = j.srcs[g.src].shard
-                if derive(j.blob.code, data, s) != g.data { wrong.push(s) }
-            }
-        }
-        .None => { if j.got.len() >= j.blob.code.data() { for g in j.got { wrong.push(j.srcs[g.src].shard) } } }
-    }
+    let all = all_of(j)
+    if solve(j.blob, j.off, mut j.have, all) { wrong.append_move(misfits(j.blob.code, mut j.have)) }
+    else if j.have.len() >= j.blob.code.data() { for h in j.have { wrong.push(h.0) } }
     for s in wrong { if !j.bad.contains(s) { j.bad.push(s) } }
     true
 }
@@ -420,13 +415,13 @@ priv fn read_more(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: bas
     if !j.paid {
         if !(j.class is .Upload) {
             if a.purse <= 0 { return "" }
-            a.purse -= (len * if j.shard == SCRUB { j.srcs.len() } else { k }).to_i64()
+            a.purse -= (len * if j.shard == SCRUB { j.srcs.len() } else { k } + if j.off == 0 { EACH } else { 0 }).to_i64()
         }
         j.paid = true
     }
     let alone = false
     let coming: Vec<u8> = []
-    for g in j.got { if !coming.contains(j.srcs[g.src].shard) { coming.push(j.srcs[g.src].shard) } }
+    for g in j.got { if !coming.contains(j.srcs[g].shard) { coming.push(j.srcs[g].shard) } }
     for w in j.waits {
         if now.mono - w.since > LATE { continue }
         let s = j.srcs[w.src]
@@ -454,18 +449,18 @@ priv fn too_few(j: Job) -> str {
 }
 priv fn busy_with(j: Job, src: u64) -> bool {
     for w in j.waits { if w.src == src { return true } }
-    for g in j.got { if g.src == src { return true } }
-    false
+    j.got.contains(src)
 }
 
 priv fn head_of(j: Job, ver: u64) -> base.ShardHead {
     let (kind, owner): (base.BlobKind, Vec<u8>) = if j.truth is .Some(h) { (h.kind, h.owner.clone()) } else { (.Data, []) }
-    base.ShardHead { blob: j.blob, shard: j.shard, kind, owner: move owner, map_ver: ver, own: coding.block_sums(j.made, base.BLOCK), all: all_of(j) }
+    base.ShardHead { blob: j.blob, shard: j.shard, kind, owner: move owner, map_ver: ver, own: j.own.clone(), all: all_of(j) }
 }
 
 /// Only from here on may a wrong shard on the disk go: its replacement is whole in memory.
 priv fn made(mut j: Job) -> str {
     if j.made.len() != j.size { return "a stretch came out wrong" }
+    j.own = coding.block_sums(j.made, base.BLOCK)
     let new = head_of(j, 0)
     j.phase = .Clear
     j.off = 0
@@ -481,7 +476,7 @@ priv fn write(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Ou
     if !(j.here is .Nothing) { return }
     let (id, shard, disk, ver) = (j.blob.id, j.shard, j.disk, a.state.map_ver)
     let (what, req): (What, base.DiskReq) =
-        if j.size <= STRETCH { (.Seal, .Put { head: head_of(j, ver), data: j.made.clone() }) }
+        if j.size <= STRETCH { (.Seal, .Put { head: head_of(j, ver), data: std.mem.take(mut j.made) }) }
         else if !j.paid {
             let _ = ask(mut a, t, disk, .Reset, j.class, .Drop { id, shard }, now, mut out)
             j.paid = true
@@ -489,9 +484,7 @@ priv fn write(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Ou
         }
         else if j.off < j.size {
             let end = std.num.min(j.off + STRETCH, j.size)
-            let data = Vec.with_capacity<u8>(end - j.off)
-            data.push_bytes(j.made.view_of()[j.off..end])
-            (.Write { upto: end }, .Append { id, shard, off: j.off, data: move data })
+            (.Write { upto: end }, .Append { id, shard, off: j.off, data: base.copy_of(j.made.view_of()[j.off..end]) })
         }
         else { (.Seal, .Seal { head: head_of(j, ver) }) }
     let k = ask(mut a, t, disk, what, j.class, move req, now, mut out)

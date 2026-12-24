@@ -1,0 +1,87 @@
+/// Time that `Gc` itself takes on the thread it shares with metadata. The others answer at once.
+namespace gc.speed
+
+priv fn clock() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv struct World { a: gc.Gc, now: base.Now, pages: Map<u32, Vec<base.Held>>, garbage: Vec<base.BlobRef>, freed: u64, spent: u64, worst: u64 }
+
+priv fn world(c: base.Cluster, n: u64, trash: u64) -> World {
+    let w = World { a: gc.Gc.new(base.at(0, .Gc)), now: base.Now { mono: 1_000_000, wall: 1 << 40 }, pages: Map.new(), garbage: [], freed: 0, spent: 0, worst: 0 }
+    for i in 0..n + trash {
+        let g = c.groups[i * 7 % c.groups.len()].clone()
+        let b = base.BlobRef { id: base.BlobId { session: 7, seq: i + 1 }, group: g.id, code: g.code, unit: 4096, len: 100000 }
+        if i >= n { w.garbage.push(b); continue }
+        let owner = base.owner_of("bucket", std.bytes.of_str("some/longer/path/to/an/object-$i"))
+        for s in 0..g.disks.len() { w.pages.push_entry(g.disks[s], base.Held { blob: b, shard: s.to_u8(), kind: .Data, owner: owner.clone(), bytes: 25000 }) }
+    }
+    let out = base.Out.new(w.a.me)
+    base.Actor.on_mail(mut w.a, w.now, base.Mail { from: base.at(0, .Control), to: w.a.me, id: 0, class: .Read, msg: .State { s: c.clone() } }, mut out)
+    w
+}
+
+priv fn meta(mut w: World, move r: base.MetaReq) -> base.MetaRsp {
+    match move r {
+        .GetDoc { .. } => .Docs { docs: [base.Doc { space: "setting", name: "gc", ver: 1, body: base.encode(gc.Book { format: 1, fenced: 9, swept: 1, marks: [], full_ms: w.now.wall }) }], ver: 1 },
+        .OpenSession { .. } => .Session { n: 9 },
+        .Named { blobs } => {
+            let keep: Vec<base.BlobId> = []
+            for b in blobs { if b.0.seq % 10 != 0 { keep.push(b.0) } }
+            .Named { keep: move keep }
+        }
+        .Garbage { max } => .Garbage { blobs: w.garbage.slice(0, std.num.min(max.to_u64(), w.garbage.len())) },
+        .Freed { blobs } => { w.garbage.drop_front(std.num.min(blobs.len(), w.garbage.len())); .Done { vid: "", pos: 1, obj: .None } }
+        _ => .Done { vid: "", pos: 1, obj: .None },
+    }
+}
+
+priv fn disk(w: World, d: u32, r: base.DiskReq) -> base.DiskRsp {
+    let .Holds { after, max } = r else { return .Ok }
+    let .Some(all) = w.pages.get_view(d) else { return .Holds { shards: [], more: false } }
+    let (lo, hi): (u64, u64) = (0, all.len())
+    while lo < hi { let m = (lo + hi) / 2; if all[m].blob.id <= after { lo = m + 1 } else { hi = m } }
+    let end = std.num.min(lo + max.to_u64(), all.len())
+    .Holds { shards: all.slice(lo, end), more: end < all.len() }
+}
+
+priv fn turn(mut w: World) needs { std.sys.Clock } {
+    w.now.mono += 10_000
+    let out = base.Out.new(w.a.me)
+    let t = clock()
+    base.Actor.on_time(mut w.a, w.now, mut out)
+    let took = clock() - t
+    w.spent += took
+    w.worst = std.num.max(w.worst, took)
+    let queue: std.VecDeque<base.Mail> = std.VecDeque.new()
+    for m in move out.mail { queue.push_back(move m) }
+    while queue.pop_front() is .Some(m) {
+        let (to, id) = (m.to, m.id)
+        let msg: base.Msg = match move m.msg {
+            .MetaReq { r } => .MetaRsp { r: meta(mut w, move r) },
+            .DiskReq { r } => .DiskRsp { r: disk(w, to.lane, r) },
+            .BlobReq { r } => { if r is .Free { blobs } { w.freed += blobs.len() }; .BlobRsp { r: .Freed } }
+            _ => continue,
+        }
+        let out = base.Out.new(w.a.me)
+        let t = clock()
+        base.Actor.on_mail(mut w.a, w.now, base.Mail { from: to, to: w.a.me, id, class: .Background, msg: move msg }, mut out)
+        let took = clock() - t
+        w.spent += took
+        w.worst = std.num.max(w.worst, took)
+        for x in move out.mail { queue.push_back(move x) }
+    }
+}
+
+priv fn run(name: str, machines: u32, per: u32, n: u64, trash: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let w = world(place.example(machines, per), n, trash)
+    let turns: u64 = 0
+    while turns < 1_000_000 && (w.a.rounds() == 0 || !w.garbage.is_empty()) { turn(mut w); turns += 1 }
+    let line = "$name: ${w.spent / (n + trash)} ns per blob, longest ${w.worst / 1000} us, $turns ticks, ${w.freed} freed"
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } {
+    run("sweep, 1 machine of 4 disks", 1, 4, 50000, 0)
+    run("sweep, 7 machines of 3 disks", 7, 3, 50000, 0)
+    run("sweep, 12 machines of 8 disks", 12, 8, 50000, 0)
+    run("free, 12 machines of 8 disks", 12, 8, 1, 50000)
+}
