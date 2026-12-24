@@ -127,9 +127,10 @@ priv fn sums_are_elsewhere(h: base.Head) -> bool {
 pub fn Body.new(d: Directory, h: base.Head, who: base.Identity) -> Result<Body, base.Fault> { try open_body(d, h, who) }
 
 priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails { base.Fault } {
-    let claim: Option<Claim> = if d.testing { .None } else { read_claim(h)? }
+    let args: Vec<(str, str)> = if d.testing { [] } else { query_args(h.query)? }
+    let claim: Option<Claim> = if d.testing { .None } else { read_claim(h, args)? }
     if !d.testing && (if claim is .Some(c) { c.access != who.access } else { !who.access.is_empty() }) { fail base.s3("AccessDenied") }
-    let said: str = if claim is .Some(c) { c.payload.clone() } else { h.header("x-amz-content-sha256") ?? "" }
+    let said: view str = if claim is .Some(c) { c.payload } else { seen(h, "x-amz-content-sha256") ?? "" }
     let b = Body { at: .Plain, line: [], count: 0, want_len: h.length, want_sha: "", sha: std.crypto.Sha256.new(), sum: .None,
         signed: false, key: [0; 32], prefix: "", last: "", said: "", trailer: .None, trailer_text: "", trailer_sig: "", trailers: 0 }
     let chunked = false
@@ -144,7 +145,7 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails 
             if said.len() != 64 || !std.enc.is_lower_hex(said) {
                 fail bad("InvalidArgument", "x-amz-content-sha256 must be UNSIGNED-PAYLOAD, STREAMING-UNSIGNED-PAYLOAD-TRAILER, STREAMING-AWS4-HMAC-SHA256-PAYLOAD, STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER or a valid sha256 value.")
             }
-            b.want_sha = said.clone()
+            b.want_sha = said.to_owned()
         }
     }
     if chunked {
@@ -157,7 +158,7 @@ priv fn open_body(d: Directory, h: base.Head, who: base.Identity) -> Body fails 
             let holder = find_holder(d, c.access)?
             b.key = signing_key(holder.secret, c.date, c.aws_region, c.service)
             b.prefix = "${c.stamp}\n${c.scope}\n"
-            b.last = c.sig.clone()
+            b.last = c.sig.to_owned()
         } else if d.testing { b.signed = false } else { fail bad("InvalidRequest", "Signed chunks need a signed request") }
     }
     claimed_sums(h, trailing, mut b)?

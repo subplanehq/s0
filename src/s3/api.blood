@@ -4,10 +4,10 @@ priv const SMALL: u64 = 65536
 
 priv fn preflight(mut a: S3, mut o: Op, mut out: base.Out) fails { base.Fault } {
     let .Some(b) = o.settings else { fail base.s3("InternalError") }
-    let .Some(origin) = o.raw.header("origin") else { fail refuse("BadRequest", "Insufficient information. Origin request header needed.") }
-    let .Some(method) = o.raw.header("access-control-request-method") else { fail refuse("BadRequest", "Insufficient information. Access-Control-Request-Method request header needed.") }
+    let .Some(origin) = raw(o).header("origin") else { fail refuse("BadRequest", "Insufficient information. Origin request header needed.") }
+    let .Some(method) = raw(o).header("access-control-request-method") else { fail refuse("BadRequest", "Insufficient information. Access-Control-Request-Method request header needed.") }
     let names: Vec<str> = []
-    for n in (o.raw.header("access-control-request-headers") ?? "").split(",") { if !n.trim().is_empty() { names.push(n.trim()) } }
+    for n in (raw(o).header("access-control-request-headers") ?? "").split(",") { if !n.trim().is_empty() { names.push(n.trim()) } }
     let .Some(h) = bucket.cors(b, origin, method, names) else { fail refuse("AccessForbidden", "CORSResponse: This CORS request is not allowed. This is usually because the evaluation of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec.") }
     reply(mut a, mut o, base.Answer { status: 200, headers: h.clone(), body: [] }, mut out)
 }
@@ -54,21 +54,21 @@ priv fn call_out(mut a: S3, mut o: Op, to: base.Addr, move m: base.Msg, now: bas
 
 priv fn on_call(mut a: S3, id: u64, m: base.Msg, now: base.Now, mut out: base.Out) {
     let .Some(op) = a.calls.remove(id) else { return }
-    let .Some(o) = a.ops.remove(op) else { return }
-    o.call = 0
-    o.moved = now.mono
+    let .Some(b) = a.ops.remove(op) else { return }
+    b[0].call = 0
+    b[0].moved = now.mono
     let went: Result<(), base.Fault> = try {
         match m {
-            .AdminRsp { r } if o.r.op is .Admin => reply(mut a, mut o, base.Answer { status: r.status, headers: [("content-type", "application/json"), ("cache-control", "no-store")], body: std.bytes.of_str(r.json) }, mut out),
-            .Fetched { found, fault } if !(o.r.op is .Admin) => {
+            .AdminRsp { r } if b[0].r.op is .Admin => reply(mut a, mut b[0], base.Answer { status: r.status, headers: [("content-type", "application/json"), ("cache-control", "no-store")], body: std.bytes.of_str(r.json) }, mut out),
+            .Fetched { found, fault } if !(b[0].r.op is .Admin) => {
                 if fault is .Some(f) { fail f.clone() }
-                if found { find(mut a, mut o, now, mut out) } else { fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey") }
+                if found { find(mut a, mut b[0], now, mut out) } else { fail std.mem.replace(mut b[0].refusal, .None) ?? base.s3("NoSuchKey") }
             }
             _ => fail base.s3("InternalError"),
         }
     }
-    if went is .Err(f) { refuse_op(mut a, mut o, f, now, mut out) }
-    keep(mut a, move o, mut out)
+    if went is .Err(f) { refuse_op(mut a, mut b[0], f, now, mut out) }
+    keep(mut a, move b, mut out)
 }
 
 priv fn fetch(mut a: S3, mut o: Op, b: Option<base.Bucket>, key: Vec<u8>, vid: Option<str>, now: base.Now, mut out: base.Out) -> bool {
@@ -100,11 +100,12 @@ priv fn open_file(mut a: S3, mut o: Op, data: [u8], now: base.Now, mut out: base
         else if x.0 == "tagging" { fail refuse("NotImplemented", "The field tagging isn't supported here. Use x-amz-tagging.") }
     }
     for x in h { for i in 0..x.1.len() { if x.1.byte(i) < ' ' || x.1.byte(i) == 127 { fail refuse("InvalidArgument", "The field ${x.0} has a control character.") } } }
+    if o.came.is_none() { o.came = .Some(o.r.head.clone()) }
     o.r.head.headers = move h
     if check_headers(.PutObject, o.r.head) is .Some(e) { fail e.clone() }
     let _ = form_answer(o, f, "")?
     o.form = .Some(move f)
-    judge(a, o)?
+    judge(mut a, o)?
     o.judged = true
     o.body = []
     prepare_upload(mut a, mut o, .None)?
@@ -123,7 +124,7 @@ priv fn form_answer(o: Op, f: auth.Form, etag: str) -> base.Answer fails { base.
     std.enc.push_percent_bytes(mut key, o.r.key, .Path)
     let whole = ""
     std.enc.push_percent_bytes(mut whole, o.r.key, .Component)
-    let place = "${if o.raw.tls { "https" } else { "http" }}://${o.raw.header("host") ?? "localhost"}/${o.r.bucket}/$key"
+    let place = "${if raw(o).tls { "https" } else { "http" }}://${raw(o).header("host") ?? "localhost"}/${o.r.bucket}/$key"
     let h: Vec<(str, str)> = [("etag", "\"$etag\""), ("location", place.clone())]
     let to = f.field("success_action_redirect") ?? (f.field("redirect") ?? "")
     if !to.is_empty() {

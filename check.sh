@@ -13,11 +13,48 @@ if [ "${1:-}" = --main ]; then
     git merge --no-edit FETCH_HEAD
     shift
 fi
+
+# These parts compute a lot, so their tests run optimized. The groups run side by side, each with its own store,
+# because a store runs one test command at a time. They should take about equally long.
+groups="disk|restore repair gc raft|sim replicate control wal|blob s3 meta place migrate table coding notify wire"
+store=
+find_store() { # the store of one part, or nothing for a part that runs in the main store
+    store=$(echo "$groups" | tr '|' '\n' | grep -nw -- "$1" | cut -d: -f1)
+}
+optimized() { # GROUP PART...
+    db=.blood/store-$1; shift
+    blood --db "$db" test $(printf 'src/%s ' "$@") --release
+}
 if [ $# -gt 0 ]; then
-    for part in "$@"; do blood test "src/$part"; done
+    for part in "$@"; do
+        find_store "$part"
+        if [ -n "$store" ]; then optimized "$store" "$part"; else blood test "src/$part"; fi
+    done
     exit
 fi
+
 blood pkg fetch
-blood check
-blood test
-blood build server.main -o .blood/s0
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+rest() {
+    parts=
+    for dir in src/*/; do
+        part=$(basename "$dir"); find_store "$part"
+        [ -n "$store" ] || parts="$parts src/$part"
+    done
+    blood check && blood test $parts && blood build server.main -o .blood/s0
+}
+start() { log=$logs/$1; shift; { "$@" > "$log" 2>&1 && touch "$log.ok"; } & }
+start rest rest
+IFS='|'; n=0
+for group in $groups; do
+    unset IFS; n=$((n + 1))
+    start $n optimized $n $group
+done
+wait
+status=0
+for name in $(seq $n) rest; do
+    if [ -e "$logs/$name.ok" ]; then grep '^ok' "$logs/$name"; else cat "$logs/$name"; status=1; fi
+done
+[ $status = 0 ] || echo "FAILED" >&2
+exit $status
