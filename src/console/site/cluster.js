@@ -116,6 +116,7 @@ const progress = (j) => { const share = Math.floor((j.done / j.total) * 100); re
 const ABOUT = {
   promise: "How many machines may be lost at once without losing an object. Empty: as many as the number of machines allows.",
   code: "How new data is spread: 4+4 or 8+4. Empty: chosen by the number of machines.",
+  "scrub-days": "How many days after one check of all stored data the next one begins, up to 365. 0 turns these checks off.",
   "repair-limit": "Most bytes per second and machine for rebuilding lost data.",
   "rebalance-limit": "Most bytes per second and machine for spreading data evenly.",
   "rebalance-paused": "1 stops spreading data evenly. Repairs go on.",
