@@ -98,12 +98,12 @@ priv struct Net { lose: u64, repeat: u64, late: u64, slow: u64, cut: Vec<(u32, u
 @derive(Copy, Show)
 pub struct Counts {
     pub leaders: u64 = 0, pub crashes: u64 = 0, pub midway: u64 = 0, pub ok: u64 = 0, pub unknown: u64 = 0, pub reads: u64 = 0, 
-    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub away: u64 = 0, pub ruins: u64 = 0, pub saves: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
+    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub away: u64 = 0, pub ruins: u64 = 0, pub bared: u64 = 0, pub saves: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
 }
 
 pub fn Counts.plus(a: Counts, b: Counts) -> Counts {
     Counts {
-        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, away: a.away + b.away, ruins: a.ruins + b.ruins, saves: a.saves + b.saves, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
+        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, away: a.away + b.away, ruins: a.ruins + b.ruins, bared: a.bared + b.bared, saves: a.saves + b.saves, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
     }
 }
 
@@ -326,6 +326,8 @@ priv fn settle(mut w: World, n: u32, move todo: Vec<base.Mail>, mut t: std.Tape)
                 .Client => { if m.msg is .AdminRsp { r } { talk(w, "operator hears ${r.status} ${r.json}"); w.said = .Some((r.status, r.json.clone())) }; continue }
                 .Wal => { w.machines[i].log_mail.push(move m); wake_disk(mut w, i, 0, mut t); continue }
                 .Disk => { for d in 0..w.machines[i].disks.len() { if w.machines[i].disks[d] == m.to.lane { w.machines[i].disk_mail[d].push(m.clone()); wake_disk(mut w, i, d + 1, mut t) } }; continue }
+                // The leader doesn't wait for these pieces, and they never arrive.
+                .Blob if w.plan.flaw == .NoPiece && m.from.role is .Log => continue
                 // It says yes for the log, without asking anyone.
                 .Log if w.plan.bug == .StaleReads && m.msg is .LogReq { r: .Confirm } => {
                     list.push(base.Mail { from: m.to, to: m.from, id: m.id, class: m.class, msg: .LogEv { e: .ReadOk { clock: 0 } } })
@@ -581,13 +583,17 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
                 if what is .Ruin {
                     // What a machine with bad disks holds may be gone as well, and then more is lost than was promised.
                     if !w.ill.is_empty() { w.chore += 1; return }
-                    n = c.voters[t.pick(c.voters.len())].node
+                    n = right(w, c, mut t)
                     w.before = c.generation
-                    talk(w, "machines ${[v.node for v in c.voters]} lose their logs")
+                    // As many as were promised lose the whole disk, with the objects on it.
+                    let whole = t.pick(c.promise.to_u64() + 1)
+                    talk(w, "machines ${[v.node for v in c.voters]} lose their logs, and $whole of them the whole disk")
+                    w.count.bared += whole
                     for v in c.voters {
                         stop(mut w, v.node, mut cells, mut t)
                         Rack.turn(v.node.to_u64())
-                        for d in c.disks { if d.id == v.log_disk { Rack.wipe("${d.path}/log") } }
+                        for d in c.disks { if d.id == v.log_disk { Rack.wipe(if whole > 0 { d.path.clone() } else { "${d.path}/log" }) } }
+                        whole = whole.saturating_sub(1)
                         at(mut w, 1000 + t.pick(2_000_000), .Start { node: v.node })
                     }
                 }
@@ -649,7 +655,7 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
             return
         }
         // One that can't do it may not know yet that it was a voter, so the operator tries another.
-        if said is .Some((409, _)) { n = c.voters[t.pick(c.voters.len())].node; w.about = .Some(n) }
+        if said is .Some((409, _)) { n = right(w, c, mut t); w.about = .Some(n) }
         order(mut w, n, "restore.start", [], mut t)
         return
     }
@@ -682,6 +688,12 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
     let args: Vec<(str, str)> = [("machine", "m$n")]
     if what is .Die { args.push(("dead", "1")) }
     command(mut w, "machine.remove", args, mut t)
+}
+
+/// A voter whose clock isn't ahead. At first it is the restored cluster's only voter, so nobody else could tell.
+priv fn right(w: World, c: base.Cluster, mut t: std.Tape) -> u32 {
+    let good = [v.node for v in c.voters if w.early != .Some(v.node)]
+    good[t.pick(good.len())]
 }
 
 /// Like `s0 ...` on the machine that leads.
@@ -728,8 +740,10 @@ priv fn fault(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { 
         // Any clock may be late. Only one is ever early, as a majority with one right clock is what locks rely on.
         10 => {
             let ms = t.pick(100_000).to_i64()
+            // A restored cluster begins with one voter, whose clock nobody checks.
+            let alone = w.about.is_some() && chore_of(w) == .Some(.Ruin)
             if w.early is .None { w.early = .Some(n) }
-            w.machines[i].skew = if w.state().voters.len() > 2 && w.early == .Some(n) && t.pick(4) > 0 { ms } else { 0 - ms }
+            w.machines[i].skew = if w.state().voters.len() > 2 && !alone && w.early == .Some(n) && t.pick(4) > 0 { ms } else { 0 - ms }
         }
         11 => if t.pick(6) == 0 {
             // Everybody at once.

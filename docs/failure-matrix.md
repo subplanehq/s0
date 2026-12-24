@@ -33,4 +33,4 @@ The list from [README §6](../README.md#6-failures-the-design-must-handle). "Sim
 | | Failures during repair | Yes, while a lost machine or disk is rebuilt | `repair` |
 | | Failures during compaction or a voter change | Yes | `meta`, `raft` |
 | | Failures during an upgrade | No | |
-| Metadata | Every log disk lost at once | No | |
+| Metadata | Every log disk lost at once | Yes, then restored with `restore.start` | |
