@@ -193,6 +193,13 @@ pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
     }
     let w = Work { groups: c.groups.clone(), touched: Set.new(), alive: alive(c, o.gone), keep: Set.new(), stuck: 0, flaw: o.flaw }
     widen(mut w, m)
+    // Groups that only fit with a machine that is down couldn't let go of it any more, if it never comes back.
+    if !short && !w.groups.is_empty() && pick is .Some((new, _)) {
+        let old = w.groups[w.groups.len() - 1].code
+        let away = o.gone.clone()
+        for n in c.nodes { if n.state is .Down { away.push(n.id) } }
+        if old != new && away.len() > o.gone.len() && holds(site(c, away), new.total()) < new.total() && limits(s, old, m) is .Some(l) { pick = .Some((old, l)); space = usable(s, old, l) }
+    }
     let next: u32 = 0
     let codes: Vec<base.Code> = []
     for g in w.groups {
@@ -240,6 +247,13 @@ pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
     let changed: Vec<u32> = []
     for g in w.groups { if w.touched.contains(g.id) { changed.push(g.id) } }
     Plan { promise: keeps, voters: voters_of(m), code, groups: w.groups.clone(), changed: move changed, short, stuck: w.stuck, usable: space, could }
+}
+
+/// Shards on their way take two disks, so on a small cluster others may have to wait for them. That passes.
+pub fn stuck_for_good(c: base.Cluster, o: Options) -> bool {
+    let c = c.clone()
+    for g in mut c.groups { g.from = g.disks.clone() }
+    plan_with(c, o).stuck > 0
 }
 
 priv fn build(s: Site, l: Limits, code: base.Code, id: u32, bar: Vec<u32>, load: Load, flaw: Flaw) -> base.Group {
