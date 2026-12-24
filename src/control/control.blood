@@ -1,6 +1,7 @@
 namespace control
 
 const SECOND: u64 = 1_000_000
+const STEP: u64 = 50_000
 const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
 priv const AGAIN: u64 = 60 * SECOND
 pub const SILENT: u64 = 10 * SECOND
@@ -62,6 +63,7 @@ pub struct Control {
     stop: bool
 
     beat: u64
+    step_due: u64
     beats: u64
     stats: Map<u32, (u64, base.DiskStat)>
     broken: Vec<(u32, str)>
@@ -114,7 +116,7 @@ pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Contro
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
         log: base.Cluster.empty(), at: NIL, state: move state, load: .None, ahead: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, unlogged: .None, mine: .None, told: false, say: [], stop: false,
-        beat: 0, beats: 0, stats: Map.new(), broken: [], failed: .None, stopped: .None, began: 0, offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
+        beat: 0, step_due: 0, beats: 0, stats: Map.new(), broken: [], failed: .None, stopped: .None, began: 0, offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
         settle_due: 0, news: [], beyond: .None, woke: 0, gone: [], plan_due: 0, planned: .None, whole: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, lost: [], rested: [], hand_over: false,
         founding: [], expect: [],
@@ -259,6 +261,7 @@ priv fn take_entries(mut a: Control, entries: Vec<base.Entry>, mut out: base.Out
         news = true
     }
     if !news { return }
+    a.step_due = 0
     let s = a.log.clone()
     learn(mut a, s, mut out)
     if a.open == 0 && a.hand_over { a.hand_over = false; out.send(base.at(a.me.node, .Log), 0, .Read, .LogReq { r: .Handoff }) }
@@ -499,6 +502,9 @@ impl base.Actor for Control {
             if a.wish is .Some(w) { out.send(base.at(base.NO_NODE, .Control), 1, .Read, .Control { m: .Join { token: w.secret.clone(), node: w.node.clone(), disks: w.disks.clone() } }) }
             else if a.me.node != base.NO_NODE { report(mut a, mut out) }
         }
+        // What else there is to decide only follows from the time or from reports, and those come once a second.
+        if now.mono < a.step_due && a.queue.is_empty() && a.asked.is_empty() && a.guests.is_empty() { return }
+        a.step_due = now.mono + STEP
         step(mut a, mut out)
     }
 }

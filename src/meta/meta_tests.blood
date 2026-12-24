@@ -18,6 +18,15 @@ priv fn slow() -> Slow {
 priv fn mail(mut w: Slow, from: base.Addr, id: u64, move msg: base.Msg) {
     let out = base.Out.new(ME)
     base.Actor.on_mail(mut w.a, w.now, base.Mail { from, to: ME, id, class: .Read, msg: move msg }, mut out)
+    collect(mut w, move out)
+}
+priv fn pass_time(mut w: Slow) {
+    w.now.mono += 10_000
+    let out = base.Out.new(ME)
+    base.Actor.on_time(mut w.a, w.now, mut out)
+    collect(mut w, move out)
+}
+priv fn collect(mut w: Slow, move out: base.Out) {
     for m in out.mail {
         match m.msg {
             .LogReq { r } => match r {
@@ -184,4 +193,45 @@ priv fn says_gone(move fault: base.Fault) -> Vec<base.BlobRef> {
 test "the log hears that its checkpoint is gone, but not that it can't be read for now" {
     assert says_gone(.Gone).len() == 1
     for f in [base.Fault.Busy, .Damaged, .Unprotected, .Unknown] { assert says_gone(f.clone()).is_empty() }
+}
+
+test "changes wait while the flush is far behind, reads don't" {
+    let w = with_bucket()
+    w.a.tune = Tune { flush_bytes: 100, ..Tune {} }
+    // The blob store never answers here, so the first flush never ends.
+    for i in 2u8..40 {
+        let n = i.to_u64()
+        send(mut w, 0, n, .Commit { req: base.ReqId { session: 1, seq: n, client: (0, 0) }, docs: 0, change: .Put { bucket: "x", key: [i], obj: base.Object.new(1, "e", []), cond: base.Cond.none(), import: false }, term: 0 })
+        confirm(mut w, 9)
+        pass_time(mut w)
+    }
+    assert w.a.s.frozen.is_some() && !w.a.held.is_empty()
+    assert w.a.s.mem.bytes < 2_000
+    assert told(mut w, 2) is .Some(.Done { .. }) && told(mut w, 39).is_none()
+    send(mut w, 0, 50, .Lookup { bucket: "x", key: [2], vid: .None, docs: 0 })
+    reads(mut w)
+    assert told(mut w, 50).is_some()
+    w.a.tune.flush_bytes = 1_000_000
+    send(mut w, 0, 51, .Lookup { bucket: "x", key: [2], vid: .None, docs: 0 })
+    for _ in 0..50 { confirm(mut w, 9) }
+    assert w.a.held.is_empty() && told(mut w, 39) is .Some(.Done { .. })
+}
+
+test "a quick look at a bucket needs no round, and a change judged by it is refused in another term" {
+    let w = with_bucket()
+    send(mut w, 0, 2, .GetBucket { name: "x", quick: true })
+    let .Some(.Bucket { term, .. }) = told(mut w, 2) else { assert false; return }
+    assert term == w.term && w.confirms.is_empty()
+    send(mut w, 0, 3, .GetBucket { name: "none", quick: true })
+    assert told(mut w, 3).is_none() && w.confirms.len() == 1
+    let .Commit { req, docs, change, .. } = put_x(4, "a", base.Cond.none()) else { assert false; return }
+    send(mut w, 0, 4, .Commit { req, docs, change: change.clone(), term })
+    confirm(mut w, 1)
+    assert told(mut w, 4) is .Some(.Done { .. })
+    elect(mut w, 0)
+    send(mut w, 0, 5, .Commit { req: base.ReqId { seq: 5, ..req }, docs, change: change.clone(), term })
+    assert told(mut w, 5) is .Some(.Failed { fault: .StaleTerm })
+    // What has happened is told again, whatever the term.
+    send(mut w, 0, 6, .Commit { req, docs, change: change.clone(), term })
+    assert told(mut w, 6) is .Some(.Done { .. })
 }
