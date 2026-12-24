@@ -140,23 +140,25 @@ test "commands reach the leader once, and only from those allowed" {
     let ann = new_user(mut r, "ann")
     assert signed(mut r, ann, "POST", "/s0/admin/v1/machine.remove", [], bytes("{\"node\":\"2\"}")).status == 403
     assert as_root(mut r, "POST", "/s0/admin/v1/status", bytes("[1]")).status == 400
-    let _ = r.b.taken(.Observe)
-    let body = bytes("{\"node\":\"2\",\"dry-run\":\"true\"}")
-    let h = head_of("POST", "/s0/admin/v1/machine.remove", [("host", "localhost")], .Some(body.len()), false)
-    auth.sign(mut h, auth.Keys { access: ROOT_KEYS.0, secret: ROOT_KEYS.1, token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), r.b.now)
-    let id = open(mut r, h)
-    assert finish(mut r, id, body).status == 0
-    r.b.wait(mut r.a, ME, 3000)
-    let sent: Vec<base.Mail> = []
-    for m in std.mem.take(mut r.b.out) { if m.to.role == base.Role.Control && m.from.role == base.Role.S3 { sent.push(m.clone()) } }
-    assert sent.len() == 1 && sent[0].msg is .AdminReq { r: q } && q.name == "machine.remove" && q.args == [("node", "2"), ("dry-run", "true")] && q.who == "root"
-    for _ in 0..2 { r.b.send(mut r.a, ME, base.at(0, .Control), sent[0].id, .AdminRsp { r: base.AdminRsp { status: 200, json: "{}" } }) }
-    let got = r.b.taken(.Http)
-    assert got.len() == 1 && got[0] is .HttpAct { a: .Answer { status, body: b, .. } } && status == 200 && b == bytes("{}")
-    let audit = r.b.taken(.Observe)
-    let told = false
-    for m in audit { if m is .Audit { action, who, .. } && action == "Admin" && who == "root" { told = true } }
-    assert told && r.a.ops.is_empty() && r.a.calls.is_empty()
+    for x in [("machine.remove", base.Role.Control), ("target.set", base.Role.Notify)] {
+        let _ = r.b.taken(.Observe)
+        let body = bytes("{\"node\":\"2\",\"dry-run\":\"true\"}")
+        let h = head_of("POST", "/s0/admin/v1/${x.0}", [("host", "localhost")], .Some(body.len()), false)
+        auth.sign(mut h, auth.Keys { access: ROOT_KEYS.0, secret: ROOT_KEYS.1, token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256(body)), r.b.now)
+        let id = open(mut r, h)
+        assert finish(mut r, id, body).status == 0
+        r.b.wait(mut r.a, ME, 3000)
+        let sent: Vec<base.Mail> = []
+        for m in std.mem.take(mut r.b.out) { if m.to.role == x.1 && m.from.role == base.Role.S3 { sent.push(m.clone()) } }
+        assert sent.len() == 1 && sent[0].msg is .AdminReq { r: q } && q.name == x.0 && q.args == [("node", "2"), ("dry-run", "true")] && q.who == "root"
+        for _ in 0..2 { r.b.send(mut r.a, ME, base.at(0, x.1), sent[0].id, .AdminRsp { r: base.AdminRsp { status: 200, json: "{}" } }) }
+        let got = r.b.taken(.Http)
+        assert got.len() == 1 && got[0] is .HttpAct { a: .Answer { status, body: b, .. } } && status == 200 && b == bytes("{}")
+        let audit = r.b.taken(.Observe)
+        let told = false
+        for m in audit { if m is .Audit { action, who, resource, .. } && action == "Admin" && who == "root" && resource == "/s0/admin/v1/${x.0}" { told = true } }
+        assert told && r.a.ops.is_empty() && r.a.calls.is_empty()
+    }
 }
 
 test "browsers ask first, and get the bucket's rules with the answer" {
