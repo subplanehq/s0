@@ -401,7 +401,7 @@ priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
     let target = wanted_voters(a.state)
     let good = if target is .Some(t) { !t.any({ v => a.lost.contains(v.id) }) && t.len() == want.len() && !want.any({ w => !t.any({ v => v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk }) }) } else { false }
     if !good {
-        if same(want, a.state.voters) { return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
+        if same(want, a.state.voters) { if job.is_some() { forget_voters(a, mut out) }; return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
         // Numbers are never used twice, so a new voter gets its number in the log before anyone hears of it.
         let id = next(a.state, "voter")
         if a.flaw == .SameVoter { id = 1; while a.state.voters.any({ v => v.id == id }) { id += 1 } }
@@ -415,20 +415,26 @@ priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
             note.push("$n:${w.node}:${w.log_disk}:${w.note_disk}")
         }
         a.voters_due = 0
+        forget_voters(a, mut out)
         let n = if job is .Some(j) { j.id } else { a.at.index + 1 }
         return [.Setting { name: "next-voter", value: "$id" }, .SetJob { job: base.Job { id: n, kind: "voters", target: "", done: 0, total: want.len(), paused: false, note: move note } }]
     }
     let t = target ?? []
-    if same(t, a.state.voters) { return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
+    if same(t, a.state.voters) { forget_voters(a, mut out); return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
     if a.now.mono < a.voters_due { return [] }
     a.voters_due = a.now.mono + SECOND
     // A machine runs one voter. If it gets a new one, for a new log disk, the old one leaves first.
     let now: Vec<base.Voter> = []
     for v in t { if !a.state.voters.any({ x => x.node == v.node && x.id != v.id }) { now.push(v) } }
     // Raft forgets this when the leader changes, so it is said again until it is done.
-    if !now.is_empty() { out.send(base.at(a.me.node, .Log), 0, .Read, .LogReq { r: .SetVoters { voters: move now } }) }
+    if !now.is_empty() { out.send(base.at(a.me.node, .Log), a.term ?? 0, .Read, .LogReq { r: .SetVoters { voters: move now } }) }
     []
 }
+
+/// Raft takes no more steps towards the last wish. It has to hear this before the new wish is in the log: a machine
+/// stops being a voter once it hears that nobody wants it, and if it still came in after that, the log would wait
+/// for it for ever.
+priv fn forget_voters(a: Control, mut out: base.Out) { out.send(base.at(a.me.node, .Log), a.term ?? 0, .Read, .LogReq { r: .SetVoters { voters: [] } }) }
 
 // ---- data ----
 
