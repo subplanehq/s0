@@ -50,10 +50,12 @@ If no group could take new blobs without the lost machines, they lose their data
 | A machine died while its voter was moving to another disk. The change waited for the dead machine, and the operator couldn't remove it either (seed 1180) | Fixed in `control`, #155 |
 | A machine's log named a metadata save that had been freed. It missed no entries, so nobody sent it a newer save. Once it led, nothing was confirmed any more (seeds 2076 and 2697) | Fixed in `raft` and `meta`, #157 |
 | A deleted blob left shards on disks that its group had moved away from. Repair couldn't complete it and couldn't let go of it, so a machine could never be removed (seed 10366) | Fixed in `repair`, #158 |
+| A machine loaded a metadata save so late that it had been freed. Then it led, but `control` asked for that save for ever and decided nothing (seed 21838) | Fixed in `control`, #166 |
+| The disk with a voter's log failed a sync. The log fell silent, but nobody told `control`, so the voter was never replaced (seed 23938, and 3 of 100 more once the simulator looked for it) | Fixed in `wal`, `raft` and `control`, #167 |
 
 ## Limits
 
 - **Not in it yet:** encryption, uploads in parts and lifecycle rules.
 - **Not `server`'s own threads.** `machine.blood` passes mail between the crews by itself, so mistakes in how threads hand it on don't show here. `wire` isn't in it either: mail arrives whole or not at all.
-- **Last long run:** seeds 10,001 to 11,274 on main at `40643ca`, and 11,300 to 12,645, 12,700 to 13,891 and 14,000 to 15,050 at `5953863`, on 24 December 2026: 4,861 of 4,862 held. The other one, 10366, is the last row above. None of these had a restore. About 165 runs with one held after that. Seeds give other runs after each change, so these numbers hold for those states only.
+- **Last long run:** 10,161 seeds on 24 December 2026, on several states of main: 10,155 held. The runs were seeds 10,001 to 11,274, 11,300 to 12,645, 12,700 to 13,891 and 14,000 to 15,050 without a restore, and 20,001 to 25,299 with one in some of them. Of the other six, three were bugs (the last three rows above), two were a mistake in the simulator, and in 24901 the answers were too tangled to check. Seeds give other runs after each change, so these numbers hold for those states only.
 - **Runs are samples, not a proof.** A mistake in the parts that needs a rare order of events can stay unseen. Of the mistakes that can be planted in Raft (`raft.Flaw`), `ForgetVote`, `IgnoreDoubt` and `CountOldTerms` weren't noticed in 400 seeds. The model and the runs in `src/raft` cover those.
