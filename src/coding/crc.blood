@@ -1,4 +1,4 @@
-/// Tables and no carry-less multiply: in a default build each `clmul` is a call behind a CPU check, and 3 times slower.
+/// Tables and no carry-less multiply: in a default build each `clmul` is a call behind a CPU check, and 3 times slower. 16 bytes a step, in four lanes.
 namespace coding
 
 priv const CRC64_T: [u64; 256] = crc64_table()
@@ -13,19 +13,28 @@ priv const CRC64_T: [u64; 256] = crc64_table()
     t
 }
 
-priv const CRC64_S: [[u64; 256]; 8] = crc64_slices()
+priv const CRC64_S16: [[u64; 256]; 16] = crc64_slices()
 
-@overflow(wrap) priv fn crc64_slices() -> [[u64; 256]; 8] {
-    let a: [[u64; 256]; 8] = [[0; 256]; 8]
+@overflow(wrap) priv fn crc64_slices() -> [[u64; 256]; 16] {
+    let a: [[u64; 256]; 16] = [[0; 256]; 16]
     let t = crc64_table()
     a[0] = t
-    for k in 1..8 {
+    for k in 1..16 {
         let p: [u64; 256] = a[k - 1]
         let r: [u64; 256] = [0; 256]
         for n in 0..256 { r[n] = (p[n] >> 8) ^ t[p[n] & 255] }
         a[k] = r
     }
     a
+}
+
+@inline(always) @overflow(wrap) priv fn crc64_step16(c: u64, d: [u8], i: u64) -> u64 {
+    let x = c ^ std.bytes.load_u64_le(d, i)
+    let y = std.bytes.load_u64_le(d, i + 8)
+    CRC64_S16[15][x & 255] ^ CRC64_S16[14][(x >> 8) & 255] ^ CRC64_S16[13][(x >> 16) & 255] ^ CRC64_S16[12][(x >> 24) & 255]
+        ^ CRC64_S16[11][(x >> 32) & 255] ^ CRC64_S16[10][(x >> 40) & 255] ^ CRC64_S16[9][(x >> 48) & 255] ^ CRC64_S16[8][x >> 56]
+        ^ CRC64_S16[7][y & 255] ^ CRC64_S16[6][(y >> 8) & 255] ^ CRC64_S16[5][(y >> 16) & 255] ^ CRC64_S16[4][(y >> 24) & 255]
+        ^ CRC64_S16[3][(y >> 32) & 255] ^ CRC64_S16[2][(y >> 40) & 255] ^ CRC64_S16[1][(y >> 48) & 255] ^ CRC64_S16[0][y >> 56]
 }
 
 priv const CRC64_Z: [[u64; 256]; 8] = crc64_zeros()
@@ -53,8 +62,8 @@ priv const CRC64_Z: [[u64; 256]; 8] = crc64_zeros()
 
 @inline(always) @overflow(wrap) priv fn crc64_step8(c: u64, d: [u8], i: u64) -> u64 {
     let x = c ^ std.bytes.load_u64_le(d, i)
-    CRC64_S[7][x & 255] ^ CRC64_S[6][(x >> 8) & 255] ^ CRC64_S[5][(x >> 16) & 255] ^ CRC64_S[4][(x >> 24) & 255]
-        ^ CRC64_S[3][(x >> 32) & 255] ^ CRC64_S[2][(x >> 40) & 255] ^ CRC64_S[1][(x >> 48) & 255] ^ CRC64_S[0][x >> 56]
+    CRC64_S16[7][x & 255] ^ CRC64_S16[6][(x >> 8) & 255] ^ CRC64_S16[5][(x >> 16) & 255] ^ CRC64_S16[4][(x >> 24) & 255]
+        ^ CRC64_S16[3][(x >> 32) & 255] ^ CRC64_S16[2][(x >> 40) & 255] ^ CRC64_S16[1][(x >> 48) & 255] ^ CRC64_S16[0][x >> 56]
 }
 
 @inline(always) @overflow(wrap) priv fn crc64_skip1024(c: u64) -> u64 {
@@ -73,15 +82,16 @@ priv const CRC64_Z: [[u64; 256]; 8] = crc64_zeros()
         let c3: u64 = 0
         let k: u64 = 0
         while k < 1024 {
-            c0 = crc64_step8(c0, d, i + k)
-            c1 = crc64_step8(c1, d, i + 1024 + k)
-            c2 = crc64_step8(c2, d, i + 2048 + k)
-            c3 = crc64_step8(c3, d, i + 3072 + k)
-            k += 8
+            c0 = crc64_step16(c0, d, i + k)
+            c1 = crc64_step16(c1, d, i + 1024 + k)
+            c2 = crc64_step16(c2, d, i + 2048 + k)
+            c3 = crc64_step16(c3, d, i + 3072 + k)
+            k += 16
         }
         c = c3 ^ crc64_skip1024(c2 ^ crc64_skip1024(c1 ^ crc64_skip1024(c0)))
         i += 4096
     }
+    while n - i >= 16 { c = crc64_step16(c, d, i); i += 16 }
     while n - i >= 8 { c = crc64_step8(c, d, i); i += 8 }
     while i < n { c = CRC64_T[(c ^ d[i].to_u64()) & 255] ^ (c >> 8); i += 1 }
     c

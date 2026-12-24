@@ -49,6 +49,33 @@ pub fn rebuild(code: base.Code, have: Vec<(u8, Vec<u8>)>, want: u8) -> Vec<u8> f
     out
 }
 
+/// Rebuilds data shard 0 from the four parity shards and data shards 4 to 7, straight from the stripe, and compares.
+pub fn first_comes_back(code: base.Code, flat: [u8], par: [u8], size: u64) -> bool
+    requires code.data() >= 4 && flat.len() == code.data() * size && par.len() == 4 * size
+{
+    if code is .Copies { .. } { return true }
+    let k = code.data()
+    let rows: Vec<u64> = [k, k + 1, k + 2, k + 3]
+    for d in 4..k { rows.push(d) }
+    let mix = solve(k, rows, 0)
+    if mix.is_empty() { return false }
+    let t = Vec.with_capacity<u8>(8 * 128)
+    for c in mix { gf_table_into(c, mut t) }
+    let out = Vec.zeroed_u8(size)
+    let (a, b) = if k == 8 { (4u64, 8u64) } else { (0u64, 4u64) }
+    let hi = if k == 8 { flat } else { par }
+    mix8(t, par[0..size], par[size..2 * size], par[2 * size..3 * size], par[3 * size..4 * size],
+        hi[a * size..(a + 1) * size], hi[(a + 1) * size..(a + 2) * size], hi[(a + 2) * size..(a + 3) * size], hi[(b - 1) * size..b * size], k, mut out, size)
+    let i = size & ~63u64
+    while i < size {
+        let x: u64 = 0
+        for r in 0..k { x = x ^ gf_mul(mix[r], if r < 4 { par[r * size + i] } else { flat[r * size + i] }.to_u64()) }
+        out[i] = x.to_u8()
+        i += 1
+    }
+    out.view_of() == flat[0..size]
+}
+
 priv fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
 pub fn unit_for(kind: base.BlobKind, len: u64) -> u32 { if (kind is .Data) && len <= 1048576 { 0 } else { 131072 } }
