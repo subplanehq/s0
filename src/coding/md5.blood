@@ -286,12 +286,12 @@ priv fn md5_digest(h: [u32; 4], rest: [u8], total: u64) -> [u8; 16]
     out
 }
 
-/// `web` reads up to 1 MiB from one connection at a time, so a stream holds two such pieces while the others catch up.
+/// `web` reads up to 256 KiB from one connection at a time, so a stream holds a few such pieces while the others catch up.
 /// Eight lanes cost as much as one, so two streams go together in plain code instead.
-priv const MANY_HOLD: u64 = 2097152
+priv const MANY_HOLD: u64 = 786432
 priv const MANY_MIN: u64 = 3
 
-pub const MD5_MANY_LIMIT: u64 = 8388608
+pub const MD5_MANY_LIMIT: u64 = 4194304
 
 priv struct Lane { h: [u32; 4], buf: Vec<u8>, at: u64, total: u64, open: bool }
 
@@ -406,32 +406,45 @@ priv fn many_shed(mut h: Md5Many) -> bool {
 priv fn many_compact(mut l: Lane) {
     let left = l.buf.len() - l.at
     if l.at == 0 || l.at < left { return }
-    if left > 0 { l.buf.copy_within(0, l.at, left) }
-    l.buf.truncate(left)
+    if l.buf.cap() > 4096 && left < l.buf.cap() / 4 {
+        // Thousands of slow uploads would otherwise each keep the room they once needed.
+        let rest = Vec.with_capacity<u8>(left)
+        rest.push_bytes(l.buf[l.at..l.at + left])
+        l.buf = move rest
+    } else {
+        if left > 0 { l.buf.copy_within(0, l.at, left) }
+        l.buf.truncate(left)
+    }
     l.at = 0
 }
 
 /// Takes the lanes that give the most blocks hashed together, with `must` among them if it has a block.
 @overflow(wrap)
 priv fn many_round(mut h: Md5Many, must: u64) -> bool {
-    let n = h.lanes.len()
-    let ready: Vec<(u64, u64)> = []
-    for i in 0..n {
+    // The eight with the most, best first.
+    let best: [(u64, u64); 8] = [(0, 0); 8]
+    let ready: u64 = 0
+    for i in 0..h.lanes.len() {
         let left = (h.lanes[i].buf.len() - h.lanes[i].at) / 64
-        if left > 0 { ready.push((if i == must { std.u64.MAX } else { left }, i)) }
+        if left == 0 { continue }
+        let weight = if i == must { std.u64.MAX } else { left }
+        if ready == 8 && weight <= best[7].0 { continue }
+        if ready < 8 { ready += 1 }
+        let j = ready - 1
+        while j > 0 && best[j - 1].0 < weight { best[j] = best[j - 1]; j -= 1 }
+        best[j] = (weight, i)
     }
-    if ready.len() < 2 { return false }
-    if ready.len() == 2 { many_pair(mut h, ready[0].1, ready[1].1); return true }
-    ready.sort_by { x, y => y.0.cmp(x.0) }
+    if ready < 2 { return false }
+    if ready == 2 { many_pair(mut h, best[0].1, best[1].1); return true }
     let take: u64 = 0
     let most: u64 = 0
-    for l in MANY_MIN..=std.num.min(8, ready.len()) {
-        let blocks = (h.lanes[ready[l - 1].1].buf.len() - h.lanes[ready[l - 1].1].at) / 64
+    for l in MANY_MIN..=ready {
+        let blocks = (h.lanes[best[l - 1].1].buf.len() - h.lanes[best[l - 1].1].at) / 64
         if l * blocks > most { most = l * blocks; take = l }
     }
     if take == 0 { return false }
     let pick: Vec<u64> = []
-    for j in 0..take { pick.push(ready[j].1) }
+    for j in 0..take { pick.push(best[j].1) }
     let blocks = std.u64.MAX
     for i in pick {
         let left = (h.lanes[i].buf.len() - h.lanes[i].at) / 64
