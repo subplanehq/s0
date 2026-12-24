@@ -16,6 +16,8 @@ pub struct Parts {
     /// It started with doubt about its log.
     pub doubt: bool
     pub last: base.LogPos
+    /// Its log disk has failed since it started, so its voter is silent.
+    pub mute: bool
 }
 
 /// A machine that has started is part of the cluster, or asks to be.
@@ -166,7 +168,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     store.offered = offers.clone()
     if b.brisk { store.gc.sweep.every = 3_000_000; store.gc.sweep.grace_ms = 4000 }
     let gate = server.Gateway.new(node, 0, "", std.sys.Random.bytes(32)?, crypt.Ring.none(), .Some(saved.state.clone()), if shut { .Some(b.docs.clone()) } else { .None })
-    .Member { p: Parts { wal: move logs, store: move store, gate: move gate, doubt, last }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
+    .Member { p: Parts { wal: move logs, store: move store, gate: move gate, doubt, last, mute: false }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
 }
 
 /// Hands one message to its actor.
@@ -191,7 +193,7 @@ pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> nee
     let got = p.wal[0].save(reqs)
     let out: Vec<base.Mail> = []
     let i: u64 = 0
-    for r in move got { out.push(base.Mail { from: mail[i].to, to: mail[i].from, id: mail[i].id, class: mail[i].class, msg: .WalRsp { r: move r } }); i += 1 }
+    for r in move got { if r is .Broken { .. } { p.mute = true }; out.push(base.Mail { from: mail[i].to, to: mail[i].from, id: mail[i].id, class: mail[i].class, msg: .WalRsp { r: move r } }); i += 1 }
     out
 }
 
