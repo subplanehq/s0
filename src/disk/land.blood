@@ -6,7 +6,7 @@ priv const LAND_MAX: u64 = 2097152
 priv fn land_max(p: Place) -> u64 { std.num.min(LAND_MAX, Shared.with_mutex(p.fast[0].w) { mut w => w.cfg.capacity / 64 }) }
 priv const MOVE: u64 = 4194304
 
-linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, aligned: Shared<Mutex<std.bytes.Bytes>> }
+linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, aligned: Shared<Mutex<std.bytes.Bytes>>, asked: Shared<Mutex<Vec<u32>>> }
 struct Move1 { past: u64, count: u64 }
 
 fn Place.of(move d: Disk) -> Place {
@@ -14,19 +14,20 @@ fn Place.of(move d: Disk) -> Place {
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for f in move fast { cells.push_linear(Cell.of(move f)) }
     let main = Cell.of(Disk { writer: move writer, view: move view, fast: [] })
-    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), aligned: Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()) }
+    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), aligned: Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new()), asked: Shared.new_mutex<Vec<u32>>([]) }
 }
 fn Place.done(move p: Place) needs { std.sys.Fs } {
-    let Place { main, fast, moving, aligned } = move p
+    let Place { main, fast, moving, aligned, asked } = move p
     Cell.done(move main)
     fast.drain_with { move c => Cell.done(move c) }
     Shared.release_mutex(move moving)
     Shared.release_mutex(move aligned)
+    Shared.release_mutex(move asked)
 }
 fn Place.again(p: Place) -> Place {
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for i in 0..p.fast.len() { cells.push_linear(p.fast[i].again()) }
-    Place { main: p.main.again(), fast: move cells, moving: p.moving.share(), aligned: p.aligned.share() }
+    Place { main: p.main.again(), fast: move cells, moving: p.moving.share(), aligned: p.aligned.share(), asked: p.asked.share() }
 }
 
 fn Place.took(p: Place, which: u64, from: u64, bytes: u64) needs { std.sys.Clock } {
@@ -35,6 +36,24 @@ fn Place.took(p: Place, which: u64, from: u64, bytes: u64) needs { std.sys.Clock
 fn Place.trim(p: Place, punch: |str, u64, u64| -> bool) {
     p.main.trim(punch)
     for i in 0..p.fast.len() { p.fast[i].trim(punch) }
+}
+
+/// Enough for the last 8 GiB. A collision only means one more read from the disk.
+priv const ASKED: u64 = 16384
+priv const PIECE: u64 = 524288
+
+/// Whether this piece of a large shard was read not long ago. One pass over much data then leaves the page cache alone.
+fn Place.asked_again(p: Place, req: base.DiskReq) -> bool {
+    let .Read { id, shard, off, len } = req else { return false }
+    if len < DIRECT_MIN { return false }
+    let h = std.hash.mix64(hash_of(id) ^ (off / PIECE << 8 | shard.to_u64()))
+    let mark = (h >> 32).to_u32()
+    Shared.with_mutex(p.asked) { mut a =>
+        if a.is_empty() { a = Vec.filled(ASKED, 0) }
+        let was = a[h % ASKED]
+        a[h % ASKED] = mark
+        was == mark
+    }
 }
 
 @derive(Copy, Eq)
