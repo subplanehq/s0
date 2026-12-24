@@ -43,7 +43,7 @@ priv fn judge_head(mut m: Memo, dir: Directory, h: base.Head, payload: str, now:
     let .Some(c) = read_claim(h, args)? else { return base.Identity.nobody() }
     if c.service != "s3" && (h.method != "POST" || h.path != "/") { fail bad("AuthorizationHeaderMalformed", "The service in the Credential must be s3") }
     if c.payload.is_empty() && payload.is_empty() { fail bad("InvalidRequest", "Missing required header for this request: x-amz-content-sha256") }
-    verify_claim(mut m, dir, h, c, payload, now)?
+    verify_claim(mut m, dir, h, args, c, payload, now)?
 }
 
 pub struct Ask {
@@ -69,7 +69,7 @@ pub fn sign(mut h: base.Head, k: Keys, payload_sha256: str, now: base.Now) {
     signed.sort()
     let names = std.text.join(signed, ";")
     let scope = "${stamp[..8]}/${k.aws_region}/s3/aws4_request"
-    let canon = canonical(h, names, payload_sha256) ?? std.bytes.Bytes.new()
+    let canon = canonical(h, query_args(h.query) ?? [], names, payload_sha256) ?? std.bytes.Bytes.new()
     let sig = signature(signing_key(k.secret, stamp[..8], k.aws_region, "s3"), stamp, scope, canon)
     h.headers.push(("authorization", "$ALGORITHM Credential=${k.access}/$scope,SignedHeaders=$names,Signature=$sig"))
 }
@@ -79,17 +79,11 @@ pub fn presign(h: base.Head, k: Keys, seconds: u64, now: base.Now) -> str {
     let scope = "${stamp[..8]}/${k.aws_region}/s3/aws4_request"
     let q = h.query.clone()
     if !q.is_empty() { q.push("&") }
-    let id = std.bytes.Bytes.new()
-    escape(mut id, "${k.access}/$scope", false)
-    q.push("X-Amz-Algorithm=$ALGORITHM&X-Amz-Credential=${id.to_str() ?? ""}&X-Amz-Date=$stamp&X-Amz-Expires=$seconds")
-    if !k.token.is_empty() {
-        let t = std.bytes.Bytes.new()
-        escape(mut t, k.token, false)
-        q.push("&X-Amz-Security-Token=${t.to_str() ?? ""}")
-    }
+    q.push("X-Amz-Algorithm=$ALGORITHM&X-Amz-Credential=${encoded("${k.access}/$scope")}&X-Amz-Date=$stamp&X-Amz-Expires=$seconds")
+    if !k.token.is_empty() { q.push("&X-Amz-Security-Token=${encoded(k.token)}") }
     q.push("&X-Amz-SignedHeaders=host")
     let asked = base.Head { query: q.clone(), ..h.clone() }
-    let canon = canonical(asked, "host", UNSIGNED) ?? std.bytes.Bytes.new()
+    let canon = canonical(asked, query_args(q) ?? [], "host", UNSIGNED) ?? std.bytes.Bytes.new()
     let sig = signature(signing_key(k.secret, stamp[..8], k.aws_region, "s3"), stamp, scope, canon)
     q.push("&X-Amz-Signature=$sig")
     q

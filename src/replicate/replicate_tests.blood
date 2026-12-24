@@ -58,7 +58,7 @@ priv fn Site.ask(mut s: Site, method: str, name: str, key: str, args: Vec<(str, 
     let w = migrate.want(method, name, bytes(key), args)
     w.headers = headers.clone()
     w.body = body.clone()
-    s.serve(migrate.call(server(), w, s.b.now))
+    s.serve(migrate.call(server(), w, s.b.now, false))
 }
 priv fn Site.put(mut s: Site, name: str, key: str, headers: Vec<(str, str)>, body: Vec<u8>) -> str {
     let r = s.ask("PUT", name, key, [], headers, body)
@@ -78,7 +78,7 @@ priv const TO: str = "arn:s0:replication::far:copy"
 priv fn rule_doc(inner: str) -> str { "<ReplicationConfiguration><Role></Role><Rule><Status>Enabled</Status>$inner<Destination><Bucket>$TO</Bucket></Destination></Rule></ReplicationConfiguration>" }
 priv const ALL: str = "<ID>all</ID><Priority>1</Priority><Filter></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><DeleteReplication><Status>Enabled</Status></DeleteReplication>"
 
-priv struct World { near: Site, far: Site, a: Replicate, open: Vec<Job> }
+priv struct World { near: Site, far: Site, a: Replicate, open: Vec<migrate.Job> }
 priv fn cluster(name: str) -> base.Cluster { let c = base.Cluster.empty(); c.id = std.crypto.sha256(bytes(name))[0..16].to_vec(); c }
 priv fn fresh() -> Replicate {
     let a = Replicate.new(ME, crypt.Ring.none(), cluster("near"))
@@ -107,9 +107,10 @@ priv fn World.wait(mut w: World, ms: u64) {
     w.far.b.now = w.near.b.now
     w.open.append_move(jobs(mut w.a))
 }
-priv fn World.finish(mut w: World, d: notify.Done) {
+priv fn cut(j: migrate.Job, why: str) -> migrate.Done { migrate.answered(j.clone(), .Err(base.Unreachable { why: why.clone() })) }
+priv fn World.finish(mut w: World, move d: migrate.Done) {
     let out = base.Out.new(ME)
-    finished(mut w.a, w.near.b.now, d, mut out)
+    finished(mut w.a, w.near.b.now, move d, mut out)
     let now = w.near.b.now
     for m in move out.mail {
         let back = base.Out.new(m.to)
@@ -122,7 +123,7 @@ priv fn World.finish(mut w: World, d: notify.Done) {
         for r in move back.mail { if r.to == ME { let (from, id) = (r.from, r.id); w.near.b.send(mut w.a, ME, from, id, r.msg.clone()) } }
     }
 }
-priv fn World.run(mut w: World, j: Job) { let r = w.far.serve(migrate.call(j.server, j.want, j.now)); w.finish(notify.Done { n: j.n, reply: .Some(move r), why: "" }) }
+priv fn World.run(mut w: World, j: migrate.Job) { let r = w.far.serve(migrate.call(j.server, j.want, j.now, j.inside)); w.finish(migrate.answered(j.clone(), .Ok(move r))) }
 priv fn World.settle(mut w: World) {
     for _ in 0..2000 {
         w.wait(300)
@@ -142,7 +143,8 @@ priv fn versions(mut s: Site, name: str) -> Vec<(Vec<u8>, base.Object)> {
 }
 
 test "a request without an answer can't arrive after SETTLE" {
-    let c = migrate.call(server(), migrate.Want { method: "GET", bucket: "b", key: [], args: [], headers: [], body: [] }, base.Now { mono: 0, wall: 0 })
+    let c = migrate.call(server(), migrate.want("GET", "b", [], []), base.Now { mono: 0, wall: 0 }, false)
+    assert c.head.peer.is_empty()
     assert SETTLE > c.timeout_ms * 1000 && LOST > SETTLE
 }
 
@@ -278,7 +280,7 @@ test "while the other side is down everything is kept, and later it all arrives"
     let w = world(ALL, false)
     for i in 0..30 { let _ = w.near.put("box", "k${i % 10}", [], bytes("$i")) }
     let tries: u64 = 0
-    for _ in 0..400 { w.wait(300); for j in std.mem.take(mut w.open) { tries += 1; w.finish(notify.Done { n: j.n, reply: .None, why: "no route" }) } }
+    for _ in 0..400 { w.wait(300); for j in std.mem.take(mut w.open) { tries += 1; w.finish(cut(j, "no route")) } }
     assert tries >= 9 && tries < 20 && held(mut w.near) == 30 && w.a.trouble.contains("no route")
     w.settle()
     for i in 0..10 { assert w.far.get("copy", "k$i").body == bytes("${20 + i}") }
@@ -295,7 +297,7 @@ test "one object that the other side refuses doesn't stop the others" {
         for j in std.mem.take(mut w.open) {
             if j.want.key != bytes("k3") || j.want.method != "PUT" { w.run(j); continue }
             refused += 1
-            w.finish(notify.Done { n: j.n, reply: .Some(base.HttpReply { status: 400, headers: [], body: bytes("<Error><Code>MetadataTooLarge</Code></Error>") }), why: "" })
+            w.finish(migrate.answered(j.clone(), .Ok(base.HttpReply { status: 400, headers: [], body: bytes("<Error><Code>MetadataTooLarge</Code></Error>") })))
         }
     }
     assert rounds < 60 && refused < 8 && w.a.trouble.contains("MetadataTooLarge")
@@ -380,7 +382,7 @@ priv fn trial(mut t: std.Tape, plan: Plan) -> str {
     w.a.flaw = plan.flaw
     w.a.feed.flaw = plan.feed
     let first: Map<str, u64> = Map.new()
-    let sent: Vec<(Job, u64)> = []
+    let sent: Vec<(migrate.Job, u64)> = []
     let seen: u64 = 0
     for round in 0..140 {
         let calm = round >= 110
@@ -418,13 +420,13 @@ priv fn trial(mut t: std.Tape, plan: Plan) -> str {
         w.near.b.now.wall += jump
         w.wait(50)
         for j in std.mem.take(mut w.open) { sent.push((j.clone(), w.near.b.now.mono)) }
-        let left: Vec<(Job, u64)> = []
+        let left: Vec<(migrate.Job, u64)> = []
         for x in std.mem.take(mut sent) {
             let (j, since) = (x.0.clone(), x.1)
-            if w.near.b.now.mono - since > SLOWEST { w.finish(notify.Done { n: j.n, reply: .None, why: "too late" }); continue }
+            if w.near.b.now.mono - since > SLOWEST { w.finish(cut(j, "too late")); continue }
             if !calm && t.pick(3) == 0 { left.push(x.clone()); continue }
             if !calm && t.pick(8) == 0 {
-                w.finish(notify.Done { n: j.n, reply: .None, why: "cut" })
+                w.finish(cut(j, "cut"))
                 if t.pick(2) == 0 { left.push(x.clone()) }
                 continue
             }

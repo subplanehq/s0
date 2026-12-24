@@ -32,17 +32,15 @@ priv fn fetch(site: Site, log: std.os.Fd, f: Found1) -> Option<Got> needs { std.
 priv enum Miss { Gone, Bad }
 
 priv fn with_shard<R>(c: Cell, id: base.BlobId, shard: u8, use1: |Got, std.os.Fd| -> Option<R> from { use1 }) -> R needs { std.sys.Fs } fails { std.sys.IoError, Miss } {
-    let log = std.sys.Fs.open(c.site.log, .Read)?
-    defer std.sys.Fs.close_quiet(move log)
-    let big = std.sys.Fs.open(c.site.big, .Read)?
-    defer std.sys.Fs.close_quiet(move big)
+    let files = c.take()?
+    defer c.give(move files)
     let seen = look(c.v, id, c.site.units())
     for _ in 0..TRIES {
         let bad = false
         for f in seen {
-            let .Some(g) = fetch(c.site, log, f) else { bad = true; continue }
+            let .Some(g) = fetch(c.site, files.log, f) else { bad = true; continue }
             if g.head.blob.id != id || g.head.shard != shard { continue }
-            if use1(g, big) is .Some(r) { return r }
+            if use1(g, files.big) is .Some(r) { return r }
             bad = true
         }
         if !bad { fail .Gone }
@@ -57,7 +55,10 @@ priv fn piece(g: Got, big: std.os.Fd, from: u64, to: u64) -> Option<Vec<u8>> nee
     if g.rec.kind is .Small {
         let .Some(d) = rec_data(g.b.view_of(), g.rec) else { return .None }
         if !sums_match(g.head.own, from / base.BLOCK, d[from..to]) { return .None }
-        return .Some(d[from..to].to_vec())
+        // `to_vec` copies byte by byte.
+        let out: Vec<u8> = Vec.with_capacity(to - from)
+        out.push_bytes(d[from..to])
+        return .Some(move out)
     }
     let b = read_some(big, g.rec.ext * base.BLOCK + from, up(to - from, base.BLOCK))
     b.truncate(to - from)
@@ -107,9 +108,9 @@ priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option
     // A segment number never repeats, so the same place is the same record.
     let now = look(c.v, id, c.site.units())
     if !now.contains(at) { return .None }
-    let big = std.sys.Fs.open(c.site.big, .Read)?
-    defer std.sys.Fs.close_quiet(move big)
-    let b = read_some(big, ext * base.BLOCK + from, up(to - from, base.BLOCK))
+    let files = c.take()?
+    defer c.give(move files)
+    let b = read_some(files.big, ext * base.BLOCK + from, up(to - from, base.BLOCK))
     b.truncate(to - from)
     if !sums_match(own, 0, b.view_of()) { return .None }
     .Some((from, std.bytes.Bytes.into_vec(move b)))
@@ -168,16 +169,19 @@ priv fn read(c: Cell, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } {
 priv const LIST_MAX: u64 = 1048576
 
 priv fn holds(c: Cell, after: base.BlobId, max: u64) -> base.DiskRsp needs { std.sys.Fs } fails { std.sys.IoError } {
+    // One file for the whole page, so that the kernel reads ahead.
+    let files = c.take()?
+    defer c.give(move files)
     Shared.with_mutex(c.l) { mut l =>
         let out: Vec<base.Held> = []
         let at = after
         loop {
-            refresh(c, mut l, at)?
+            refresh(c, files.log, mut l, at)
             let i = first_after(l.ids, at)
             while i < l.ids.len() && out.len() < max {
                 at = l.ids[i]
                 i += 1
-                all_of(c, at, mut out)?
+                all_of(c, files.log, at, mut out)
             }
             if i < l.ids.len() { return .Holds { shards: move out, more: true } }
             if l.whole { return .Holds { shards: move out, more: false } }
@@ -187,9 +191,7 @@ priv fn holds(c: Cell, after: base.BlobId, max: u64) -> base.DiskRsp needs { std
     }
 }
 
-priv fn all_of(c: Cell, id: base.BlobId, mut out: Vec<base.Held>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let log = std.sys.Fs.open(c.site.log, .Read)?
-    defer std.sys.Fs.close_quiet(move log)
+priv fn all_of(c: Cell, log: std.os.Fd, id: base.BlobId, mut out: Vec<base.Held>) needs { std.sys.Fs } {
     let seen = look(c.v, id, c.site.units())
     for _ in 0..TRIES {
         let had = out.len()
@@ -220,7 +222,7 @@ priv fn tidy(mut ids: Vec<base.BlobId>) {
     ids.truncate(n)
 }
 
-priv fn refresh(c: Cell, mut l: Listing, after: base.BlobId) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn refresh(c: Cell, log: std.os.Fd, mut l: Listing, after: base.BlobId) needs { std.sys.Fs } {
     if l.valid && l.from <= after && (l.whole || after < l.upto) {
         let news = Shared.with_mutex(c.v) { mut x => if x.watch.is_some() { std.mem.replace(mut x.watch, .Some([])) } else { Option<Vec<base.BlobId>>.None } }
         if move news is .Some(n) {
@@ -230,8 +232,6 @@ priv fn refresh(c: Cell, mut l: Listing, after: base.BlobId) needs { std.sys.Fs 
             return
         }
     }
-    let log = std.sys.Fs.open(c.site.log, .Read)?
-    defer std.sys.Fs.close_quiet(move log)
     let ids: Vec<base.BlobId> = []
     let whole = true
     let segs = Shared.with_mutex(c.v) { mut x =>
@@ -256,5 +256,5 @@ priv fn refresh(c: Cell, mut l: Listing, after: base.BlobId) needs { std.sys.Fs 
     if ids.len() > LIST_MAX { ids.truncate(LIST_MAX); whole = false }
     let upto = if whole { LAST_BLOB } else { ids[ids.len() - 1] }
     l = Listing { ids: move ids, from: after, upto, whole, valid: true }
-    refresh(c, mut l, after)?
+    refresh(c, log, mut l, after)
 }

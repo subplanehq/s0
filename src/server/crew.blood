@@ -23,12 +23,13 @@ pub enum End {
 pub fn settle<C: Crew>(mut c: C, now: base.Now, mut todo: Vec<base.Mail>, mut away: Vec<base.Mail>) {
     while !todo.is_empty() {
         let batch = std.mem.take(mut todo)
+        let out = base.Out { me: batch[0].to, mail: [] }
         for m in move batch {
             if !Crew.plays(c, m.to) { away.push(move m); continue }
-            let out = base.Out.new(m.to)
+            out.me = m.to
             Crew.hand(mut c, now, move m, mut out)
-            todo.append_move(move out.mail)
         }
+        todo = move out.mail
     }
 }
 
@@ -107,7 +108,7 @@ impl Crew for Gateway {
         if !c.blobs.is_empty() { tick_one(mut c.blobs[0], base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane), now, mut todo) }
     }
     fn errands(mut c: Gateway) -> Vec<Errand> { let _ = c.s3.me; [] }
-    fn returned(mut c: Gateway, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.s3.me, now.mono, r.n, todo.len()) }
+    fn returned(mut c: Gateway, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.s3.me, now.mono, r.role, todo.len()) }
     fn news(mut c: Gateway) -> Option<Saved> { let _ = c.s3.me; .None }
     fn kept(mut c: Gateway) { let _ = c.s3.me }
     fn notice(mut c: Gateway) -> str { let _ = c.s3.me; "" }
@@ -116,9 +117,9 @@ impl Crew for Gateway {
 }
 
 priv fn tick_one<A: base.Actor>(mut a: A, me: base.Addr, now: base.Now, mut todo: Vec<base.Mail>) {
-    let out = base.Out.new(me)
+    let out = base.Out { me, mail: std.mem.take(mut todo) }
     base.Actor.on_time(mut a, now, mut out)
-    todo.append_move(move out.mail)
+    todo = move out.mail
 }
 
 pub struct MemoryStore { node: u32, meta: fake.Meta, blob: fake.Blob, log: fake.Log, pub life: lifecycle.Lifecycle }
@@ -150,7 +151,7 @@ impl Crew for MemoryStore {
         tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
     }
     fn errands(mut c: MemoryStore) -> Vec<Errand> { let _ = c.node; [] }
-    fn returned(mut c: MemoryStore, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.node, now.mono, r.n, todo.len()) }
+    fn returned(mut c: MemoryStore, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) { let _ = (c.node, now.mono, r.role, todo.len()) }
     fn news(mut c: MemoryStore) -> Option<Saved> { let _ = c.node; .None }
     fn kept(mut c: MemoryStore) { let _ = c.node }
     fn notice(mut c: MemoryStore) -> str { let _ = c.node; "" }
@@ -228,18 +229,17 @@ impl<M: base.Actor> Crew for DiskStore<M> {
     }
     fn errands(mut c: DiskStore<M>) -> Vec<Errand> {
         let all: Vec<Errand> = []
-        for j in migrate.jobs(mut c.mover) { all.push(Errand { role: .Migrate, n: j.id, ask: .Call { call: move j.call } }) }
+        for j in move migrate.jobs(mut c.mover) { let n = j.id; all.push(Errand { role: .Migrate, n, ask: .Copy { job: move j } }) }
         for j in notify.jobs(mut c.teller) { all.push(Errand { role: .Notify, n: j.n, ask: .Call { call: move j.call } }) }
-        let copies = replicate.jobs(mut c.copier)
-        for j in move copies { let n = j.n; all.push(Errand { role: .Replicate, n, ask: .Copy { job: move j } }) }
+        for j in move replicate.jobs(mut c.copier) { let n = j.id; all.push(Errand { role: .Replicate, n, ask: .Copy { job: move j } }) }
         all
     }
     fn returned(mut c: DiskStore<M>, now: base.Now, move r: Return, mut todo: Vec<base.Mail>) {
         let out = base.Out.new(base.at(c.node, r.role))
         match r.role {
-            .Migrate => migrate.finished(mut c.mover, now, migrate.Done { id: r.n, reply: move r.got }, mut out),
-            .Notify => notify.finished(mut c.teller, now, done_of(move r), mut out),
-            .Replicate => replicate.finished(mut c.copier, now, done_of(move r), mut out),
+            .Migrate => migrate.finished(mut c.mover, now, move r.done, mut out),
+            .Notify => notify.finished(mut c.teller, now, done_of(move r.done), mut out),
+            .Replicate => replicate.finished(mut c.copier, now, move r.done, mut out),
             _ => {}
         }
         todo.append_move(move out.mail)
@@ -286,8 +286,8 @@ impl<M: base.Actor> Crew for DiskStore<M> {
     }
 }
 
-priv fn done_of(move r: Return) -> notify.Done {
-    match move r.got { .Ok(x) => notify.Done { n: r.n, reply: .Some(move x), why: "" }, .Err(e) => notify.Done { n: r.n, reply: .None, why: e.why.clone() } }
+priv fn done_of(move d: migrate.Done) -> notify.Done {
+    match move d.reply { .Ok(x) => notify.Done { n: d.id, reply: .Some(move x), why: "" }, .Err(e) => notify.Done { n: d.id, reply: .None, why: e.why.clone() } }
 }
 
 priv fn no_log(m: base.Mail, mut out: base.Out) {

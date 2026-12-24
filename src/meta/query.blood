@@ -11,14 +11,14 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
     match q {
         .Lookup { bucket, key, vid, docs } => {
             if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }
-            let .Some(b) = s.buckets.get_cloned(bucket) else { return sorry("NoSuchBucket") }
-            let top = newest(s, mut c, b.id, key)?
-            if top.is_none() { return sorry(if vid.is_some() { "NoSuchVersion" } else { "NoSuchKey" }) }
+            let .Some(b) = s.buckets.get_view(bucket) else { return sorry("NoSuchBucket") }
             if vid.is_none() {
-                match move top { .Some(o) => return .Found { obj: move o, latest: true, bucket: move b }, .None => return sorry("NoSuchKey") }
+                let o = look(s, mut c, current(b.id, key)) { v => object(v) }?
+                return match move o { .Some(obj) => .Found { obj: move obj, latest: true, bucket: b.to_owned() }, .None => sorry("NoSuchKey") }
             }
+            let top = newest(s, mut c, b.id, key)?
             let .Some(at) = version(s, mut c, b.id, key, top, vid)? else { return sorry("NoSuchVersion") }
-            .Found { obj: at.obj.clone(), latest: at.latest, bucket: move b }
+            .Found { obj: whole(at.val)?, latest: at.latest, bucket: b.to_owned() }
         }
         .List { q: r, docs } => {
             if docs != 0 && docs < s.docs_ver { return .Failed { fault: .StaleDocs { ver: s.docs_ver } } }
@@ -40,8 +40,9 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
         }
         .GetUpload { bucket, key, upload: id } => {
             let .Some(b) = s.buckets.get_view(bucket) else { return sorry("NoSuchBucket") }
-            let .Some(o) = object(get(s, mut c, upload(b.id, key, id))?)? else { return sorry("NoSuchUpload") }
-            .Upload { obj: o.clone(), parts: parts_of(s, mut c, b.id, key, id)? }
+            let o = look(s, mut c, upload(b.id, key, id)) { v => object(v) }?
+            let ps = parts_of(s, mut c, b.id, key, id)?
+            match move o { .Some(obj) => .Upload { obj: move obj, parts: move ps }, .None => sorry("NoSuchUpload") }
         }
         .GetDoc { space, name } => {
             let docs: Vec<base.Doc> = []
@@ -83,9 +84,9 @@ priv fn events(s: State, mut c: Cache, q: base.Queue, after: u64, max: u32, work
     if from == std.u64.MAX { return .Events { events: [] } }
     let out: Vec<base.Event> = []
     let sc = Scan.new(s, event_at(q, from + 1), past(event_at(q, std.u64.MAX)), work)
-    while out.len() < max.to_u64() {
-        let .Some(r) = sc.next(s, mut c)? else { break }
-        out.push(base.decode<base.Event>(r.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
+    sc.hope = max.to_u64()
+    while out.len() < max.to_u64() && sc.next(s, mut c)? {
+        out.push(base.decode<base.Event>(sc.val(c)) catch { std.Malformed { .. } => fail Broken {} })
     }
     .Events { events: move out }
 }
@@ -105,14 +106,14 @@ pub fn garbage(s: State, mut c: Cache, max: u64) -> Vec<base.BlobRef> fails { Wa
     while out.len() < max {
         let r = sc.next(s, mut c) catch {
             Wait { .. } => {
-                if out.is_empty() && !sc.at.is_empty() { c.gone_from = sc.at.clone() }
+                if out.is_empty() && !sc.key().is_empty() { c.gone_from = sc.key().to_vec() }
                 fail Wait {}
             }
             _ => ?
         }
-        let .Some(x) = r else { break }
-        if out.is_empty() { c.gone_from = x.key.clone() }
-        out.push(base.decode<base.BlobRef>(x.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
+        if !r { break }
+        if out.is_empty() { c.gone_from = sc.key().to_vec() }
+        out.push(base.decode<base.BlobRef>(sc.val(c)) catch { std.Malformed { .. } => fail Broken {} })
     }
     out
 }
@@ -133,10 +134,8 @@ pub fn freed(s: State, mut c: Cache, blobs: Vec<base.BlobId>) -> Vec<Effect> fai
     out
 }
 
-priv fn names(val: Vec<u8>, kind: u8, blob: base.BlobId) -> bool {
-    for e in lost([kind, 0, 0, 0, 0, 0, 0, 0, 0], val, false, .Dies).extents {
-        if e is .Whole { blob: b } && b.id == blob { return true }
-    }
+priv fn names(val: [u8], kind: u8, blob: base.BlobId) -> bool {
+    for p in pieces(kind, val) catch { std.Malformed { .. } => [] } { if p.what is .Whole { blob: b } && b.id == blob { return true } }
     false
 }
 
@@ -171,7 +170,7 @@ pub fn needed(s: State, mut c: Cache, blob: base.BlobId, owner: Vec<u8>) -> bool
         for w in [(here, end), both(HISTORY, id, key), both(PART, id, key)] {
             let sc = Scan.new(s, w.0, w.1, std.u64.MAX)
             sc.old = true
-            while sc.next(s, mut c)? is .Some(r) { if names(r.val, r.key[0], blob) { return true } }
+            while sc.next(s, mut c)? { if names(sc.val(c), w.0[0], blob) { return true } }
         }
     }
     false
@@ -182,20 +181,18 @@ priv fn both(kind: u8, id: u64, key: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
     (all, end)
 }
 
-priv fn key_of(r: table.Row) -> Name fails { Broken } { name(r.key) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } } }
-priv fn row_object(r: table.Row) -> base.Object fails { Broken } {
-    base.decode<base.Object>(r.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
+priv fn key_of(row: [u8]) -> Name fails { Broken } { name(row) catch { std.Malformed { .. } => fail Broken {} } }
+priv fn listed(sc: Scan, c: Cache, move key: Vec<u8>, move id: Option<str>, latest: bool) -> base.ListRow fails { Broken } {
+    let o = bare_object(sc.val(c)) catch { std.Malformed { .. } => fail Broken {} }
+    base.ListRow { key: move key, id: (move id) ?? o.vid.clone(), latest, obj: move o }
 }
 
-priv fn group_of(q: base.ListReq, key: [u8]) -> Vec<u8> {
-    let d = q.delimiter.len()
-    if d == 0 { return [] }
+/// The part of `key` that a page shows once for all keys that begin with it. Empty if the key stands for itself.
+priv fn group_of(q: base.ListReq, key: [u8]) -> [u8] {
     let n = q.prefix.len()
-    while n + d <= key.len() {
-        if std.bytes.eq(key[n..n + d], q.delimiter) { return key[..n + d].to_vec() }
-        n += 1
-    }
-    []
+    if q.delimiter.is_empty() || key.len() < n { return key[..0] }
+    let at = std.bytes.find(key, n, key.len(), q.delimiter)
+    if at == key.len() { key[..0] } else { key[..at + q.delimiter.len()] }
 }
 
 priv fn later(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if std.bytes.cmp(a, b) is .Less { b.clone() } else { a.clone() } }
@@ -204,7 +201,7 @@ pub fn list(s: State, mut c: Cache, bucket: u64, q: base.ListReq, work: u64) -> 
     let p = base.Page { rows: [], prefixes: [], more: false, next: q.after.clone(), next_id: q.after_id.clone() }
     let max = std.num.min(q.max.to_u64(), ROWS_MAX)
     let from = q.after.clone()
-    let skip = !from.is_empty() && q.after_id.is_empty() && group_of(q, from) == from && std.bytes.starts_with(from, q.prefix)
+    let skip = !from.is_empty() && q.after_id.is_empty() && std.bytes.eq(group_of(q, from), from) && std.bytes.starts_with(from, q.prefix)
     match q.kind {
         .Keys => {
             if !from.is_empty() { if skip { from = past(from) } else { from.push(0) } }
@@ -226,65 +223,63 @@ pub fn list(s: State, mut c: Cache, bucket: u64, q: base.ListReq, work: u64) -> 
     p
 }
 
-priv fn add_group(mut p: base.Page, max: u64, group: Vec<u8>) -> bool {
-    if p.rows.len() + p.prefixes.len() >= max { p.more = true; return false }
+priv fn full(p: base.Page, max: u64) -> bool { p.rows.len() + p.prefixes.len() >= max }
+priv fn add_group(mut p: base.Page, group: Vec<u8>) {
     p.next = group.clone()
     p.next_id = ""
     p.prefixes.push(group.clone())
-    true
+}
+priv fn paged(s: State, q: base.ListReq, from: Vec<u8>, to: Vec<u8>, max: u64, work: u64) -> Scan {
+    let sc = Scan.new(s, from, to, work)
+    sc.bare = true
+    sc.hope = if q.delimiter.is_empty() { max + 1 } else { 1 }
+    sc
 }
 
 priv fn keys(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec<u8>, max: u64, work: u64, mut p: base.Page) fails { Wait, Broken } {
     let all = within(CURRENT, bucket, q.prefix)
-    let to = past(all)
-    let sc = Scan.new(s, later(all, within(CURRENT, bucket, from)), to, work)
-    while sc.next(s, mut c)? is .Some(r) {
-        let n = key_of(r)?
-        let o = row_object(r)?
-        if o.deleted { continue }
-        let group = group_of(q, n.key)
+    let sc = paged(s, q, later(all, within(CURRENT, bucket, from)), past(all), max, work)
+    while sc.next(s, mut c)? {
+        if (head(sc.val(c)) catch { std.Malformed { .. } => fail Broken {} }).deleted { continue }
+        if full(p, max) { p.more = true; break }
+        let key = sc.key()[9..].to_vec()
+        let group = group_of(q, key)
         if !group.is_empty() {
-            if !add_group(mut p, max, group) { return }
-            let spent = sc.work
-            sc = Scan.new(s, past(within(CURRENT, bucket, group)), to, work)
-            sc.work = spent
+            add_group(mut p, group.to_vec())
+            sc.skip(past(within(CURRENT, bucket, group)))
             continue
         }
-        if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
-        p.next = n.key.clone()
-        p.rows.push(base.ListRow { key: n.key.clone(), id: o.vid.clone(), latest: true, obj: bare(o) })
+        p.rows.push(listed(sc, c, move key, .None, true)?)
     }
-    stop(sc, mut p)?
+    if !p.rows.is_empty() && (p.prefixes.is_empty() || (std.bytes.cmp(p.next, p.rows[p.rows.len() - 1].key) is .Less)) { p.next = p.rows[p.rows.len() - 1].key.clone() }
+    if !p.more { stop(sc, mut p)? }
 }
 
 priv fn stop(sc: Scan, mut p: base.Page) fails { Broken } {
     if !sc.tired { return }
     p.more = true
-    if sc.at.is_empty() { return }
-    let n = name(sc.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
+    if sc.key().is_empty() { return }
+    let n = key_of(sc.key())?
     p.next = n.key.clone()
     p.next_id = match n.kind { UPLOAD => std.text.from_utf8_lossy(n.rest), HISTORY => "@${n.pos()}", _ => "" }
 }
 
 priv fn uploads(s: State, mut c: Cache, bucket: u64, q: base.ListReq, start: Vec<u8>, max: u64, work: u64, mut p: base.Page) fails { Wait, Broken } {
     let all = within(UPLOAD, bucket, q.prefix)
-    let to = past(all)
-    let sc = Scan.new(s, later(all, start), to, work)
-    while sc.next(s, mut c)? is .Some(r) {
-        let n = key_of(r)?
+    let sc = paged(s, q, later(all, start), past(all), max, work)
+    while sc.next(s, mut c)? {
+        if full(p, max) { p.more = true; return }
+        let n = key_of(sc.key())?
         let group = group_of(q, n.key)
         if !group.is_empty() {
-            if !add_group(mut p, max, group) { return }
-            let spent = sc.work
-            sc = Scan.new(s, past(within(UPLOAD, bucket, group)), to, work)
-            sc.work = spent
+            add_group(mut p, group.to_vec())
+            sc.skip(past(within(UPLOAD, bucket, group)))
             continue
         }
-        if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
         let id = std.text.from_utf8_lossy(n.rest)
         p.next = n.key.clone()
         p.next_id = id.clone()
-        p.rows.push(base.ListRow { key: n.key.clone(), id: move id, latest: true, obj: bare(row_object(r)?) })
+        p.rows.push(listed(sc, c, move n.key, .Some(move id), true)?)
     }
     stop(sc, mut p)?
 }
@@ -309,64 +304,48 @@ priv fn versions(s: State, mut c: Cache, bucket: u64, q: base.ListReq, from: Vec
     }
     let olds_from = within(HISTORY, bucket, start)
     if below is .Some(b) && start == from { olds_from = if b == 0 { past(of_key(HISTORY, bucket, from)) } else { history(bucket, from, b - 1) } }
-    let ns = Scan.new(s, later(news, within(CURRENT, bucket, start)), news_to, work)
-    let os = Scan.new(s, later(olds, olds_from), olds_to, work)
-    let old = os.next(s, mut c)?
+    let ns = paged(s, q, later(news, within(CURRENT, bucket, start)), news_to, max, work)
+    let os = paged(s, q, later(olds, olds_from), olds_to, max, work)
+    let old = older(mut os, s, mut c)?
     let seeks: u64 = 0
-    loop {
-        let r = ns.next(s, mut c)?
-        let .Some(nr) = r else {
-            stop(ns, mut p)?
-            return
-        }
-        let n = key_of(nr)?
-        let o = row_object(nr)?
-        let group = group_of(q, n.key)
+    while ns.next(s, mut c)? {
+        let key = ns.key()[9..].to_vec()
+        let group = group_of(q, key)
         if !group.is_empty() {
-            if !add_group(mut p, max, group) { return }
-            let (a, b) = (ns.work, os.work)
-            ns = Scan.new(s, past(within(CURRENT, bucket, group)), news_to, work)
-            os = Scan.new(s, past(within(HISTORY, bucket, group)), olds_to, work)
-            ns.work = a
-            os.work = b
-            old = os.next(s, mut c)?
+            if full(p, max) { p.more = true; return }
+            add_group(mut p, group.to_vec())
+            ns.skip(past(within(CURRENT, bucket, group)))
+            if old is .Some(x) && std.bytes.starts_with(x.key, group) {
+                os.skip(past(within(HISTORY, bucket, group)))
+                old = older(mut os, s, mut c)?
+            }
             continue
         }
         if old.is_none() && os.tired {
-            let behind = if os.at.is_empty() { true } else {
-                let t = name(os.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
-                std.bytes.cmp(t.key, n.key) is .Less
-            }
+            let behind = os.key().is_empty() || (std.bytes.cmp(key_of(os.key())?.key, key) is .Less)
             if behind {
                 seeks += 1
                 if seeks > 4 { p.more = true; return }
-                os = Scan.new(s, of_key(HISTORY, bucket, n.key), olds_to, work)
-                old = os.next(s, mut c)?
+                os = paged(s, q, of_key(HISTORY, bucket, key), olds_to, max, work)
+                old = older(mut os, s, mut c)?
             }
         }
-        let listed = if below is .Some(b) { n.key == from && o.pos >= b } else { false }
-        if !listed {
-            if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
-            p.next = n.key.clone()
-            p.next_id = "${o.vid}@${o.pos}"
-            p.rows.push(base.ListRow { key: n.key.clone(), id: o.vid.clone(), latest: true, obj: bare(o) })
+        let row = listed(ns, c, key.clone(), .None, true)?
+        let shown = if below is .Some(b) { key == from && row.obj.pos >= b } else { false }
+        if !shown { if !add_version(mut p, max, move row) { return } }
+        while old is .Some(name_of) && name_of.key == key {
+            if !add_version(mut p, max, listed(os, c, key.clone(), .None, false)?) { return }
+            old = older(mut os, s, mut c)?
         }
-        loop {
-            let .Some(h) = old else {
-                if os.tired {
-                    let t = name(os.at) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } }
-                    if t.key == n.key { stop(os, mut p)?; return }
-                }
-                break
-            }
-            let hn = key_of(h)?
-            if hn.key != n.key { break }
-            if p.rows.len() + p.prefixes.len() >= max { p.more = true; return }
-            let ho = row_object(h)?
-            p.next = n.key.clone()
-            p.next_id = "${ho.vid}@${ho.pos}"
-            p.rows.push(base.ListRow { key: n.key.clone(), id: ho.vid.clone(), latest: false, obj: bare(ho) })
-            old = os.next(s, mut c)?
-        }
+        if old.is_none() && os.tired && !os.key().is_empty() && key_of(os.key())?.key == key { return stop(os, mut p)? }
     }
+    stop(ns, mut p)?
+}
+priv fn older(mut os: Scan, s: State, mut c: Cache) -> Option<Name> fails { Wait, Broken } { if os.next(s, mut c)? { .Some(key_of(os.key())?) } else { .None } }
+priv fn add_version(mut p: base.Page, max: u64, move row: base.ListRow) -> bool {
+    if full(p, max) { p.more = true; return false }
+    p.next = row.key.clone()
+    p.next_id = "${row.id}@${row.obj.pos}"
+    p.rows.push(move row)
+    true
 }

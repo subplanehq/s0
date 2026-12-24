@@ -82,8 +82,10 @@ pub struct State {
     pub sessions: Map<u64, Session>
     pub shut: Vec<u64>
     pub floors: Map<u64, u64>
-    pub seen: Map<Asked, Seen>
-    pub order: std.VecDeque<Asked>
+    /// Oldest first. `seen` has the number of the newest one of each request, and `forgot` that of the one before the first.
+    pub answers: std.VecDeque<Seen>
+    pub seen: Map<Asked, u64>
+    pub forgot: u64
     pub seen_bytes: u64
     pub packs: Map<base.BlobId, base.PackRef>
     pub cluster: base.Cluster
@@ -95,18 +97,22 @@ pub struct State {
     pub flushed: base.LogPos
     /// Newest first: new tables, then level by level. Tables of one level from 1 on don't overlap.
     pub tables: Vec<base.TableRef>
+    /// `runs(tables)`: from and to.
+    pub runs: Vec<(u64, u64)>
     pub spent: std.OrderedMap<base.BlobId, Spent>
     pub kept: Vec<Kept>
     pub base: Option<Rest>
+    /// Flushed rows, freed a few at a time: all at once would hold everyone up.
+    pub waste: Vec<Mem>
 }
 
 pub fn State.new() -> State {
     let zero = base.LogPos { term: 0, index: 0 }
     State {
         at: zero, pos: 0, at_ms: 0, docs_ver: 1, opened: 0, buckets: std.BTreeMap.new(), dropped: [], usage: Map.new(), docs: std.BTreeMap.new(),
-        acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), seen: Map.new(), order: std.VecDeque.new(),
+        acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), answers: std.VecDeque.new(), seen: Map.new(), forgot: 0,
         seen_bytes: 0, packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
-        ver: 0, flushed: zero, tables: [], spent: std.OrderedMap.new(), kept: [], base: .None,
+        ver: 0, flushed: zero, tables: [], runs: [], waste: [], spent: std.OrderedMap.new(), kept: [], base: .None,
     }
 }
 
@@ -117,7 +123,7 @@ pub fn State.fenced(s: State, session: u64) -> bool {
 }
 
 pub fn State.earlier(s: State, r: base.ReqId) -> Option<base.MetaRsp> {
-    if s.seen.get_view(asked(r)) is .Some(x) {
+    if s.seen.get_cloned(asked(r)) is .Some(n) && s.answers.get(n - s.forgot - 1) is .Some(x) {
         return .Some(try { base.decode<base.MetaRsp>(x.answer)? } catch { std.Malformed { .. } => .Failed { fault: .Unknown } })
     }
     if s.floors.get_view(r.session) is .Some(n) && r.seq <= n { return .Some(base.MetaRsp.Failed { fault: .Unknown }) }
@@ -152,7 +158,7 @@ pub fn State.apply(mut s: State, e: base.Entry) {
                     std.Malformed { .. } => { assert false; return }
                 }
             }
-            for x in all { take(mut s, x, e.pos, pos) }
+            for x in move all { take(mut s, move x, e.pos, pos) }
             if req.session != 0 { remember(mut s, req, at_ms, answer) }
         }
     }
@@ -171,27 +177,27 @@ priv fn shut(mut s: State, generation: u64) {
     if at is .Some(i) { s.shut[i] = upto } else { s.shut.push(upto) }
 }
 
+priv fn keep(mut s: State, move x: Seen) {
+    s.seen_bytes += x.answer.len() + SEEN_COST
+    s.answers.push_back(move x)
+    let n = s.forgot + s.answers.len()
+    if s.answers.back() is .Some(last) { s.seen.insert(last.who, n) }
+}
 priv fn remember(mut s: State, r: base.ReqId, at_ms: u64, answer: Vec<u8>) {
-    let who = asked(r)
-    s.seen_bytes += answer.len() + SEEN_COST
-    s.seen.insert(who, Seen { who, session: r.session, seq: r.seq, at_ms, answer: answer.clone() })
-    s.order.push_back(who)
+    keep(mut s, Seen { who: asked(r), session: r.session, seq: r.seq, at_ms, answer: answer.clone() })
     for _ in 0..4 {
-        let .Some(first) = s.order.front() else { return }
-        let old = first
-        let .Some(x) = s.seen.get_view(old) else { let _ = s.order.pop_front(); continue }
-        if x.at_ms + REMEMBER_MS >= at_ms && s.seen_bytes <= REMEMBER_BYTES { return }
-        let (session, seq, cost) = (x.session, x.seq, x.answer.len() + SEEN_COST)
-        s.seen_bytes -= cost
-        let _ = s.seen.remove(old)
-        let _ = s.order.pop_front()
-        if !s.fenced(session) && (s.floors.get_cloned(session) ?? 0) < seq { s.floors.insert(session, seq) }
+        if s.answers.front() is .Some(x) { if x.at_ms + REMEMBER_MS >= at_ms && s.seen_bytes <= REMEMBER_BYTES { return } }
+        let .Some(old) = s.answers.pop_front() else { return }
+        s.forgot += 1
+        s.seen_bytes -= old.answer.len() + SEEN_COST
+        if s.seen.get_cloned(old.who) == .Some(s.forgot) { let _ = s.seen.remove(old.who) }
+        if !s.fenced(old.session) && (s.floors.get_cloned(old.session) ?? 0) < old.seq { s.floors.insert(old.session, old.seq) }
     }
 }
 
-priv fn take(mut s: State, x: Effect, at: base.LogPos, pos: u64) {
-    match x {
-        .Row { key, val, dead, born, old } => put_row(mut s, key, val, dead, born, old, at.index, pos),
+priv fn take(mut s: State, move x: Effect, at: base.LogPos, pos: u64) {
+    match move x {
+        .Row { key, val, dead, born, old } => put_row(mut s, move key, move val, dead, born, move old, at.index, pos),
         .Bucket { bucket } => {
             if !s.usage.contains(bucket.id) { s.usage.insert(bucket.id, Usage { bucket: bucket.id, objects: 0, bytes: 0 }) }
             s.buckets.insert(bucket.name.clone(), bucket.clone())
@@ -268,51 +274,53 @@ priv fn list_dead(mut s: State, blob: base.BlobRef, index: u64, pos: u64) {
     put_row(mut s, gone_at(blob.id), at, false, false, .Dies, index, pos)
 }
 
-pub struct Worth { pub extents: Vec<base.Extent>, pub bucket: u64, pub objects: u64, pub bytes: u64 }
+pub struct Worth { pub extents: Vec<base.Extent>, pub objects: u64, pub bytes: u64 }
 
-pub fn lost(key: [u8], val: Vec<u8>, dead: bool, old: Fate) -> Worth {
-    let w = Worth { extents: [], bucket: 0, objects: 0, bytes: 0 }
-    if dead || key.len() < 9 { return w }
-    w.bucket = std.bytes.load_u64_be(key, 1)
-    let body: Vec<base.Extent> = []
-    if key[0] == CURRENT || key[0] == HISTORY {
-        let o = try { base.decode<base.Object>(val)? } catch { std.Malformed { .. } => return w }
-        if old is .Dies { w.objects = 1; w.bytes = o.size }
-        body = std.mem.take(mut o.body)
-    } else if key[0] == PART {
-        let p = try { base.decode<base.Part>(val)? } catch { std.Malformed { .. } => return w }
-        body = std.mem.take(mut p.body)
+/// What goes away with a row that had this value.
+pub fn lost(kind: u8, val: [u8], old: Fate) -> Worth {
+    let w = Worth { extents: [], objects: 0, bytes: 0 }
+    if old is .Dies && (kind == CURRENT || kind == HISTORY) {
+        w.objects = 1
+        w.bytes = (head(val) catch { std.Malformed { .. } => return w }).size
     }
-    for i in 0..body.len() {
-        let gone = match old { .Dies => true, .Lives { copied } => copied.contains(i.to_u32()) }
-        if gone && !(body[i] is .Inline { .. }) { w.extents.push(body[i].clone()) }
+    let i: u32 = 0
+    for p in pieces(kind, val) catch { std.Malformed { .. } => [] } {
+        if match old { .Dies => true, .Lives { copied } => copied.contains(i) } {
+            match p.what {
+                .Packed { pack: k, off, len, crc } => w.extents.push(.Packed { pack: k, off, len, crc }),
+                .Whole { blob } => w.extents.push(.Whole { blob }),
+                .Inline { .. } => {}
+            }
+        }
+        i += 1
     }
     w
 }
 
-priv fn put_row(mut s: State, key: Vec<u8>, val: Vec<u8>, dead: bool, born: bool, old: Fate, index: u64, pos: u64) {
+priv fn put_row(mut s: State, move key: Vec<u8>, move val: Vec<u8>, dead: bool, born: bool, move old: Fate, index: u64, pos: u64) {
+    let kind = key[0]
+    let bucket = if key.len() < 9 { 0 } else { std.bytes.load_u64_be(key, 1) }
     if born {
-        if try { base.decode<base.Object>(val)? } is .Ok(o) {
-            let _ = s.usage.modify(std.bytes.load_u64_be(key, 1)) { u => u.objects += 1; u.bytes += o.size }
-        }
+        if try { head(val)? } is .Ok(o) { let _ = s.usage.modify(bucket) { u => u.objects += 1; u.bytes += o.size } }
     }
-    let cell = Cell { pos, dead, old: old.clone(), val: val.clone() }
-    s.mem.bytes += key.len() + val.len() + 64
+    let same = s.mem.rows.get_view(key)
     let gone: Option<Worth> = .None
-    if s.mem.rows.get_view(key) is .Some(c) {
-        gone = .Some(lost(key, c.val, c.dead, old))
+    let first = old.clone()
+    if same is .Some(c) {
+        if !c.dead { gone = .Some(lost(kind, c.val, old)) }
         // What the row in a table becomes was decided by the first row that covered it.
-        cell.old = c.old.clone()
+        first = c.old.clone()
         s.mem.bytes -= key.len() + c.val.len() + 64
     }
-    s.mem.rows.insert(key.clone(), move cell)
+    s.mem.bytes += key.len() + val.len() + 64
+    s.mem.rows.insert(move key, Cell { pos, dead, old: move first, val: move val })
     if gone is .Some(w) {
         for e in w.extents { bury(mut s, e, index, pos) }
-        fewer(mut s, w.bucket, w.objects, w.bytes)
+        fewer(mut s, bucket, w.objects, w.bytes)
     }
 }
 
-pub fn runs(tables: Vec<base.TableRef>) -> Vec<(u64, u64)> {
+pub fn runs(tables: [base.TableRef]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let from: u64 = 0
     for i in 1..tables.len() + 1 {
@@ -340,32 +348,63 @@ priv fn edit_tables(mut s: State, e: base.Edit) {
     if e.base != s.ver { return }
     for t in s.tables { if e.drop.contains(t.blob.id) { s.spent.insert(t.blob.id, Spent { blob: t.blob, ver: e.base + 1 }) } }
     s.tables = edited(s.tables, e)
+    s.runs = runs(s.tables)
     s.ver += 1
     for p in e.packs { s.packs.insert(p.blob.id, p.clone()) }
     if e.flushed.index > s.flushed.index {
         // Only what was frozen is in the new tables. Newer writes exist nowhere else.
         s.flushed = e.flushed
-        if std.mem.replace(mut s.frozen, .None) is .Some(f) {
-            let r = move f.rest
-            for p in e.packs { r.packs.push(p.clone()) }
-            s.base = .Some(move r)
+        if std.mem.replace(mut s.frozen, .None) is .Some(f0) {
+            let f = move f0
+            for p in e.packs { f.rest.packs.push(p.clone()) }
+            s.waste.push(move f.mem)
+            s.base = .Some(move f.rest)
         }
     }
     s.kept.push(Kept { blob: e.checkpoint, index: s.flushed.index, ver: s.ver, at_ms: s.at_ms })
 }
 
-/// The checkpoint that an edit publishes. `rest` is `State.base`, or that of the frozen rows for a flush.
+/// The checkpoint that an edit publishes: the records as of the frozen rows for a flush, or else those of the last one.
 /// What else happens before the edit is confirmed comes after `flushed` in the log, so it is done again after a restart.
-pub fn State.sum(s: State, e: base.Edit, rest: Rest) -> base.Checkpoint {
-    let r = rest.clone()
-    r.spent = s.spent.values()
-    for t in s.tables { if e.drop.contains(t.blob.id) { r.spent.push(Spent { blob: t.blob, ver: e.base + 1 }) } }
-    r.kept = s.kept.clone()
-    let packs = std.mem.take(mut r.packs)
-    if e.flushed.index > s.flushed.index { for p in e.packs { packs.push(p.clone()) } }
+pub fn State.sum(s: State, e: base.Edit) -> base.Checkpoint {
+    let spent = s.spent.values()
+    for t in s.tables { if e.drop.contains(t.blob.id) { spent.push(Spent { blob: t.blob, ver: e.base + 1 }) } }
+    if e.flushed.index > s.flushed.index && s.frozen is .Some(f) { return summed(s, e, f.rest, spent, e.packs) }
+    if s.base is .Some(r) { return summed(s, e, r, spent, []) }
+    summed(s, e, s.rest(), spent, [])
+}
+priv fn summed(s: State, e: base.Edit, r: Rest, spent: Vec<Spent>, new: Vec<base.PackRef>) -> base.Checkpoint {
+    let packs = r.packs.clone()
+    for p in new { packs.push(p.clone()) }
     let kept: Vec<base.BlobRef> = []
     for k in s.kept { kept.push(k.blob) }
-    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: base.encode(r), kept: move kept }
+    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: r.encoded(spent, s.kept), kept: move kept }
+}
+
+/// `base.encode` of the same with other `spent` and `kept`, and without `packs`. It can hold 16 MiB of answers, so there is no copy.
+priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    out.reserve(65536 + r.seen.len() * 128)
+    let none: Vec<base.PackRef> = []
+    bind.Pack.pack(r.format, mut out)
+    bind.Pack.pack(r.pos, mut out)
+    bind.Pack.pack(r.at_ms, mut out)
+    bind.Pack.pack(r.docs_ver, mut out)
+    bind.Pack.pack(r.opened, mut out)
+    bind.Pack.pack(r.buckets, mut out)
+    bind.Pack.pack(r.dropped, mut out)
+    bind.Pack.pack(r.usage, mut out)
+    bind.Pack.pack(r.docs, mut out)
+    bind.Pack.pack(r.acked, mut out)
+    bind.Pack.pack(r.sessions, mut out)
+    bind.Pack.pack(r.shut, mut out)
+    bind.Pack.pack(r.floors, mut out)
+    bind.Pack.pack(r.seen, mut out)
+    bind.Pack.pack(none, mut out)
+    bind.Pack.pack(r.cluster, mut out)
+    bind.Pack.pack(spent, mut out)
+    bind.Pack.pack(kept, mut out)
+    bind.derive.vec_from_buf(move out)
 }
 
 pub fn State.rest(s: State) -> Rest {
@@ -376,7 +415,8 @@ pub fn State.rest(s: State) -> Rest {
     }
     s.buckets.for_each { _, b => r.buckets.push(b.clone()) }
     s.docs.for_each { _, d => r.docs.push(d.clone()) }
-    for i in 0..s.order.len() { if s.order.get(i) is .Some(k) { if s.seen.get_view(k) is .Some(x) { r.seen.push(x.to_owned()) } } }
+    r.seen.reserve(s.answers.len())
+    for i in 0..s.answers.len() { if s.answers.get(i) is .Some(x) { r.seen.push(x.to_owned()) } }
     r
 }
 
@@ -398,16 +438,13 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     for x in r.sessions { s.sessions.insert(x.n, x) }
     s.shut = r.shut.clone()
     for f in r.floors { s.floors.insert(f.0, f.1) }
-    for x in r.seen {
-        s.order.push_back(x.who)
-        s.seen_bytes += x.answer.len() + SEEN_COST
-        s.seen.insert(x.who, x.clone())
-    }
+    for x in r.seen { keep(mut s, x.clone()) }
     for p in c.packs { s.packs.insert(p.blob.id, p.clone()) }
     s.cluster = c.cluster.clone()
     s.ver = c.ver
     s.flushed = c.at
     s.tables = c.tables.clone()
+    s.runs = runs(s.tables)
     for x in r.spent { s.spent.insert(x.blob.id, x) }
     s.kept = r.kept.clone()
     s.kept.push(Kept { blob, index: c.at.index, ver: c.ver, at_ms: r.at_ms })

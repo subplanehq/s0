@@ -1,0 +1,27 @@
+/// The checksums of an object that comes in pieces, one after the other.
+namespace migrate
+
+pub struct Sums { begun: bool, sizes: Vec<u64>, part: u64, in_part: u64, md5: coding.Md5, etags: Vec<str>, summer: Option<auth.Summer> }
+pub fn Sums.new() -> Sums { Sums { begun: false, sizes: [], part: 0, in_part: 0, md5: coding.Md5.new(), etags: [], summer: .None } }
+
+pub fn Sums.begin(mut s: Sums, o: base.Object) {
+    s.begun = true
+    for x in o.sums { if x.full && s.summer.is_none() { s.summer = .Some(auth.Summer.new(x.kind)) } }
+}
+
+pub fn Sums.take(mut s: Sums, r: base.HttpReply) {
+    if !s.begun { if (try { read_object(r)? }) is .Ok(t) { s.begin(t.obj) } }
+    if std.mem.replace(mut s.summer, .None) is .Some(x) { x.add(r.body); s.summer = .Some(move x) }
+    if s.sizes.is_empty() { s.md5.update(r.body); return }
+    let at: u64 = 0
+    while s.part < s.sizes.len() {
+        let n = std.num.min(s.sizes[s.part] - s.in_part, r.body.len() - at)
+        s.md5.update(r.body[at..(at + n)])
+        at += n
+        s.in_part += n
+        if s.in_part < s.sizes[s.part] { return }
+        s.etags.push(std.enc.hex_str(std.mem.replace(mut s.md5, coding.Md5.new()).finish()))
+        s.part += 1
+        s.in_part = 0
+    }
+}

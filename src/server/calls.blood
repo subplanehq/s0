@@ -5,10 +5,11 @@ pub const AT_ONCE: u64 = 16
 
 pub enum Ask {
     Call { call: base.HttpCall }
-    Copy { job: replicate.Job }
+    Copy { job: migrate.Job }
 }
 pub struct Errand { pub role: base.Role, pub n: u64, pub ask: Ask }
-pub struct Return { pub role: base.Role, pub n: u64, pub got: Result<base.HttpReply, base.Unreachable> }
+pub struct Return { pub role: base.Role, pub done: migrate.Done }
+priv fn plain(role: base.Role, id: u64, move reply: Result<base.HttpReply, base.Unreachable>) -> Return { Return { role, done: migrate.Done { id, reply: move reply, sums: .None, page: .None } } }
 
 pub linear struct Calls { queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore }
 
@@ -24,7 +25,7 @@ pub fn Calls.send(c: Calls, move all: Vec<Errand>) {
         for i in 0..CALLERS.len() { if CALLERS[i] == e.role { at = .Some(i) } }
         let (role, n) = (e.role, e.n)
         let sent = if at is .Some(i) { std.sync.Channel.try_send(c.queues[i], move e) is .Ok(_) } else { false }
-        if !sent { keep(c.back, Return { role, n, got: .Err(base.Unreachable { why: "no thread makes this call" }) }) }
+        if !sent { keep(c.back, plain(role, n, .Err(base.Unreachable { why: "no thread makes this call" }))) }
     }
 }
 
@@ -58,11 +59,11 @@ priv fn make_calls(queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<V
 priv fn serve(queue: std.sync.Channel<Errand>, back: std.sync.Mutex<Vec<Return>>, bell: std.sys.Waker) needs { base.Outbound } {
     while !std.sync.Channel.is_closed(queue) {
         let e = try { std.sync.Channel.recv(queue)? } catch { _ => return }
-        let got: Result<base.HttpReply, base.Unreachable> = match e.ask {
-            .Call { call } => try { base.Outbound.call(call)? },
-            .Copy { job } => { let d = replicate.work(job); if d.reply is .Some(r) { .Ok(r.clone()) } else { .Err(base.Unreachable { why: d.why.clone() }) } }
-        }
-        keep(back, Return { role: e.role, n: e.n, got: move got })
+        let (role, n) = (e.role, e.n)
+        keep(back, match move e.ask {
+            .Call { call } => plain(role, n, try { base.Outbound.call(call)? }),
+            .Copy { job } => Return { role, done: migrate.work(move job) },
+        })
         bell.wake()
     }
 }

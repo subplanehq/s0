@@ -9,7 +9,7 @@ const SILENT: u64 = 30_000_000
 const FEW: u32 = 1024
 const MANY: u32 = 65536
 const BATCH: u64 = 256
-const WINDOW: u64 = 4
+const WINDOW: u64 = 32
 
 /// Planted mistakes, for tests only.
 @derive(Copy, Eq, Show)
@@ -40,7 +40,7 @@ pub struct Gc {
     busy: bool
     want: u32
     full: bool
-    todo: Vec<(u32, Vec<base.BlobRef>)>
+    todo: Vec<Vec<base.BlobRef>>
     moved: bool
 
     sweep: Sweep
@@ -53,6 +53,8 @@ pub fn Gc.new(me: base.Addr) -> Gc {
     Gc { me, flaw: .None, state: base.Cluster.empty(), last_id: 0, asks: Map.new(), due: 0, busy: false, want: FEW, full: false, todo: [], moved: false,
         sweep: Sweep.new(), stats_due: 0, freed: 0, orphans: 0 }
 }
+
+pub fn Gc.rounds(a: Gc) -> u64 { a.sweep.rounds }
 
 /// Nothing is freed while metadata is being restored: the restore may still need it.
 priv fn held_back(a: Gc) -> bool {
@@ -77,18 +79,18 @@ priv fn ask_garbage(mut a: Gc, now: base.Now, mut out: base.Out) {
     let _ = ask(mut a, now, to, .Garbage, .MetaReq { r: .Garbage { max } }, mut out)
 }
 
-priv fn on_garbage(mut a: Gc, now: base.Now, blobs: Vec<base.BlobRef>, mut out: base.Out) {
+priv fn on_garbage(mut a: Gc, now: base.Now, move blobs: Vec<base.BlobRef>, mut out: base.Out) {
     a.full = blobs.len() >= a.want.to_u64()
     let by: Map<u32, Vec<base.BlobRef>> = Map.new()
     for b in blobs { by.push_entry(b.group, b) }
     a.todo = []
     for g in by.keys() {
-        let all = by.lookup(g) ?? []
-        let i: u64 = 0
-        while i < all.len() {
-            a.todo.push((g, all.slice(i, std.num.min(i + BATCH, all.len()))))
-            i += BATCH
+        let all = by.remove(g) ?? []
+        while all.len() > BATCH {
+            a.todo.push(all.slice(all.len() - BATCH, all.len()))
+            all.truncate(all.len() - BATCH)
         }
+        a.todo.push(move all)
     }
     free_more(mut a, now, mut out)
 }
@@ -96,17 +98,14 @@ priv fn on_garbage(mut a: Gc, now: base.Now, blobs: Vec<base.BlobRef>, mut out: 
 priv fn free_more(mut a: Gc, now: base.Now, mut out: base.Out) {
     let open: u64 = 0
     a.asks.for_each { _, x => if x.0 is .Free { .. } | .Freed { open += 1 } }
-    let n: u64 = 0
-    while n < a.todo.len() && open < WINDOW {
-        let blobs = a.todo[n].1.clone()
+    while open < WINDOW {
+        let .Ok(blobs) = try a.todo.pop() else { break }
         let ids: Vec<base.BlobId> = []
         for b in blobs { ids.push(b.id) }
         let to = blob_at(a)
         let _ = ask(mut a, now, to, .Free { ids: move ids }, .BlobReq { r: .Free { blobs: move blobs } }, mut out)
-        n += 1
         open += 1
     }
-    a.todo.drop_front(n)
     if open > 0 { return }
     a.busy = false
     if a.moved { a.want = FEW; a.due = now.mono; return }
@@ -120,11 +119,15 @@ priv fn rest(mut a: Gc, now: base.Now) {
     a.due = now.mono + PAUSE
 }
 
-priv fn on_answer(mut a: Gc, now: base.Now, what: Ask, m: base.Mail, mut out: base.Out) {
-    match what {
-        .Sweep => on_sweep(mut a, now, m, mut out),
+priv fn on_answer(mut a: Gc, now: base.Now, move what: Ask, move m: base.Mail, mut out: base.Out) {
+    match move what {
+        .Sweep => on_sweep(mut a, now, move m, mut out),
         .Garbage => {
-            if m.msg is .MetaRsp { r } && r is .Garbage { blobs } && !held_back(a) { on_garbage(mut a, now, blobs, mut out) } else { rest(mut a, now) }
+            if held_back(a) { return rest(mut a, now) }
+            match move m.msg {
+                .MetaRsp { r: .Garbage { blobs } } => on_garbage(mut a, now, move blobs, mut out),
+                _ => rest(mut a, now),
+            }
         }
         .Free { ids } => {
             let gone = if m.msg is .BlobRsp { r } { r is .Freed } else { false }
@@ -133,7 +136,7 @@ priv fn on_answer(mut a: Gc, now: base.Now, what: Ask, m: base.Mail, mut out: ba
                 a.freed += ids.len()
                 a.moved = true
                 let to = meta_at(a)
-                let _ = ask(mut a, now, to, .Freed, .MetaReq { r: .Freed { blobs: ids.clone() } }, mut out)
+                let _ = ask(mut a, now, to, .Freed, .MetaReq { r: .Freed { blobs: move ids } }, mut out)
             }
             free_more(mut a, now, mut out)
         }
@@ -145,7 +148,8 @@ impl base.Actor for Gc {
     fn on_mail(mut a: Gc, now: base.Now, move m: base.Mail, mut out: base.Out) {
         if m.msg is .State { s } { if s.ver >= a.state.ver { a.state = s.clone() }; return }
         let .Some(x) = a.asks.remove(m.id) else { return }
-        on_answer(mut a, now, x.0, m, mut out)
+        let (what, _) = move x
+        on_answer(mut a, now, move what, move m, mut out)
     }
 
     fn on_time(mut a: Gc, now: base.Now, mut out: base.Out) {

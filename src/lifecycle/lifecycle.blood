@@ -1,5 +1,5 @@
 /// Ages are judged by the lowest clock of a majority, so one wrong clock changes nothing. The rules are read again before
-/// every page. Every delete carries the condition that the newest version of the key is still the one that was listed. One
+/// every page, and only the prefixes that they name are listed. Every delete carries the condition that the newest version of the key is still the one that was listed. One
 /// gap is left, because a condition can't name a delete mark: if a client removes a mark and deletes the key again while
 /// the page is worked on, versions that were due under the old mark still go.
 namespace lifecycle
@@ -7,6 +7,8 @@ namespace lifecycle
 const PAGE: u32 = 1000
 const WINDOW: u64 = 64
 /// Microseconds.
+/// Looking goes on after a rest of this many times what a page took, so that it leaves room for clients.
+const SHARE: u64 = 4
 const PAUSE: u64 = 1_000_000
 const SILENT: u64 = 60_000_000
 
@@ -50,7 +52,7 @@ pub struct Lifecycle {
     since: u64
     last_id: u64
     clock: u64
-    names: Vec<str>
+    names: std.VecDeque<str>
     after: str
     more: bool
     in_pass: bool
@@ -63,24 +65,30 @@ pub struct Lifecycle {
     kind: base.ListKind
     from: Vec<u8>
     from_id: str
+    prefix: Vec<u8>
+    /// Whether all that begins with `from` is done, or only what comes up to it.
+    past: bool
     last_page: bool
+    asked_at: u64
+    /// How long the last page took to come.
+    took: u64
     at: Option<Key>
-    todo: Vec<base.Change>
+    todo: std.VecDeque<base.Change>
     open: Set<u64>
     pub expired: u64
     pub passes: u64
 }
 
 pub fn Lifecycle.new(me: base.Addr) -> Lifecycle {
-    Lifecycle { me, day_ms: DAY_MS, page: PAGE, flaw: .None, stage: .Rest, due: 0, began: 0, asked: 0, since: 0, last_id: 0, clock: 0, names: [], after: "", more: true, in_pass: false,
-        name: "", id: 0, rules: [], moving: false, kind: .Versions, from: [], from_id: "", last_page: false, at: .None, todo: [], open: Set.new(), expired: 0, passes: 0 }
+    Lifecycle { me, day_ms: DAY_MS, page: PAGE, flaw: .None, stage: .Rest, due: 0, began: 0, asked: 0, since: 0, last_id: 0, clock: 0, names: std.VecDeque.new(), after: "", more: true, in_pass: false,
+        name: "", id: 0, rules: [], moving: false, kind: .Versions, from: [], from_id: "", prefix: [], past: false, last_page: false, asked_at: 0, took: 0, at: .None, todo: std.VecDeque.new(), open: Set.new(), expired: 0, passes: 0 }
 }
 
-priv fn ask(mut a: Lifecycle, now: base.Now, r: base.MetaReq, mut out: base.Out) {
+priv fn ask(mut a: Lifecycle, now: base.Now, move r: base.MetaReq, mut out: base.Out) {
     a.last_id += 1
     a.asked = a.last_id
     a.since = now.mono
-    out.send(base.at(a.me.node, .Meta), a.asked, .Background, .MetaReq { r: r.clone() })
+    out.send(base.at(a.me.node, .Meta), a.asked, .Background, .MetaReq { r: move r })
 }
 
 priv fn ask_clock(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
@@ -88,6 +96,7 @@ priv fn ask_clock(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
     a.asked = a.last_id
     a.since = now.mono
     a.stage = .Clock
+    a.asked_at = now.mono
     out.send(base.at(a.me.node, .Log), a.asked, .Background, .LogReq { r: .Confirm })
 }
 
@@ -106,7 +115,7 @@ priv fn give_up(mut a: Lifecycle, now: base.Now) {
 priv fn start_pass(mut a: Lifecycle, now: base.Now) {
     a.in_pass = true
     a.began = now.mono
-    a.names = []
+    a.names.clear()
     a.after = ""
     a.more = true
     a.name = ""
@@ -116,16 +125,15 @@ priv fn end_pass(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
     a.in_pass = false
     a.passes += 1
     let day = a.day_ms * 1000
-    rest(mut a, now, std.num.clamp(9 * (now.mono - a.began), day / 24, day))
+    rest(mut a, now, std.num.clamp(now.mono - a.began, day / 24, day))
     out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("lifecycle_expired", a.expired), ("lifecycle_passes", a.passes)] })
 }
 
 priv fn next_bucket(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
     a.name = ""
     a.rules = []
-    if !a.names.is_empty() {
-        a.name = a.names[0].clone()
-        a.names.drop_front(1)
+    if a.names.pop_front() is .Some(name) {
+        a.name = name
         a.id = 0
         start_list(mut a, .Versions)
         ask_clock(mut a, now, mut out)
@@ -139,18 +147,35 @@ priv fn start_list(mut a: Lifecycle, kind: base.ListKind) {
     a.kind = kind
     a.from = []
     a.from_id = ""
+    a.past = false
     a.last_page = false
     a.at = .None
 }
 
+priv fn removes(r: Rule) -> bool { r.days.is_some() || r.date_ms.is_some() || r.marks || r.old_days.is_some() }
+
+/// The first prefix, in order, that isn't done yet.
+priv fn next_prefix(a: Lifecycle) -> Option<Vec<u8>> {
+    let best: Option<Vec<u8>> = .None
+    for r in a.rules {
+        if !(if a.kind is .Uploads { r.abort_days.is_some() && !r.picky() } else { removes(r) }) { continue }
+        let within = std.bytes.starts_with(a.from, r.prefix)
+        if a.past && std.bytes.starts_with(r.prefix, a.from) { continue }
+        if !(within && !a.past) && r.prefix <= a.from { continue }
+        if best is .Some(b) && b <= r.prefix { continue }
+        best = .Some(r.prefix.clone())
+    }
+    best
+}
+
 priv fn has_rules(b: base.Bucket) -> bool { bucket.setting(b, "lifecycle").is_some() }
 
-priv fn on_answer(mut a: Lifecycle, now: base.Now, r: base.MetaRsp, mut out: base.Out) {
-    match r {
+priv fn on_answer(mut a: Lifecycle, now: base.Now, move r: base.MetaRsp, mut out: base.Out) {
+    match move r {
         .Buckets { buckets, more } if a.stage is .Buckets => {
             for b in buckets {
                 a.after = b.name.clone()
-                if has_rules(b) { a.names.push(b.name.clone()) }
+                if has_rules(b) { a.names.push_back(b.name.clone()) }
             }
             a.more = more && !buckets.is_empty()
             next_bucket(mut a, now, mut out)
@@ -160,24 +185,30 @@ priv fn on_answer(mut a: Lifecycle, now: base.Now, r: base.MetaRsp, mut out: bas
             if a.id == 0 || a.flaw != .OldRules { a.rules = rules(b) }
             a.id = b.id
             a.moving = bucket.setting(b, "migrate").is_some()
-            let aborts = false
-            let deletes = false
-            for x in a.rules {
-                if x.abort_days.is_some() { aborts = true }
-                if x.days.is_some() || x.date_ms.is_some() || x.marks || x.old_days.is_some() { deletes = true }
+            let p = next_prefix(a)
+            if p.is_none() && (a.kind is .Versions) { start_list(mut a, .Uploads); p = next_prefix(a) }
+            let .Some(prefix) = move p else { next_bucket(mut a, now, mut out); return }
+            if a.past || !std.bytes.starts_with(a.from, prefix) {
+                let kind = a.kind
+                start_list(mut a, kind)
             }
-            if (a.kind is .Versions) && !deletes { start_list(mut a, .Uploads) }
-            if (a.kind is .Uploads) && !aborts { next_bucket(mut a, now, mut out); return }
+            a.prefix = prefix.clone()
             a.stage = .List
-            ask(mut a, now, .List { q: base.ListReq { kind: a.kind, bucket: a.name.clone(), prefix: [], delimiter: [], after: a.from.clone(), after_id: a.from_id.clone(), max: a.page }, docs: 0 }, mut out)
+            ask(mut a, now, .List { q: base.ListReq { kind: a.kind, bucket: a.name.clone(), prefix: move prefix, delimiter: [], after: a.from.clone(), after_id: a.from_id.clone(), max: a.page }, docs: 0 }, mut out)
         }
         .Page { page } if a.stage is .List => {
-            a.from = page.next.clone()
-            a.from_id = page.next_id.clone()
-            a.last_page = !page.more
+            a.took = now.mono - a.asked_at
             if a.flaw == .PageForgets { a.at = .None }
-            for x in page.rows { if a.kind is .Uploads { judge_upload(mut a, x) } else { judge_row(mut a, x) } }
-            if a.last_page { close_key(mut a) }
+            for x in move page.rows { if a.kind is .Uploads { judge_upload(mut a, move x) } else { judge_row(mut a, move x) } }
+            a.last_page = !page.more
+            if a.last_page {
+                close_key(mut a)
+                a.from = std.mem.take(mut a.prefix)
+                a.past = true
+            } else {
+                a.from = move page.next
+                a.from_id = page.next_id
+            }
             a.stage = .Delete
             a.asked = 0
             deletes(mut a, now, mut out)
@@ -192,22 +223,15 @@ priv fn on_answer(mut a: Lifecycle, now: base.Now, r: base.MetaRsp, mut out: bas
 }
 
 priv fn deletes(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
-    let n: u64 = 0
-    while n < a.todo.len() && a.open.len() < WINDOW {
+    while a.open.len() < WINDOW && a.todo.pop_front() is .Some(change) {
         a.last_id += 1
         let _ = a.open.insert(a.last_id)
         a.since = now.mono
         let req = base.ReqId { session: 0, seq: a.last_id, client: (0, 0) }
-        out.send(base.at(a.me.node, .Meta), a.last_id, .Background, .MetaReq { r: .Commit { req, docs: 0, change: a.todo[n].clone() } })
-        n += 1
+        out.send(base.at(a.me.node, .Meta), a.last_id, .Background, .MetaReq { r: .Commit { req, docs: 0, change: move change } })
     }
-    a.todo.drop_front(n)
     if !a.open.is_empty() { return }
-    if a.last_page {
-        if a.kind is .Uploads { next_bucket(mut a, now, mut out); return }
-        start_list(mut a, .Uploads)
-    }
-    ask_clock(mut a, now, mut out)
+    if a.took == 0 { ask_clock(mut a, now, mut out) } else { rest(mut a, now, SHARE * a.took) }
 }
 
 priv fn still(a: Lifecycle, top: base.Object) -> base.Cond {
@@ -222,25 +246,24 @@ priv fn still(a: Lifecycle, top: base.Object) -> base.Cond {
 }
 
 priv fn drop(mut a: Lifecycle, key: Vec<u8>, vid: Option<str>, top: base.Object) {
-    a.todo.push(.Delete { bucket: a.name.clone(), key: key.clone(), vid: vid.clone(), cond: still(a, top), bypass: false })
+    a.todo.push_back(.Delete { bucket: a.name.clone(), key: key.clone(), vid: vid.clone(), cond: still(a, top), bypass: false })
 }
 
 priv fn is_due(a: Lifecycle, from: u64, days: Option<u64>) -> bool { if days is .Some(d) { after(from, d, a.day_ms) <= a.clock } else { false } }
 
-priv fn judge_row(mut a: Lifecycle, x: base.ListRow) {
-    let o = x.obj.clone()
+priv fn judge_row(mut a: Lifecycle, move x: base.ListRow) {
     let same = if a.at is .Some(k) { k.key == x.key } else { false }
     if x.latest || !same {
         close_key(mut a)
         // Without its newest version, nothing can be said about a key. The next pass will see it.
         if !x.latest && a.flaw != .PageForgets { return }
-        let gone = if expires(a.rules, x.key, o, a.day_ms) is .Some(e) { e.0 <= a.clock } else { false }
-        if gone { drop(mut a, x.key, .None, o) }
-        a.at = .Some(Key { key: x.key.clone(), replaced_ms: o.modified_ms, top: move o, older: 0, alone: true, changed: gone })
+        let gone = if expires(a.rules, x.key, x.obj, a.day_ms) is .Some(e) { e.0 <= a.clock } else { false }
+        if gone { drop(mut a, x.key, .None, x.obj) }
+        a.at = .Some(Key { replaced_ms: x.obj.modified_ms, key: move x.key, top: move x.obj, older: 0, alone: true, changed: gone })
         return
     }
-    let .Some(k0) = std.mem.replace(mut a.at, .None) else { return }
-    let k = move k0
+    let .Some(k) = std.mem.replace(mut a.at, .None) else { return }
+    let o = x.obj
     k.alone = false
     let since = std.num.max(k.replaced_ms, o.modified_ms)
     let gone = false
@@ -254,8 +277,7 @@ priv fn judge_row(mut a: Lifecycle, x: base.ListRow) {
 }
 
 priv fn close_key(mut a: Lifecycle) {
-    let .Some(k0) = std.mem.replace(mut a.at, .None) else { return }
-    let k = move k0
+    let .Some(k) = std.mem.replace(mut a.at, .None) else { return }
     if !k.top.deleted || !k.alone || a.moving { return }
     for r in a.rules {
         if !r.covers(k.key, k.top) { continue }
@@ -264,19 +286,20 @@ priv fn close_key(mut a: Lifecycle) {
     }
 }
 
-priv fn judge_upload(mut a: Lifecycle, x: base.ListRow) {
+priv fn judge_upload(mut a: Lifecycle, move x: base.ListRow) {
     for r in a.rules {
         if r.picky() || !std.bytes.starts_with(x.key, r.prefix) || !is_due(a, x.obj.modified_ms, r.abort_days) { continue }
-        a.todo.push(.Abort { bucket: a.name.clone(), key: x.key.clone(), upload: x.id.clone() })
+        a.todo.push_back(.Abort { bucket: a.name.clone(), key: move x.key, upload: move x.id })
         return
     }
 }
 
 impl base.Actor for Lifecycle {
     fn on_mail(mut a: Lifecycle, now: base.Now, move m: base.Mail, mut out: base.Out) {
-        match m.msg {
+        let id = m.id
+        match move m.msg {
             .LogEv { e } => {
-                if m.id != a.asked || !(a.stage is .Clock) { return }
+                if id != a.asked || !(a.stage is .Clock) { return }
                 match e {
                     .ReadOk { clock } => {
                         a.clock = if a.flaw == .OwnClock { now.wall } else { clock }
@@ -288,10 +311,10 @@ impl base.Actor for Lifecycle {
                 }
             }
             .MetaRsp { r } => {
-                if a.open.remove(m.id) {
+                if a.open.remove(id) {
                     if r is .Done { .. } { a.expired += 1 }
                     deletes(mut a, now, mut out)
-                } else if m.id == a.asked && a.asked != 0 { on_answer(mut a, now, r, mut out) }
+                } else if id == a.asked && a.asked != 0 { on_answer(mut a, now, move r, mut out) }
             }
             _ => {}
         }
@@ -299,7 +322,7 @@ impl base.Actor for Lifecycle {
 
     fn on_time(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
         if !(a.stage is .Rest) {
-            if now.mono - a.since > SILENT { a.todo = []; give_up(mut a, now) }
+            if now.mono - a.since > SILENT { a.todo.clear(); give_up(mut a, now) }
             return
         }
         if now.mono < a.due { return }
