@@ -142,6 +142,16 @@ priv fn read_on(s: Shared<Mutex<Vec<Place>>>, disk: u32, req: base.DiskReq) -> b
     }
     unknown(disk)
 }
+const GLANCE_MAX: u64 = 131072
+priv fn glance_on(s: Shared<Mutex<Vec<Place>>>, disk: u32, req: base.DiskReq) -> Option<base.DiskRsp> needs { std.sys.Fs, Volume } {
+    // Larger reads are better off on a thread of their own, so that one client can use two cores.
+    let .Read { id, shard, off, len } = req else { return .None }
+    if len > GLANCE_MAX { return .None }
+    let .Some(p) = pick(s, disk) else { return .None }
+    let r = if p.fast.is_empty() { glance(p.main, id, shard, off, len) } else { .None }
+    Place.done(move p)
+    r
+}
 priv fn idle_on(s: Shared<Mutex<Vec<Place>>>, disk: u32) -> bool needs { std.sys.Fs, Volume } {
     if pick(s, disk) is .Some(p) { let r = p.idle(); p.trim(give_back); Place.done(move p); return r }
     false
@@ -152,6 +162,7 @@ pub layer Drives.Live(move disks: Vec<Disk>): base.Drives needs { std.sys.Fs, Vo
     defer close(move s)
     fn write(disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> { write_on(s, disk, reqs) }
     fn read(disk: u32, req: base.DiskReq) -> base.DiskRsp { read_on(s, disk, req) }
+    fn glance(disk: u32, req: base.DiskReq) -> Option<base.DiskRsp> { glance_on(s, disk, req) }
     fn idle(disk: u32) -> bool { idle_on(s, disk) }
 }
 

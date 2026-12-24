@@ -8,6 +8,8 @@ pub shareable extern service Volume {
     /// With `n` 0 this only tells the address of `to`.
     fn copy(@ptr mut to: [u8], @ptr from: [u8], n: u64) -> u64 = "memcpy"
     @target(os = "linux")
+    fn preadv2(fd: i32, @ptr into: [u8], n: i32, at: i64, flags: i32) -> i64 fails { std.os.Errno } = "preadv2"
+    @target(os = "linux")
     fn fallocate(fd: i32, mode: i32, at: u64, len: u64) -> i32 fails { std.os.Errno } = "fallocate"
 }
 
@@ -53,6 +55,21 @@ priv fn give_back(path: str, at: u64, len: u64) -> bool needs { std.sys.Fs, Volu
         (try Volume.fallocate(fd.borrow().raw_fd(), 3, at, len)).ok().is_some()
     } else { false }
 }
+
+/// Only what the page cache holds. A miss, a part of it and any error are all `None`.
+priv fn read_now(fd: std.os.Fd, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { Volume } {
+    if !(std.os.target() is .Linux) { return .None }
+    let b = std.bytes.Bytes.zeroed(len)
+    let place = std.bytes.Bytes.new()
+    let to = b.slice_mut(0, len)
+    let addr = Volume.copy(mut to, [], 0)
+    place.push_u64_le(addr)
+    place.push_u64_le(len)
+    let got = (try Volume.preadv2(fd.borrow().raw_fd(), place.view_of(), 1, at.to_i64(), NO_WAIT)).ok() ?? 0
+    if got > 0 && got.to_u64() == len { .Some(move b) } else { .None }
+}
+/// `RWF_NOWAIT`
+priv const NO_WAIT: i32 = 8
 
 priv const GET_FLAGS: i32 = 3
 priv const SET_FLAGS: i32 = 4
