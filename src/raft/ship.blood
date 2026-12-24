@@ -5,14 +5,14 @@ const PIECES: u64 = 4
 const PIECE_WAIT: u64 = 2_000_000
 const PIECE_AGAIN: u64 = 100_000
 
-priv struct Ship { prev: base.LogPos, to: u64, open: u64, crc: u32, due: u64, done: bool }
+priv struct Ship { prev: base.LogPos, to: u64, open: u64, crc: u32, due: u64, tries: u64, done: bool }
 
 priv fn ship(mut r: Raft, mut out: base.Out) {
     if r.part != .Leader || !r.store { return }
     let end = r.log.last().index
     while r.ships.len() < PIECES && r.ship_next.index < end {
         let to = r.log.fit(r.ship_next.index, r.piece)
-        r.ships.push(Ship { prev: r.ship_next, to, open: 0, crc: 0, due: 0, done: false })
+        r.ships.push(Ship { prev: r.ship_next, to, open: 0, crc: 0, due: 0, tries: 0, done: false })
         r.ship_next = base.LogPos { term: r.log.term_at(to) ?? 0, index: to }
         put(mut r, r.ships.len() - 1, mut out)
     }
@@ -26,7 +26,9 @@ priv fn put(mut r: Raft, i: u64, mut out: base.Out) {
     let data = r.log.piece(r.hard.term, prev, to)
     r.ships[i].open = id
     r.ships[i].crc = coding.crc32(0, data)
-    r.ships[i].due = r.now.mono + PIECE_WAIT
+    // A store under load may need longer, and would never get done if it always started again.
+    r.ships[i].due = r.now.mono + (PIECE_WAIT << std.num.min(r.ships[i].tries, 3))
+    r.ships[i].tries += 1
     let session = base.leader_session(r.generation, r.hard.term)
     out.send(base.at(r.me.node, .Blob), id, .Read, .BlobReq { r: .Put { session, kind: .Piece, owner: base.encode(span), data: move data } })
 }

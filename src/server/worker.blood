@@ -13,16 +13,49 @@ priv fn weight(r: base.DiskReq) -> u64 {
     }
 }
 
-pub fn by_class(move mail: Vec<base.Mail>) -> Vec<base.Mail> {
-    let lists: Vec<Vec<base.Mail>> = [[], [], []]
+/// What waits for a disk. A backlog of uploads may be seconds long, and the log must not wait behind it.
+pub struct Line { queues: Vec<std.VecDeque<base.Mail>>, turn: u64 }
+pub fn Line.new() -> Line { Line { queues: [std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new()], turn: 0 } }
+pub fn Line.is_empty(l: Line) -> bool { l.queues.all({ q => q.is_empty() }) }
+pub fn Line.add(mut l: Line, move mail: Vec<base.Mail>) {
     for m in move mail {
         let i: u64 = match m.class { .Read => 0, .Upload => 1, .Background => 2 }
-        lists[i].push(move m)
+        // Nobody waits any more for what was given up. It would only keep a disk busy that can't keep up.
+        if m.msg is .DiskReq { r: .Drop { id, shard } } {
+            for q in 0..3u64 {
+                for _ in 0..l.queues[q].len() {
+                    let .Some(x) = l.queues[q].pop_front() else { break }
+                    if !writes(x, id, shard) { l.queues[q].push_back(move x) }
+                }
+            }
+            i = 0
+        }
+        l.queues[i].push_back(move m)
     }
-    let all = std.mem.take(mut lists[0])
-    all.append_move(std.mem.take(mut lists[1]))
-    all.append_move(std.mem.take(mut lists[2]))
-    all
+}
+priv fn writes(m: base.Mail, blob: base.BlobId, part: u8) -> bool {
+    let .DiskReq { r } = m.msg else { return false }
+    match r {
+        .Open { id, shard, .. } => id == blob && shard == part,
+        .Put { head, .. } | .Seal { head } => head.blob.id == blob && head.shard == part,
+        _ => false,
+    }
+}
+/// At most `count`, and at most one that goes beyond `bytes`. The most urgent come first, but every eighth time the
+/// least urgent do, so that they go on as well.
+pub fn Line.take(mut l: Line, bytes: u64, count: u64) -> Vec<base.Mail> {
+    let out: Vec<base.Mail> = []
+    let size: u64 = 0
+    l.turn += 1
+    for k in 0..3u64 {
+        let i = if l.turn % 8 == 0 { 2 - k } else { k }
+        while size < bytes && out.len() < count {
+            let .Some(m) = l.queues[i].pop_front() else { break }
+            if m.msg is .DiskReq { r } { size += weight(r) }
+            out.push(move m)
+        }
+    }
+    out
 }
 
 priv fn answer_mail(m: base.Mail, move msg: base.Msg, mut away: Vec<base.Mail>) {

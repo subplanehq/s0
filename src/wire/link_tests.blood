@@ -49,9 +49,9 @@ test "both sides learn who the other is, and then mail flows both ways" {
     let p = ready_pair()?
     assert proved_by(p.ah, p.bm) && proved_by(p.bh, p.am)
     assert p.a.is_open() && p.b.is_open()
-    p.a.post(base.encode(mail(1, 10)))
-    p.a.post(base.encode(mail(2, 300_000)))
-    p.b.post(base.encode(mail(3, 0)))
+    p.a.post(base.encode(mail(1, 10)), false)
+    p.a.post(base.encode(mail(2, 300_000)), false)
+    p.b.post(base.encode(mail(3, 0)), false)
     while p.cross()? {}
     assert ids(p.bh) == [1, 2] && ids(p.ah) == [3]
     assert p.a.queued() == 0 && p.b.queued() == 0
@@ -59,7 +59,7 @@ test "both sides learn who the other is, and then mail flows both ways" {
 
 test "a listener that hasn't agreed yet gets no mail, and nobody hears it" {
     let p = pair_of(.Upload, .Member, me_of(1, ""), me_of(2, ""))
-    p.a.post(base.encode(mail(1, 10)))
+    p.a.post(base.encode(mail(1, 10)), false)
     p.cross()?
     p.a.welcome(p.am, mut p.ah)
     while p.cross()? {}
@@ -155,7 +155,7 @@ test "pieces that are changed, dropped, repeated or swapped end the link before 
         let n = 2 + t.pick(4)
         let pieces: Vec<Vec<u8>> = []
         for i in 0..n {
-            p.a.post(base.encode(mail(i, t.pick(200))))
+            p.a.post(base.encode(mail(i, t.pick(200))), false)
             p.a.fill()
             pieces.push(p.a.tx.view_of().to_vec())
             p.a.tx.clear()
@@ -179,7 +179,7 @@ test "all mail arrives once and unchanged, however the bytes are cut" {
     verify.property(seed: 14, trials: 60) { mut t =>
         let p = try { ready_pair()? } catch { Bad { .. } => return false }
         let n = 1 + t.pick(8)
-        for i in 0..n { p.a.post(base.encode(mail(i, if t.pick(3) == 0 { t.pick(200_000) } else { t.pick(300) }))) }
+        for i in 0..n { p.a.post(base.encode(mail(i, if t.pick(3) == 0 { t.pick(200_000) } else { t.pick(300) })), false) }
         let turns: u64 = 0
         while (p.a.has_work() || !p.b.rx.is_empty()) && turns < 100_000 {
             turns += 1
@@ -197,24 +197,34 @@ test "all mail arrives once and unchanged, however the bytes are cut" {
 
 test "short mail waits for at most one piece of long mail, and long mail still moves" {
     let p = ready_pair()?
-    p.a.post(base.encode(mail(1, 3_000_000)))
+    p.a.post(base.encode(mail(1, 3_000_000)), false)
     p.a.fill()
     assert p.a.tx.len() < AHEAD + PIECE + 64
     p.b.rx.push_bytes(p.a.tx)
     p.a.tx.clear()
-    p.a.post(base.encode(mail(2, 5)))
+    p.a.post(base.encode(mail(2, 5)), false)
     p.a.fill()
     p.b.rx.push_bytes(p.a.tx.view_range(0, 200))
     p.a.tx.consume(200)
     p.b.feed(p.bm, mut p.bh)?
     assert ids(p.bh) == [2]
     // A flood of short mail doesn't stop the long one.
-    for i in 0..400u64 { p.a.post(base.encode(mail(10 + i, 60_000))) }
+    for i in 0..400u64 { p.a.post(base.encode(mail(10 + i, 60_000)), false) }
     while p.a.queued() > 0 { p.cross()? }
     let got = ids(p.bh)
     let long_at: u64 = 0
     for i in 0..got.len() { if got[i] == 1 { long_at = i } }
     assert got.len() == 402 && long_at < 100
+}
+
+test "urgent long mail goes before other long mail, but not into the middle of one" {
+    let p = ready_pair()?
+    for i in 1..4u64 { p.a.post(base.encode(mail(i, 1_000_000)), false) }
+    p.a.fill()
+    p.a.post(base.encode(mail(8, 1_000_000)), true)
+    p.a.post(base.encode(mail(9, 1_000_000)), true)
+    while p.a.queued() > 0 { p.cross()? }
+    assert ids(p.bh) == [1, 8, 9, 2, 3]
 }
 
 test "keys change on the way without losing a piece" {
@@ -242,10 +252,10 @@ test "keys change on the way without losing a piece" {
 test "a long mail can't grow past the limit" {
     let p = ready_pair()?
     p.b.mail_max = 100_000
-    p.a.post(base.encode(mail(1, 90_000)))
+    p.a.post(base.encode(mail(1, 90_000)), false)
     while p.cross()? {}
     assert ids(p.bh) == [1]
-    p.a.post(base.encode(mail(2, 200_000)))
+    p.a.post(base.encode(mail(2, 200_000)), false)
     let r = try { while p.cross()? {} }
     assert r.is_err() && ids(p.bh) == [1]
     assert p.b.whole.len() <= p.b.mail_max + PIECE
