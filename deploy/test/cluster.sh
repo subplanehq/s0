@@ -26,6 +26,15 @@ echo "healthy after $((($(date +%s%N) - t) / 1000000)) ms"
 dc cp s0-1:/var/lib/s0/caddy/pki/authorities/local/root.crt "$work/ca.crt" 2>/dev/null
 safe s0-1
 echo "data has spread after $((($(date +%s%N) - t) / 1000000)) ms"
+same_key() { # on all three, and their root secret key isn't on any disk
+    for m in s0-1 s0-2 s0-3; do
+        dc logs --no-log-prefix "$m" | sed -n 's/^s0: encryption key .*print //p' | sort -u > "$work/print-$m"
+        [ "$(wc -l < "$work/print-$m")" = 1 ] && cmp "$work/print-s0-1" "$work/print-$m"
+        if dc exec -T "$m" grep -rqaF -e "$MINIO_ROOT_PASSWORD" /data1 /data2; then echo "the root secret key is on a disk of $m" >&2; return 1; fi
+    done
+    echo "one encryption key, print $(cat "$work/print-s0-1")"
+}
+same_key
 client 1 write
 client 2 verify
 client 3 verify
@@ -58,4 +67,7 @@ dc down 2>/dev/null
 dc up -d 2>/dev/null
 healthy s0-1 s0-2 s0-3
 client 3 verify
+before="$(cat "$work/print-s0-1")"
+same_key
+[ "$(cat "$work/print-s0-1")" = "$before" ]
 echo "all passed"

@@ -37,6 +37,16 @@ for _ in $(seq 100); do docker exec "$m" ctr version >/dev/null 2>&1 && break; s
 docker save --platform linux/amd64 "${need[@]}" | docker exec -i "$m" ctr -n k8s.io images import - >/dev/null
 for _ in $(seq 100); do k get serviceaccount default >/dev/null 2>&1 && break; sleep 0.3; done
 
+printf 's0-keys 1\ns0 1 raw %s\n' "$(openssl rand -base64 32)" | k create secret generic s0-keys --from-file=keys=/dev/stdin
+sealed() { # PODS: all have the same key, and the root secret key isn't on their disks
+    for p in "$@"; do
+        k logs "$p" | sed -n 's/^s0: encryption key .*print //p' | sort -u >> "$work/prints"
+        if k exec "$p" -- sh -c 'grep -rqaF testroot-secret /data*'; then echo "the root secret key is on a disk of $p" >&2; return 1; fi
+    done
+    [ "$(wc -l < "$work/prints")" -ge $# ] && [ "$(sort -u "$work/prints" | wc -l)" = 1 ]
+    echo "one encryption key, print $(tail -1 "$work/prints")"
+}
+
 if [ "${1:-one}" = one ]; then
 say "apply"
 k create secret generic s0-root --from-literal=user=testroot --from-literal=password=testroot-secret
@@ -47,6 +57,7 @@ ready
 k exec s0-0 -- cat /var/lib/s0/caddy/pki/authorities/local/root.crt > "$work/ca.crt"
 client write
 client verify
+sealed s0-0
 
 say "the pod is deleted under load"
 client load & load=$!
@@ -73,6 +84,7 @@ k wait --for=delete pod/s0-0 --timeout=60s >/dev/null
 k apply -f - < "$work/s0.yaml" >/dev/null
 ready
 client verify
+sealed s0-0
 k delete -f - < "$work/s0.yaml" >/dev/null
 k delete pvc --all --wait=true >/dev/null
 k delete secret s0-root >/dev/null
@@ -96,6 +108,7 @@ all_ready; safe s0-0
 grep -E '^(machines|protection)' "$work/status"
 client write
 client verify
+sealed s0-0 s0-1 s0-2
 
 leader="$(sed -n 's/.*, \(s0-[012]\) leads.*/\1/p' "$work/status")"
 say "$leader leads, and its pod is lost under load"
@@ -119,5 +132,6 @@ k delete pod -l app=s0 --grace-period=0 --force >/dev/null 2>&1
 sleep 2; all_ready
 k get pods -l app=s0 -o 'jsonpath={.items[*].status.podIP}{"\n"}'
 client verify
+sealed s0-0 s0-1 s0-2
 fi
 echo "all passed"
