@@ -128,7 +128,7 @@ For both, the volumes stay when you delete the StatefulSet. An upgrade is a new 
 deploy/test/container.sh     # about 40 seconds
 deploy/test/systemd.sh       # about 40 seconds
 deploy/test/cluster.sh       # about two minutes, three containers
-deploy/test/systemd-cluster.sh   # about six minutes, three machines with systemd
+deploy/test/systemd-cluster.sh   # about three minutes, three machines with systemd
 deploy/test/kubernetes.sh    # about six minutes, on k3s in a container. `one` or `cluster` runs a part
 ```
 
@@ -139,9 +139,9 @@ They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and
 | Container: stop, kill, new container, either program dying | All 1,860 confirmed writes there |
 | systemd on Ubuntu 22.04: kill, upgrade, missing disks, remove and install again. Before the cluster options also on 24.04 | All 1,551 confirmed writes there |
 | Kubernetes, on k3s 1.33 with one node: pod deleted, pod killed, deleted and applied again | All 1,364 confirmed writes there |
-| Three containers: the leader killed, then all three at once | All 5,506 confirmed writes there. No client error on another machine, longest pause 2.2 s |
-| Three machines with systemd on Ubuntu 24.04: installed in 8 s by script, one cut off from the network, all restarted, upgraded one by one | All 7,758 confirmed writes there. No client error on another machine, longest pause 2.1 s |
-| The same three: both disks of one machine swapped for blank ones, one after the other | Refilled in 135 s and 86 s. With another machine stopped, all 7,758 writes there |
+| Three containers: the leader killed, then all three at once | All 5,851 confirmed writes there. No client error on another machine, longest pause 3.2 s |
+| Three machines with systemd on Ubuntu 24.04: installed in 15 s by script, one cut off from the network, all restarted, upgraded one by one | All 6,990 confirmed writes there. No client error on another machine, longest pause 3.2 s |
+| The same three: both disks of one machine swapped for blank ones, one after the other | Healthy again 11 s and 10 s after the start. With another machine stopped, all 6,990 writes there |
 | Kubernetes cluster, on k3s with one node: the leader's pod lost, a rolling restart, all pods lost at once and back with new addresses | All 20,914 confirmed writes there. One client error in the rolling restart, longest pause 2.1 s |
 | The binary starts on Debian 12 and Rocky Linux 9 | Yes, with an earlier build. The installer wasn't run there |
 
