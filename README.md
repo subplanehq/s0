@@ -2,6 +2,8 @@
 
 Fast S3-compatible object store in one binary, written in [Blood](https://github.com/anomalyco/blood). It runs on one machine, or on three or more as a cluster, and needs no other services.
 
+![s0, RustFS and SeaweedFS compared on speed, waiting time, memory and size. s0 is best on small reads and writes, tail latency, idle memory, memory under AI loads and slow uploads, and size. RustFS is best on large files, restart, and memory under small files](bench/chart.svg)
+
 **s0 is a preview.** It hasn't been tested on separate machines: every cluster test ran as several processes on one computer. Encryption at rest is a preview too, because nobody outside has audited Blood's cryptography or s0.
 
 ## How it works
@@ -34,8 +36,6 @@ MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data /tmp/s0
 [deploy/](deploy/README.md) installs s0 with systemd, containers or Kubernetes. `s0 help` lists the commands. `./check.sh` runs the unit tests and [tests/run.py](tests/run.py) the S3, security and client tests.
 
 ## Benchmarks
-
-![s0 against RustFS on small objects: 7.4 times the 4 KB writes and 12 times the 4 KB reads per second, with 4.6 to 14 times lower p99 latency](bench/chart.svg)
 
 Measured on 2026-12-24 on one shared cloud machine: 2 cores for the server, one virtual disk, one copy of the data, no TLS. **Only gaps of 2 times or more count.** Every system synced each write before confirming it.
 

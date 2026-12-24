@@ -1,5 +1,5 @@
-"""Draws chart.svg for the README. The numbers are in the row() calls.
-Needs: pip install fonttools brotli; npm pack @fontsource/dm-mono, unpacked.
+"""Draws chart.svg for the README. The numbers are in the panel() calls.
+Needs fonttools and brotli, and the font from npm's @fontsource/dm-mono, unpacked.
 Usage: python3 bench/chart.py package/files bench/chart.svg
 Text is outlined, because GitHub shows README images without web fonts."""
 import math, random, sys
@@ -10,95 +10,90 @@ from fontTools.pens.transformPen import TransformPen
 fonts, out = sys.argv[1], sys.argv[2]
 RED, BG, WHITE, GREY, DIM = '#d13d47', '#0c0c0c', '#ececec', '#a3a3a3', '#8a8a8a'
 F = {w: TTFont(f'{fonts}/dm-mono-latin-{w}-normal.woff2') for w in (400, 500)}
-W, H, SIZE = 1060, 424, 14.6
+W, H, SIZE = 1060, 748, 14.6
 random.seed(7)
-defs, body, seen = [], [], set()
+body, desc = [], []
 
-def text(x, y, s, fill, size=SIZE, weight=400, right=False, track=0):
+def width(s, size): return len(s) * F[400]['hmtx']['a'][0] * size / F[400]['head'].unitsPerEm
+
+def text(x, y, s, fill, size=SIZE, weight=400, right=False):
     f = F[weight]; cmap = f.getBestCmap(); gs = f.getGlyphSet()
-    k = size / f['head'].unitsPerEm
-    adv = gs[cmap[ord('a')]].width * k + track
-    if right: x -= adv * len(s) - track
+    k = size / f['head'].unitsPerEm; adv = gs[cmap[ord('a')]].width * k
+    if right: x -= adv * len(s)
     p = SVGPathPen(gs, ntos=lambda v: f'{v:.1f}'.rstrip('0').rstrip('.'))
     for i, c in enumerate(s):
-        gs[cmap[ord(c)]].draw(TransformPen(p, (k * 1, 0, 0, -k, x + i * adv, y)))
+        gs[cmap[ord(c)]].draw(TransformPen(p, (k, 0, 0, -k, x + i * adv, y)))
     body.append(f'<path fill="{fill}" d="{p.getCommands()}"/>')
     return x + adv * len(s)
 
 def rough(x, y, w, h, j):
-    """A block with slightly torn edges, like a marker stroke."""
     n = max(4, int(w / 9)); r = lambda: random.uniform(-j, j)
     top = [(x + w * i / n + (r() if 0 < i < n else 0), y + r()) for i in range(n + 1)]
     bot = [(x + w * i / n, y + h + r()) for i in range(n, -1, -1)]
-    pts = ' '.join(f'{a:.1f},{b:.1f}' for a, b in top + bot)
-    body.append(f'<polygon fill="{RED}" points="{pts}"/>')
+    body.append(f'<polygon fill="{RED}" points="{" ".join(f"{a:.1f},{b:.1f}" for a, b in top + bot)}"/>')
 
-BX, BW, BH, PX = 482, 208, 12, 1
 BAYER = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]]
-def bar(y, share, seed):
-    """Dithered red for s0, hatching up to RustFS at 100%."""
-    w = max(2, round(BW * share)); d = ''
+BW, BH = 200, 11
+def bar(x, y, w, system, seed=0):
+    w = max(2, round(w))
+    if system == 1: body.append(f'<rect x="{x}" y="{y}" width="{w}" height="{BH}" fill="#858585"/>'); return
+    if system == 2: body.append(f'<rect x="{x+.5}" y="{y+.5}" width="{w-1}" height="{BH-1}" fill="url(#h)" stroke="#5c5c5c"/>'); return
+    d = ''
     for j in range(BH):
         run = None
         for i in range(w + 1):
-            on = False
-            if i < w:
-                v = .66 + .2 * math.sin(i / 17 + j / 5 + seed * 2.1) + .2 * math.sin(i / 9 - j / 4 + seed)
-                if i > w - 7: v += (i - w + 7) / 10
-                on = v > (BAYER[j % 4][i % 4] + .5) / 16
+            v = .74 + .2 * math.sin(i / 17 + j / 5 + seed * 2.1) + .2 * math.sin(i / 9 - j / 4 + seed) + max(0, i - w + 7) / 10
+            on = i < w and v > (BAYER[j % 4][i % 4] + .5) / 16
             if on and run is None: run = i
-            if not on and run is not None:
-                d += f'M{BX+run} {y+j}h{i-run}v1h{run-i}z'; run = None
-    body.append(f'<rect x="{BX+w}" y="{y}" width="{BW-w}" height="{BH}" fill="url(#h)"/>')
+            if not on and run is not None: d += f'M{x+run} {y+j}h{i-run}v1h{run-i}z'; run = None
     body.append(f'<path fill="{RED}" shape-rendering="crispEdges" d="{d}"/>')
 
-def heading(y, s):
-    end = text(290, y, s, WHITE, track=.6)
-    rough(290, y + 10, end - 290, 2.4, .7)
+NAMES = 's0', 'RustFS', 'SeaweedFS'
+def panel(x, y, title, note, more, rows):
+    end = text(x, y, title, WHITE); rough(x, y + 10, end - x, 2.4, .7)
+    text(x + 484, y, note, RED, 13, right=True)
+    for n, (label, sub, unit, *v) in enumerate(rows):
+        top = y + 34 + n * 62
+        text(x, top + 16, label, WHITE); text(x, top + 34, sub, DIM, 12)
+        best = max(v) if more else min(v)
+        for i, a in enumerate(v):
+            by = top + i * 15
+            w = BW * a / max(v)
+            bar(x + 196, by, w, i, n + x)
+            text(x + 196 + max(2, round(w)) + 8, by + 10, f'{a:,}{unit}', WHITE if a == best else GREY, 12.5, 500 if a == best else 400)
+        desc.append(f'{label}, {sub}: ' + ', '.join(f'{s} {a:,}{unit}' for s, a in zip(NAMES, v)) + '.')
 
-L, R1, R2, R3 = 290, 814, 916, 1032
-# left column
-text(28, 50, 'FAST ON SMALL OBJECTS', WHITE, 16, track=.3)
-rough(28, 71, 58, 22, 1.1)
-text(44, 87, '12×', BG, weight=500)
-text(95, 87, 'more small', GREY)
-text(28, 111, 'reads per second than', GREY)
-text(28, 135, 'RustFS on the same machine.', GREY)
-text(28, 183, 'Bars show time,', RED)
-text(28, 207, 'so shorter is better.', RED)
-text(28, 372, '2 cores, 1 disk, 1 copy,', DIM, 13)
-text(28, 393, 'no TLS, every write synced.', DIM, 13)
+text(28, 44, 'SIZE, SPEED AND MEMORY', WHITE, 16)
+lx = 1032 - (3 * 34 + 2 * 24 + width('s0RustFSSeaweedFS', SIZE))
+for i, s in enumerate(NAMES):
+    bar(round(lx), 34, 26, i, 2); lx = text(lx + 34, 44, s, RED if i == 0 else GREY) + 24
+A, B = 28, 548
+panel(A, 96, 'SPEED', 'longer is better', True, [
+    ('Small writes', '4 KB, per second', '', 13797, 1865, 1383),
+    ('Small reads', '4 KB, per second', '', 57680, 4629, 4916),
+    ('Read big files', '128 MiB objects', ' MB/s', 1050, 1541, 1116),
+    ('Save checkpoint', '8 writers', ' MB/s', 442, 501, 217),
+    ('Load a model', '2 GiB', ' MB/s', 967, 1096, 745)])
+panel(A, 482, 'WAITING', 'shorter is better', False, [
+    ('Small write', 'slowest 1%', ' ms', 13.7, 63.7, 84.0),
+    ('Read during save', 'slowest 1%', ' ms', 25, 352, 5398),
+    ('Restart', 'after a crash', ' s', .72, .34, 14.9)])
+panel(B, 96, 'MEMORY', 'shorter is better', False, [
+    ('Idle', 'after start', ' MB', 21, 154, 122),
+    ('Small files', '4 KB load, peak', ' MB', 609, 393, 622),
+    ('AI loads', 'peak', ' MB', 592, 922, 2160),
+    ('2,000 slow uploads', 'peak', ' MB', 651, 4400, 6330)])
+panel(B, 420, 'SIZE', 'shorter is better', False, [
+    ('Download', 'container image', ' MB', 24.5, 286, 301),
+    ('Program', 'one file', ' MB', 8.2, 754, 249)])
+text(B, 630, 'White marks the best of the three.', GREY, 13)
+for i, s in enumerate(('One shared cloud machine: 2 cores, 1 disk, 1 copy,', 'no TLS, every write synced. Gaps under 2× may be',
+                       'noise. RustFS 1.1.0, SeaweedFS 4.59, 2026-12-24.')):
+    text(B, 654 + i * 20, s, DIM, 13)
 
-def head(y, unit):
-    text(L, y, unit, DIM); text(BX, y, 's0', RED)
-    text(BX + BW, y, 'RustFS (100%)', DIM, right=True)
-    text(R2, y, 's0', DIM, right=True); text(R3, y, 'RustFS', DIM, right=True)
-
-def row(y, label, a, b, unit, higher, seed):
-    share = b / a if higher else a / b
-    x = 1 / share
-    bar(y - 11, share, seed)
-    text(L, y, label, WHITE)
-    text(R1, y, (f'{x:.0f}' if x >= 10 else f'{x:.1f}') + '× faster', RED, right=True)
-    text(R2, y, f'{a:,}{unit}', WHITE, right=True)
-    text(R3, y, f'{b:,}{unit}', GREY, right=True)
-
-heading(50, 'THROUGHPUT')
-head(96, 'per second')
-row(132, '4 KB writes', 13797, 1865, '', True, 1)
-row(168, '4 KB reads', 57680, 4629, '', True, 3)
-heading(230, 'TAIL LATENCY')
-head(276, 'p99')
-row(312, '4 KB writes', 13.7, 63.7, ' ms', False, 5)
-row(348, '4 KB reads', 2.8, 28.2, ' ms', False, 2)
-row(384, 'reads mid-checkpoint', 25, 352, ' ms', False, 4)
-
-desc = ('4 KB writes: s0 13,797 per second, RustFS 1,865. 4 KB reads: 57,680 and 4,629. '
-        '4 KB write p99: 13.7 ms and 63.7 ms. 4 KB read p99: 2.8 ms and 28.2 ms. '
-        'Small read p99 during a checkpoint: 25 ms and 352 ms.')
 open(out, 'w').write(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d">
-<title id="t">s0 against RustFS on small objects</title>
-<desc id="d">{desc}</desc>
-<defs><pattern id="h" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M-1 7L7 -1M-1 1L1 -1M5 7L7 5" stroke="#4a4a4a" stroke-width=".8"/></pattern></defs>
+<title id="t">s0, RustFS and SeaweedFS compared on size, speed and memory</title>
+<desc id="d">{' '.join(desc)}</desc>
+<defs><pattern id="h" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M-1 7L7 -1M-1 1L1 -1M5 7L7 5" stroke="#6a6a6a" stroke-width=".9"/></pattern></defs>
 <rect width="{W}" height="{H}" rx="6" fill="{BG}"/>
 ''' + '\n'.join(body) + '\n</svg>\n')
