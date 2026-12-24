@@ -1,0 +1,216 @@
+/// The way back: what clients wrote or deleted here goes to the old server as well, so that they can return to it.
+///
+/// It gets the newest version of a key, not the ones between. Its version IDs and dates there are new.
+namespace migrate
+
+/// The old server takes at most this many parts.
+priv const PARTS: u64 = 10000
+priv const PART_MAX: u64 = 33554432
+
+/// What to read of one part of an encrypted object. Each part has a key of its own.
+priv struct Leg { envelope: Vec<u8>, size: u64, off: u64, len: u64, body: Vec<base.Extent> }
+
+/// An object on its way out.
+priv struct Up {
+    obj: base.Object
+    upload: str
+    part: u64
+    etags: Vec<str>
+    got: u64
+    /// The part at hand: what is still to be read of it, and the bytes that are here.
+    legs: Vec<Leg>
+    open: Option<crypt.Opener>
+    stretches: Vec<base.Extent>
+    data: Vec<u8>
+}
+
+priv fn find(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) {
+    meta_call(mut a, id, mut t, .Find, .Lookup { bucket: t.bucket.name.clone(), key: t.key.clone(), vid: .None, docs: 0 }, now, mut out)
+}
+
+priv fn on_push(mut a: Migrate, id: u64, mut t: Task, got: Got, now: base.Now, mut out: base.Out) fails { Stop } {
+    match got {
+        .Meta { r } => {
+            let .Found { obj, .. } = r else { fail later("s0 gave an answer that doesn't fit") }
+            if !(t.step is .Find) { return }
+            if obj.deleted { old_call(mut a, id, mut t, .Sent, want("DELETE", t.bucket.name, t.key, []), now); return }
+            let part = std.num.max(a.chunk, (obj.size + PARTS - 1) / PARTS)
+            if part > PART_MAX { fail never("it is too large to go back") }
+            t.up = .Some(Up { obj: obj.clone(), upload: "", part, etags: [], got: 0, legs: [], open: .None, stretches: [], data: [] })
+            if obj.size <= a.chunk { return next_part(mut a, id, mut t, now, mut out)? }
+            let w = want("POST", t.bucket.name, t.key, [("uploads", "")])
+            w.headers = headers_of(obj)
+            old_call(mut a, id, mut t, .Start, move w, now)
+        }
+        .Blob { r } => {
+            let .Data { data, .. } = r else { return }
+            let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
+            let u = move u0
+            // One stretch is read at a time, with room for all of it.
+            let left = if u.stretches.is_empty() { 0 } else { u.stretches[0].len() }
+            if data.len() > left { fail later("the blob store sent too much") }
+            opened(mut u, data)?
+            let over = data.len() == left
+            if over { u.stretches.drop_front(1) } else { cut_front(mut u.stretches, data.len()) }
+            t.up = .Some(move u)
+            if over { read_on(mut a, id, mut t, now, mut out)? }
+        }
+        .Old { r } => {
+            if r.status == 404 && (t.step is .Part) { fail later("the upload to the old server is gone") }
+            if r.status != 200 && r.status != 204 { fail never("the old server refuses it: ${refusal(r)}") }
+            if t.step is .Sent {
+                // A finished upload can still be an error, although the status says 200.
+                if r.body.len() > 0 && refusal(r) != "HTTP 200" { fail later("the old server answers ${refusal(r)}") }
+                a.n.pushed += 1
+                a.pass.acts += 1
+                t.done = true
+                return
+            }
+            let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
+            let u = move u0
+            if t.step is .Start {
+                let n = try { bucket.read(r.body)? } catch { std.Malformed { .. } => fail later("the old server's answer can't be read") }
+                u.upload = n.get_text("UploadId") ?? (fail later("the old server gave no upload ID"))
+            } else { u.etags.push(header(r, "etag") ?? (fail later("the old server gave no ETag"))) }
+            let all = u.got == u.obj.size
+            let x = base.Xml.new()
+            for i in 0..u.etags.len() { if i == 0 { x.open("CompleteMultipartUpload") }; x.open("Part"); x.leaf("PartNumber", "${i + 1}"); x.leaf("ETag", u.etags[i]); x.close("Part") }
+            let upload = u.upload.clone()
+            t.up = .Some(move u)
+            if !all { return next_part(mut a, id, mut t, now, mut out)? }
+            x.close("CompleteMultipartUpload")
+            let w = want("POST", t.bucket.name, t.key, [("uploadId", upload)])
+            w.body = x.finish()
+            old_call(mut a, id, mut t, .Sent, move w, now)
+        }
+        .Lost { why } => fail later(why),
+    }
+}
+
+/// Takes `n` bytes off the front of what is still to come.
+priv fn cut_front(mut s: Vec<base.Extent>, n: u64) {
+    if s[0] is .Packed { pack, off, len, crc } { s[0] = .Packed { pack, off: off + n, len: len - n, crc } }
+}
+priv fn opened(mut u: Up, data: Vec<u8>) fails { Stop } {
+    let .Some(o0) = std.mem.replace(mut u.open, .None) else { fail later("nothing to open") }
+    let o = move o0
+    let last = u.stretches.len() == 1 && data.len() == u.stretches[0].len()
+    if o.feed(data, last, mut u.data) is .Some(f) { fail never("s0 can't read it: ${f.code()}") }
+    u.open = .Some(move o)
+}
+
+/// The part of `body` from byte `from`, `len` bytes long. A stretch of a whole blob looks like one of a pack.
+priv fn cut_body(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<base.Extent> {
+    let out: Vec<base.Extent> = []
+    let left = len
+    let skip = from
+    for e in body {
+        let n = e.len()
+        if skip >= n { skip -= n; continue }
+        let take = std.num.min(n - skip, left)
+        if take == 0 { break }
+        match e {
+            .Inline { data } => out.push(.Inline { data: data.slice(skip, skip + take) }),
+            .Packed { pack, off, crc, .. } => out.push(.Packed { pack, off: off + skip, len: take, crc }),
+            .Whole { blob } => out.push(.Packed { pack: blob, off: skip, len: take, crc: 0 }),
+        }
+        skip = 0
+        left -= take
+    }
+    out
+}
+priv const NO_HEAD: base.Head = base.Head { method: "GET", path: "", query: "", headers: [], length: .None, peer: "", tls: true }
+
+/// Reads the next part of the object from the blob store.
+priv fn next_part(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
+    let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
+    let u = move u0
+    let from = u.got
+    let len = std.num.min(u.part, u.obj.size - from)
+    u.got += len
+    u.data = []
+    u.legs = []
+    let x = u.obj.clone()
+    if x.crypt.is_empty() || x.parts.is_empty() {
+        if len > 0 { u.legs = [Leg { envelope: [], size: x.size, off: from, len, body: x.body.clone() }] }
+    } else {
+        let at: u64 = 0
+        let next: u64 = 0
+        for p in x.parts {
+            if at >= from + len { break }
+            let used = at + p.size > from && p.size > 0
+            let whole = crypt.stored_size(p.crypt, p.size)
+            let have: u64 = 0
+            let body: Vec<base.Extent> = []
+            while have < whole && next < x.body.len() { have += x.body[next].len(); if used { body.push(x.body[next].clone()) }; next += 1 }
+            if have != whole { fail never("its parts on s0 don't fit together") }
+            if used { let off = if from > at { from - at } else { 0 }; u.legs.push(Leg { envelope: p.crypt.clone(), size: p.size, off, len: std.num.min(p.size, from + len - at) - off, body: move body }) }
+            at += p.size
+        }
+    }
+    t.up = .Some(move u)
+    read_on(mut a, id, mut t, now, mut out)?
+}
+
+/// Goes on reading, or sends the part when all of it is here.
+priv fn read_on(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
+    t.step = .Read
+    let .Some(u0) = std.mem.replace(mut t.up, .None) else { return }
+    let u = move u0
+    while true {
+        if u.stretches.is_empty() {
+            if u.legs.is_empty() { break }
+            let l = u.legs[0].clone()
+            u.legs.drop_front(1)
+            let r = if l.envelope.is_empty() { crypt.open(a.ring, u.obj.crypt, NO_HEAD, l.size, l.off, l.len) } else { crypt.open_part(a.ring, u.obj.crypt, l.envelope, NO_HEAD, l.size, l.off, l.len) }
+            let o = match r { .Ok(o) => move o, .Err(f) => fail never("s0 can't open it without the customer's key: ${f.code()}") }
+            let (from, len) = o.span()
+            u.stretches = cut_body(l.body, from, len)
+            u.open = .Some(move o)
+            if u.stretches.is_empty() { fail never("its data is missing on s0") }
+            continue
+        }
+        match u.stretches[0].clone() {
+            .Inline { data } => { opened(mut u, data)?; u.stretches.drop_front(1) }
+            .Packed { pack, off, len, .. } => {
+                let q = blob_ask(mut a, id, now)
+                t.asks.push(q)
+                t.up = .Some(move u)
+                out.send(blobs(a), q, .Background, .BlobReq { r: .Read { blob: pack, off, len, room: len } })
+                return
+            }
+            .Whole { .. } => fail later("a stretch without an end"),
+        }
+    }
+    let w = want("PUT", t.bucket.name, t.key, [])
+    w.body = std.mem.take(mut u.data)
+    let step: Step = .Sent
+    if u.upload.is_empty() { w.headers = headers_of(u.obj) } else {
+        w.args = [("partNumber", "${u.etags.len() + 1}"), ("uploadId", u.upload.clone())]
+        step = .Part
+    }
+    // Asked for by servers that have locks.
+    w.headers.push(("content-md5", std.enc.base64_str(std.crypto.md5(w.body), .Standard)))
+    t.up = .Some(move u)
+    old_call(mut a, id, mut t, step, move w, now)
+}
+
+priv fn headers_of(o: base.Object) -> Vec<(str, str)> {
+    let h = o.headers.clone()
+    if !o.tags.is_empty() {
+        let q = ""
+        for x in o.tags {
+            if !q.is_empty() { q.push("&") }
+            std.enc.push_percent(mut q, x.0, .Component)
+            q.push("=")
+            std.enc.push_percent(mut q, x.1, .Component)
+        }
+        h.push(("x-amz-tagging", q))
+    }
+    if !(o.lock.mode is .None) {
+        h.push(("x-amz-object-lock-mode", if o.lock.mode is .Governance { "GOVERNANCE" } else { "COMPLIANCE" }))
+        h.push(("x-amz-object-lock-retain-until-date", bucket.iso(o.lock.until_ms)))
+    }
+    if o.lock.hold { h.push(("x-amz-object-lock-legal-hold", "ON")) }
+    h
+}

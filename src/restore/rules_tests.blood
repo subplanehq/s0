@@ -39,10 +39,32 @@ test "terms, map versions and voter numbers of generations never meet" {
 }
 
 test "a majority of the machines, not of the log disks" {
-    let v: Vec<base.Voter> = [voter(1, 0), voter(2, 1), voter(3, 2)]
-    assert !is_most(v, [0], []) && is_most(v, [0, 1], []) && is_most(v, [0], [2]) && !is_most(v, [3, 4, 5], [])
-    assert !is_most([voter(1, 0), voter(2, 1)], [0], [])
-    assert !is_most([], [0, 1], [])
+    let all: Vec<u32> = [0, 1, 2, 3, 4]
+    assert judges([0, 1, 2], all, []) == [0, 1, 2] && judges([0, 1, 2], all, [0]) == [1, 2]
+    // No voter is left, so all other machines decide.
+    assert judges([0, 1, 2], all, [2, 0, 1]) == [3, 4]
+    assert !is_most([0, 1, 2], [0]) && is_most([0, 1, 2], [0, 1]) && !is_most([0, 1, 2], [3, 4])
+    assert !is_most([1, 2], [1]) && !is_most([], [1])
+}
+priv fn some(mut t: std.Tape) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..6u32 { if t.pick(2) == 0 { v.push(i) } }
+    v
+}
+priv fn two_agree(broken: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "judges", seed: 33, trials: 5000 }) { mut t =>
+        let (voters, gone) = (some(mut t), some(mut t))
+        let who = judges(voters, [0, 1, 2, 3, 4, 5], if broken { [] } else { gone })
+        // What two restores have, of the machines that are still there.
+        let (a, b) = (some(mut t), some(mut t))
+        if broken { a.append_copy(gone); b.append_copy(gone) }
+        if !is_most(who, a) || !is_most(who, b) { return true }
+        a.any({ n => b.contains(n) && !gone.contains(n) })
+    }
+}
+test "two restores with a majority have a machine in common that is still there" {
+    two_agree(false).assert_ok()
+    verify.breaks("gone machines count as sealed", two_agree(true), .{}).assert_caught()
 }
 
 test "which missing disks may hide a part of the log" {

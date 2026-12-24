@@ -1,0 +1,98 @@
+namespace migrate
+
+/// Random versions of one key, the newest first. Few different values, so that they often agree.
+priv fn some_rows(mut t: std.Tape, versioned: bool) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let n = t.pick(if versioned { 5 } else { 2 })
+    let ids: Vec<str> = ["v1", "v2", "v3", "v4", "null"]
+    for _ in 0..n {
+        let vid = if versioned { ids.remove(t.pick(ids.len())) ?? "null" } else { "null" }
+        let mark = versioned && t.pick(4) == 0
+        let lock = if t.pick(4) == 0 { base.Lock { mode: .Governance, until_ms: 5_000, hold: false } } else { base.NO_LOCK }
+        out.push(Row { key: [97], vid, mark, etag: if mark { "" } else { "e${t.pick(2)}" }, size: if mark { 0 } else { 1 }, modified_ms: 1000 * t.pick(3), told: !mark, tags: if !mark && t.pick(3) == 0 { [("a", "b")] } else { [] }, lock: if mark { base.NO_LOCK } else { lock } })
+    }
+    out
+}
+priv fn made(r: Row) -> Have {
+    Have { vid: r.vid.clone(), mark: r.mark, etag: r.etag.clone(), size: r.size, modified_ms: r.modified_ms, owner: IMPORT, tags: r.tags.clone(), lock: r.lock }
+}
+/// As s0 stores it. With versioning on, a `null` version gets an ID of its own.
+priv fn kept(r: Row, versioned: bool) -> Have { Have { vid: if versioned && r.vid == "null" { "g" } else { r.vid.clone() }, ..made(r) } }
+/// Does to a list of versions what the leader would.
+priv fn run(acts: Vec<Act>, here: Vec<Have>, versioned: bool) -> Vec<Have> {
+    let s = here.clone()
+    for a in acts {
+        match a {
+            .Take { row, over } => {
+                let ok = if !s.is_empty() && !s[0].mark { over.holds(.Some(s[0].etag.clone()), s[0].size, s[0].modified_ms) } else { over.holds(.None, 0, 0) && (over.if_none_match.is_empty() || s.is_empty()) }
+                if !ok { return [] }
+                s.retain { x => x.vid != kept(row, versioned).vid }
+                let next: Vec<Have> = [kept(row, versioned)]
+                for x in s { next.push(x.clone()) }
+                s = move next
+            }
+            .Drop { vid, .. } => s.retain { x => x.vid != vid },
+            .Tags { vid, tags } => { for i in 0..s.len() { if s[i].vid == vid { s[i].tags = tags.clone() } } }
+            .Lock { vid, lock } => { for i in 0..s.len() { if s[i].vid == vid { s[i].lock = lock } } }
+            _ => assert false,
+        }
+    }
+    s
+}
+priv fn is_same(p: Plan) -> bool { p is .Same }
+
+/// Whatever s0 has, afterwards it has exactly the old server's versions in the same order, and then rests.
+priv fn converges(mut t: std.Tape, versioned: bool, broken: bool) -> bool {
+    let old = some_rows(mut t, versioned)
+    if old.is_empty() { return true }
+    let here: Vec<Have> = []
+    for r in some_rows(mut t, versioned) { here.push(kept(r, versioned)) }
+    // Often a real earlier state: the old server's oldest versions.
+    if t.pick(2) == 0 { here = []; for i in t.pick(old.len() + 1)..old.len() { here.push(kept(old[i], versioned)) } }
+    let after = match plan(old, here) {
+        .Same => here.clone(),
+        .Theirs => return false,
+        .Do { acts } => {
+            let a = acts.clone()
+            if broken { a.retain { x => !(x is .Drop { .. }) } }
+            run(a, here, versioned)
+        }
+    }
+    if after.len() != old.len() { return false }
+    for i in 0..old.len() { if !same(old[i], after[i]) || (old[i].told && (old[i].tags != after[i].tags || old[i].lock != after[i].lock)) { return false } }
+    is_same(plan(old, after))
+}
+
+test "a key ends up as on the old server, and a second look finds nothing to do" {
+    verify.property(seed: 11, trials: 3000) { mut t => converges(mut t, true, false) }
+    verify.property(seed: 12, trials: 500) { mut t => converges(mut t, false, false) }
+}
+test "mistake: versions out of place stay" {
+    verify.breaks("no drops", verify.check(.{ name: "converges", seed: 11, trials: 3000, shrink_replays: 0 }) { mut t => converges(mut t, true, true) }, .{}).assert_caught()
+}
+test "what a client did is never touched" {
+    verify.property(seed: 13, trials: 500) { mut t =>
+        let old = some_rows(mut t, true)
+        let here: Vec<Have> = []
+        for r in some_rows(mut t, true) { here.push(made(r)) }
+        if here.is_empty() { return true }
+        let i = t.pick(here.len())
+        here[i].owner = "ann"
+        plan(old, here) is .Theirs
+    }
+}
+test "a replaced object is never missing in between" {
+    let r = Row { key: [97], vid: "null", mark: false, etag: "e1", size: 1, modified_ms: 5000, told: true, tags: [], lock: base.NO_LOCK }
+    let was = Have { etag: "e0", ..made(r) }
+    let .Do { acts } = plan([r], [was]) else { assert false; return }
+    assert acts.len() == 1 && acts[0] is .Take { over, .. } && over.if_match == "e0"
+}
+test "a saved move survives, and damage is noticed" {
+    verify.property(seed: 5, trials: 200) { mut t =>
+        let s = t.draw<Saved>()
+        let d = s.encode()
+        if (Saved.decode(d) ?? (return false)) != s { return false }
+        d[t.pick(d.len())] ^= 1u8 << t.pick(8).to_u8()
+        (try Saved.decode(d)).is_err()
+    }
+}

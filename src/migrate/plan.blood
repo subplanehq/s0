@@ -1,0 +1,105 @@
+/// What has to happen to one key so that s0 holds what the old server holds. Pure.
+namespace migrate
+
+@derive(Eq, std.Draw)
+pub enum Act {
+    /// Copy this version and make it the newest here, if `over` still holds.
+    Take { row: Row, over: base.Cond }
+    /// This version is gone, or in the wrong place. Only while `over` holds.
+    Drop { vid: str, over: base.Cond }
+    Tags { vid: str, tags: Vec<(str, str)> }
+    Lock { vid: str, lock: base.Lock }
+    /// s0 has versions of a key that the old server doesn't list. It may be hidden there, so ask for it by name.
+    Probe { have: Vec<Have> }
+    /// The same, for a key from the list of hidden ones. What s0 has must be looked up first.
+    Look
+    /// A client asks for the key, and s0 has nothing of it.
+    Fetch
+    /// Repeats a client's last write or delete on the old server.
+    Push
+    /// Removes a mark that only the move needed.
+    Unmark
+}
+
+/// One version that s0 has.
+@derive(Eq, std.Draw)
+pub struct Have { pub vid: str, pub mark: bool, pub etag: str, pub size: u64, pub modified_ms: u64, pub owner: str, pub tags: Vec<(str, str)>, pub lock: base.Lock }
+pub fn have_of(o: base.Object) -> Have { Have { vid: o.vid.clone(), mark: o.deleted, etag: o.etag.clone(), size: o.size, modified_ms: o.modified_ms, owner: o.owner.clone(), tags: o.tags.clone(), lock: o.lock } }
+
+/// The same version, whatever its tags and lock. An old `null` version may have got an ID of its own here.
+/// A date from a header has only whole seconds.
+pub fn same(r: Row, h: Have) -> bool {
+    (r.vid == h.vid || r.vid == "null") && r.mark == h.mark && r.modified_ms / 1000 == h.modified_ms / 1000 && (r.mark || (r.etag == h.etag && r.size == h.size))
+}
+
+/// Holds while this is the newest version of the key. A delete mark can't be named in a condition.
+priv fn upon(mark: bool, etag: str, size: u64, modified_ms: u64) -> base.Cond {
+    let c = base.Cond.none()
+    if mark { return c }
+    c.if_match = etag.clone()
+    c.if_size = .Some(size)
+    c.if_modified_ms = .Some(modified_ms)
+    c
+}
+/// Holds while `h` is the newest version. For deletes, where a mark counts as absent.
+priv fn still(h: Have) -> base.Cond { if h.mark { absent() } else { upon(false, h.etag, h.size, h.modified_ms) } }
+pub fn absent() -> base.Cond { base.Cond { if_none_match: "*", ..base.Cond.none() } }
+
+pub enum Plan {
+    Same
+    /// A client of s0 changed the key. That always wins.
+    Theirs
+    Do { acts: Vec<Act> }
+}
+
+/// `old` and `here` are all versions of one key, the newest first.
+pub fn plan(old: Vec<Row>, here: Vec<Have>) -> Plan {
+    for h in here { if h.owner != IMPORT { return .Theirs } }
+    if old.is_empty() { return if here.is_empty() { .Same } else { .Do { acts: [.Probe { have: here.clone() }] } } }
+    let acts: Vec<Act> = []
+    // Both from the oldest on. `n` versions are in place already.
+    let n: u64 = 0
+    let kept: Option<u64> = .None
+    let wrong = false
+    for back in 0..here.len() {
+        let j = here.len() - 1 - back
+        let h = here[j].clone()
+        let at: Option<u64> = .None
+        // An ID that the old server knows is that version and no other, even if a `null` one looks alike.
+        let known = false
+        for r in old { if r.vid == h.vid { known = true } }
+        for i in n..old.len() {
+            let r = old[old.len() - 1 - i].clone()
+            if at.is_none() && same(r, h) && (!known || r.vid == h.vid) { at = .Some(i) }
+        }
+        // An import always goes on top. So with one missing below, the ones above it have to come again.
+        if at is .Some(i) && i > n { wrong = true }
+        if wrong || at.is_none() { acts.push(.Drop { vid: h.vid.clone(), over: still(here[0]) }); continue }
+        let r = old[old.len() - 1 - n].clone()
+        if r.told && r.tags != h.tags { acts.push(.Tags { vid: h.vid.clone(), tags: r.tags.clone() }) }
+        if r.told && (r.lock.mode != h.lock.mode || r.lock.hold != h.lock.hold || r.lock.until_ms / 1000 != h.lock.until_ms / 1000) { acts.push(.Lock { vid: h.vid.clone(), lock: r.lock }) }
+        n += 1
+        kept = .Some(j)
+    }
+    if n < old.len() {
+        let over = if kept is .Some(j) { upon(here[j].mark, here[j].etag, here[j].size, here[j].modified_ms) } else { absent() }
+        if old.len() == 1 && here.len() == 1 && old[0].vid == here[0].vid {
+            // Replaced in one step, so nobody finds the key missing.
+            acts = []
+            over = upon(here[0].mark, here[0].etag, here[0].size, here[0].modified_ms)
+        }
+        for i in n..old.len() {
+            let r = old[old.len() - 1 - i].clone()
+            let next = upon(r.mark, r.etag, r.size, r.modified_ms)
+            acts.push(.Take { row: move r, over: std.mem.replace(mut over, next) })
+        }
+    }
+    if acts.is_empty() { .Same } else { .Do { acts: move acts } }
+}
+
+/// The key is gone on the old server, so what was copied goes too. The oldest first, so the newest answers until the end.
+pub fn drop_all(here: Vec<Have>) -> Vec<Act> {
+    let acts: Vec<Act> = []
+    for back in 0..here.len() { acts.push(.Drop { vid: here[here.len() - 1 - back].vid.clone(), over: still(here[0]) }) }
+    acts
+}

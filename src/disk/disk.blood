@@ -56,6 +56,8 @@ pub struct View {
     pub broken: Option<str>
     pub size: u64
     pub used: u64
+    /// How long reads and writes took lately, in microseconds.
+    pub slow: [u64; 2]
 }
 
 /// A listing in progress: the IDs after `from`, up to and including `upto`.
@@ -97,6 +99,13 @@ pub fn Cell.trim(c: Cell, punch: |str, u64, u64| -> bool) { Shared.with_mutex(c.
 /// A little cleaning. Says whether there is more to do.
 pub fn Cell.idle(c: Cell) -> bool needs { std.sys.Fs } { Shared.with_mutex(c.w) { mut w => rest(mut w, c.v) } }
 
+/// Counts how long a call took. A write counts for each MB, because one call can be of any size.
+fn Cell.took(c: Cell, which: u64, from: u64, bytes: u64) needs { std.sys.Clock } {
+    let us = std.sys.Clock.now().saturating_sub(from) / 1000 / (bytes / 1048576 + 1)
+    Shared.with_mutex(c.v) { mut x => x.slow[which] = (x.slow[which] * 15 + us) / 16 }
+}
+priv fn size_of_req(r: base.DiskReq) -> u64 { match r { .Put { data, .. } | .Append { data, .. } => data.len(), _ => 0 } }
+
 priv fn cells(move disks: Vec<Disk>) -> Shared<Mutex<Vec<Cell>>> {
     let out: Vec<Cell> = Vec.new_linear<Cell>()
     for d in move disks { out.push_linear(Cell.of(move d)) }
@@ -113,14 +122,28 @@ priv fn pick(s: Shared<Mutex<Vec<Cell>>>, disk: u32) -> Option<Cell> {
 }
 priv fn unknown(disk: u32) -> base.DiskRsp { .Broken { why: "no disk $disk here" } }
 
-priv fn write_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs, Volume } {
-    if pick(s, disk) is .Some(c) { let r = provide { std.sys.Fs.Direct() } { c.write(reqs) }; c.trim(give_back); Cell.done(move c); return r }
+priv fn write_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs, Volume, std.sys.Clock } {
+    if pick(s, disk) is .Some(c) {
+        let from = std.sys.Clock.now()
+        let r = provide { std.sys.Fs.Direct() } { c.write(reqs) }
+        c.took(1, from, reqs.fold(0) { n, q => n + size_of_req(q) })
+        c.trim(give_back)
+        Cell.done(move c)
+        return r
+    }
     let out: Vec<base.DiskRsp> = []
     for _ in reqs { out.push(unknown(disk)) }
     out
 }
-priv fn read_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } {
-    if pick(s, disk) is .Some(c) { let r = c.look(req); Cell.done(move c); return r }
+priv fn read_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs, std.sys.Clock } {
+    if pick(s, disk) is .Some(c) {
+        let from = std.sys.Clock.now()
+        let r = c.look(req)
+        // The others don't touch the disk, or take as long as they like.
+        if req is .Read { .. } { c.took(0, from, 0) }
+        Cell.done(move c)
+        return r
+    }
     unknown(disk)
 }
 priv fn idle_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32) -> bool needs { std.sys.Fs, Volume } {
@@ -129,7 +152,7 @@ priv fn idle_on(s: Shared<Mutex<Vec<Cell>>>, disk: u32) -> bool needs { std.sys.
 }
 
 /// The real disks. They come from `open`.
-pub layer Drives.Live(move disks: Vec<Disk>): base.Drives needs { std.sys.Fs, Volume } {
+pub layer Drives.Live(move disks: Vec<Disk>): base.Drives needs { std.sys.Fs, Volume, std.sys.Clock } {
     let s: Shared<Mutex<Vec<Cell>>> = cells(move disks)
     defer close(move s)
     fn write(disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> { write_on(s, disk, reqs) }

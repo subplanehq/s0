@@ -74,6 +74,13 @@ test "a request that isn't supported tells strangers nothing, and a read goes on
     for name in ["x-amz-checksum-foo", "x-amz-if-foo", "x-amz-expected-foo", "x-amz-copy-source-foo", "x-amz-server-side-encryption-foo", "x-amz-part-foo"] {
         assert signed(mut r, ROOT_KEYS, "GET", "/box/k", [(name.clone(), "bar")], []).status >= 400
     }
+    // What is refused before anyone signs in is refused to strangers as if they had asked for anything else.
+    for x in [("PUT", "/box?policy", "if-none-match"), ("GET", "/box/k?torrent", "x-foo"), ("PUT", "/box/k", "x-amz-foo")] {
+        let h = head_of(x.0, x.1, [("host", "localhost"), (x.2.clone(), "*")], .Some(0), false)
+        let id = open(mut r, h)
+        assert finish(mut r, id, []).text().contains("AccessDenied")
+    }
+    assert signed(mut r, ROOT_KEYS, "GET", "/box?lifecycle&withUpdatedAt=true", [], []).text().contains("NoSuchLifecycleConfiguration")
     for x in [("GET", "/"), ("PUT", "/box/k")] {
         assert signed(mut r, (ROOT_KEYS.0.clone(), "wrong"), x.0, x.1, odd, []).text().contains("SignatureDoesNotMatch")
         // Added after signing.
@@ -243,4 +250,15 @@ test "a missing key is fetched from the old server while a bucket moves" {
     let two = open(mut r, head_of("GET", "/box/none", [], .Some(0), true))
     for m in std.mem.take(mut r.b.out) { if m.to.role == base.Role.Migrate { r.b.send(mut r.a, ME, m.to, m.id, .Fetched { found: false, fault: .None }) } }
     assert finish(mut r, two, []).status == 404 && r.a.ops.is_empty()
+}
+
+test "the console is served to anyone, and nothing else in its place" {
+    let r = real_rig()
+    for x in [("GET", "/s0/console/", 200u32), ("HEAD", "/s0/console/", 200), ("GET", "/s0/console", 308), ("GET", "/s0/console/none", 404), ("GET", "/s0/console/../admin/v1/status", 404), ("PUT", "/s0/console/", 405)] {
+        let id = open(mut r, head_of(x.0, x.1, [("host", "localhost")], .Some(0), false))
+        let g = finish(mut r, id, [])
+        assert g.status == x.2 && (g.status != 200 || g.header("content-security-policy") != "")
+        assert g.status != 200 || g.body.is_empty() == (x.0 == "HEAD")
+    }
+    assert r.a.ops.is_empty()
 }

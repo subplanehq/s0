@@ -70,6 +70,7 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
     if o.r.op is .UploadPart | .UploadPartCopy {
         let _ = part_number(o)?
         let .Some(x) = o.upload else { fail base.s3("InternalError") }
+        customer_key_allowed(a, o, x.crypt)?
         if x.crypt.is_empty() { for h in o.r.head.headers { if h.0.starts_with("x-amz-server-side-encryption") { fail refuse("InvalidRequest", "The multipart upload was not started with encryption.") } } }
         if crypt.begin_part(a.ring, x.crypt, o.r.head, part_number(o)?, draw(mut a))? is .Some(s) {
             u.envelope = s.envelope.clone()
@@ -178,7 +179,9 @@ priv fn pump(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
         let all = std.mem.take(mut o.up.buf)
         let data: Vec<u8> = []
         if n == all.len() { data = move all } else {
-            o.up.buf = all.slice(n, all.len())
+            let rest: Vec<u8> = Vec.with_capacity<u8>(all.len() - n)
+            rest.push_bytes(all[n..])
+            o.up.buf = move rest
             all.truncate(n)
             data = move all
         }
