@@ -11,12 +11,12 @@ pub struct Errand { pub role: base.Role, pub n: u64, pub ask: Ask }
 pub struct Return { pub role: base.Role, pub done: migrate.Done }
 priv fn plain(role: base.Role, id: u64, move reply: Result<base.HttpReply, base.Unreachable>) -> Return { Return { role, done: migrate.Done { id, reply: move reply, sums: .None, page: .None } } }
 
-pub linear struct Calls { queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore }
+pub linear struct Calls { queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore, here: std.sync.Atomic<u64> }
 
 pub fn Calls.new() -> Calls {
     let queues = Vec.new_linear<std.sync.Channel<Errand>>()
     for _ in 0..CALLERS.len() { queues.push_linear(std.sync.Channel.unbounded<Errand>()) }
-    Calls { queues: move queues, back: std.sync.Mutex.new<Vec<Return>>([]), over: std.sync.Semaphore.new(0) }
+    Calls { queues: move queues, back: std.sync.Mutex.new<Vec<Return>>([]), over: std.sync.Semaphore.new(0), here: std.sync.Atomic.new(0) }
 }
 
 pub fn Calls.send(c: Calls, move all: Vec<Errand>) {
@@ -46,13 +46,15 @@ pub fn Calls.end(c: Calls) {
     std.sync.Semaphore.release(c.over, 1)
 }
 
-pub fn Calls.run(c: Calls, bell: std.sys.Waker) needs { std.tasks.Tasks, base.Outbound } { make_calls(c.queues, c.back, c.over, bell) }
+pub fn Calls.run(c: Calls, bell: std.sys.Waker) needs { std.tasks.Tasks, base.Outbound } { make_calls(c.queues, c.back, c.over, c.here, bell) }
+/// How many threads for calls haven't started yet.
+pub fn Calls.missing(c: Calls) -> u64 { CALLERS.len() * AT_ONCE - c.here.load(.Acquire) }
 
-priv fn make_calls(queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore, bell: std.sys.Waker) needs { std.tasks.Tasks, base.Outbound } {
+priv fn make_calls(queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore, here: std.sync.Atomic<u64>, bell: std.sys.Waker) needs { std.tasks.Tasks, base.Outbound } {
     // The first arm to end stops the others in the middle of their calls. Else a silent server would hold up a stop for a minute.
     race {
         { std.sync.Semaphore.acquire(over, 1) },
-        { std.tasks.parallel_for(CALLERS.len() * AT_ONCE) { i => serve(queues[i / AT_ONCE], back, bell) } },
+        { std.tasks.parallel_for(CALLERS.len() * AT_ONCE) { i => let _ = here.fetch_add(1, .AcqRel); serve(queues[i / AT_ONCE], back, bell) } },
     }
 }
 
@@ -69,7 +71,8 @@ priv fn serve(queue: std.sync.Channel<Errand>, back: std.sync.Mutex<Vec<Return>>
 }
 
 pub fn Calls.close(move c: Calls) {
-    let Calls { queues, back, .. } = move c
+    let Calls { queues, back, here, .. } = move c
     for q in move queues { std.sync.Channel.release(move q) }
     let _ = std.sync.Mutex.into_inner(move back)
+    let _ = std.sync.Atomic.into_inner(move here)
 }
