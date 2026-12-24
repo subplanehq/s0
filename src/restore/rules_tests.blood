@@ -77,6 +77,15 @@ test "which missing disks may hide a part of the log" {
     assert hidden(c, c.voters, two, false)
 }
 
+test "only the log disks are gone, on three machines with two disks each" {
+    let c = place.example(3, 2)
+    let vs: Vec<base.Voter> = [voter(1, 0), voter(2, 1), voter(3, 2)]
+    assert !hidden(c, vs, [0, 100, 200], false)
+    // Unless shards turn up of a piece that can't be read.
+    assert hidden(c, vs, [0, 100, 200], true)
+    assert hidden(c, vs, [0, 1, 100, 101], false)
+}
+
 /// `hidden` against every way to lose the disks: if it says no, the shards that a confirmed piece must have
 /// left on the others can be read, whichever they are.
 priv fn never_hidden(broken: bool) -> verify.Proof<()> {
@@ -85,21 +94,22 @@ priv fn never_hidden(broken: bool) -> verify.Proof<()> {
         let vs: Vec<base.Voter> = []
         for i in 0..3u32 { vs.push(voter(i + 1, i)) }
         let unread: Vec<u32> = []
-        for d in c.disks { if t.pick(4) == 0 { unread.push(d.id) } }
+        // Often just the voters' disks, or just those with a log.
+        let kind = t.pick(4)
+        for d in c.disks {
+            let gone = match kind { 0 => vs.any({ v => v.log_disk == d.id }), 1 => vs.any({ v => v.log_disk == d.id || v.note_disk == d.id }), _ => t.pick(4) == 0 }
+            if gone { unread.push(d.id) }
+        }
         if !broken && hidden(c, vs, unread, false) { return true }
         // What a piece has when it counts: synced shards that are safe without any `promise` machines.
         for g in c.groups {
             let synced: Vec<bool> = []
             for _ in g.disks { synced.push(t.pick(5) != 0) }
-            // `Blob` also keeps enough of it off the voters' disks, where the group has that many others.
+            // `Blob` also keeps enough of it off some of the voters' disks.
+            let shun = place.avoids(vs, g)
             let apart: u64 = 0
-            let could: u64 = 0
-            for i in 0..g.disks.len() {
-                if vs.any({ v => v.log_disk == g.disks[i] || v.note_disk == g.disks[i] }) { continue }
-                could += 1
-                if synced[i] { apart += 1 }
-            }
-            if !place.safe(c, g.code, g.disks, synced, c.promise) || (could >= g.code.data() && apart < g.code.data()) { continue }
+            for i in 0..g.disks.len() { if synced[i] && !shun.contains(g.disks[i]) { apart += 1 } }
+            if !place.safe(c, g.code, g.disks, synced, c.promise) || (!shun.is_empty() && apart < g.code.data()) { continue }
             let left: u64 = 0
             for i in 0..g.disks.len() { if synced[i] && !unread.contains(g.disks[i]) { left += 1 } }
             if left < g.code.data() { return false }
