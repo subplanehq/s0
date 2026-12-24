@@ -280,6 +280,13 @@ priv fn create(dir: str, paths: Paths, id: u32, cfg: Config) -> Super needs { st
 
 priv fn beats(a: Entry, a_no: u64, b: Entry, b_no: u64) -> bool { a.order > b.order || a.order == b.order && a_no > b_no }
 
+/// A start needs three small pieces of every segment. The drive fetches those of the next ones side by side.
+priv const AHEAD: u64 = 32
+priv fn ahead(site: Site, log: std.os.Fd, g: u64, list: u64) needs { std.sys.Fs } {
+    let _ = try std.sys.advise_file(log.borrow(), g * site.segment, base.BLOCK * 2, .WillNeed)
+    let _ = try std.sys.advise_file(log.borrow(), (g + 1) * site.segment - list, list, .WillNeed)
+}
+
 priv fn recover(mut w: Writer, mut v: View) needs { std.sys.Fs } fails { std.sys.IoError } {
     let log = std.sys.Fs.open(w.paths.log, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move log)
@@ -289,7 +296,10 @@ priv fn recover(mut w: Writer, mut v: View) needs { std.sys.Fs } fails { std.sys
     let large: Vec<bool> = []
     let twins: Vec<(u64, Entry)> = []
     let dead: Vec<Dead> = []
+    let list: u64 = base.BLOCK
+    for g in 0..std.num.min(n, AHEAD) { ahead(w.site, log, g, list) }
     for g in 0..n {
+        if g + AHEAD < n { ahead(w.site, log, g + AHEAD, list) }
         let l = load(w.site, log, g)
         v.holes += l.holes
         large.push(false)
@@ -301,12 +311,13 @@ priv fn recover(mut w: Writer, mut v: View) needs { std.sys.Fs } fails { std.sys
         let last = if l.entries.is_empty() { 0 } else { let e = l.entries[l.entries.len() - 1]; up((e.at + e.units).to_u64(), base.BLOCK / UNIT) - base.BLOCK / UNIT }
         w.segs.push(Seg { no: l.head.no, state: .Full, live: 0, all: last, dead: 0 })
         v.segs.push(SegNote { no: l.head.no, open: false })
+        v.index.expect((v.index.len() + l.entries.len()) / (g + 1) * n)
         for e in l.entries {
             if e.kind is .Freed { dead.push(Dead { id: e.id, place: e.ext, no: e.order }); w.segs[g].dead += 1; continue }
             if e.ext != 0 { large[g] = true }
-            if v.index.nth(hash_of(e.id), 0).is_some() { twins.push((g, e)) } else { add(mut w, mut v, g, e) }
+            if v.index.add_first(hash_of(e.id), spot(w, g, e)) { counted(mut w, g, e) } else { twins.push((g, e)) }
         }
-        if !l.listed { open.insert(g, move l) }
+        if l.listed { list = list_bytes(l.entries.len()) } else { open.insert(g, move l) }
     }
     let losers: Vec<(u64, Entry)> = if twins.is_empty() { [] } else { settle(mut w, mut v, log, open, twins) }
     for d in dead {
@@ -314,6 +325,7 @@ priv fn recover(mut w: Writer, mut v: View) needs { std.sys.Fs } fails { std.sys
         if g < n && w.segs[g].no == d.no { drop_at(mut w, mut v, d.id, d.place) }
     }
     if !losers.is_empty() { keep_old(mut w, mut v, log, losers, dead) }
+    v.index.trim()
     find_blocks(mut w, mut v, log, open, large)
     let big = std.sys.Fs.open(w.paths.big, .Read)?
     defer std.sys.Fs.close_quiet(move big)
@@ -325,8 +337,10 @@ priv fn recover(mut w: Writer, mut v: View) needs { std.sys.Fs } fails { std.sys
 
 priv fn spot(w: Writer, g: u64, e: Entry) -> Spot { Spot { place: g * w.site.units() + e.at.to_u64(), units: e.units, large: e.ext != 0 } }
 priv fn add(mut w: Writer, mut v: View, g: u64, e: Entry) {
-    let s = spot(w, g, e)
-    v.index.add(hash_of(e.id), s)
+    v.index.add(hash_of(e.id), spot(w, g, e))
+    counted(mut w, g, e)
+}
+priv fn counted(mut w: Writer, g: u64, e: Entry) {
     w.segs[g].live += e.units.to_u64()
     w.live += e.units.to_u64()
 }
