@@ -1,0 +1,446 @@
+/// Several real actors on one log and one blob store, with flushes, merges, restarts and new leaders all
+/// the time. Answers are compared with `fake.Meta`, and the books on every blob are checked at the end.
+namespace meta
+
+/// The log is a list. What a voter gets after a restart is only what its own checkpoint doesn't hold.
+priv struct Group {
+    v: Vec<Meta>
+    lead: u64
+    term: u64
+    log: Vec<base.Entry>
+    /// Where each voter's own log begins, and the checkpoint before it.
+    trims: Vec<(base.LogPos, Option<base.BlobRef>)>
+    /// Proposed and not confirmed.
+    open: Vec<base.Op>
+    /// Confirm only when told to.
+    slow: bool
+    confirms: Vec<u64>
+    blob: fake.Blob
+    now: base.Now
+    said: Vec<(u32, u64, base.MetaRsp)>
+    n: u64
+    o: fake.Meta
+    freed: Set<base.BlobId>
+    tune: Tune
+    limit: u64
+    /// The mistake to make, if any.
+    planted: Mistake
+}
+
+/// What the tests must notice. The first five are rules 1 to 4 and 6 of architecture section 6; rule 5 is in `rules_tests.blood`.
+@derive(Copy, Eq, Show)
+priv enum Mistake {
+    None
+    /// A flush drops all recent writes, not only the flushed ones.
+    DropsNewer
+    /// The checkpoint has the retry records of its own entry, not of the flushed one.
+    NewerRecords
+    /// The log is cut at the flush entry instead of the flushed one.
+    CutsLog
+    /// A leader serves before its own first entry is confirmed.
+    ServesEarly
+    /// Cleanup looks for keys that name a table, and finds none.
+    AsksKeys
+    /// Blobs are freed as soon as they are dead, though a kept checkpoint names them.
+    FreesEarly
+    /// The next leader counts again what the last one found while flushing.
+    CountsTwice
+}
+
+priv fn node(i: u64) -> base.Addr { base.at(i.to_u32(), .Meta) }
+/// So small that a few requests cause a flush.
+priv fn tiny() -> Tune { Tune { flush_bytes: 1500, flush_after: 50_000, keep_ms: 300, table_bytes: 1500, pack_bytes: 1500, fresh_runs: 2, level_bytes: 4000, rows: 7, bytes: 600, steps: 2 } }
+
+priv fn group(voters: u64, tune: Tune, limit: u64, planted: Mistake) -> Group {
+    let g = Group {
+        v: [], lead: 0, term: 0, log: [], trims: [], open: [], slow: false, confirms: [], blob: fake.Blob.new(1000), now: base.Now { mono: 1_000_000, wall: 1_798_000_000_000 },
+        said: [], n: 0, o: fake.Meta.new(), freed: Set.new(), tune: tune.clone(), limit, planted,
+    }
+    for i in 0..voters {
+        g.v.push(Meta.new(node(i), 1))
+        g.trims.push((base.LogPos { term: 0, index: 0 }, .None))
+        restart(mut g, i)
+    }
+    make_lead(mut g, 0, 0)
+    g
+}
+
+/// Delivers mail to a voter, and all that follows from it.
+priv fn deliver(mut g: Group, i: u64, from: base.Addr, id: u64, move msg: base.Msg) {
+    let queue: std.VecDeque<base.Mail> = std.VecDeque.new()
+    queue.push_back(base.Mail { from, to: node(i), id, class: .Read, msg: move msg })
+    pump(mut g, move queue)
+}
+priv fn pump(mut g: Group, move queue: std.VecDeque<base.Mail>) {
+    while queue.pop_front() is .Some(m) {
+        let out = base.Out.new(m.to)
+        let from = m.from.node.to_u64()
+        match m.to.role {
+            .Meta => {
+                let i = m.to.node.to_u64()
+                let ver = g.v[i].s.ver
+                g.v[i].on_mail(g.now, m.clone(), mut out)
+                match g.planted {
+                    .DropsNewer => if g.v[i].s.ver != ver { g.v[i].s.mem = Mem.new() },
+                    .NewerRecords => if std.mem.replace(mut g.v[i].s.frozen, .None) is .Some(f0) {
+                        let f = move f0
+                        f.rest.seen = g.v[i].s.rest().seen
+                        g.v[i].s.frozen = .Some(move f)
+                    },
+                    .CountsTwice => if m.msg is .LogEv { e } && e is .Led { .. } && std.mem.replace(mut g.v[i].s.frozen, .None) is .Some(f0) {
+                        let f = move f0
+                        f.settled = []
+                        g.v[i].s.frozen = .Some(move f)
+                    },
+                    _ => {}
+                }
+            }
+            .Blob => g.blob.on_mail(g.now, m.clone(), mut out),
+            .Log => if m.msg is .LogReq { r } { match r {
+                .Propose { ops } => {
+                    if from == g.lead && m.id == g.term { for x in ops { g.open.push(x.clone()) } }
+                    if !g.slow { for x in take_open(mut g, std.u64.MAX) { queue.push_back(x.clone()) } }
+                }
+                .Confirm => { if g.slow { g.confirms.push(m.id) } else { out.reply(m.from, m.id, .LogEv { e: .ReadOk { clock: g.now.wall } }) } }
+                .Trim { at, checkpoint } => { if at.index >= g.trims[from].0.index {
+                    let cut = if g.planted is .CutsLog { base.LogPos { term: g.term, index: g.log.len() } } else { at }
+                    g.trims[from] = (cut, .Some(checkpoint))
+                } }
+                _ => {}
+            } },
+            _ => if m.msg is .MetaRsp { r } { g.said.push((m.to.lane, m.id, r.clone())) },
+        }
+        for x in out.mail { queue.push_back(x.clone()) }
+    }
+}
+/// Confirms the first `n` proposals: mail for every voter.
+priv fn take_open(mut g: Group, n: u64) -> Vec<base.Mail> {
+    let entries: Vec<base.Entry> = []
+    let rest: Vec<base.Op> = []
+    for i in 0..g.open.len() {
+        if i >= n { rest.push(g.open[i].clone()); continue }
+        let e = base.Entry { pos: base.LogPos { term: g.term, index: g.log.len() + 1 }, tag: base.FIRST_TAG, op: g.open[i].clone() }
+        g.log.push(e.clone())
+        entries.push(move e)
+    }
+    g.open = move rest
+    let out: Vec<base.Mail> = []
+    if entries.is_empty() { return out }
+    for i in 0..g.v.len() { out.push(base.Mail { from: base.at(i.to_u32(), .Log), to: node(i), id: 0, class: .Read, msg: .LogEv { e: .Committed { entries: entries.clone() } } }) }
+    out
+}
+priv fn confirm_open(mut g: Group, n: u64) {
+    let q: std.VecDeque<base.Mail> = std.VecDeque.new()
+    for x in take_open(mut g, n) { q.push_back(x.clone()) }
+    pump(mut g, move q)
+}
+priv fn say_log(mut g: Group, i: u64, id: u64, e: base.LogEv) { deliver(mut g, i, base.at(i.to_u32(), .Log), id, .LogEv { e: e.clone() }) }
+
+priv fn tick(mut g: Group) {
+    g.now.mono += 10_000
+    for i in 0..g.v.len() {
+        let out = base.Out.new(node(i))
+        g.v[i].on_time(g.now, mut out)
+        let q: std.VecDeque<base.Mail> = std.VecDeque.new()
+        for x in out.mail { q.push_back(x.clone()) }
+        pump(mut g, move q)
+    }
+}
+
+/// Another voter leads. The new term keeps the first `keep` open proposals.
+priv fn make_lead(mut g: Group, who: u64, keep: u64) {
+    if g.term > 0 { say_log(mut g, g.lead, 0, .Lost { term: g.term, hint: who.to_u32() }) }
+    g.confirms = []
+    let kept = std.mem.take(mut g.open)
+    kept.truncate(keep)
+    g.open = move kept
+    if g.planted is .ServesEarly {
+        g.lead = who
+        g.term += 1
+        say_log(mut g, who, 0, .Led { term: g.term })
+        g.term -= 1
+    }
+    // Entries keep the term they were proposed in.
+    confirm_open(mut g, std.u64.MAX)
+    g.term += 1
+    g.lead = who
+    g.open = [.Noop]
+    confirm_open(mut g, 1)
+    say_log(mut g, who, 0, .Led { term: g.term })
+}
+
+/// Everything in memory is gone. The voter begins from its checkpoint and its own log.
+priv fn restart(mut g: Group, i: u64) {
+    let a = Meta.new(node(i), 1)
+    a.tune = g.tune.clone()
+    a.c.limit = g.limit
+    g.v[i] = move a
+    let t = g.trims[i].clone()
+    say_log(mut g, i, 0, .Start { checkpoint: t.1.clone(), at: t.0 })
+    let entries: Vec<base.Entry> = []
+    for e in g.log { if e.pos.index > t.0.index { entries.push(e.clone()) } }
+    if !entries.is_empty() { say_log(mut g, i, 0, .Committed { entries: move entries }) }
+}
+
+// ---- Asking and comparing
+
+/// Asks the leader, and waits for the answer.
+priv fn put_question(mut g: Group, q: base.MetaReq) -> Option<base.MetaRsp> {
+    g.n += 1
+    g.said = []
+    let id = g.n
+    deliver(mut g, g.lead, ASKER, id, .MetaReq { r: q.clone() })
+    for _ in 0..400 {
+        for x in g.said { if x.1 == id && !(x.2 is .Early { .. }) { return .Some(x.2.clone()) } }
+        tick(mut g)
+    }
+    .None
+}
+
+/// Bodies from packs as if they had stayed in the row. `None` if a pack doesn't have them.
+priv fn unpack(g: Group, mut body: Vec<base.Extent>) -> bool {
+    for i in 0..body.len() {
+        let .Packed { pack: p, off, len, crc } = body[i].clone() else { continue }
+        let .Some(d) = g.blob.blobs.get_view(p.id) else { return false }
+        if off + len > d.len() { return false }
+        let data = d.slice(off, off + len)
+        if !table.body_ok(data, len, crc) { return false }
+        body[i] = .Inline { data: move data }
+    }
+    true
+}
+priv fn unpacked(g: Group, x: base.MetaRsp) -> Option<base.MetaRsp> {
+    match x {
+        .Found { obj, latest, bucket } => {
+            let o = obj.clone()
+            if !unpack(g, mut o.body) { return .None }
+            .Some(.Found { obj: move o, latest, bucket: bucket.clone() })
+        }
+        .Upload { obj, parts: ps } => {
+            let l = ps.clone()
+            for i in 0..l.len() { if !unpack(g, mut l[i].body) { return .None } }
+            .Some(.Upload { obj: obj.clone(), parts: move l })
+        }
+        _ => .Some(x.clone()),
+    }
+}
+
+/// Asks both. The actor's own entries take numbers too, so the stand-in is told which number the change got.
+priv fn agree(mut g: Group, q: base.MetaReq) -> bool {
+    let before = g.log.len()
+    let .Some(got0) = put_question(mut g, q) else { dbg("no answer to ${say_q(q)}"); return false }
+    let .Some(got) = unpacked(g, got0) else { dbg("a body is not in its pack: ${say_q(q)}"); return false }
+    if q is .Commit { req, .. } {
+        for i in before..g.log.len() { if g.log[i].op is .Apply { req: r, pos, .. } && r == req { g.o.pos = pos - 1 } }
+    }
+    let want = plain(g.o.answer(g.now, q))
+    if base.encode(plain(got)) != base.encode(want) {
+        dbg("${say_q(q)} ;; got ${say(plain(got))} ;; want ${say(want)}")
+        return false
+    }
+    if want is .Page { page } && page.more && q is .List { q: l, docs } {
+        let next = l.clone()
+        next.after = page.next.clone()
+        next.after_id = page.next_id.clone()
+        return agree(mut g, .List { q: move next, docs })
+    }
+    true
+}
+
+/// Looks for blobs that nobody lists, such as those of a leader that lost its place, and frees them.
+priv fn clean_unlisted(mut g: Group) -> bool {
+    let ask: Vec<(base.BlobId, Vec<u8>)> = []
+    for id in g.blob.blobs.keys() { ask.push((id, std.bytes.of_str(OWN_BLOB))) }
+    let keep: Vec<base.BlobId> = []
+    if !(g.planted is .AsksKeys) {
+        if put_question(mut g, .Named { blobs: ask.clone() }) is .Some(.Named { keep: k }) { keep = k.clone() } else { return false }
+    }
+    for x in ask {
+        if !keep.contains(x.0) {
+            let _ = g.blob.blobs.remove(x.0)
+            let _ = g.freed.insert(x.0)
+        }
+    }
+    true
+}
+
+/// What cleanup does: frees what the leader lists, then says so.
+priv fn clean(mut g: Group, max: u32) -> bool {
+    if g.planted is .FreesEarly { g.v[g.lead].s.kept[0].index = std.u64.MAX - 1 }
+    let .Some(r) = put_question(mut g, .Garbage { max }) else { return false }
+    let .Garbage { blobs } = r else { return false }
+    let ids: Vec<base.BlobId> = []
+    for b in blobs {
+        let _ = g.blob.blobs.remove(b.id)
+        let _ = g.freed.insert(b.id)
+        ids.push(b.id)
+    }
+    if ids.is_empty() { return true }
+    put_question(mut g, .Freed { blobs: move ids }) is .Some(.Ok)
+}
+
+// ---- The books
+
+/// All rows of a state, read without the code under test: tables from the oldest on, then recent writes.
+priv fn all_rows(g: Group, s: State) -> Option<std.BTreeMap<Vec<u8>, Vec<u8>>> {
+    let out: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new()
+    for k in 0..s.tables.len() {
+        let t = s.tables[s.tables.len() - 1 - k].clone()
+        let .Some(d) = g.blob.blobs.get_view(t.blob.id) else { dbg("a table is gone"); return .None }
+        let r: Option<()> = try {
+            let (off, len) = table.index_at(d.view_of()[d.len() - table.FOOTER..], d.len())?
+            let x = table.Index.open(d.view_of()[off..off + len])?
+            for b in 0..x.blocks() {
+                let (o, l) = x.block(b)
+                for r in table.rows(d.view_of()[o..o + l])? { lay(mut out, r.key, r.dead, r.val) }
+            }
+        }
+        if r.is_none() { dbg("a table is damaged"); return .None }
+    }
+    if s.frozen is .Some(f) { f.mem.rows.for_each { k, c => lay(mut out, k, c.dead, c.val) } }
+    s.mem.rows.for_each { k, c => lay(mut out, k, c.dead, c.val) }
+    .Some(move out)
+}
+priv fn lay(mut m: std.BTreeMap<Vec<u8>, Vec<u8>>, k: Vec<u8>, dead: bool, val: Vec<u8>) { if dead { let _ = m.remove(k) } else { m.insert(k.clone(), val.clone()) } }
+
+/// Whether every blob that a confirmed row ever named is either used or listed as dead, and never both.
+priv fn balanced(g: Group) -> bool {
+    let s = g.v[g.lead].s.clone()
+    let .Some(rows) = all_rows(g, s) else { return false }
+    let live: Set<base.BlobId> = Set.new()
+    let dead: Set<base.BlobId> = Set.new()
+    let in_packs: Map<base.BlobId, u64> = Map.new()
+    let ok = true
+    rows.for_each { k, v =>
+        if k[0] == GONE { if !dead.insert((base.decode<base.BlobRef>(v) catch { std.Malformed { .. } => NO_BLOB }).id) { dbg("dead twice"); ok = false } }
+        for e in body_of(k, v) {
+            match e {
+                .Whole { blob } => { if !live.insert(blob.id) { dbg("used twice"); ok = false } }
+                .Packed { pack: p, len, .. } => in_packs.insert(p.id, (in_packs.get_cloned(p.id) ?? 0) + len),
+                _ => {}
+            }
+        }
+    }
+    in_packs.for_each { id, n =>
+        let have: u64 = if s.packs.get_view(id) is .Some(p) { p.live } else { 0 }
+        if have != n { dbg("pack $id counts $have, rows use $n"); ok = false }
+    }
+    s.packs.for_each { id, p => if !in_packs.contains(id) { dbg("pack $id is empty but not dead, live ${p.live}"); ok = false } }
+    for id in live.items() { if dead.contains(id) || g.freed.contains(id) { dbg("$id is used and dead"); ok = false } }
+    for e in g.log {
+        let .Apply { effects, .. } = e.op else { continue }
+        if effects.is_empty() { continue }
+        for x in base.decode<Vec<Effect>>(effects) catch { std.Malformed { .. } => [] } {
+            let .Row { key, val, dead: mark, .. } = x else { continue }
+            if mark { continue }
+            for b in body_of(key, val) { if b is .Whole { blob } && !live.contains(blob.id) && !dead.contains(blob.id) && !g.freed.contains(blob.id) { dbg("$blob is lost"); ok = false } }
+        }
+    }
+    // Every checkpoint that is kept can still be gone back to.
+    for k in s.kept {
+        let .Some(d) = g.blob.blobs.get_view(k.blob.id) else { dbg("a kept checkpoint is gone"); return false }
+        let old = try { State.load(base.decode<base.Checkpoint>(d.view_of())?, k.blob)? } catch { std.Malformed { .. } => { dbg("a checkpoint is damaged"); return false } }
+        let .Some(then) = all_rows(g, old) else { return false }
+        then.for_each { key, v =>
+            for e in body_of(key, v) {
+                match e {
+                    .Whole { blob } => if g.freed.contains(blob.id) { dbg("a kept checkpoint names a freed blob"); ok = false },
+                    .Packed { .. } => { let one: Vec<base.Extent> = [e.clone()]; if !unpack(g, mut one) { dbg("a kept checkpoint names a freed pack"); ok = false } }
+                    _ => {}
+                }
+            }
+        }
+    }
+    ok
+}
+
+/// What must be the same on every voter, whenever it restarted.
+priv fn print_of(s: State) -> Vec<u8> {
+    let r = s.rest()
+    for i in 0..r.kept.len() { r.kept[i].at_ms = 0 }
+    r.usage.sort_by { a, b => a.bucket.cmp(b.bucket) }
+    r.sessions.sort_by { a, b => a.n.cmp(b.n) }
+    r.floors.sort_by { a, b => a.0.cmp(b.0) }
+    r.packs.sort_by { a, b => a.blob.id.seq.cmp(b.blob.id.seq) }
+    r.spent.sort_by { a, b => a.blob.id.seq.cmp(b.blob.id.seq) }
+    let out = base.encode(r)
+    out.push_bytes(base.encode(s.tables))
+    out.push_u64_le(s.ver)
+    out.push_u64_le(s.flushed.index)
+    s.mem.rows.for_each { k, c => out.push_bytes(k); out.push_bytes(c.val); out.push_bytes(base.encode(c.old)); out.push_u64_le(c.pos) }
+    out
+}
+
+/// Lets the background work finish.
+priv fn quiet(mut g: Group) -> bool {
+    for _ in 0..3000 {
+        let a = g.lead
+        if g.v[a].dirty.is_none() && g.v[a].job.is_none() && g.v[a].own == 0 && g.v[a].s.frozen.is_none() && choose(g.v[a].s.tables, g.tune).is_none() { return true }
+        tick(mut g)
+    }
+    dbg("never quiet")
+    false
+}
+
+/// Changes that always succeed, so that much gets replaced.
+priv fn plain_change(mut t: std.Tape) -> base.Change {
+    let key = std.bytes.of_str(KEYS[t.pick(KEYS.len())])
+    key.push_bytes(std.bytes.of_str(["", "1", "2"][t.pick(3)]))
+    if t.pick(4) == 0 { return .Delete { bucket: "x", key: move key, vid: .None, cond: base.Cond.none(), bypass: false } }
+    .Put { bucket: "x", key: move key, obj: some_object(mut t), cond: base.Cond.none(), import: false }
+}
+
+priv fn long_session(mut t: std.Tape, steps: u64, planted: Mistake) -> bool {
+    let g = group(1 + t.pick(3), tiny(), 60000 + t.pick(2) * 200000, planted)
+    let _ = agree(mut g, .Commit { req: base.ReqId { session: 1, seq: 1, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "x", owner: "o0", locks: t.pick(3) == 0 } })
+    let last: Option<base.MetaReq> = .None
+    for i in 0..steps {
+        g.now.wall += t.pick(20)
+        let pos = g.o.pos
+        let q: Option<base.MetaReq> = match t.pick(21) {
+            20 => { if !clean_unlisted(mut g) { dbg("cleaning failed"); return false }; .None }
+            0 | 1 | 2 | 3 => .Some(some_question(mut t, pos)),
+            4 => last.clone(),
+            5 => { for _ in 0..t.pick(30) { tick(mut g) }; .None }
+            6 => { if !clean(mut g, 1 + t.pick(20).to_u32()) { dbg("cleaning failed"); return false }; .None }
+            7 => { g.blob.fail_next = t.pick(3); .None }
+            8 => { make_lead(mut g, t.pick(g.v.len()), 0); .None }
+            9 => {
+                let i = t.pick(g.v.len())
+                restart(mut g, i)
+                if i == g.lead { make_lead(mut g, t.pick(g.v.len()), 0) }
+                .None
+            }
+            _ => .Some(.Commit { req: base.ReqId { session: 1, seq: i + 2, client: (0, 0) }, docs: 0, change: if t.pick(2) == 0 { some_change(mut t, pos, g.now.wall) } else { plain_change(mut t) } }),
+        }
+        let .Some(x) = q else { continue }
+        if !agree(mut g, x) { return false }
+        if x is .Commit { .. } { last = .Some(x.clone()) }
+    }
+    if !quiet(mut g) { return false }
+    for b in ["x", "y"] { if !agree(mut g, .Usage { bucket: b.clone() }) { return false } }
+    if !balanced(g) { return false }
+    let want = print_of(g.v[g.lead].s)
+    for i in 0..g.v.len() {
+        if print_of(g.v[i].s) != want { dbg("voter $i differs"); return false }
+        restart(mut g, i)
+        if print_of(g.v[i].s) != want { dbg("voter $i differs after a restart"); return false }
+    }
+    true
+}
+
+priv fn sessions(seed: u64, planted: Mistake) -> verify.Proof<()> {
+    verify.check(.{ seed: seed, trials: if planted is .None { 60 } else { 20 }, name: "sessions" }) { mut t => long_session(mut t, 250, planted) }
+}
+
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 1" { sessions(1, .None).assert_ok() }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 2" { sessions(2, .None).assert_ok() }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 3" { sessions(3, .None).assert_ok() }
+test "answers stay those of the stand-in across flushes, merges, restarts and new leaders, 4" { sessions(4, .None).assert_ok() }
+
+test "rule 1: a flush that drops newer writes is noticed" { verify.breaks("drops newer writes", sessions(5, .DropsNewer), .{}).assert_caught() }
+test "rule 2: retry records that are newer than the tables are noticed" { verify.breaks("newer records", sessions(5, .NewerRecords), .{}).assert_caught() }
+test "rule 3: a log that is cut too far is noticed" { verify.breaks("cuts too far", sessions(5, .CutsLog), .{}).assert_caught() }
+test "rule 6: cleanup that asks keys about tables is noticed" { verify.breaks("asks keys", sessions(5, .AsksKeys), .{}).assert_caught() }
+test "blobs that are freed too early are noticed" { verify.breaks("frees early", sessions(5, .FreesEarly), .{}).assert_caught() }
+test "bodies that are counted out twice are noticed" { verify.breaks("counts twice", sessions(5, .CountsTwice), .{}).assert_caught() }

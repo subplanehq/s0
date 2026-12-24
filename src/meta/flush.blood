@@ -44,6 +44,7 @@ const STAYS: u64 = std.u64.MAX
 /// The number that marks the actor's own entries. Nobody waits for them, and they don't make a flush necessary.
 pub const OWN: base.ReqId = base.ReqId { session: 0, seq: std.u64.MAX, client: (0, 0) }
 
+@derive(Copy, Eq)
 priv enum Step { Resolve, Pack, Rows, Merge, Sum, Publish, Done }
 
 /// A blob on its way to the store.
@@ -217,19 +218,7 @@ priv fn work(mut a: Meta, now: base.Now, mut out: base.Out) {
     for _ in 0..a.tune.steps {
         if a.own != 0 || a.missing != 0 { return }
         a.c.wants = []
-        let go: bool = try {
-            if a.job.is_none() { begin(mut a, now)? }
-            let .Some(j0) = std.mem.replace(mut a.job, .None) else { return }
-            let j = move j0
-            let r: Result<bool, Halt> = try { step(mut a, mut j, now, mut out)? } catch {
-                Wait { .. } => .Ok(false)
-                Broken { .. } => .Err(Halt {})
-            }
-            if r.is_err() { return pause(mut a, now) }
-            if j.step is .Done { return }
-            a.job = .Some(move j)
-            r is .Ok(true)
-        } catch {
+        let went = try { turn(mut a, now, mut out)? } catch {
             Wait { .. } => false
             Broken { .. } => return pause(mut a, now)
         }
@@ -239,10 +228,22 @@ priv fn work(mut a: Meta, now: base.Now, mut out: base.Out) {
             for w in wants { ask_block(mut a, w, 0, now, mut out) }
             return
         }
-        if !go { return }
+        if !went { return }
     }
 }
-priv struct Halt {}
+
+/// One step of the job, or the start of one. The job stays if it only waits.
+priv fn turn(mut a: Meta, now: base.Now, mut out: base.Out) -> bool fails { Wait, Broken } {
+    if a.job.is_none() { begin(mut a, now)? }
+    let .Some(j0) = std.mem.replace(mut a.job, .None) else { return false }
+    let j = move j0
+    let went = step(mut a, mut j, now, mut out) catch {
+        Wait { .. } => false
+        _ => ?
+    }
+    if !(j.step is .Done) { a.job = .Some(move j) }
+    went
+}
 
 /// A table can't be read. Everything stays as it is, and the job starts over later.
 priv fn pause(mut a: Meta, now: base.Now) {
@@ -266,7 +267,7 @@ priv fn step(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool 
         .Rows => build(mut a, mut j, now, mut out)
         .Merge => merge(mut a, mut j, now, mut out)?
         .Sum => {
-            let rest = if a.s.frozen is .Some(f) && j.edit.flushed.index > a.s.flushed.index { f.rest.clone() } else { a.s.base ?? a.s.rest() }
+            let rest = if a.s.frozen is .Some(f) && j.edit.flushed.index > a.s.flushed.index { f.rest.clone() } else { if a.s.base is .Some(r) { r.clone() } else { a.s.rest() } }
             let data = base.encode(a.s.sum(j.edit, rest))
             save(mut a, mut j, .Checkpoint, move data, 0, now, mut out)
             j.step = Step.Publish
@@ -304,9 +305,14 @@ priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Br
     let waits = false
     let last: Vec<u8> = []
     for x in look {
-        last = x.0.clone()
-        if x.0[0] != CURRENT && x.0[0] != HISTORY && x.0[0] != PART { continue }
+        if x.0[0] != CURRENT && x.0[0] != HISTORY && x.0[0] != PART {
+            if !waits { last = x.0.clone() }
+            continue
+        }
         let r = in_tables(a.s, mut a.c, x.0) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+        // The rows before the first one that has to wait are done now. The others only say what to fetch.
+        if waits { continue }
+        last = x.0.clone()
         let .Some(old) = r else { continue }
         let w = lost(x.0, old.val, old.dead, x.1)
         if w.objects > 0 {
@@ -316,7 +322,7 @@ priv fn resolve(mut a: Meta, mut j: Job, now: base.Now) -> bool fails { Wait, Br
         for e in w.extents { dead.push(e.clone()) }
         if dead.len() >= EXTENTS { break }
     }
-    if waits { fail Wait {} }
+    if last.is_empty() { fail Wait {} }
     j.looked = last.clone()
     if dead.is_empty() && fewer.is_empty() { return true }
     let effects: Vec<Effect> = []
@@ -360,7 +366,7 @@ priv fn pack(mut a: Meta, mut j: Job, now: base.Now, mut out: base.Out) -> bool 
                 }
                 if mine > 0 {
                     let n = name(k) catch { std.Malformed { .. } => Name { kind: 0, bucket: 0, key: [], rest: [] } }
-                    let same = if j.owners.last_view() is .Some(o) { o.0 == n.bucket && o.1 == n.key } else { false }
+                    let same = if j.owners.is_empty() { false } else { j.owners[j.owners.len() - 1].0 == n.bucket && j.owners[j.owners.len() - 1].1 == n.key }
                     if !same {
                         j.owner_bytes += n.key.len() + 16
                         j.owners.push((n.bucket, n.key.clone()))
