@@ -24,40 +24,26 @@ priv struct Claim {
     expires_s: u64
 }
 
-priv fn query_args(q: str) -> Vec<(str, str)> fails { base.Fault } {
+pub fn split_query(q: str) -> Vec<(str, str)> fails { std.Malformed } {
     let out: Vec<(str, str)> = []
-    for piece in q.split("&") {
-        if piece.is_empty() { continue }
-        let eq = piece.find("=") ?? piece.len()
-        let name = unescape(piece[..eq], true)?
-        let value = if eq < piece.len() { unescape(piece[eq + 1..], true)? } else { "" }
-        out.push((move name, move value))
-    }
-    out
-}
-
-priv fn unescape(s: str, plus: bool) -> str fails { base.Fault } {
-    let raw = unescape_bytes(s, plus)?
-    std.text.from_utf8(raw) ?? (fail bad("InvalidURI", "The request has bytes that aren't UTF-8"))
-}
-
-priv fn unescape_bytes(s: str, plus: bool) -> Vec<u8> fails { base.Fault } {
-    let out = Vec.with_capacity<u8>(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == '%' {
-            if i + 2 >= s.len() { fail bad("InvalidURI", "A % needs two hex digits") }
-            let .Some(a) = std.enc.hex_nibble(s.byte(i + 1)) else { fail bad("InvalidURI", "A % needs two hex digits") }
-            let .Some(b) = std.enc.hex_nibble(s.byte(i + 2)) else { fail bad("InvalidURI", "A % needs two hex digits") }
-            out.push(a * 16 + b)
-            i += 3
-        } else {
-            out.push(if plus && c == '+' { ' ' } else { c })
-            i += 1
+    let at: u64 = 0
+    while at < q.len() {
+        let end = std.text.find_byte_in(q, at, q.len(), '&')
+        if end > at {
+            let eq = std.text.find_byte_in(q, at, end, '=')
+            let name = ""
+            std.enc.push_percent_decode_form(mut name, q[at..eq])?
+            let value = ""
+            if eq < end { std.enc.push_percent_decode_form(mut value, q[eq + 1..end])? }
+            out.push((move name, move value))
         }
+        at = end + 1
     }
     out
+}
+
+priv fn query_args(q: str) -> Vec<(str, str)> fails { base.Fault } {
+    split_query(q) catch { std.Malformed { .. } => fail bad("InvalidURI", "The query isn't encoded as it should be") }
 }
 
 priv fn is_plain(c: u8, slash: bool) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || (slash && c == '/') }
@@ -74,6 +60,16 @@ priv fn escape(mut out: std.bytes.Bytes, d: [u8], slash: bool) {
         done = i + 1
     }
     out.push_bytes(d[done..])
+}
+
+priv fn encoded(s: str) -> str {
+    for i in 0..s.len() {
+        if is_plain(s.byte(i), false) { continue }
+        let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+        escape(mut out, s, false)
+        return out.to_str() ?? ""
+    }
+    s.clone()
 }
 
 priv fn one_arg(args: Vec<(str, str)>, name: str) -> view str from { args } fails { base.Fault } {
@@ -223,27 +219,21 @@ priv fn all_signed(h: base.Head, signed: str) -> bool {
     true
 }
 
-priv fn canonical(h: base.Head, signed: str, payload: str) -> std.bytes.Bytes fails { base.Fault } {
+priv fn canonical(h: base.Head, args: Vec<(str, str)>, signed: str, payload: str) -> std.bytes.Bytes fails { base.Fault } {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str(h.method)
     out.push_byte('\n')
-    if std.text.find_byte_in(h.path, 0, h.path.len(), '%') == h.path.len() { escape(mut out, h.path, true) } else { escape(mut out, unescape_bytes(h.path, false)?, true) }
+    if std.text.find_byte_in(h.path, 0, h.path.len(), '%') == h.path.len() { escape(mut out, h.path, true) }
+    else { escape(mut out, std.enc.percent_decode_bytes(h.path) catch { std.Malformed { .. } => fail bad("InvalidURI", "A % needs two hex digits") }, true) }
     out.push_byte('\n')
-    let args: Vec<(str, str)> = []
-    for a in query_args(h.query)? {
-        if a.0 == "X-Amz-Signature" { continue }
-        let name = std.bytes.Bytes.new()
-        escape(mut name, a.0, false)
-        let value = std.bytes.Bytes.new()
-        escape(mut value, a.1, false)
-        args.push((name.to_str() ?? "", value.to_str() ?? ""))
-    }
-    args.sort()
-    for i in 0..args.len() {
+    let sorted: Vec<(str, str)> = []
+    for a in args { if a.0 != "X-Amz-Signature" { sorted.push((encoded(a.0), encoded(a.1))) } }
+    sorted.sort()
+    for i in 0..sorted.len() {
         if i > 0 { out.push_byte('&') }
-        out.push_str(args[i].0)
+        out.push_str(sorted[i].0)
         out.push_byte('=')
-        out.push_str(args[i].1)
+        out.push_str(sorted[i].1)
     }
     out.push_byte('\n')
     let at: u64 = 0
@@ -310,16 +300,16 @@ priv fn sign_with(key: std.crypto.HmacSha256, stamp: str, scope: str, canon: [u8
 
 priv const KNOWN_MAX: u64 = 1024
 
-priv fn verify_claim(mut m: Memo, d: Directory, h: base.Head, c: Claim, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
+priv fn verify_claim(mut m: Memo, d: Directory, h: base.Head, args: Vec<(str, str)>, c: Claim, payload: str, now: base.Now) -> base.Identity fails { base.Fault } {
     if m.known.get_view_str(c.credential) is .Some(k) {
-        check_signature(k.key, h, c, payload)?
+        check_signature(k.key, h, args, c, payload)?
         check_time(c, now)?
         check_token(k.holder, c.token, now)?
         return k.who.clone()
     }
     let holder = find_holder(d, c.access)?
     let key = std.crypto.HmacSha256.new(signing_key(holder.secret, c.date, c.aws_region, c.service))
-    check_signature(key, h, c, payload)?
+    check_signature(key, h, args, c, payload)?
     check_time(c, now)?
     check_token(holder, c.token, now)?
     let who = identity_of(d, c.access.to_owned(), holder)?
@@ -331,10 +321,10 @@ priv fn verify_claim(mut m: Memo, d: Directory, h: base.Head, c: Claim, payload:
     who
 }
 
-priv fn check_signature(key: std.crypto.HmacSha256, h: base.Head, c: Claim, payload: str) fails { base.Fault } {
+priv fn check_signature(key: std.crypto.HmacSha256, h: base.Head, args: Vec<(str, str)>, c: Claim, payload: str) fails { base.Fault } {
     if !all_signed(h, c.signed) { fail bad("AccessDenied", "There were headers present in the request which were not signed") }
     let hash: view str = if c.payload.is_empty() { payload } else { c.payload }
-    let canon = canonical(h, c.signed, hash)?
+    let canon = canonical(h, args, c.signed, hash)?
     if !std.crypto.ct_eq(std.enc.hex_32(sign_with(key, c.stamp, c.scope, canon)), c.sig) {
         fail bad("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided. Check your key and signing method.")
     }

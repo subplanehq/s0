@@ -1,11 +1,12 @@
 namespace replicate
 
-priv const LIMIT: u64 = 8
+priv const LIMIT: u64 = 16
 priv const BUDGET: u64 = 67108864
 /// After this long, a request without an answer can't arrive any more.
 priv const SETTLE: u64 = 90_000_000
 priv const LOST: u64 = 180_000_000
 priv const SLOWEST: u64 = 60_000_000
+priv const LOOK: u64 = 250_000
 priv const STALE: u64 = 10_000_000
 
 @derive(Copy, Eq, Show)
@@ -17,16 +18,9 @@ pub enum Flaw {
     OwnClock
 }
 
-pub struct Job { pub n: u64, pub server: migrate.Server, pub want: migrate.Want, pub now: base.Now, pub inside: bool }
-
-pub fn work(j: Job) -> notify.Done needs { base.Outbound } {
-    let c = migrate.call(j.server, j.want, j.now)
-    if j.inside { c.head.peer = notify.INSIDE }
-    notify.work(notify.Job { n: j.n, call: move c })
-}
-
-priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, busy: u64, fails: u32, due: u64 }
-priv struct Chain { name: str, lane: str, to: str, line: notify.Line, due: u64, fails: u32, busy: bool }
+/// `late` holds chains that failed, with the time when each may go on.
+priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, late: Vec<(u64, u64)>, look_at: u64, busy: u64, fails: u32, due: u64 }
+priv struct Chain { name: Vec<u8>, lane: str, to: str, line: notify.Line, fails: u32 }
 
 @derive(Copy, Eq, Show)
 priv enum Stage {
@@ -73,12 +67,12 @@ pub struct Replicate {
     now: base.Now
     lanes: Vec<Lane>
     chains: Map<u64, Chain>
-    names: Map<str, u64>
+    names: Map<Vec<u8>, u64>
     events: Map<u64, base.Event>
     tasks: Map<u64, Task>
     asks: Map<u64, u64>
     calls: Map<u64, Call>
-    ready: Vec<Job>
+    ready: Vec<migrate.Job>
     loaded: u64
     told: u64
     pub copied: u64
@@ -110,7 +104,7 @@ priv fn news(mut a: Replicate, move n: notify.News) {
             a.loaded = 0
         }
         .Targets { docs } => set_targets(mut a, docs),
-        .Events { events, buckets } => queue_up(mut a, events, buckets),
+        .Events { events, buckets } => queue_up(mut a, move events, buckets),
     }
 }
 
@@ -122,6 +116,7 @@ priv fn set_targets(mut a: Replicate, docs: Vec<base.Doc>) {
         if t != a.lanes[i].target { a.lanes[i].due = 0; a.lanes[i].fails = 0 }
         a.lanes[i].target = move t
         if there { continue }
+        for x in std.mem.take(mut a.lanes[i].late) { a.lanes[i].wait.push(x.1) }
         while a.lanes[i].wait.take() is .Some(c) {
             let .Some(x) = a.chains.remove(c) else { continue }
             let _ = a.names.remove(x.name)
@@ -131,19 +126,18 @@ priv fn set_targets(mut a: Replicate, docs: Vec<base.Doc>) {
     a.lanes.retain { l => l.busy > 0 || docs.any({ d => d.name == l.name }) }
     for d in docs {
         if a.lanes.any({ l => l.name == d.name }) { continue }
-        a.lanes.push(Lane { name: d.name.clone(), target: notify.open(a.ring, d.name, d.body), wait: notify.Line.new(), busy: 0, fails: 0, due: 0 })
+        a.lanes.push(Lane { name: d.name.clone(), target: notify.open(a.ring, d.name, d.body), wait: notify.Line.new(), late: [], look_at: 0, busy: 0, fails: 0, due: 0 })
     }
 }
 priv fn settled(mut a: Replicate, seq: u64) { if a.feed.settle(seq) { let _ = a.events.remove(seq) } }
 
-priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, Option<base.Bucket>)>) {
-    let known: Vec<(str, Vec<Route>)> = []
-    for b in buckets { if b.1 is .Some(x) { known.push((b.0.clone(), routes(x))) } }
-    for e in events {
+priv fn queue_up(mut a: Replicate, move events: Vec<base.Event>, buckets: Map<str, Option<base.Bucket>>) {
+    let known: Map<str, Vec<Route>> = Map.new()
+    for name in buckets.keys_view() { if buckets.lookup(name) is .Some(.Some(b)) { known.insert(name.clone(), routes(b)) } }
+    for e in move events {
         let to: Vec<(str, str)> = []
-        for k in known {
-            if k.0 != e.bucket { continue }
-            for r in k.1 { if std.bytes.starts_with(e.key, r.prefix) && !to.contains((r.target.clone(), r.to.clone())) { to.push((r.target.clone(), r.to.clone())) } }
+        if known.get_view(e.bucket) is .Some(all) {
+            for i in 0..all.len() { if std.bytes.starts_with(e.key, all[i].prefix) && !to.contains((all[i].target.clone(), all[i].to.clone())) { to.push((all[i].target.clone(), all[i].to.clone())) } }
         }
         let n: u32 = 0
         for d in to {
@@ -151,10 +145,9 @@ priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, O
             for i in 0..a.lanes.len() { if a.lanes[i].name == d.0 { lane = .Some(i) } }
             let .Some(i) = lane else { a.dropped += 1; a.trouble = "there is no target ${d.0}, which the bucket ${e.bucket} names"; continue }
             n += 1
-            let b = a.cluster.clone()
-            for s in [d.0.clone(), d.1.clone(), e.bucket.clone()] { b.push_str(s); b.push(0) }
-            b.push_bytes(e.key)
-            let name = std.enc.hex_str(std.crypto.sha256(b))
+            let name: Vec<u8> = []
+            for s in [d.0.clone(), d.1.clone(), e.bucket.clone()] { name.push_str(s); name.push(0) }
+            name.push_bytes(e.key)
             if a.names.lookup(name) is .Some(c) && a.flaw != .NoOrder {
                 if a.chains.remove(c) is .Some(x) { x.line.push(e.seq); a.chains.insert(c, move x) }
                 continue
@@ -163,10 +156,10 @@ priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, O
             let line = notify.Line.new()
             line.push(e.seq)
             a.names.insert(name.clone(), c)
-            a.chains.insert(c, Chain { name, lane: d.0.clone(), to: d.1.clone(), line: move line, due: 0, fails: 0, busy: false })
+            a.chains.insert(c, Chain { name, lane: d.0.clone(), to: d.1.clone(), line: move line, fails: 0 })
             a.lanes[i].wait.push(c)
         }
-        if n > 0 { a.feed.hold(e.seq, n); a.events.insert(e.seq, e.clone()) }
+        if n > 0 { a.feed.hold(e.seq, n); a.events.insert(e.seq, move e) }
     }
 }
 
@@ -176,16 +169,16 @@ priv fn schedule(mut a: Replicate, mut out: base.Out) {
     for i in 0..a.lanes.len() {
         let .Some(t) = a.lanes[i].target.clone() else { continue }
         if t.kind != "s3" || a.now.mono < a.lanes[i].due { continue }
+        if a.now.mono >= a.lanes[i].look_at && !a.lanes[i].late.is_empty() {
+            a.lanes[i].look_at = a.now.mono + LOOK
+            for x in std.mem.take(mut a.lanes[i].late) { if a.now.mono >= x.0 { a.lanes[i].wait.push(x.1) } else { a.lanes[i].late.push(x) } }
+        }
         let limit = if a.lanes[i].fails > 0 { 1 } else { LIMIT }
-        for _ in 0..a.lanes[i].wait.len() {
-            if a.lanes[i].busy >= limit { break }
+        while a.lanes[i].busy < limit {
             let .Some(c) = a.lanes[i].wait.take() else { break }
-            let .Some(x) = a.chains.remove(c) else { continue }
-            if a.now.mono < x.due { a.lanes[i].wait.push(c); a.chains.insert(c, move x); continue }
+            let .Some(x) = a.chains.get_view(c) else { continue }
             let .Some(seq) = x.line.first() else { continue }
             let to = x.to.clone()
-            x.busy = true
-            a.chains.insert(c, move x)
             let .Some(e) = a.events.lookup(seq) else { continue }
             a.lanes[i].busy += 1
             let n = a.feed.next_id()
@@ -216,7 +209,7 @@ priv fn push_job(mut a: Replicate, n: u64, lane: str, move w: migrate.Want) {
     for l in a.lanes {
         if l.name != lane { continue }
         if l.target is .Some(t) {
-            a.ready.push(Job { n: id, server: migrate.Server { url: t.url.clone(), access: t.access.clone(), secret: t.secret.clone(), aws_region: t.aws_region.clone() }, want: move w, now: a.now, inside: t.inside })
+            a.ready.push(migrate.Job { id, server: migrate.Server { url: t.url.clone(), access: t.access.clone(), secret: t.secret.clone(), aws_region: t.aws_region.clone() }, want: move w, now: a.now, inside: t.inside, sums: .None })
             return
         }
     }
@@ -257,12 +250,12 @@ priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base
     }
     let done = end is .Done
     let left = false
+    let due: u64 = 0
     if a.chains.remove(k.chain) is .Some(x) {
-        x.busy = false
         if done { let _ = x.line.take(); x.fails = 0 }
         if end is .Failed { unknown, .. } {
             x.fails = std.num.min(x.fails + 1, 1000)
-            x.due = a.now.mono + if unknown { SETTLE } else { notify.backoff(x.fails) }
+            due = a.now.mono + if unknown { SETTLE } else { notify.backoff(x.fails) }
         }
         left = x.line.len() > 0
         if left { a.chains.insert(k.chain, move x) } else { let _ = a.names.remove(x.name) }
@@ -270,7 +263,7 @@ priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base
     for i in 0..a.lanes.len() {
         if a.lanes[i].name != k.lane { continue }
         a.lanes[i].busy -= 1
-        if left { a.lanes[i].wait.push(k.chain) }
+        if left && due > 0 { a.lanes[i].late.push((due, k.chain)) } else if left { a.lanes[i].wait.push(k.chain) }
         match end {
             .Done => { a.lanes[i].fails = 0; a.lanes[i].due = 0 }
             .Failed { .. } => { a.lanes[i].fails = std.num.min(a.lanes[i].fails + 1, 1000); a.lanes[i].due = a.now.mono + notify.backoff(a.lanes[i].fails) }
@@ -345,8 +338,9 @@ priv fn good(r: base.HttpReply) -> bool {
 }
 priv fn is_write(s: Stage) -> bool { s is .Put | .Start | .Part | .Finish | .Delete | .Retention | .Hold | .Tags | .Drop }
 
-priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, d: notify.Done, mut out: base.Out) -> End {
-    let .Some(r) = d.reply else { return .Failed { why: d.why.clone(), unknown: is_write(k.stage) } }
+priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, move d: migrate.Done, mut out: base.Out) -> End {
+    let page = move d.page
+    let r = match move d.reply { .Ok(r) => move r, .Err(e) => return .Failed { why: e.why.clone(), unknown: is_write(k.stage) } }
     let looks = k.stage is .Head | .Version | .Check
     if looks && r.status == 404 {
         return match k.stage { .Head => with_copy(mut a, n, mut k, .None, mut out), .Version => next_row(mut a, n, mut k, mut out), _ => .Done }
@@ -369,7 +363,7 @@ priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, d: notify.Done, mut out:
             .Done
         }
         .List => {
-            let p = try { migrate.read_page(r.body)? } catch { std.Malformed { .. } => return odd }
+            let .Some(p) = move page else { return odd }
             let past = false
             for x in p.rows { if x.key != k.e.key { past = true } else if !x.mark { k.rows.push(x.vid.clone()) } }
             k.rows.reverse()
@@ -623,13 +617,13 @@ priv fn set_hold(mut a: Replicate, n: u64, mut k: Task) -> End {
     .Wait
 }
 
-pub fn jobs(mut a: Replicate) -> Vec<Job> { std.mem.take(mut a.ready) }
+pub fn jobs(mut a: Replicate) -> Vec<migrate.Job> { std.mem.take(mut a.ready) }
 
-pub fn finished(mut a: Replicate, now: base.Now, d: notify.Done, mut out: base.Out) {
+pub fn finished(mut a: Replicate, now: base.Now, move d: migrate.Done, mut out: base.Out) {
     a.now = now
-    let .Some(c) = a.calls.remove(d.n) else { return }
+    let .Some(c) = a.calls.remove(d.id) else { return }
     let .Some(k) = a.tasks.remove(c.task) else { return }
-    let end = on_reply(mut a, c.task, mut k, d, mut out)
+    let end = on_reply(mut a, c.task, mut k, move d, mut out)
     conclude(mut a, c.task, move k, end, mut out)
 }
 
@@ -664,7 +658,7 @@ impl base.Actor for Replicate {
         news(mut a, move n)
         let lost: Vec<u64> = []
         for id in a.calls.keys_view() { if a.calls.get_view(id) is .Some(c) && now.mono - c.since > LOST { lost.push(id) } }
-        for id in lost { finished(mut a, now, notify.Done { n: id, reply: .None, why: "no result came" }, mut out) }
+        for id in lost { finished(mut a, now, migrate.Done { id, reply: .Err(base.Unreachable { why: "no result came" }), sums: .None, page: .None }, mut out) }
         let room: Vec<u64> = []
         for id in a.tasks.keys_view() {
             let .Some(k) = a.tasks.get_view(id) else { continue }
