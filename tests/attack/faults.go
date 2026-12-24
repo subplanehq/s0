@@ -274,7 +274,7 @@ func keysOf(m map[int]bool) (out []int) {
 }
 
 // Attack breaks things until the time is over, often two at once, and mends everything at the end.
-func (c *Cluster) Attack(ctx context.Context, kinds []string, moves bool) {
+func (c *Cluster) Attack(ctx context.Context, kinds []string, moves, single bool) {
 	moving := make(chan struct{})
 	go func() {
 		defer close(moving)
@@ -286,7 +286,11 @@ func (c *Cluster) Attack(ctx context.Context, kinds []string, moves bool) {
 	for ctx.Err() == nil {
 		nap(ctx, span(500*time.Millisecond, 5*time.Second))
 		var mend []func()
-		for range 1 + rand.IntN(3)/2 {
+		n := 1 + rand.IntN(3)/2
+		if single {
+			n = 1
+		}
+		for range n {
 			k := kinds[rand.IntN(len(kinds))]
 			said, undo := faults[k](c)
 			c.report("%s: %s", k, said)

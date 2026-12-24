@@ -181,27 +181,30 @@ func linear(ops []Op, step func(int64, Op) (bool, int64), limit time.Duration) p
 	}, calls, limit)
 }
 
-// decide first leaves out writes without an answer whose value nobody saw. An order that works without them works
-// with them too, because they may come after everything else, and each of them doubles the search.
+// decide first leaves out requests without an answer: all of them, then only the writes whose value nobody saw. An
+// order that works without them works with them too, because they may come after everything else. Each of them doubles
+// the search.
 func decide(ops []Op, step func(int64, Op) (bool, int64), limit time.Duration) porcupine.CheckResult {
 	seen := map[int64]bool{}
 	for _, o := range ops {
-		if o.Do == "get" || o.Do == "put" && o.Out == Ok || o.If > 0 {
-			seen[max(o.Val, o.If)] = true
+		if o.Do == "get" {
 			seen[o.Val] = true
 		}
+		seen[o.If] = true
 	}
-	var few []Op
-	for _, o := range ops {
-		if !(o.Do == "put" && o.Out == Unknown && !seen[o.Val]) {
-			few = append(few, o)
+	without := func(drop func(Op) bool) porcupine.CheckResult {
+		var few []Op
+		for _, o := range ops {
+			if o.Out != Unknown || !drop(o) {
+				few = append(few, o)
+			}
 		}
+		return linear(few, step, limit)
 	}
-	r := linear(few, step, limit)
-	if r != porcupine.Ok && len(few) < len(ops) {
-		r = linear(ops, step, limit)
+	if without(func(Op) bool { return true }) == porcupine.Ok || without(func(o Op) bool { return o.Do == "put" && !seen[o.Val] }) == porcupine.Ok {
+		return porcupine.Ok
 	}
-	return r
+	return linear(ops, step, limit)
 }
 
 // core leaves out answers that aren't needed to see the mistake, but keeps all changes. Then it cuts what is far from it.

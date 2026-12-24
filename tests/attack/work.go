@@ -83,6 +83,10 @@ func (w *Work) once(m *Machine, k Key, o *Op, c Call) Answer {
 	if len(c.Body) > 1<<20 {
 		limit *= 3
 	}
+	return w.within(limit, m, k, o, c)
+}
+
+func (w *Work) within(limit time.Duration, m *Machine, k Key, o *Op, c Call) Answer {
 	ctx, stop := context.WithTimeout(context.Background(), limit)
 	defer stop()
 	o.On = m.Name
@@ -392,6 +396,19 @@ func (w *Work) collect(ctx context.Context, who int) {
 	}
 }
 
+// probe writes through one machine only and doesn't wait long, to see for how long that one can't confirm a write.
+func (w *Work) probe(ctx context.Context, m *Machine) {
+	for i := 0; ctx.Err() == nil; i++ {
+		if m.member() {
+			v, body := w.value(100)
+			o := Op{Do: "put", Bucket: plain, Key: fmt.Sprintf("probe/%s/%06d", m.Name, i), Val: v, If: Any}
+			w.within(time.Second, m, w.root, &o, Call{Method: "PUT", Path: "/" + plain + "/" + o.Key, Body: body})
+			w.add(o)
+		}
+		nap(ctx, 100*time.Millisecond)
+	}
+}
+
 func (w *Work) page(m *Machine, b, prefix, after string, most int) (Page, bool) {
 	o := Op{Do: "list"}
 	q := map[string]string{"list-type": "2", "max-keys": fmt.Sprint(most), "prefix": prefix}
@@ -461,6 +478,9 @@ func (w *Work) buckets(ctx context.Context, turn *atomic.Int64) {
 			continue
 		}
 		a := w.try(w.machine(), w.root, &o, c)
+		if o.Out == Unknown {
+			turn.Add(40) // too many of these are hard to check, so on to the next bucket
+		}
 		if o.Do == "see versioning" && bytes.Contains(a.Body, []byte("Enabled")) {
 			o.Val = 1
 		}
@@ -590,6 +610,9 @@ func (w *Work) Run(ctx context.Context, clients int) {
 	run := func(f func()) { all.Add(1); go func() { defer all.Done(); f() }() }
 	for range clients {
 		run(func() { w.overwrite(ctx) })
+	}
+	for _, m := range w.machines {
+		run(func() { w.probe(ctx, m) })
 	}
 	for i := range 3 {
 		run(func() { w.collect(ctx, i) })

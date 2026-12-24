@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ func main() {
 	encrypt := flag.Bool("encrypt", false, "encrypt all objects")
 	kinds := flag.String("faults", "", "only these, or none (default: all)")
 	clients := flag.Int("clients", 8, "clients that overwrite the same few keys")
+	single := flag.Bool("single", false, "never two faults at once")
 	check := flag.String("check", "", "only check the history in this folder")
 	keep := flag.Bool("keep", false, "keep the data of a run without findings")
 	flag.Parse()
@@ -128,7 +130,7 @@ func main() {
 		if len(chosen) == 0 {
 			<-ctx.Done()
 		} else {
-			c.Attack(ctx, chosen, *moves)
+			c.Attack(ctx, chosen, *moves, *single)
 		}
 	}
 	<-ended
@@ -147,6 +149,7 @@ func main() {
 		m.Kill()
 	}
 	c.ReadLogs()
+	c.pauses(w.h)
 	b, _ := json.Marshal(w.h)
 	os.WriteFile(filepath.Join(dir, "history.json"), b, 0o644)
 	status := judge(w.h, found)
@@ -201,4 +204,26 @@ func judge(h History, found []string) int {
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "attack:", err)
 	os.Exit(3)
+}
+
+// pauses reports the longest stretches in which no machine that was probed confirmed a write.
+func (c *Cluster) pauses(h History) {
+	var ends []int64
+	for _, o := range h.Ops {
+		if o.Out == Ok && strings.HasPrefix(o.Key, "probe/") {
+			ends = append(ends, o.End)
+		}
+	}
+	slices.Sort(ends)
+	type gap struct{ from, long int64 }
+	var gaps []gap
+	for i := 1; i < len(ends); i++ {
+		gaps = append(gaps, gap{ends[i-1], ends[i] - ends[i-1]})
+	}
+	slices.SortFunc(gaps, func(a, b gap) int { return int(b.long - a.long) })
+	said := "longest pauses of all writes:"
+	for _, g := range gaps[:min(5, len(gaps))] {
+		said += fmt.Sprintf(" %.1f s at %.1f,", float64(g.long)/1e9, float64(g.from)/1e9)
+	}
+	c.report("%s", strings.TrimSuffix(said, ","))
 }
