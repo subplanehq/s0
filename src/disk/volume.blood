@@ -72,30 +72,37 @@ priv const SET_FLAGS: i32 = 4
 /// `O_DIRECT`. Its number depends on the processor.
 priv fn direct_flag() -> i32 { if std.os.host_arch_raw() is .Some(a) && a is .Aarch64 { 0x10000 } else { 0x4000 } }
 
-/// Writes to `large` past the page cache. Through it, a burst of uploads made reads wait for seconds
+/// Shorter writes to `large` go through the page cache. Shards that come whole are written in such pieces, because
+/// many of them share one sync. One by one past the cache, uploads of 115 KB were up to 27% slower.
+const DIRECT_MIN: u64 = 131072
+
+/// Writes the pieces of long shards past the page cache. Through it, a burst of uploads made reads wait for seconds
 /// (`docs/spikes/ai-reads.md`). The disk wants aligned memory, which Blood doesn't promise, so the bytes are copied
 /// once. File systems that can't do this get normal writes.
 pub layer std.sys.Fs.Direct(): std.sys.Fs needs { std.sys.Fs, Volume } {
     let mem: Shared<Mutex<std.bytes.Bytes>> = Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    /// The files opened as `large`.
+    let big: Shared<Mutex<Set<i32>>> = Shared.new_mutex<Set<i32>>(Set.new())
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Fs.open(path, how)?
-        if std.os.target() is .Linux && (how is .ReadWrite) && path.ends_with("/large") {
-            let raw = fd.borrow().raw_fd()
-            let now = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok()
-            if now is .Some(f) { let _ = (try Volume.fcntl(raw, SET_FLAGS, f | direct_flag())).ok() }
-        }
+        let raw = fd.borrow().raw_fd()
+        let yes = std.os.target() is .Linux && (how is .ReadWrite) && path.ends_with("/large")
+        // Numbers are used again after a close.
+        Shared.with_mutex(big) { mut b => if yes { let _ = b.insert(raw) } else { let _ = b.remove(raw) } }
         fd
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         let raw = fd.borrow().raw_fd()
-        let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok() ?? 0
-        if !(std.os.target() is .Linux) || (flags & direct_flag()) == 0 { return std.sys.Fs.write_at(fd, at, bytes)? }
-        if bytes.len() % base.BLOCK == 0 && at % base.BLOCK == 0 {
-            let n = Shared.with_mutex(mem) { mut m => write_aligned(mut m, raw, at, bytes) }
-            if n is .Some(n) { return n }
+        if bytes.len() >= DIRECT_MIN && bytes.len() % base.BLOCK == 0 && at % base.BLOCK == 0 && Shared.with_mutex(big, { mut b => b.contains(raw) }) {
+            let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok() ?? 0
+            if (try Volume.fcntl(raw, SET_FLAGS, flags | direct_flag())).ok().is_some() {
+                let n = Shared.with_mutex(mem) { mut m => write_aligned(mut m, raw, at, bytes) }
+                let _ = (try Volume.fcntl(raw, SET_FLAGS, flags)).ok()
+                if n is .Some(n) { return n }
+            }
+            // This file system can't.
+            Shared.with_mutex(big) { mut b => let _ = b.remove(raw) }
         }
-        // Normal writes for the rest of this opening.
-        let _ = (try Volume.fcntl(raw, SET_FLAGS, flags & ~direct_flag())).ok()
         std.sys.Fs.write_at(fd, at, bytes)?
     }
     ..
