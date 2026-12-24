@@ -1,0 +1,154 @@
+# A cluster of three machines, each on a node of its own: kubectl apply -f cluster.yaml
+# First make the secrets `s0-root` and `s0-tls` (README.md). For another namespace nothing here has to change.
+# Inside the cluster, clients use https://s0. Port 9001 is for the machines alone.
+apiVersion: v1
+kind: Service
+metadata:
+  name: s0
+  labels: { app: s0 }
+spec:
+  selector: { app: s0 }
+  ports:
+    - { name: https, port: 443, targetPort: https }
+---
+# Gives every machine a name that stays. The machines have to find each other before they are ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: s0-machines
+  labels: { app: s0 }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: s0 }
+  ports:
+    - { name: internal, port: 9001 }
+---
+# Node drains take one machine at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: s0
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: s0 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: s0
+spec:
+  podSelector:
+    matchLabels: { app: s0 }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: https }]
+    - ports: [{ port: 9001 }]
+      from:
+        - podSelector:
+            matchLabels: { app: s0 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: s0
+  labels: { app: s0 }
+spec:
+  serviceName: s0-machines
+  replicas: 3
+  # All at once: the first one creates the cluster only when every machine on the list answers.
+  podManagementPolicy: Parallel
+  # An update waits this long after each machine, so that the last one has caught up.
+  minReadySeconds: 30
+  selector:
+    matchLabels: { app: s0 }
+  template:
+    metadata:
+      labels: { app: s0 }
+    spec:
+      # Two machines on one node would fail together.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: { app: s0 }
+      # s0 finishes open requests for up to 10 seconds.
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: s0
+          image: s0:0.1.0
+          args:
+            - server
+            - --data
+            - /data1
+            - --data
+            - /data2
+            - --name
+            - $(MACHINE)
+            - --internal
+            - $(MACHINE).s0-machines:9001
+            # The same list on every machine. Only the first start uses it.
+            - --bootstrap
+            - s0-0=s0-0.s0-machines:9001,s0-1=s0-1.s0-machines:9001,s0-2=s0-2.s0-machines:9001
+          env:
+            - name: MACHINE
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - { name: S0_NAME, value: s0 }
+            - { name: S0_TLS, value: /run/secrets/tls/tls.crt /run/secrets/tls/tls.key }
+            - { name: MINIO_ROOT_USER_FILE, value: /run/secrets/s0/user }
+            - { name: MINIO_ROOT_PASSWORD_FILE, value: /run/secrets/s0/password }
+            - { name: S0_BOOTSTRAP_SECRET_FILE, value: /run/secrets/s0/bootstrap }
+          ports:
+            - { name: https, containerPort: 9443 }
+            - { name: internal, containerPort: 9001 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          # Starting reads the whole log, so it may take long. After that, s0 has to say that it is ready.
+          startupProbe:
+            exec: { command: [s0-entrypoint, check] }
+            periodSeconds: 2
+            timeoutSeconds: 6
+            failureThreshold: 900
+          readinessProbe:
+            exec: { command: [s0-entrypoint, check] }
+            periodSeconds: 5
+            timeoutSeconds: 6
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+          volumeMounts:
+            - { name: disk1, mountPath: /data1 }
+            - { name: disk2, mountPath: /data2 }
+            - { name: proxy, mountPath: /var/lib/s0 }
+            - { name: root, mountPath: /run/secrets/s0, readOnly: true }
+            - { name: tls, mountPath: /run/secrets/tls, readOnly: true }
+      volumes:
+        # Nothing here has to last, because the certificate comes from the secret.
+        - name: proxy
+          emptyDir: {}
+        - name: root
+          secret: { secretName: s0-root, defaultMode: 0440 }
+        - name: tls
+          secret: { secretName: s0-tls, defaultMode: 0440 }
+  # Two disks for each machine. The volumes stay when the StatefulSet is deleted.
+  volumeClaimTemplates:
+    - metadata: { name: disk1 }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 100Gi } }
+    - metadata: { name: disk2 }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 100Gi } }

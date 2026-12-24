@@ -1,7 +1,7 @@
 # Installing s0
 
 **Date:** 2026-12-24
-**Status:** one machine works as a container, with systemd and on Kubernetes. A cluster of three works with systemd, and as containers on one computer to try it out. Nothing is published, so build the packages first. s0 is a preview: no outside security audit has happened.
+**Status:** one machine works as a container, with systemd and on Kubernetes. A cluster of three works with systemd, on Kubernetes, and as containers on one computer to try it out. Nothing is published, so build the packages first. s0 is a preview: no outside security audit has happened.
 
 ```sh
 deploy/build.sh     # needs Blood 0.0.19 and Docker
@@ -51,7 +51,7 @@ sudo ./install.sh --data /mnt/disk1 --data /mnt/disk2 --address s3.example.lan
 - **Upgrade:** run the new package's `install.sh` without options. There is a pause while s0 restarts.
 - **Remove:** `install.sh --remove`. Data, keys and settings stay.
 - **If a disk isn't mounted, s0 doesn't start.** Otherwise it would begin an empty store on the system disk. Mount it, then `systemctl start s0`.
-- **To replace a dead disk,** mount a blank one with a file system at the same path and restart s0. It fills the disk again by itself. Until that is done, `s0 status` still asks for a swap.
+- **To replace a dead disk,** mount a blank one with a file system at the same path and restart s0. It fills the disk again by itself. Without a new disk at hand, add `--lost-disk DIR` to `S0_ARGS`, take that folder out of `S0_DATA` and out of `/etc/systemd/system/s0.service.d/data.conf`, and run `systemctl daemon-reload`. That way isn't tested here.
 
 ## A cluster
 
@@ -87,7 +87,9 @@ Put the three settings into `.env` to keep them. If the network `10.88.77.0/24` 
 
 ## Kubernetes
 
-One pod with its own volumes. The nodes need the image: put it in your own registry and change `image:`, or load it into each node.
+The nodes need the image: put it in your own registry and change `image:`, or load it into each node.
+
+**One machine:** one pod with its own volumes.
 
 ```sh
 kubectl create secret generic s0-root --from-literal=user=NAME --from-literal=password=SECRET
@@ -96,8 +98,23 @@ kubectl exec s0-0 -- cat /var/lib/s0/caddy/pki/authorities/local/root.crt > ca.c
 ```
 
 - Programs in the cluster use `https://s0.default.svc.cluster.local`. For another namespace or name, change `S0_NAME`.
-- **Don't raise `replicas`.** That makes separate stores, not a cluster. Pods get new addresses, and s0 doesn't take host names for its machines yet, so a cluster on Kubernetes has to wait.
-- The volumes stay when you delete the StatefulSet. An upgrade is a new `image:`, with a pause.
+- **Don't raise `replicas` in this file.** That makes separate stores, not a cluster.
+
+**A cluster:** three pods with two volumes each, on three nodes. All three show the same certificate, so you bring one for the name `s0`, for example from cert-manager.
+
+```sh
+kubectl create secret tls s0-tls --cert=tls.crt --key=tls.key
+kubectl create secret generic s0-root --from-literal=user=NAME --from-literal=password=SECRET \
+    --from-literal=bootstrap=$(openssl rand -hex 16)
+kubectl apply -f deploy/kubernetes/cluster.yaml
+kubectl exec s0-0 -- s0-entrypoint status
+```
+
+- Programs in the same namespace use `https://s0`. For other names, change `S0_NAME` and the certificate.
+- **More than three machines:** not tried yet on Kubernetes.
+- **An update** restarts one pod after the other. It only waits 30 seconds after each one is ready, not until `status` is fine. After a long stop of a machine, look at `status` first.
+
+For both, the volumes stay when you delete the StatefulSet. An upgrade is a new `image:`.
 
 ## Limits
 
@@ -112,7 +129,7 @@ deploy/test/container.sh     # about 40 seconds
 deploy/test/systemd.sh       # about 40 seconds
 deploy/test/cluster.sh       # about two minutes, three containers
 deploy/test/systemd-cluster.sh   # about six minutes, three machines with systemd
-deploy/test/kubernetes.sh    # about a minute, on k3s in a container
+deploy/test/kubernetes.sh    # about six minutes, on k3s in a container. `one` or `cluster` runs a part
 ```
 
 They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and stops and kills under load. All confirmed writes have to be there afterwards. Each result below is one run on one cloud machine, on 2026-12-24.
@@ -125,6 +142,7 @@ They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and
 | Three containers: the leader killed, then all three at once | All 5,506 confirmed writes there. No client error on another machine, longest pause 2.2 s |
 | Three machines with systemd on Ubuntu 24.04: installed in 8 s by script, one cut off from the network, all restarted, upgraded one by one | All 7,758 confirmed writes there. No client error on another machine, longest pause 2.1 s |
 | The same three: both disks of one machine swapped for blank ones, one after the other | Refilled in 135 s and 86 s. With another machine stopped, all 7,758 writes there |
+| Kubernetes cluster, on k3s with one node: the leader's pod lost, a rolling restart, all pods lost at once and back with new addresses | All 20,914 confirmed writes there. One client error in the rolling restart, longest pause 2.1 s |
 | The binary starts on Debian 12 and Rocky Linux 9 | Yes, with an earlier build. The installer wasn't run there |
 
-**Not tested:** separate computers and real networks (all machines were containers on one), power cuts, a machine lost for good, Let's Encrypt, your own certificates, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
+**Not tested:** separate computers and real networks (all machines were containers on one), power cuts, a machine lost for good, Let's Encrypt, your own certificates with `install.sh`, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
