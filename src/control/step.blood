@@ -100,7 +100,7 @@ priv fn start(mut a: Control, mut out: base.Out) {
     for name in a.expect {
         for g in a.guests {
             if g.node.name != name || c.nodes.any({ n => n.name == name }) { continue }
-            let (more, node) = admit(c, g)
+            let (more, node) = admit(c, g, [])
             for op in more { place.apply(mut c, op); ops.push(op.clone()) }
             a.welcome.push((g.from, g.id, node))
         }
@@ -122,12 +122,14 @@ priv fn next(c: base.Cluster, name: str) -> u32 {
     n
 }
 
-priv fn admit(c: base.Cluster, g: Guest) -> (Vec<base.ClusterOp>, u32) {
+/// The machine comes first: if a change of leader cuts the rest off, it asks again and is known.
+priv fn admit(c: base.Cluster, g: Guest, move token: Vec<base.ClusterOp>) -> (Vec<base.ClusterOp>, u32) {
     let id = next(c, "node")
     let disk = next(c, "disk")
-    let ops: Vec<base.ClusterOp> = [.Setting { name: "next-node", value: "${id + 1}" }, .Setting { name: "next-disk", value: "${disk.to_u64() + g.disks.len()}" }]
+    let ops: Vec<base.ClusterOp> = [.SetNode { node: base.Node { id, state: .Waiting, ..g.node.clone() } }]
+    ops.append_move(move token)
+    ops.append_move([.Setting { name: "next-node", value: "${id + 1}" }, .Setting { name: "next-disk", value: "${disk.to_u64() + g.disks.len()}" }])
     for i in 0..g.disks.len() { ops.push(.SetDisk { disk: base.Disk { id: disk + i.to_u32(), node: id, state: .Up, ..g.disks[i].clone() } }) }
-    ops.push(.SetNode { node: base.Node { id, state: .Waiting, ..g.node.clone() } })
     (move ops, id)
 }
 
@@ -139,7 +141,12 @@ priv fn guests(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
         let known: Option<base.Node> = .None
         for n in a.state.nodes { if n.key == g.node.key && !n.key.is_empty() { known = .Some(n.clone()) } }
         if known is .Some(n) {
-            if g.from.node != n.id { out.reply(g.from, g.id, .Control { m: .Joined { node: n.id, s: a.state.clone() } }); continue }
+            if g.from.node != n.id {
+                let rest = if n.state is .Waiting { new_disks(a.state, n.id, g.disks) } else { [] }
+                if rest.is_empty() { out.reply(g.from, g.id, .Control { m: .Joined { node: n.id, s: a.state.clone() } }); continue }
+                a.welcome.push((g.from, g.id, n.id))
+                return move rest
+            }
             let ops = moved(a.state, n, g.node)
             if ops.is_empty() { ops = new_disks(a.state, n.id, g.disks) }
             if !ops.is_empty() { return ops }
@@ -148,11 +155,12 @@ priv fn guests(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
         let hash = std.crypto.sha256(g.secret).to_vec()
         let why = refuse_guest(a, g, hash)
         if why is .Some(w) { out.reply(g.from, g.id, .Control { m: .Refused { why: w.clone() } }); continue }
-        let (ops, id) = admit(a.state, g)
+        let spent: Vec<base.ClusterOp> = []
         for t in a.state.tokens {
             if t.hash != hash { continue }
-            ops.push(if t.left <= 1 { .DropToken { hash: hash.clone() } } else { .SetToken { token: base.Token { left: t.left - 1, ..t.clone() } } })
+            spent.push(if t.left <= 1 { .DropToken { hash: hash.clone() } } else { .SetToken { token: base.Token { left: t.left - 1, ..t.clone() } } })
         }
+        let (ops, id) = admit(a.state, g, move spent)
         a.welcome.push((g.from, g.id, id))
         a.seen.insert(id, Seen { at: a.now.mono, have: 0, disks: [], disks_at: Map.new() })
         return ops
