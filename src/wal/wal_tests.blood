@@ -101,7 +101,7 @@ priv fn Voter.work(mut v: Voter, mut w: Wal, batches: u64) -> Option<str> needs 
         if got.len() != reqs.len() { return .Some("one answer for each request") }
         for i in 0..got.len() {
             match got[i] {
-                .Broken { .. } => return .None,
+                .Broken { .. } | .NoteBroken { .. } | .Stopped { .. } => return .None,
                 .Saved { last } => if last != ends[i] { return .Some("wrong end in an answer") }
             }
         }
@@ -333,6 +333,28 @@ test "every changed byte of a synced log is noticed, or makes no difference" {
     }
 }
 
+/// Has no room for anything any more.
+priv layer std.sys.Fs.Full(code: i32): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Other { code }, "") }
+    ..
+}
+test "a full disk and a wrong request stop the log, but blame no disk" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let (w, _) = open("/log", "/note")?
+        // Enough for its first segment.
+        assert saved(w.save([save(.None, [at(1, 1)], false, 1)]))
+        let x = w.clone()
+        for code in [28i32, 5] {
+            let y = w.clone()
+            let r = provide { std.sys.Fs.Full(code) } { y.save([save(.None, [at(1, 2)], false, 1)]) }
+            assert if code == 5 { r[0] is .Broken { .. } } else { r[0] is .Stopped { .. } }
+            assert y.save([save(.None, [], false, 1)])[0] is .Saved { .. } == false
+        }
+        assert x.save([save(.None, [at(1, 9)], false, 1)])[0] is .Stopped { .. }
+        assert x.save([save(.None, [at(1, 2)], false, 1)])[0] is .Stopped { .. }
+    }
+}
+
 /// Leaves out one kind of sync.
 priv enum Skip { Log, Note, Names }
 priv layer std.sys.Fs.Sloppy(move skip: Skip): std.sys.Fs needs { std.sys.Fs } {
@@ -406,7 +428,7 @@ test "after a start, the note covers what was found" {
         let (w, _) = open("/log", "/note")?
         // Log written and synced, then the power goes.
         let _ = std.sim.Disk.run(.Cut { at: 3, before: true })?
-        assert w.save([save(.None, [at(1, 1)], false, 1)])[0] is .Broken { .. }
+        assert w.save([save(.None, [at(1, 1)], false, 1)])[0] is .NoteBroken { .. }
         std.sim.Disk.crash(1)
         let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
         let (_, f) = open("/log", "/note")?
@@ -443,8 +465,27 @@ test "after a failed sync everything is broken, and a gap is refused" {
         assert r.len() == 2 && (r[0] is .Broken { .. }) && (r[1] is .Broken { .. })
         let (x, f) = open("/log", "/note")?
         assert !f.doubt
-        assert x.save([save(.None, [at(1, 9)], false, 1)])[0] is .Broken { .. }
+        // That is a wrong request, and no disk is at fault.
+        assert x.save([save(.None, [at(1, 9)], false, 1)])[0] is .Stopped { .. }
     }
+}
+
+test "the answer tells which of the two disks failed" {
+    let seen = ""
+    let first = at(1, 1)
+    for at in 1u64..5u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let (w, _) = open("/log", "/note")?
+            let _ = std.sim.Disk.run(.Cut { at, before: true })?
+            let r = w.save([save(.None, [first.clone()], false, 1)])
+            match r[0] {
+                .Broken { why } => { assert why.contains("/log"); seen.push("l") }
+                .NoteBroken { why } => { assert why.contains("/note"); seen.push("n") }
+                .Saved { .. } | .Stopped { .. } => seen.push("-")
+            }
+        }
+    }
+    assert seen == "llnn"
 }
 
 test "a newer version's files are refused, not overwritten" {
