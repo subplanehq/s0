@@ -1,13 +1,17 @@
 namespace sim
 
 priv const WAL_SEGMENT: u64 = 16384
-priv const DISK_SIZE: disk.Config = disk.Config { capacity: 25165824, segment: 65536, large: 16384 }
+/// One machine alone has everything on its own 8 disks.
+priv fn disk_size(b: Boot) -> disk.Config { disk.Config { capacity: if b.disks > 6 { 50331648 } else { 25165824 }, segment: 65536, large: 16384 } }
 priv const RELEASE: str = "1.0.0"
+
+pub const GATES: u64 = 2
 
 pub struct Parts {
     pub wal: Vec<wal.Wal>
     pub store: server.DiskStore<meta.Meta>
-    pub gate: server.Gateway
+    pub gates: Vec<server.Gateway>
+    pub late: Vec<server.Late>
     pub doubt: bool
     pub last: base.LogPos
     pub mute: bool
@@ -29,17 +33,24 @@ pub struct Machine {
     pub skew: i64
     pub frozen: u64
     pub lost: bool
-    pub log_mail: Vec<base.Mail>
-    pub disk_mail: Vec<Vec<base.Mail>>
+    /// One thread of the server has each.
+    pub seats: server.Seats
+    pub boxes: Vec<Vec<base.Mail>>
     pub busy: Vec<bool>
 }
 pub fn Machine.new(node: u32, disks: u64, skew: i64) -> Machine {
-    Machine { node, parts: [], asker: [], secret: [], dirs: [], disks: [], state: base.Cluster.empty(), life: 0, skew, frozen: 0, lost: false, log_mail: [], disk_mail: [[] for _ in 0..disks], busy: [false for _ in 0..disks + 1] }
+    Machine { node, parts: [], asker: [], secret: [], dirs: [], disks: [], state: base.Cluster.empty(), life: 0, skew, frozen: 0, lost: false, seats: seats_of(node, Vec.filled(disks, 0)), boxes: [], busy: [] }
+}
+fn seats_of(node: u32, disks: Vec<u32>) -> server.Seats { server.Seats { node, gates: GATES, blobs_at_gates: true, disks: disks.clone(), linked: false, lanes: 2 } }
+pub fn Machine.sit(mut m: Machine) {
+    m.seats = seats_of(m.node, m.disks)
+    m.boxes = [[] for _ in 0..m.seats.count()]
+    m.busy = Vec.filled(m.seats.count(), false)
 }
 pub fn Machine.up(m: Machine) -> bool { !m.parts.is_empty() || !m.asker.is_empty() }
 pub fn Machine.open(m: Machine) -> bool { !m.parts.is_empty() && server.Crew.ready(m.parts[0].store) }
 
-pub struct Boot { pub node: u32, pub disks: u64, pub expect: Vec<str>, pub secret: Vec<u8>, pub seed: u64, pub docs: Vec<base.Change>, pub flaw: raft.Flaw, pub brisk: bool }
+pub struct Boot { pub node: u32, pub disks: u64, pub expect: Vec<str>, pub secret: Vec<u8>, pub seed: u64, pub docs: Vec<base.Change>, pub flaw: raft.Flaw, pub brisk: bool, pub tight: bool, pub ring: crypt.Ring, pub aging: bool, pub hasty: lifecycle.Flaw }
 
 priv fn folders(n: u64) -> Vec<str> { ["/d$i" for i in 0..n] }
 priv fn describe(b: Boot, seed: [u8]) -> base.Node {
@@ -58,13 +69,13 @@ pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.
     let (id, seed) = server.identity(seen, std.sys.Random.bytes(48)?)
     if b.node > 0 {
         let disks = server.settle_in(seen, [], seed.clone(), base.NO_NODE, std.sys.Random.bytes(8 * b.disks)?)?
-        for d in mut disks { d.size = DISK_SIZE.capacity }
+        for d in mut disks { d.size = disk_size(b).capacity }
         let c = control.Control.new(base.at(base.NO_NODE, .Control), base.Cluster.empty(), b.seed)
         c.join(control.Wish { secret: b.secret.clone(), node: describe(b, seed), disks: move disks })
         return .Asks { c: move c }
     }
     let disks = server.settle_in(seen, id, seed.clone(), 0, std.sys.Random.bytes(8 * b.disks)?)?
-    for d in mut disks { d.size = DISK_SIZE.capacity }
+    for d in mut disks { d.size = disk_size(b).capacity }
     let (_, voter) = control.found(id, describe(b, seed), disks)
     let state = base.Cluster.empty()
     state.voters = [voter]
@@ -96,7 +107,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     for d in blank {
         let .Some(like) = server.look(dirs[0])?.label else { fail server.BadSetting { why: "${dirs[0]} has lost its label" } }
         let x = server.new_disk(server.look(d)?, like, std.sys.Random.bytes(8)?)?
-        x.size = DISK_SIZE.capacity
+        x.size = disk_size(b).capacity
         offers.push(move x)
     }
     let lost: Option<base.Voter> = .None
@@ -105,19 +116,20 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
         if v.blank { server.become_voter(dirs, v, level)? } else if v.lost { server.lose_log(dirs, v)?; lost = .Some(v.voter) } else { server.own_log(dirs, v)? }
     }
     let shut = lost.is_some() || saved.sealed()
-    for i in 0..disks.len() { cells.push_linear(disk.Cell.of(disk.open_with("${dirs[i]}/shards", disks[i], DISK_SIZE)?)) }
+    for i in 0..disks.len() { cells.push_linear(disk.Cell.of(disk.open_with("${dirs[i]}/shards", disks[i], disk_size(b))?)) }
     server.make_ready(dirs)?
 
     let c = control.Control.resume(base.at(node, .Control), saved.state.clone(), saved.at, b.seed)
     c.mix(std.sys.Random.bytes(32)?)
     c.release = RELEASE
+    c.lanes = GATES.to_u32()
     c.seal = saved.seal.clone()
     for d in offers { c.offer(d.clone()) }
     c.per_disk = 8
     if saved.state.id.is_empty() {
         let known: Vec<base.Disk> = []
         let id: Vec<u8> = []
-        for l in looks(b)? { if l.label is .Some(x) { id = x.cluster.clone(); known.push(base.Disk { id: 0, node: 0, path: l.path.clone(), serial: x.serial.clone(), size: DISK_SIZE.capacity, ssd: true, state: .Up }) } }
+        for l in looks(b)? { if l.label is .Some(x) { id = x.cluster.clone(); known.push(base.Disk { id: 0, node: 0, path: l.path.clone(), serial: x.serial.clone(), size: disk_size(b).capacity, ssd: true, state: .Up }) } }
         let (ops, _) = control.found(id, describe(b, seed), known)
         c.create(move ops, b.expect.clone())
     } else { c.here(describe(b, seed)) }
@@ -130,6 +142,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
         logs.push(move w)
         let x = raft.Raft.new(v.voter, move found, saved.state, b.seed + 1)
         x.flaw = b.flaw
+        if b.tight { x.batch = 1 }
         if b.flaw == .IgnoreDoubt { x.doubt = false; x.doubt_done = false }
         doubt = x.doubt
         last = x.log.last()
@@ -140,26 +153,21 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     for i in 0..32 { random[i] = dice[i] }
     let root = server.Root { docs: b.docs.clone(), given: false, notice: "", lost_keys: false }
     let m = meta.Meta.new(base.at(node, .Meta), b.seed + 2)
+    m.tune.part_min = 1
     // Longer than the 5 s after which `Control` tries a failed load again.
-    if b.brisk { m.tune = meta.Tune { flush_bytes: 16384, flush_after: 1_500_000, keep_ms: 8000, table_bytes: 2048, pack_bytes: 4096, fresh_runs: 2, level_bytes: 8192, piece: 1000 } }
-    let store = server.DiskStore.new(move m, move r, move c, move root, crypt.Ring.none(), random, saved, lost, disks)
+    if b.brisk { m.tune = meta.Tune { flush_bytes: 16384, flush_after: 1_500_000, keep_ms: 8000, table_bytes: 2048, pack_bytes: 4096, fresh_runs: 2, level_bytes: 8192, part_min: 1, piece: 1000 } }
+    let store = server.DiskStore.new(move m, move r, move c, move root, b.ring, random, saved, lost, disks)
     store.offered = offers.clone()
+    store.life.flaw = b.hasty
+    if b.aging { store.life.day_ms = DAY / 1000; store.life.window = 1 }
     if b.brisk { store.gc.sweep.every = 3_000_000; store.gc.sweep.grace_ms = 4000 }
-    let gate = server.Gateway.new(node, 0, "", std.sys.Random.bytes(32)?, crypt.Ring.none(), .Some(saved.state.clone()), if shut { .Some(b.docs.clone()) } else { .None })
-    .Member { p: Parts { wal: move logs, store: move store, gate: move gate, doubt, last, mute: false, mute_note: false }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
-}
-
-pub fn Parts.hand(mut p: Parts, now: base.Now, move m: base.Mail, mut out: base.Out) {
-    let own = !(m.to.role is .Meta) || (m.from.node == m.to.node && (m.from.role is .S3))
-    if own && server.Crew.plays(p.gate, m.to) { server.Crew.hand(mut p.gate, now, move m, mut out) }
-    else if server.Crew.plays(p.store, m.to) { server.Crew.hand(mut p.store, now, move m, mut out) }
-}
-pub fn Parts.tick(mut p: Parts, now: base.Now) -> Vec<base.Mail> {
-    let all: Vec<base.Mail> = []
-    server.Crew.tick(mut p.store, now, mut all)
-    server.Crew.tick(mut p.gate, now, mut all)
-    p.gate.catch_up(now, true, mut all)
-    all
+    let gates: Vec<server.Gateway> = []
+    let late: Vec<server.Late> = []
+    for lane in 0..GATES.to_u32() {
+        gates.push(server.Gateway.new(node, lane, "", std.sys.Random.bytes(32)?, b.ring.clone(), .Some(saved.state.clone()), if shut { .Some(b.docs.clone()) } else { .None }))
+        late.push(server.Late.new())
+    }
+    .Member { p: Parts { wal: move logs, store: move store, gates: move gates, late: move late, doubt, last, mute: false, mute_note: false }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
 }
 
 pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
