@@ -1,0 +1,252 @@
+/// Files of every format, made by the real writer, then changed. With valid checksums again half of the time, so that
+/// the readers behind the checksums get wrong bytes too.
+namespace fuzz
+
+/// The rest of an input, as a list of small numbers.
+pub struct Feed { d: Vec<u8>, at: u64 }
+pub fn Feed.of(d: [u8]) -> Feed { Feed { d: base.copy_of(d), at: 0 } }
+pub fn Feed.done(f: Feed) -> bool { f.at >= f.d.len() }
+pub fn Feed.byte(mut f: Feed) -> u8 { f.at += 1; if f.at <= f.d.len() { f.d[f.at - 1] } else { 0 } }
+pub fn Feed.pair(mut f: Feed) -> u64 { let a = f.byte().to_u64(); a | f.byte().to_u64() << 8 }
+
+/// One change: other bytes, a stretch of zeros, a stretch from elsewhere, or an early end.
+priv fn hurt(mut f: Feed, mut b: Vec<u8>) {
+    let kind = f.byte()
+    if b.is_empty() { return }
+    let at = (f.pair() * (if kind & 128 == 0 { 1 } else { 61 })) % b.len()
+    match kind & 7 {
+        0 => {
+            let from = (f.pair() * 61) % b.len()
+            for i in 0..std.num.min(512u64, b.len() - std.num.max(at, from)) { b[at + i] = b[from + i] }
+        }
+        1 => { for i in 0..std.num.min(f.byte().to_u64() * 8, b.len() - at) { b[at + i] = 0 } }
+        2 => b.truncate(at),
+        _ => { for i in 0..std.num.min((kind & 7).to_u64() - 2, b.len() - at) { b[at + i] = f.byte() } }
+    }
+}
+
+priv fn blob_no(n: u64) -> base.BlobRef { base.BlobRef { id: base.BlobId { session: 7, seq: n }, group: 1, code: .C44, unit: 0, len: n } }
+
+priv fn frames_mended(mut b: Vec<u8>) -> (u64, u32) {
+    let at: u64 = 8
+    let mark: u32 = 0
+    while at + 8 <= b.len() {
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        if n == 0 || n > b.len() - at - 8 { break }
+        let salt: [u8; 4] = [(mark & 255).to_u8(), (mark >> 8 & 255).to_u8(), (mark >> 16 & 255).to_u8(), (mark >> 24).to_u8()]
+        mark = coding.crc32(coding.crc32(0, salt), b.view_of()[at + 8..at + 8 + n])
+        for i in 0..4 { b[at + 4 + i] = (mark >> (8 * i).to_u32() & 255).to_u8() }
+        at += 8 + n
+    }
+    (at, mark)
+}
+
+priv const LOG: str = "/l"
+priv const NOTE: str = "/n"
+
+priv fn all_of(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+
+/// The log and its note.
+pub fn journal(d: [u8]) {
+    if d.len() < 4 { return }
+    provide { std.sys.MemFs() } { try { journal_in(d)? } catch { std.sys.IoError { .. } => {} } }
+}
+priv fn journal_in(d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = Feed.of(d)
+    let mode = f.byte()
+    let mend = mode & 1 == 1
+    let level: u32 = if mode & 2 == 0 { 1 } else { 2 }
+    let (w, _) = wal.open_sized(LOG, NOTE, 256, level)?
+    let end = base.LogPos { term: 0, index: 0 }
+    let term: u64 = 1
+    let sent: Set<Vec<u8>> = Set.new()
+    for i in 0..(f.byte() % 24).to_u64() {
+        let x = f.byte()
+        let r: base.WalReq = if x & 7 == 0 && end.index > 0 { .Trim { at: end, checkpoint: blob_no(i) } } else {
+            let cut: Option<u64> = .None
+            if x & 7 == 1 && end.index > 1 { term += 1; end.index -= 1; cut = .Some(end.index) }
+            let es: Vec<base.Entry> = []
+            for _ in 0..(x >> 3 & 3).to_u64() {
+                end = base.LogPos { term, index: end.index + 1 }
+                let e = base.Entry { pos: end, tag: base.FIRST_TAG, op: .Freed { blobs: [blob_no(i).id, blob_no(x.to_u64()).id] } }
+                let _ = sent.insert(base.encode(e))
+                es.push(move e)
+            }
+            .Save { hard: base.Hard { term, vote: 1 }, cut, entries: move es, doubt: x & 32 != 0 }
+        }
+        let a = w.save([move r])
+        if !(a[0] is .Saved { .. }) { return }
+    }
+    let paths: Vec<str> = []
+    for e in std.sys.Fs.list(LOG)? { paths.push(std.path.join(LOG, e.name)) }
+    paths.sort()
+    paths.push(std.path.join(NOTE, "note"))
+    while !f.done() {
+        let path = paths[f.byte().to_u64() % paths.len()].clone()
+        let b = all_of(path)
+        hurt(mut f, mut b)
+        if mend && !path.ends_with("note") { let _ = frames_mended(mut b) }
+        std.sys.Fs.write(path, b)?
+    }
+    let (_, found) = wal.open_sized(LOG, NOTE, 256, level)?
+    if !mend { for e in found.entries { assert sent.contains(base.encode(e)) } }
+    // What was found is what a second start finds, and the log still works.
+    let (w2, again) = wal.open_sized(LOG, NOTE, 256, level)?
+    assert base.encode(again.entries) == base.encode(found.entries)
+    assert again.start == found.start
+    let last = if again.entries.is_empty() { again.start } else { again.entries[again.entries.len() - 1].pos }
+    if last.index > 1 << 60 || last.term > 1 << 60 || again.hard.term > 1 << 60 { return }
+    let next = base.LogPos { term: std.num.max(last.term, again.hard.term) + 1, index: last.index + 1 }
+    let a = w2.save([.Save { hard: base.Hard { term: next.term, vote: 1 }, cut: .None, entries: [base.Entry { pos: next, tag: base.FIRST_TAG, op: .Noop }], doubt: false }])
+    assert a[0] is .Saved { last: l } && l == next
+}
+
+/// A table of the metadata: its footer, its index and its blocks.
+pub fn tables(d: [u8]) {
+    if d.len() < 4 { return }
+    let f = Feed.of(d)
+    let mode = f.byte()
+    let b = table.Builder.new()
+    let rows: Vec<(Vec<u8>, u64)> = []
+    let key: Vec<u8> = [1, 2]
+    for i in 0..(f.byte() % 64).to_u64() {
+        let x = f.byte()
+        // The next key grows from the last one. The same key again needs an older position.
+        if x & 3 == 0 { key.push(x) } else if x & 3 != 1 || rows.is_empty() { let n = key.len() - 1; key[n] = key[n].saturating_add(1 + (x >> 2 & 7)); if key[n] == 255 { key.push(0) } }
+        if !rows.is_empty() && std.bytes.cmp(rows[rows.len() - 1].0, key) is .Greater { return }
+        let pos = 1000 - i
+        b.add(key, pos, x & 32 != 0, Vec.filled((x >> 6).to_u64() * 2500, x))
+        rows.push((key.clone(), pos))
+    }
+    let t = b.finish()
+    if mode & 1 == 0 {
+        assert read_table(t, rows) == rows.len()
+        return
+    }
+    while !f.done() { hurt(mut f, mut t) }
+    if mode & 2 != 0 { mend_table(mut t) }
+    let _ = read_table(t, rows)
+}
+priv fn sum_at(mut t: Vec<u8>, at: u64, from: u64, to: u64) {
+    let c = std.hash.crc32c(t.view_of()[from..to])
+    for i in 0..4 { t[at + i] = (c >> (8 * i).to_u32() & 255).to_u8() }
+}
+priv fn mend_table(mut t: Vec<u8>) {
+    if t.len() < 60 { return }
+    let end = t.len() - 32
+    for i in 0..4 { t[end + 16 + i] = 0; t[end + 20 + i] = 0 }
+    sum_at(mut t, end + 20, end, end + 32)
+    let off = std.bytes.load_u64_le(t, end)
+    if off < end && end - off >= 8 {
+        sum_at(mut t, off, off + 4, end)
+        let x = table.Index.open(t.view_of()[off..end]) catch { std.Malformed { .. } => return }
+        for i in 0..x.blocks() { let (a, n) = x.block(i); if a + n <= off { sum_at(mut t, a, a + 4, a + n) } }
+    }
+}
+priv fn read_table(t: Vec<u8>, rows: Vec<(Vec<u8>, u64)>) -> u64 {
+    let seen: u64 = 0
+    try {
+        if t.len() < 32 { return 0 }
+        let (off, n) = table.index_at(t.view_of()[t.len() - 32..], t.len())?
+        let x = table.Index.open(t.view_of()[off..off + n])?
+        for k in rows { let _ = x.seek(k.0); let _ = x.may_have(table.hash(k.0)) }
+        for i in 0..x.blocks() {
+            let (at, len) = x.block(i)
+            if at + len > off { fail std.Malformed { at } }
+            let raw = t.slice(at, at + len)
+            let b = table.Block.open(raw.clone())?
+            let c = table.Cursor.new()
+            c.open(raw)?
+            let last: Option<(Vec<u8>, u64)> = .None
+            while c.next(raw)? {
+                seen += 1
+                assert c.from <= c.to && c.to <= raw.len()
+                // The first row of a key in its block is the one that `find` gives.
+                let first = if last is .Some(l) { l.0 != c.key } else { true }
+                if last is .Some(l) { let o = std.bytes.cmp(l.0, c.key); assert o is .Less || o is .Equal && l.1 > c.pos }
+                if first { assert b.find(c.key)? is .Some(h) && h.pos == c.pos && h.dead == c.dead && h.from == c.from && h.to == c.to }
+                last = .Some((c.key.clone(), c.pos))
+            }
+            for k in rows {
+                let hit = b.find(k.0)?
+                let s = table.Cursor.new()
+                let on = b.seek(k.0, mut s)?
+                assert hit.is_some() == (on && s.key == k.0)
+            }
+        }
+    } catch { std.Malformed { .. } => return seen }
+    seen
+}
+
+priv const SMALL: disk.Config = disk.Config { capacity: 1048576, segment: 32768, large: 8192 }
+priv const DISK: str = "/d"
+
+priv fn shard_bytes(n: u64, len: u64) -> Vec<u8> { Vec.filled(len, (n * 37 + len & 255).to_u8()) }
+priv fn put_shard(n: u64, len: u64) -> base.DiskReq {
+    let data = shard_bytes(n, len)
+    let blob = base.BlobRef { id: base.BlobId { session: 1, seq: n }, group: 3, code: .C44, unit: 0, len: len * 4 }
+    .Put { head: base.ShardHead { blob, shard: 0, kind: .Data, owner: base.owner_of("b", [1, 2]), map_ver: 0, own: coding.block_sums(data, base.BLOCK), all: [7, 8, 9] }, data }
+}
+
+/// A disk: `super`, the log of small shards and the file of large ones.
+pub fn shards(d: [u8]) {
+    if d.len() < 4 { return }
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } { try { shards_in(d)? } catch { std.sys.IoError { .. } => {}, disk.NotOurs { .. } => {} } }
+}
+priv fn shards_in(d: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs } {
+    let f = Feed.of(d)
+    let mend = f.byte() & 1 == 1
+    let c = disk.Cell.of(disk.open_with(DISK, 4, SMALL)?)
+    let lens: Vec<u64> = []
+    for i in 0..(f.byte() % 24).to_u64() {
+        let x = f.byte()
+        let len = [1u64, 300, 700, 4096, 5000, 8191, 8192, 20001][(x & 7).to_u64()]
+        let _ = c.write([put_shard(i, len)])
+        lens.push(len)
+        if x & 24 == 24 { let _ = c.write([.Free { ids: [base.BlobId { session: 1, seq: i * (x >> 5).to_u64() / 8 }] }]) }
+    }
+    move c.done()
+    while !f.done() {
+        let path = std.path.join(DISK, match f.byte() & 7 { 0 => "super", 1 => "large", _ => "log" })
+        let b = all_of(path)
+        hurt(mut f, mut b)
+        if mend { mend_disk(path, mut b) }
+        // Honest numbers for a far larger disk would only fill the memory that stands in for it.
+        if path.ends_with("super") { for i in 0..b.len() / base.BLOCK { if std.bytes.load_u64_le(b, i * base.BLOCK + 32) > 1048576 && mend { return } } }
+        std.sys.Fs.write(path, b)?
+    }
+    for round in 0..2 {
+        let c = disk.Cell.of(disk.open_with(DISK, 4, SMALL)?)
+        let right = true
+        for i in 0..lens.len() {
+            // Wrong bytes must never come out as right ones.
+            if c.look(.Read { id: base.BlobId { session: 1, seq: i }, shard: 0, off: 0, len: lens[i] }) is .Data { data, .. } { if data != shard_bytes(i, lens[i]) { right = false } }
+            let _ = c.look(.Head { id: base.BlobId { session: 1, seq: i }, shard: 0 })
+            let _ = c.look(.Check { id: base.BlobId { session: 1, seq: i }, shard: 0 })
+        }
+        let _ = c.look(.Holds { after: base.BlobId { session: 0, seq: 0 }, max: 5 })
+        let _ = c.look(.Stat)
+        let _ = c.write([put_shard(100 + round, 700), put_shard(200 + round, 9000)])
+        if !(c.look(.Read { id: base.BlobId { session: 1, seq: 100 + round }, shard: 0, off: 0, len: 700 }) is .Data { data, .. } && data == shard_bytes(100 + round, 700)) { right = false }
+        move c.done()
+        assert right || mend
+    }
+}
+priv fn put_sum(mut b: Vec<u8>, at: u64, from: u64, to: u64) {
+    if to > b.len() || from > to { return }
+    let c = coding.crc32c(0, b.view_of()[from..to])
+    for i in 0..4 { b[at + i] = (c >> (8 * i).to_u32() & 255).to_u8() }
+}
+/// By magic number, wherever one stands at the start of a unit.
+priv fn mend_disk(path: str, mut b: Vec<u8>) {
+    let at: u64 = 0
+    while at + 512 <= b.len() {
+        match std.bytes.load_u32_le(b, at) {
+            0x75733073 => put_sum(mut b, at + 4, at + 8, at + base.BLOCK),
+            0x67733073 | 0x696c3073 => put_sum(mut b, at + 4, at + 8, at + 64),
+            0x65723073 => { let head = std.bytes.load_u32_le(b, at + 36).to_u64(); put_sum(mut b, at + 4, at + 8, at + 64 + head) }
+            _ => {}
+        }
+        at += if path.ends_with("super") { base.BLOCK } else { 512 }
+    }
+}

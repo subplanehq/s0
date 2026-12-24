@@ -1,0 +1,142 @@
+/// Documents and small texts from clients, operators and other servers.
+namespace fuzz
+
+priv const NAMES: [str; 12] = ["versioning", "lifecycle", "cors", "policy", "tagging", "notification", "replication", "encryption", "object-lock", "public-access", "ownership", "nonsense"]
+
+priv fn plain_bucket() -> base.Bucket {
+    base.Bucket { id: 7, name: "box", owner: "root", created_ms: 0, settings: [], versioning: .On, locks: true }
+}
+priv fn person(policies: Vec<Vec<u8>>) -> base.Identity { base.Identity { user: "ann", access: "ANNKEY", root: false, policies: policies.clone(), session_policy: [] } }
+
+/// What s0 writes, it reads the same.
+priv fn xml_doc(d: [u8]) {
+    let n = bucket.read(d) catch { std.Malformed { .. } => return }
+    let again = try bucket.read(n.write())
+    assert again is .Ok(m) && trimmed(m) == trimmed(n)
+}
+/// Text beside elements has no meaning in any document, so `write` drops it.
+priv fn trimmed(n: bucket.Node) -> bucket.Node {
+    let kids: Vec<bucket.Node> = []
+    for k in n.kids { kids.push(trimmed(k)) }
+    bucket.Node { name: n.name.clone(), text: if kids.is_empty() { n.text.clone() } else { "" }, kids: move kids }
+}
+
+/// A setting that was taken must be taken again as it was stored, with the same outcome.
+priv fn setting(d: [u8]) {
+    let name = NAMES[d[0].to_u64() % 12].clone()
+    let b = plain_bucket()
+    let .Ok(kept) = bucket.check(name, d[1..], b, "token") else { return }
+    if kept.is_empty() { return }
+    let twice = bucket.check(name, kept, b, "token")
+    assert twice is .Ok(x) && x == kept
+    b.settings.push((name, move kept))
+    let _ = bucket.cors(b, "http://a.example", "GET", ["x-a"])
+    let _ = bucket.default_lock(b, WALL)
+}
+
+/// Whatever a policy says, one more statement that denies everything wins, and an unreadable one denies.
+priv fn policy(d: [u8]) {
+    let text = std.text.from_utf8_lossy(d)
+    let ask = auth.Ask { action: "s3:GetObject", bucket: "box", key: std.bytes.of_str("ann/k"), settings: .None, context: [("aws:SourceIp", "10.0.0.1"), ("s3:prefix", "ann/"), ("aws:SecureTransport", "false"), ("aws:CurrentTime", "2026-12-24T00:00:00Z")] }
+    let deny = std.bytes.of_str("{\"Version\":\"2012-10-17\",\"Statement\":{\"Effect\":\"Deny\",\"Action\":\"*\",\"Resource\":\"*\"}}")
+    let doc = base.copy_of(d)
+    let memo = auth.Memo.new()
+    let yes = auth.allow(mut memo, person([doc.clone()]), ask)
+    if yes { assert auth.check_user_policy(d).is_none() && text.contains("llow") || text.contains("\\u") }
+    assert !auth.allow(mut memo, person([doc.clone(), deny.clone()]), ask)
+    let b = plain_bucket()
+    b.settings.push(("policy", doc.clone()))
+    let nobody = base.Identity.nobody()
+    let open = auth.allow(mut memo, nobody, auth.Ask { settings: .Some(b.clone()), action: ask.action.clone(), bucket: ask.bucket.clone(), key: ask.key.clone(), context: ask.context.clone() })
+    if auth.check_policy(d, "box").is_none() {
+        // A stranger who gets in without a condition means that the policy is public.
+        if open && !text.contains("ondition") && !text.contains("\\u") { assert auth.is_public(d) }
+    }
+}
+
+priv fn words(d: [u8]) {
+    let t = std.text.from_utf8_lossy(d)
+    if s3.parse_date(t) is .Some(ms) { let _ = s3.http_date(ms) }
+    if bucket.parse_time(t) is .Some(ms) { let _ = bucket.iso(ms) }
+    if bucket.parse_http_date(t) is .Some(ms) { assert bucket.parse_http_date(bucket.http_date(ms)) == .Some(ms / 1000 * 1000) }
+    for size in [0u64, 1, 10, std.u64.MAX] { if s3.range(t, size) is .Part { from, len } { assert len > 0 && from < size && len <= size - from } }
+    if bucket.from_token(t) is .Some(k) { assert bucket.from_token(bucket.to_token(k)) == .Some(k) }
+    if web.parse_ip(t) is .Some(ip) { let _ = wire.is_private(ip); let _ = web.plain(ip) }
+    let _ = try wire.place_of(t)
+    let _ = notify.read_arn(t)
+    if replicate.read_mark(t) is .Some(m) { assert replicate.read_mark(m.text()) == .Some(m) }
+    if (try control.read_ticket(t)).ok() is .Some(k) { assert (try control.read_ticket(k.text())).ok() is .Some(k2) && k2 == k }
+    let _ = migrate.bad_url(t)
+    let _ = try migrate.tags_of(t)
+    let _ = try auth.split_query(t)
+    let args: Vec<str> = t.split("\n")
+    let _ = try server.parse(args, 4)
+}
+
+/// What another S3 server says while s0 moves data from it.
+priv fn answers(d: [u8]) {
+    let _ = try migrate.read_page(d)
+    let _ = try migrate.read_buckets(d)
+    let _ = try migrate.read_tags(d)
+    let _ = try migrate.read_hidden(d)
+    let headers: Vec<(str, str)> = [("etag", "\"x\""), ("last-modified", "Thu, 24 Dec 2026 00:00:00 GMT"), ("content-length", "5")]
+    for line0 in std.text.from_utf8_lossy(d).split("\n") {
+        let line = line0.clone()
+        let at = line.find(":") ?? (continue)
+        let name = std.text.ascii_lower_str(line[..at].clone()).clone()
+        headers.retain { h => h.0 != name }
+        headers.push((move name, line[at + 1..].clone()))
+    }
+    let r = base.HttpReply { status: 200, headers: move headers, body: base.copy_of(d) }
+    let _ = migrate.refusal(r)
+    let _ = try migrate.read_object(r)
+}
+
+priv fn ring() -> crypt.Ring {
+    provide { base.Outbound = fake.Outbound.Down } {
+        crypt.load("s0-keys 1\ns0 1 raw AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\npay 2 raw AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\n", .None) ?? crypt.Ring.none()
+    }
+}
+priv fn no_head() -> base.Head { base.Head { method: "GET", path: "/", query: "", headers: [], length: .None, peer: "", tls: true } }
+
+/// Envelopes, sealed documents, the key file and the documents of users.
+priv fn sealed(d: [u8]) {
+    provide { base.Outbound = fake.Outbound.Down } { let _: Option<crypt.Ring> = try crypt.load(std.text.from_utf8_lossy(d), .Some(crypt.Vault { url: "https://v", token: "t" })) }
+    let r = ring()
+    let _ = crypt.headers(d)
+    let _ = crypt.plain_etag(d)
+    let _ = crypt.stored_size(d, 100)
+    let _ = crypt.open(r, d, no_head(), 100, 0, 100)
+    let _ = crypt.open_part(r, d[..d.len() / 2], d[d.len() / 2..], no_head(), 100, 0, 100)
+    let seed: [u8; 32] = [3; 32]
+    let good = crypt.seal_doc(r, "user", "ann", b"secret text", seed)
+    let bad = good.clone()
+    let i: u64 = 0
+    while i + 1 < d.len() { let n = bad.len(); bad[d[i].to_u64() % n] = d[i + 1]; i += 2 }
+    // Only the first bytes may turn it into a plain document, which then holds no secret text.
+    if crypt.open_doc(r, "user", "ann", bad) is .Ok(x) { assert bad == good || x == bad && !holds(x, "secret text") }
+    assert crypt.open_doc(r, "user", "bob", good).is_err()
+    let _ = notify.open(r, "n", d)
+    if (try auth.User.decode(d)).ok() is .Some(x) { assert x.encode() == base.copy_of(d) }
+    if (try auth.Key.decode(d)).ok() is .Some(x) { assert x.encode() == base.copy_of(d) }
+    if (try auth.Group.decode(d)).ok() is .Some(x) { assert x.encode() == base.copy_of(d) }
+    if (try auth.Policy.decode(d)).ok() is .Some(x) { assert x.encode() == base.copy_of(d) }
+    if (try auth.Session.decode(d)).ok() is .Some(x) { assert x.encode() == base.copy_of(d) }
+    let _ = try server.Label.decode(d)
+    let _ = try server.Saved.decode(d)
+    let _ = try migrate.Saved.decode(d)
+}
+
+pub fn texts(d: [u8]) {
+    if d.len() < 3 { return }
+    let rest = d[1..]
+    match d[0] {
+        'x' => xml_doc(rest),
+        's' => setting(rest),
+        'p' => policy(rest),
+        'w' => words(rest),
+        'a' => answers(rest),
+        'c' => sealed(rest),
+        _ => {}
+    }
+}
