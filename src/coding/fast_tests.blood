@@ -356,3 +356,92 @@ test "one stream, and no streams" {
     assert h.finish()[0] == std.crypto.md5(b"abc")
     assert Md5Many.new(0).finish().len() == 0
 }
+
+/// A pool of upload streams: they open, take pieces, end or break off, in random order.
+@derive(Copy, Show) priv struct Pool { seed: u64, steps: u64, limit: u64 }
+
+/// Digests of every ended stream, in order of ending, and whether the limit always held.
+priv fn pool_run(x: Pool, mistake: bool) -> (Seen, bool) {
+    let h = Md5Many.with_limit(x.limit)
+    let r = noise(x.seed, x.steps * 4)
+    let open: Vec<u64> = []
+    let digests: Vec<u8> = []
+    let held_ok = true
+    for i in 0..x.steps {
+        let op = r[i * 4].to_u64() % 10
+        if open.is_empty() || op < 2 {
+            open.push(h.start())
+        } else {
+            let j = r[i * 4 + 1].to_u64() % open.len()
+            let lane = open[j]
+            if op < 8 {
+                // Mostly small pieces, now and then up to 300 KiB.
+                let big = r[i * 4 + 2] < 20
+                let n = if big { r[i * 4 + 3].to_u64() * 1200 } else { r[i * 4 + 3].to_u64() * 7 }
+                let d = noise(x.seed ^ (lane * 1000003 + h.lanes[lane].total), n)
+                // Planted: the first byte of every big piece is lost.
+                h.update(lane, if mistake && big && n > 0 { d[1..n] } else { d[0..n] })
+                if h.held() > x.limit && h.held() >= 64 * open.len() { held_ok = false }
+            } else if op < 9 {
+                digests.push_bytes(h.end(lane))
+                let _ = open.swap_remove(j) ?? 0
+            } else {
+                h.drop(lane)
+                let _ = open.swap_remove(j) ?? 0
+            }
+        }
+    }
+    for lane in open { digests.push_bytes(h.end(lane)) }
+    (seen(digests), held_ok)
+}
+
+/// The same run with one `Md5` per stream.
+priv fn pool_slow(x: Pool) -> (Seen, bool) {
+    let r = noise(x.seed, x.steps * 4)
+    let places: Vec<Option<Md5>> = []
+    let sizes: Vec<u64> = []
+    let free: Vec<u64> = []
+    let open: Vec<u64> = []
+    let digests: Vec<u8> = []
+    for i in 0..x.steps {
+        let op = r[i * 4].to_u64() % 10
+        if open.is_empty() || op < 2 {
+            let lane = if (try free.pop()).ok() is .Some(f) { f } else { places.push(.None); sizes.push(0); places.len() - 1 }
+            places[lane] = .Some(Md5.new())
+            sizes[lane] = 0
+            open.push(lane)
+        } else {
+            let j = r[i * 4 + 1].to_u64() % open.len()
+            let lane = open[j]
+            if op < 8 {
+                let big = r[i * 4 + 2] < 20
+                let n = if big { r[i * 4 + 3].to_u64() * 1200 } else { r[i * 4 + 3].to_u64() * 7 }
+                let d = noise(x.seed ^ (lane * 1000003 + sizes[lane]), n)
+                if places[lane] is .Some(m) {
+                    let m2 = m
+                    m2.update(d)
+                    places[lane] = .Some(m2)
+                }
+                sizes[lane] += n
+            } else {
+                if op < 9 { if places[lane] is .Some(m) { digests.push_bytes(m.finish()) } }
+                places[lane] = .None
+                free.push(lane)
+                let _ = open.swap_remove(j) ?? 0
+            }
+        }
+    }
+    for lane in open { if places[lane] is .Some(m) { digests.push_bytes(m.finish()) } }
+    (seen(digests), true)
+}
+
+priv fn pool_agrees(mistake: bool) -> verify.Proof<()> {
+    verify.check_compare<Pool, (Seen, bool)>(.{ name: "md5pool", seed: 20, trials: 40 },
+        { mut t => Pool { seed: t.uint_span(0, 100000), steps: t.uint_span(1, 300), limit: if t.bool() { t.uint_span(64, 5000) } else { 4194304 } } },
+        { x => pool_run(x, mistake) }, { x => pool_slow(x) })
+}
+
+test "a pool of streams that start, end and break off agrees with one MD5 each, and stays under its limit" {
+    pool_agrees(false).assert_ok()
+    verify.breaks("lost first byte", pool_agrees(true), .{}).assert_caught()
+}
