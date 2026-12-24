@@ -53,6 +53,7 @@ pub struct Web {
     date_s: u64
     sweep: u64
     sweep_from: u64
+    next_out: u64
     left: u64
 }
 
@@ -61,7 +62,7 @@ pub fn Web.new(move cfg: Config) -> Web fails { std.Malformed } {
     for p in cfg.proxies { trusted.push(parse_net(p)?) }
     cfg.max_conns = std.num.clamp(cfg.max_conns, 1, CONNS_MAX)
     Web { cfg: move cfg, trusted: move trusted, listener: -1, conns: [], free: [], noted: [], scratch: std.bytes.Bytes.new(),
-        date: http.date_header(std.time.Timestamp { ns: 0 }), date_s: 0, sweep: 0, sweep_from: 0, left: 0 }
+        date: http.date_header(std.time.Timestamp { ns: 0 }), date_s: 0, sweep: 0, sweep_from: 0, next_out: 0, left: 0 }
 }
 
 priv fn words(ip: std.sys.IpAddr) -> (u64, u64, bool) {
@@ -222,11 +223,18 @@ pub fn Web.adopt(mut w: Web, mut poll: std.sys.Poller, fd: i32, now: base.Now, m
     if up is .Err(_) { w.conns[i].flow.cut(); w.turn(mut poll, i, mut out) }
 }
 
+/// Ends an idle connection, or one whose request has not fully come. It goes around, so that a new one is the last to be hit.
 priv fn Web.make_room(mut w: Web, mut poll: std.sys.Poller, mut out: base.Out) -> bool needs { std.sys.Net, std.sys.Poll } {
     let n = w.conns.len()
-    for k in 0..std.num.min(n, 256) {
-        let i = (w.sweep + k) % n
-        if w.conns[i].fd >= 0 && w.conns[i].flow.idle() { w.conns[i].flow.cut(); w.turn(mut poll, i, mut out); return true }
+    for idle in [true, false] {
+        for k in 0..n {
+            let i = (w.next_out + k) % n
+            if w.conns[i].fd < 0 || !(if idle { w.conns[i].flow.idle() } else { w.conns[i].flow.unasked() }) { continue }
+            w.next_out = i + 1
+            w.conns[i].flow.cut()
+            w.turn(mut poll, i, mut out)
+            return true
+        }
     }
     false
 }

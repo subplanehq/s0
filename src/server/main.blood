@@ -19,7 +19,7 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, web.Peers.Live, disk.Volume, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS), http.ClientFetch(notify.CLIENT), notify.Outbound.Live } {
+        provide { std.tasks.PoolTasks, web.Peers.Live, disk.Volume, Limits, http.DnsLookup, http.HostLookup.Cached(notify.NAMES_NS), http.ClientFetch(notify.CLIENT), notify.Outbound.Live } {
             let s = parse(args[1..], std.tasks.Tasks.width())?
             check_port(s.listen)?
             let ring = open_keys(s)?
@@ -122,7 +122,7 @@ priv fn seed_of_life() -> u64 needs { std.sys.Random } fails { std.os.Errno } { 
 
 priv fn without(b: Bad) -> str { "s0: can't use ${b.path}: ${b.why}. If other data folders work, this machine goes on without it" }
 
-priv fn live_on_disks(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, mut bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, std.os.Libc, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn live_on_disks(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, mut bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, Limits, std.os.Libc, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let lost = s.lost.clone()
     for b in bad { lost.push(b.path.clone()) }
     let t = Settings { data: s.data.filter({ d => !bad.any({ b => b.path == d }) }), lost: move lost, ..s.clone() }
@@ -139,7 +139,7 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatc
     }
 }
 
-priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, std.os.Libc, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, Limits, std.os.Libc, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let start = begin(s, bad)?
     let .Again { node, seed, dirs, disks, blank, saved, vote } = start else { fail BadSetting { why: "the data folders changed while s0 started" } }
     if control.may_run(saved.state, RELEASE, control.LEVEL) is .Some(why) { fail BadSetting { why } }
@@ -321,7 +321,8 @@ priv enum Seat {
 }
 priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
-fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
+fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring, signals: std.sys.SignalWatcher) -> Option<u8> needs { Limits, std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore, base.Outbound } fails { std.sys.IoError } {
+    let conns = conns_for(raise_files(), s.gates)
     let count = seats.count()
     let jobs = std.sync.Channel.new<Seat>(count + 1)
     defer std.sync.Channel.release(move jobs)
@@ -329,7 +330,7 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
     let made: Result<(), std.sys.IoError> = try {
         for i in 0..s.gates {
             let poll = open_poll(mut wakers)?
-            let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true, proxies: s.proxies.clone() })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
+            let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true, max_conns: conns, proxies: s.proxies.clone() })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
             let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.sys.io(.Invalid, "random numbers") }
             let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(seats.node, i.to_u32(), s.domain, seed, ring.clone(), if cluster is .Some(x) { .Some(x.0.clone()) } else { .None }, if cluster is .Some(x) { x.1.root.clone() } else { .None }) })
         }
