@@ -5,7 +5,7 @@ The list from [README §6](../README.md#6-failures-the-design-must-handle). "Sim
 | Area | Failure | Simulator | Elsewhere |
 |---|---|---|---|
 | Machines | Crash and restart, one or all at once | Yes | `raft`, `wal`, `disk` |
-| | Lost for good | Yes, at the end of each run | `control`, `repair`, `blob` |
+| | Lost for good | Yes, during a run and at its end | `control`, `repair`, `blob` |
 | | Frozen for seconds, then goes on | Yes, leaders most often | |
 | | Paused for minutes | No, 6 s at most | |
 | | Slow, not dead | Disks that take up to 1.5 s, and slow links | `blob` |
@@ -25,11 +25,12 @@ The list from [README §6](../README.md#6-failures-the-design-must-handle). "Sim
 | Clients | Connection breaks, retry elsewhere with the same ID | Yes | `s3` |
 | | Gives up after some seconds | Yes | `s3` |
 | | Wrong checksum or length, hostile input | No | `web`, `s3`, `auth` |
-| Operators | Joining, leaving, voter changes, growth, replaced disks | No, waits for `control` in the simulator | `control`, `place`, `raft` |
+| Operators | Joining, leaving, voter changes, growth from 1 to 3 machines and up to 8, swapped disks | Yes, while other failures happen | `control`, `place`, `raft` |
 | | Two machines with one identity | No | `wire` |
 | | Old log disk returned | A log that lost its last writes | `raft`, `wal` |
 | | Mixed versions, rollback | No | Refusals and the order of an upgrade: `wire`, `control` |
 | Combinations | Failures during failover and retries | Yes | |
-| | Failures during repair | By chance, not aimed at | `repair` |
-| | Failures during compaction, a voter change or an upgrade | No | |
-| Metadata | Every log disk lost at once | No, waits for `restore` in the simulator | |
+| | Failures during repair | Yes, while a lost machine or disk is rebuilt | `repair` |
+| | Failures during compaction or a voter change | Yes | `meta`, `raft` |
+| | Failures during an upgrade | No | |
+| Metadata | Every log disk lost at once | No | |

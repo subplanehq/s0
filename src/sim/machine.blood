@@ -1,24 +1,39 @@
-/// One machine: the real log, Raft, metadata, blob, disk and S3 parts, and mail among them.
+/// One machine, started the way the server starts: from its folders, with `server`'s own crews, `control` and all.
+/// Only what does I/O differs: the threads and sockets of `server.main` aren't here, and `Rack` has the disks.
 namespace sim
 
 /// Small, so that segments fill up, are cleaned and are reused within a run.
 priv const WAL_SEGMENT: u64 = 16384
 priv const DISK_SIZE: disk.Config = disk.Config { capacity: 25165824, segment: 65536, large: 16384 }
+priv const RELEASE: str = "1.0.0"
 
-/// The parts of a machine that is up. All of it is gone after a crash.
+/// What runs on a member of the cluster. All of it is gone after a crash.
 pub struct Parts {
-    pub wal: wal.Wal
-    pub raft: raft.Raft
-    pub meta: meta.Meta
-    pub blob: blob.Blob
-    pub s3: s3.S3
-    pub repair: repair.Repair
-    pub keeper: Keeper
+    /// None or one: only a voter has a log.
+    pub wal: Vec<wal.Wal>
+    pub store: server.DiskStore<meta.Meta>
+    pub gate: server.Gateway
+    /// It started with doubt about its log.
+    pub doubt: bool
+    pub last: base.LogPos
 }
 
+/// A machine that has started is part of the cluster, or asks to be.
+pub enum Life { Member { p: Parts, dirs: Vec<str>, disks: Vec<u32>, state: base.Cluster }, Asks { c: control.Control } }
+
 pub struct Machine {
+    /// Its number in the cluster is always its place in the list.
     pub node: u32
     pub parts: Option<Parts>
+    /// Asks a cluster to take this machine in. Then there are no `parts` yet.
+    pub asker: Option<control.Control>
+    /// The secret of the token it joins with.
+    pub secret: Vec<u8>
+    /// The folders in use, and the number of the disk in each.
+    pub dirs: Vec<str>
+    pub disks: Vec<u32>
+    /// The newest cluster state it has saved.
+    pub state: base.Cluster
     /// Counts the starts. What was scheduled for an earlier life is dropped.
     pub life: u64
     /// What its clock shows too much or too little, in milliseconds.
@@ -33,74 +48,138 @@ pub struct Machine {
     /// Those are scheduled already.
     pub busy: Vec<bool>
 }
+pub fn Machine.new(node: u32, disks: u64, skew: i64) -> Machine {
+    Machine { node, parts: .None, asker: .None, secret: [], dirs: [], disks: [], state: base.Cluster.empty(), life: 0, skew, frozen: 0, lost: false, log_mail: [], disk_mail: [[] for _ in 0..disks], busy: [false for _ in 0..disks + 1] }
+}
+pub fn Machine.up(m: Machine) -> bool { m.parts.is_some() || m.asker.is_some() }
+/// Clients get in.
+pub fn Machine.open(m: Machine) -> bool { if m.parts is .Some(p) { server.Crew.ready(p.store) } else { false } }
 
+/// What a machine needs to start. `expect` names the machines that make the cluster together with machine 0.
+pub struct Boot { pub node: u32, pub disks: u64, pub expect: Vec<str>, pub secret: Vec<u8>, pub seed: u64, pub docs: Vec<base.Change>, pub flaw: raft.Flaw, pub brisk: bool }
 
-pub fn disk_id(node: u32, i: u64) -> u32 { node * 100 + i.to_u32() }
-priv fn dir(i: u64, what: str) -> str { "/d$i/$what" }
-priv fn dir_of(disk: u32, what: str) -> str { dir((disk % 100).to_u64(), what) }
+priv fn folders(n: u64) -> Vec<str> { ["/d$i" for i in 0..n] }
+priv fn describe(b: Boot, seed: [u8]) -> base.Node {
+    base.Node { id: 0, name: "m${b.node}", addr: "m${b.node}:7000", key: std.crypto.sha256(seed).to_vec(), zone: "", release: RELEASE, state: .Waiting }
+}
+priv fn looks(b: Boot) -> Vec<server.Look> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<server.Look> = []
+    for d in folders(b.disks) { std.sys.Fs.make_dir_all(d)?; all.push(server.look(d)?) }
+    all
+}
 
-/// What a machine needs to start.
-pub struct Boot { pub node: u32, pub disks: u64, pub voter: base.Voter, pub first: Option<base.Found>, pub seed: u64, pub plan: Vec<base.ClusterOp>, pub docs: Vec<base.Change>, pub flaw: raft.Flaw }
-
-/// Starts a machine from its disks. `Rack` has to be turned to it.
-pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Parts needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs } {
-    for i in 0..b.disks { for d in ["log", "note", "shards"] { std.sys.Fs.make_dir_all(dir(i, d))? } }
+/// Starts a machine from its disks, like `begin` and `live_on_disks` in `server.main`. `Rack` has to be turned to it.
+pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs, server.BadSetting, std.os.Errno } {
+    let seen = looks(b)?
+    let start = server.judge(seen, [])?
+    let .Fresh { .. } = start else { return wake(b, start, mut cells)? }
+    let (id, seed) = server.identity(seen, std.sys.Random.bytes(48)?)
+    if b.node > 0 {
+        let disks = server.settle_in(seen, [], seed.clone(), base.NO_NODE, std.sys.Random.bytes(8 * b.disks)?)?
+        for d in mut disks { d.size = DISK_SIZE.capacity }
+        let c = control.Control.new(base.at(base.NO_NODE, .Control), base.Cluster.empty(), b.seed)
+        c.join(control.Wish { secret: b.secret.clone(), node: describe(b, seed), disks: move disks })
+        return .Asks { c: move c }
+    }
+    let disks = server.settle_in(seen, id, seed.clone(), 0, std.sys.Random.bytes(8 * b.disks)?)?
+    for d in mut disks { d.size = DISK_SIZE.capacity }
+    let (_, voter) = control.found(id, describe(b, seed), disks)
     let state = base.Cluster.empty()
-    if std.sys.Fs.exists("/state")? { state = base.decode<base.Cluster>(std.sys.Fs.read("/state")?) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "/state"), _ => ? } }
-    let log = dir_of(b.voter.log_disk, "log")
-    let note = dir_of(b.voter.note_disk, "note")
-    let (w, found) = wal.open_sized(log, note, WAL_SEGMENT)?
-    if b.first is .Some(f) && found.hard.term == 0 && found.entries.is_empty() {
-        let _ = w.save([.Save { hard: f.hard, cut: .None, entries: f.entries.clone(), doubt: false }])
-        let (w2, found2) = wal.open_sized(log, note, WAL_SEGMENT)?
-        w = move w2
-        found = move found2
-    }
-    let r = raft.Raft.new(b.voter, found, state, b.seed)
-    r.flaw = b.flaw
-    if b.flaw == .IgnoreDoubt { r.doubt = false; r.doubt_done = false }
-    for i in 0..b.disks { cells.push_linear(disk.Cell.of(disk.open_with(dir(i, "shards"), disk_id(b.node, i), DISK_SIZE)?)) }
-    let gate = s3.S3.new(base.at(b.node, .S3), auth.Directory.empty(), crypt.Ring.none(), b.seed)
-    Parts {
-        wal: move w, raft: move r, meta: meta.Meta.new(base.at(b.node, .Meta), b.seed), blob: blob.Blob.new(base.at(b.node, .Blob), state.clone(), b.seed), s3: move gate, repair: repair.Repair.new(base.at(b.node, .Repair), state.clone(), b.seed),
-        keeper: Keeper.new(b.node, state, b.plan.clone(), b.docs.clone()),
-    }
+    state.voters = [voter]
+    let saved = server.Saved.of(state)
+    for d in folders(b.disks) { server.put_state(d, saved)? }
+    let vote = server.Vote { voter, log: voter.log_disk.to_u64() - 1, note: voter.note_disk.to_u64() - 1, blank: true, lost: false }
+    wake(b, .Again { node: 0, seed: move seed, dirs: folders(b.disks), blank: [], disks: [(i + 1).to_u32() for i in 0..b.disks], saved: move saved, vote: .Some(vote) }, mut cells)?
 }
 
-/// Hands one message to its actor. False if no actor here plays that role.
-pub fn Parts.hand(mut p: Parts, now: base.Now, move m: base.Mail, mut out: base.Out) -> bool {
-    match m.to.role {
-        .Meta => base.Actor.on_mail(mut p.meta, now, move m, mut out),
-        .Log => base.Actor.on_mail(mut p.raft, now, move m, mut out),
-        .Blob => base.Actor.on_mail(mut p.blob, now, move m, mut out),
-        .S3 => base.Actor.on_mail(mut p.s3, now, move m, mut out),
-        .Repair => base.Actor.on_mail(mut p.repair, now, move m, mut out),
-        .Control => base.Actor.on_mail(mut p.keeper, now, move m, mut out),
-        _ => return false,
+/// The cluster has let this machine in.
+pub fn enter(b: Boot, state: base.Cluster, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs, server.BadSetting, std.os.Errno } {
+    let saved = server.Saved.of(state)
+    server.belong(folders(b.disks), b.node, saved)?
+    let ids: Vec<u32> = []
+    let seed: Vec<u8> = []
+    for l in looks(b)? { if l.label is .Some(x) { ids.push(x.disk); seed = x.seed.clone() } }
+    let vote: Option<server.Vote> = .None
+    if control.voter_on(state, b.node) is .Some(v) {
+        let (log, note) = (std.num.min(0u64, 0), 0u64)
+        for i in 0..ids.len() { if ids[i] == v.log_disk { log = i }; if ids[i] == v.note_disk { note = i } }
+        vote = .Some(server.Vote { voter: v, log, note, blank: true, lost: false })
     }
-    true
+    wake(b, .Again { node: b.node, seed: move seed, dirs: folders(b.disks), blank: [], disks: move ids, saved: move saved, vote }, mut cells)?
 }
 
-pub fn Parts.tick(mut p: Parts, node: u32, now: base.Now) -> Vec<base.Mail> {
+priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs, server.BadSetting, std.os.Errno } {
+    let .Again { node, seed, dirs, disks, blank, saved, vote } = start else { fail server.BadSetting { why: "nothing to start from" } }
+    if control.may_run(saved.state, RELEASE, control.LEVEL) is .Some(why) { fail server.BadSetting { why } }
+    let offers: Vec<base.Disk> = []
+    for d in blank {
+        let .Some(like) = server.look(dirs[0])?.label else { fail server.BadSetting { why: "${dirs[0]} has lost its label" } }
+        let x = server.new_disk(server.look(d)?, like, std.sys.Random.bytes(8)?)?
+        x.size = DISK_SIZE.capacity
+        offers.push(move x)
+    }
+    let lost: Option<base.Voter> = .None
+    if vote is .Some(v) {
+        if v.blank { server.become_voter(dirs, v)? } else if v.lost { server.lose_log(dirs, v)?; lost = .Some(v.voter) } else { server.own_log(dirs, v)? }
+    }
+    let shut = lost.is_some() || saved.sealed()
+    for i in 0..disks.len() { cells.push_linear(disk.Cell.of(disk.open_with("${dirs[i]}/shards", disks[i], DISK_SIZE)?)) }
+    server.make_ready(dirs)?
+
+    let c = control.Control.resume(base.at(node, .Control), saved.state.clone(), saved.at, b.seed)
+    c.mix(std.sys.Random.bytes(32)?)
+    c.release = RELEASE
+    c.seal = saved.seal.clone()
+    for d in offers { c.offer(d.clone()) }
+    // Fewer groups than the default, or a run would mostly plan.
+    c.per_disk = 8
+    if saved.state.id.is_empty() {
+        let known: Vec<base.Disk> = []
+        let id: Vec<u8> = []
+        for l in looks(b)? { if l.label is .Some(x) { id = x.cluster.clone(); known.push(base.Disk { id: 0, node: 0, path: l.path.clone(), serial: x.serial.clone(), size: DISK_SIZE.capacity, ssd: true, state: .Up }) } }
+        let (ops, _) = control.found(id, describe(b, seed), known)
+        c.create(move ops, b.expect.clone())
+    } else { c.here(describe(b, seed)) }
+    if lost is .Some(v) { c.log_lost(v) }
+    let logs = Vec.new<wal.Wal>()
+    let r: Option<raft.Raft> = .None
+    let (doubt, last) = (false, server.NOWHERE)
+    if vote is .Some(v) {
+        let (w, found) = wal.open_sized("${dirs[v.log]}/log", "${dirs[v.note]}/note", WAL_SEGMENT)?
+        logs.push(move w)
+        let x = raft.Raft.new(v.voter, found, saved.state, b.seed + 1)
+        x.flaw = b.flaw
+        if b.flaw == .IgnoreDoubt { x.doubt = false; x.doubt_done = false }
+        doubt = x.doubt
+        last = x.log.last()
+        if !shut { r = .Some(move x) }
+    }
+    let random: [u8; 32] = [0; 32]
+    let dice = std.sys.Random.bytes(32)?
+    for i in 0..32 { random[i] = dice[i] }
+    let root = server.Root { docs: b.docs.clone(), given: false, notice: "" }
+    let m = meta.Meta.new(base.at(node, .Meta), b.seed + 2)
+    // What takes hours in a real cluster has to happen several times in a few seconds.
+    // `Control` tries a failed load again after 5 s, so a save has to stay for longer than that, as it does in real use.
+    if b.brisk { m.tune = meta.Tune { flush_bytes: 16384, flush_after: 1_500_000, keep_ms: 8000, table_bytes: 2048, pack_bytes: 4096, fresh_runs: 2, level_bytes: 8192 } }
+    let store = server.DiskStore.new(move m, move r, move c, move root, crypt.Ring.none(), random, saved, lost, disks)
+    store.offered = offers.clone()
+    if b.brisk { store.gc.sweep.every = 3_000_000; store.gc.sweep.grace_ms = 4000 }
+    let gate = server.Gateway.new(node, 0, "", std.sys.Random.bytes(32)?, crypt.Ring.none(), .Some(saved.state.clone()), if shut { .Some(b.docs.clone()) } else { .None })
+    .Member { p: Parts { wal: move logs, store: move store, gate: move gate, doubt, last }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
+}
+
+/// Hands one message to its actor.
+pub fn Parts.hand(mut p: Parts, now: base.Now, move m: base.Mail, mut out: base.Out) {
+    // A gateway without metadata has a stand-in for `Meta`, which only its own thread reaches.
+    let own = !(m.to.role is .Meta) || (m.from.node == m.to.node && (m.from.role is .S3))
+    if own && server.Crew.plays(p.gate, m.to) { server.Crew.hand(mut p.gate, now, move m, mut out) }
+    else if server.Crew.plays(p.store, m.to) { server.Crew.hand(mut p.store, now, move m, mut out) }
+}
+pub fn Parts.tick(mut p: Parts, now: base.Now) -> Vec<base.Mail> {
     let all: Vec<base.Mail> = []
-    let o = base.Out.new(base.at(node, .Log))
-    base.Actor.on_time(mut p.raft, now, mut o)
-    all.append_move(move o.mail)
-    o = base.Out.new(base.at(node, .Meta))
-    base.Actor.on_time(mut p.meta, now, mut o)
-    all.append_move(move o.mail)
-    o = base.Out.new(base.at(node, .Blob))
-    base.Actor.on_time(mut p.blob, now, mut o)
-    all.append_move(move o.mail)
-    o = base.Out.new(base.at(node, .Repair))
-    base.Actor.on_time(mut p.repair, now, mut o)
-    all.append_move(move o.mail)
-    o = base.Out.new(base.at(node, .Control))
-    base.Actor.on_time(mut p.keeper, now, mut o)
-    all.append_move(move o.mail)
-    o = base.Out.new(base.at(node, .S3))
-    base.Actor.on_time(mut p.s3, now, mut o)
-    all.append_move(move o.mail)
+    server.Crew.tick(mut p.store, now, mut all)
+    server.Crew.tick(mut p.gate, now, mut all)
     all
 }
 
@@ -108,7 +187,8 @@ pub fn Parts.tick(mut p: Parts, node: u32, now: base.Now) -> Vec<base.Mail> {
 pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
     let reqs: Vec<base.WalReq> = []
     for m in mail { if m.msg is .WalReq { r } { reqs.push(r.clone()) } }
-    let got = p.wal.save(reqs)
+    if p.wal.is_empty() { return [] }
+    let got = p.wal[0].save(reqs)
     let out: Vec<base.Mail> = []
     let i: u64 = 0
     for r in move got { out.push(base.Mail { from: mail[i].to, to: mail[i].from, id: mail[i].id, class: mail[i].class, msg: .WalRsp { r: move r } }); i += 1 }

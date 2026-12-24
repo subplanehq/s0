@@ -16,10 +16,12 @@ pub struct Judge {
     asked: Map<(u64, u64), base.MetaReq>
     pub store: fake.Meta
     pub elections: u64
+    /// Times the metadata was saved outside the log.
+    pub saves: u64
 }
 
 pub fn Judge.new(machines: u64) -> Judge {
-    Judge { truth: [], at: [], told: [0u64 for _ in 0..machines], led: [0u64 for _ in 0..machines], leaders: Map.new(), asked: Map.new(), store: fake.Meta.new(), elections: 0 }
+    Judge { truth: [], at: [], told: [0u64 for _ in 0..machines], led: [0u64 for _ in 0..machines], leaders: Map.new(), asked: Map.new(), store: fake.Meta.new(), elections: 0, saves: 0 }
 }
 pub fn Judge.entries(j: Judge) -> u64 { j.truth.len() }
 
@@ -76,8 +78,9 @@ pub fn Judge.on_log(mut j: Judge, i: u64, e: base.LogEv, wall: u64) -> Option<st
 priv fn replay(mut j: Judge, e: base.Entry, wall: u64) -> Option<str> {
     match e.op {
         .Fence { n } => { let _ = j.store.answer(base.Now { mono: 0, wall }, .Fence { session: n }); return .None }
-        .Apply { req, at_ms, answer, .. } => {
-            let .Some(q) = j.asked.get_cloned((req.session, req.seq)) else { return if req.session == 0 { .None } else { .Some("a change that nobody asked for") } }
+        .Apply { req, pos, at_ms, answer, .. } => {
+            // The metadata's own work uses up a number too.
+            let .Some(q) = j.asked.get_cloned((req.session, req.seq)) else { return if req.session == 0 { j.store.pos = pos; .None } else { .Some("a change that nobody asked for") } }
             let .Commit { change, .. } = q else { return .None }
             let got: base.MetaRsp = base.decode<base.MetaRsp>(answer) catch { std.Malformed { .. } => return .Some("an answer that can't be read") }
             // Whether a lock has ended is judged by another clock than the entry's. A refusal is always right
@@ -86,8 +89,9 @@ priv fn replay(mut j: Judge, e: base.Entry, wall: u64) -> Option<str> {
             let refused = got is .Failed { .. }
             let now = if !locks { at_ms } else if refused { 0 } else { wall }
             let want = j.store.answer(base.Now { mono: 0, wall: now }, .Commit { req, docs: 0, change: change.clone() })
-            if base.encode(got) != base.encode(want) { return .Some("${name_of(change)} was answered with ${say(got)}, not ${say(want)}") }
+            if base.encode(got) != base.encode(want) { return .Some("${name_of(change)} of request ${req.seq} in session ${req.session} was answered with ${say(got)}, not ${say(want)}") }
         }
+        .Edit { .. } => { j.saves += 1 }
         _ => {}
     }
     .None
@@ -97,6 +101,7 @@ pub fn say(r: base.MetaRsp) -> str {
     match r {
         .Done { vid, pos, .. } => "Done $vid at $pos",
         .Failed { fault } => "$fault",
+        .Session { n } => "Session $n",
         _ => "something else",
     }
 }
