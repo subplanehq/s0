@@ -59,12 +59,12 @@ test "the model notices each step in the wrong order" {
 priv fn ask(id: u64, class: base.Class) -> base.Mail { base.Mail { from: base.at(0, .Blob), to: base.at_lane(0, .Disk, 1), id, class, msg: .DiskReq { r: .Stat } } }
 
 /// Leaves only the poller of the first reader in `polls`.
-priv fn open_post(move seats: Seats, polls: std.sync.Channel<std.sys.Poller>) -> Post needs { std.sys.Poll } {
+fn open_post(move seats: Seats, keep: u64, polls: std.sync.Channel<std.sys.Poller>) -> Post needs { std.sys.Poll } {
     let wakers = Vec.new_linear<std.sys.Waker>()
     let _: Result<(), std.sys.IoError> = try {
         for i in 0..seats.count() {
             let poll = open_poll(mut wakers)?
-            if i == seats.reader(0, 0) { let _ = polls.try_send(move poll) } else { std.sys.Poll.close(mut poll)? }
+            if i == keep { let _ = polls.try_send(move poll) } else { std.sys.Poll.close(mut poll)? }
         }
     }
     Post.new(move seats, move wakers)
@@ -98,7 +98,8 @@ test "mail arrives once, in order and in time, however two senders and a sleepin
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
         let seat = seats.reader(0, 0)
         let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
-        let post = open_post(move seats, polls)
+        let reader = seats.reader(0, 0)
+        let post = open_post(move seats, reader, polls)
         let heard = std.sync.Atomic.new(0u64)
         let fine = std.sync.Atomic.new(false)
         std.tasks.parallel_for(3) { i =>
@@ -139,7 +140,8 @@ test "a client's read goes before the background reads that came earlier" {
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
         let seat = seats.reader(0, 0)
         let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
-        let post = open_post(move seats, polls)
+        let reader = seats.reader(0, 0)
+        let post = open_post(move seats, reader, polls)
         for m in [ask(1, .Background), ask(2, .Background), ask(3, .Read)] { post.put(seat, m) }
         let order = std.sync.Mutex.new<Vec<u64>>([])
         std.tasks.parallel_for(2) { i =>
@@ -155,7 +157,8 @@ test "no read waits while a reader of its disk sleeps, and all other mail goes t
     provide { std.sys.Host } {
         let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1, 2], linked: false }
         let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
-        let post = open_post(move seats, polls)
+        let reader = seats.reader(0, 0)
+        let post = open_post(move seats, reader, polls)
         let id: u64 = 0
         for round in 0..200 {
             let free: Vec<bool> = []
@@ -191,5 +194,45 @@ test "no read waits while a reader of its disk sleeps, and all other mail goes t
         }
         std.sync.Channel.release(move polls)
         Post.close(move post)
+    }
+}
+
+test "a new connection goes to a gateway with the fewest, once, and what is left over is closed" {
+    provide { std.sys.Host } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_port: false, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move door)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let caller = std.os.into_raw(move std.sys.Net.accept(door)?)
+        let seats = Seats { node: 0, gates: 3, blobs_at_gates: true, disks: [1], linked: false }
+        let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
+        let reader = seats.reader(0, 0)
+        let post = open_post(move seats, reader, polls)
+        let has: [u64; 3] = [0, 0, 0]
+        let next: i32 = 1_000_000
+        for round in 0..2000u64 {
+            let r = std.hash.mix64(round)
+            let seat = r % 3
+            if r >> 8 & 3 == 0 && has[seat] > 0 { let n = 1 + (r >> 16) % has[seat]; post.leave(seat, n); has[seat] -= n; continue }
+            let least = std.num.min(has[0], std.num.min(has[1], has[2]))
+            next += 1
+            let stays = post.enter(seat, next)
+            assert stays == (has[seat] == least)
+            let came: Vec<(u64, i32)> = if stays { [(seat, next)] } else { [] }
+            for i in 0..3 {
+                let mail: Vec<base.Mail> = []
+                let fds: Vec<i32> = []
+                post.collect_all(i, mut mail, mut fds)
+                for fd in fds { came.push((i, fd)) }
+            }
+            assert came.len() == 1 && came[0].1 == next && has[came[0].0] == least
+            has[came[0].0] += 1
+        }
+        for i in 1..3 { post.leave(i, has[i]) }
+        assert !post.enter(0, caller)
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(client, mut got, 10)? == 0
     }
 }
