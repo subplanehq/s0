@@ -181,6 +181,33 @@ test "a full disk refuses new shards, still frees, and has room again" {
     }
 }
 
+priv fn meta(i: u64, len: u64) -> base.DiskReq {
+    let data = bytes_of(i, len)
+    let head = head_of(i, 0, data)
+    head.blob.id = base.BlobId { session: base.LEADER_SESSION | 1, seq: i }
+    .Put { head, data }
+}
+test "on a full disk the metadata's own shards still find room, large ones too, also after a start" {
+    provide { std.sim.Disk.Quick(), std.sys.SimFs, std.sys.Random.Fixed } {
+        let cfg = Config { capacity: 4194304, segment: 131072, large: 8192, spare: 1048576 }
+        let c = Cell.of(open_with("/d", 1, cfg)?)
+        let n: u64 = 0
+        while one(c, put(n + 1, if n % 2 == 0 { 2000 } else { 9000 })) is .Stored { n += 1 }
+        // Only small holes are left.
+        for i in 0..n { if i % 16 == 1 { assert one(c, .Free { ids: [bid(i + 1)] }) is .Ok } }
+        while one(c, put(n + 1, 9000)) is .Stored { n += 1 }
+        assert one(c, put(n + 1, 262144)) is .Full
+        assert one(c, meta(1, 262144)) is .Stored
+        for i in 0..50 { assert one(c, meta(100 + i, 2000)) is .Stored }
+        Cell.done(move c)
+        c = Cell.of(open_with("/d", 1, cfg)?)
+        assert one(c, put(n + 1, 262144)) is .Full
+        assert one(c, meta(2, 262144)) is .Stored
+        assert audit(c) == .None
+        Cell.done(move c)
+    }
+}
+
 test "a disk that is full for data still takes what the metadata's leader stores" {
     provide { std.sim.Disk.Quick(), std.sys.SimFs, std.sys.Random.Fixed } {
         let cfg = Config { capacity: 8388608, segment: 131072, large: 8192 }

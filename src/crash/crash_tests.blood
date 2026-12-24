@@ -1,0 +1,62 @@
+namespace crash
+
+/// The first thing that went wrong in `n` runs, each with a power cut at another disk write.
+priv fn cut(p: sim.Plan, seed: u64, n: u64, again: bool, all: bool) -> str needs { sim.Rack, Rig, std.sys.Fs, std.sys.Random } {
+    Rig.set(Setup {})
+    let w = sim.run(p, seed)
+    if !w.bad.is_empty() { return w.bad.clone() }
+    let (_, writes) = Rig.count()
+    for i in 0..n {
+        let s = Setup { cut: 1 + writes * i / n, before: i % 2 == 0, pieces: i % 3 != 0, again: if again { 1 + i % 40 } else { 0 }, all }
+        Rig.set(s)
+        let w = sim.run(p, seed)
+        if !w.bad.is_empty() { return "cut ${s.cut}: ${w.bad}" }
+        if Rig.count().0 == 0 { return "cut ${s.cut} never came" }
+    }
+    ""
+}
+
+test "a power cut at any disk write loses nothing confirmed, on one disk and on two" {
+    provide { sim.Rack.Live, Rig.Live, sim.Rack.Rigged, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } {
+        assert cut(shape("one"), 1, 40, false, false) == ""
+        assert cut(shape("two"), 2, 40, false, false) == ""
+    }
+}
+
+test "a second power cut during the start loses nothing, nor does one that hits all three machines" {
+    provide { sim.Rack.Live, Rig.Live, sim.Rack.Rigged, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } {
+        assert cut(shape("two"), 3, 25, true, false) == ""
+        assert cut(shape("three"), 4, 6, false, true) == ""
+    }
+}
+
+test "a power cut finds disks that say too early that something is safe" {
+    provide { sim.Rack.Live, Rig.Live, sim.Rack.Rigged, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } {
+        assert cut(sim.Plan { bug: .Sloppy, ..shape("one") }, 1, 40, false, false) != ""
+    }
+}
+
+test "one bad disk of a machine loses nothing, whatever it does wrong" {
+    provide { sim.Rack.Live, Rig.Live, sim.Rack.Rigged, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } {
+        let hits: u64 = 0
+        for i in 0..FAULTS.len() {
+            for (under, nth) in [("/d0/log/", 60u64), ("/d1/shards/", 40)] {
+                Rig.set(Setup { machine: i % 2, fault: FAULTS[i], under: under.clone(), nth, pieces: false })
+                let w = sim.run(sim.Plan { ill: .Some((i % 2).to_u32()), ..shape("three") }, 5)
+                if Rig.hit() { hits += 1 }
+                assert w.bad.is_empty() || w.state().promise == 0
+            }
+        }
+        assert hits > FAULTS.len()
+    }
+}
+
+test "a disk that never answers again stops nobody" {
+    provide { sim.Rack.Live, Rig.Live, sim.Rack.Rigged, std.sim.Disk.OfRack, std.sys.SimFs, std.sys.Random.OfRack } {
+        Rig.set(Setup {})
+        for d in 0u64..3 {
+            let w = sim.run(sim.Plan { ill: .Some(1), stuck: .Some((d, 20_000)), ..shape("slow") }, 6)
+            assert w.bad.is_empty() && w.count.ok > 600
+        }
+    }
+}

@@ -122,7 +122,7 @@ test "mail arrives once, in order and in time, however two senders and a sleepin
     }
 }
 
-priv fn work(post: Post, seat: u64, polls: std.sync.Channel<std.sys.Poller>) needs { std.sys.Poll, base.Drives, base.LogStore } {
+priv fn work(post: Post, seat: u64, polls: std.sync.Channel<std.sys.Poller>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, base.Drives, base.LogStore } {
     let .Ok(poll) = polls.try_recv() else { return }
     let _ = try run_worker(post, seat, mut poll, .Read { disk: 1 })
     let _ = try std.sys.Poll.close(mut poll)
@@ -234,5 +234,69 @@ test "a new connection goes to a gateway with the fewest, once, and what is left
         Post.close(move post)
         let got = std.bytes.Bytes.new()
         assert std.sys.Net.recv_upto(client, mut got, 10)? == 0
+    }
+}
+
+priv fn write_one(post: Post, seat: u64, polls: std.sync.Channel<std.sys.Poller>) needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, base.Drives, base.LogStore } {
+    let .Ok(poll) = polls.try_recv() else { return }
+    let _ = try run_worker(post, seat, mut poll, .Write { disk: 1, dir: "" })
+    let _ = try std.sys.Poll.close(mut poll)
+}
+priv fn save_twice(post: Post, dirs: [str], x: Saved) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let broken: Vec<(u32, str)> = []
+    let full = false
+    save_state(post, dirs, x, mut broken, mut full)?
+    let since = read_clock().mono
+    save_state(post, dirs, x, mut broken, mut full)?
+    broken.is_empty() && !full && read_clock().mono - since < STATE_US / 2
+}
+
+test "a disk that never answers holds up the cluster state once, for a moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None } {
+        let base_dir = "/tmp/s0-state-${std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)}"
+        let dirs: Vec<str> = ["$base_dir/a", "$base_dir/b"]
+        for d in dirs { std.sys.Fs.make_dir_all(d)? }
+        let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1, 2], linked: false }
+        let writer = seats.writer(0)
+        let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
+        let post = open_post(move seats, writer, polls)
+        let good = std.sync.Atomic.new(false)
+        // Nobody works for the second disk.
+        std.tasks.parallel_for(2) { i =>
+            if i == 1 { write_one(post, writer, polls) } else {
+                good.store((try save_twice(post, dirs, Saved.of(base.Cluster.empty()))).ok() ?? false, .SeqCst)
+                post.store_closed()
+            }
+        }
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+        assert std.sync.Atomic.into_inner(move good)
+        assert std.sys.Fs.exists(std.path.join(dirs[0], "s0.state"))? && !std.sys.Fs.exists(std.path.join(dirs[1], "s0.state"))?
+        std.sys.Fs.remove_tree(base_dir)?
+    }
+}
+
+test "a disk whose writes hang stops to look well, and one without work gets a small write" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Drives.Memory, LogStore.None } {
+        let dir = "/tmp/s0-probe-${std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)}"
+        std.sys.Fs.make_dir_all(dir)?
+        let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }
+        let writer = seats.writer(0)
+        let polls = std.sync.Channel.new<std.sys.Poller>(seats.count())
+        let post = open_post(move seats, writer, polls)
+        let since = PROBE_US
+        let first = post.disk_answers(0, since)
+        post.probe_disk(0, dir)
+        let seen = try std.sys.Fs.exists(std.path.join(dir, "s0.state.new"))
+        post.disk_busy(0, since)
+        let slow = post.disk_answers(0, since + STUCK_US - 1)
+        let hangs = post.disk_stuck(since).is_none() && post.disk_stuck(since + STUCK_US) == .Some(0) && !post.disk_answers(0, since + STUCK_US)
+        post.disk_busy(0, 0)
+        let again = post.disk_answers(0, since + STUCK_US)
+        if polls.try_recv() is .Ok(poll) { let _ = try std.sys.Poll.close(mut poll) }
+        std.sync.Channel.release(move polls)
+        Post.close(move post)
+        std.sys.Fs.remove_tree(dir)?
+        assert first && (seen.ok() ?? false) && slow && hangs && again
     }
 }
