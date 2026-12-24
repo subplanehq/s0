@@ -21,25 +21,40 @@ priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, next:
 
 /// Bytes of uploads that a gateway works on before it looks at its sockets again. Checksums and coding of more than
 /// this would keep small reads waiting.
-priv const TURN: u64 = 1048576
+priv const TURN: u64 = 262144
+/// What a disk's answer to an upload counts as: it lets the next stripe be coded and copied.
+priv const ANSWER: u64 = 65536
 
-/// Pieces of uploads that wait until everything short is done. What follows a piece on its connection waits too.
+/// Work for uploads that waits until everything short is done: pieces of bodies, and what disks answer about them.
+/// What follows a piece on its connection waits too.
 pub struct Late { queue: std.VecDeque<base.Mail>, held: Map<u64, u64> }
 pub fn Late.new() -> Late { Late { queue: std.VecDeque.new(), held: Map.new() } }
 pub fn Late.is_empty(l: Late) -> bool { l.queue.is_empty() }
-pub fn Late.wants(l: Late, m: base.Mail) -> bool { (m.msg is .HttpEv { e }) && ((e is .Body { .. }) || l.held.contains(m.id)) }
+pub fn Late.wants(l: Late, m: base.Mail) -> bool {
+    match m.msg {
+        .HttpEv { e } => (e is .Body { .. }) || l.held.contains(m.id),
+        .DiskRsp { .. } => m.class is .Upload,
+        _ => false,
+    }
+}
 pub fn Late.push(mut l: Late, move m: base.Mail) {
-    l.held.insert(m.id, (l.held.lookup(m.id) ?? 0) + 1)
+    if m.msg is .HttpEv { .. } { l.held.insert(m.id, (l.held.lookup(m.id) ?? 0) + 1) }
     l.queue.push_back(move m)
 }
-/// Moves pieces of up to `room` bytes to `todo`, the oldest first, and says how much room is left. The last may be larger.
+/// Moves work for up to `room` bytes to `todo`, the oldest first, and says how much room is left. The last may be larger.
 pub fn Late.take(mut l: Late, room: u64, mut todo: Vec<base.Mail>) -> u64 {
     let left = room
     while left > 0 {
         let .Some(m) = l.queue.pop_front() else { break }
-        let n = l.held.lookup(m.id) ?? 1
-        if n > 1 { l.held.insert(m.id, n - 1) } else { let _ = l.held.remove(m.id) }
-        if (m.msg is .HttpEv { e }) && (e is .Body { data }) { left -= std.num.min(left, data.len()) }
+        let n: u64 = match m.msg {
+            .HttpEv { e } => {
+                let held = l.held.lookup(m.id) ?? 1
+                if held > 1 { l.held.insert(m.id, held - 1) } else { let _ = l.held.remove(m.id) }
+                if e is .Body { data } { data.len() } else { 0 }
+            }
+            _ => ANSWER,
+        }
+        left -= std.num.min(left, n)
         todo.push(move m)
     }
     left
@@ -66,7 +81,9 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
         }
         let sockets = base.Out.new(http)
         for e in events { if web.Web.owns(w, e.token) { web.Web.ready(mut w, mut poll, e, t, mut sockets) } }
-        p.collect(seat, mut todo)
+        let came: Vec<base.Mail> = []
+        p.collect(seat, mut came)
+        sort_in(c, move came, mut todo, mut late)
         if t.mono >= next {
             next = t.mono + TICK
             web.Web.on_time(mut w, mut poll, t, mut sockets)
