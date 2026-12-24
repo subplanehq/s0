@@ -182,7 +182,7 @@ test "a full disk refuses new shards, still frees, and has room again" {
 }
 
 test "large shards can use what the log had, and the other way round, on the real file system" {
-    provide { std.sys.Host, Volume } {
+    provide { std.sys.Host, std.os.Libc, Volume } {
         let t = std.test.TempDir.with_prefix("s0-share")?
         defer std.test.TempDir.close_quiet(move t)
         let cfg = Config { capacity: 67108864, segment: 1048576, large: 65536 }
@@ -249,7 +249,7 @@ test "a disk that gets slow says so, and says when it is better" {
 }
 
 test "the service answers for its disks, on the real file system" {
-    provide { std.sys.Host, Volume } {
+    provide { std.sys.Host, std.os.Libc, Volume } {
         let t = std.test.TempDir.with_prefix("s0-disk")?
         defer std.test.TempDir.close_quiet(move t)
         let cfg = Config.for_size(268435456)
@@ -272,7 +272,7 @@ test "the service answers for its disks, on the real file system" {
 }
 
 test "a disk finds out how big it is, and opens again" {
-    provide { std.sys.Host, Volume } {
+    provide { std.sys.Host, std.os.Libc, Volume } {
         let t = std.test.TempDir.with_prefix("s0-disk")?
         defer std.test.TempDir.close_quiet(move t)
         let dir = t.join("new")?
@@ -313,7 +313,7 @@ test "a large shard read in pieces, after a free and after damage" {
 }
 
 test "a glance finds nothing or the same bytes as a read, while shards come, go and move" {
-    provide { std.sys.Host, Volume } {
+    provide { std.sys.Host, std.os.Libc, Volume } {
         let t = std.test.TempDir.with_prefix("s0-glance")?
         defer std.test.TempDir.close_quiet(move t)
         let dir = t.join("d")?
@@ -346,7 +346,7 @@ test "a glance finds nothing or the same bytes as a read, while shards come, go 
 }
 
 test "a glance at damaged bytes finds nothing, and leaves the verdict to a read" {
-    provide { std.sys.Host, Volume } {
+    provide { std.sys.Host, std.os.Libc, Volume } {
         let t = std.test.TempDir.with_prefix("s0-glance")?
         defer std.test.TempDir.close_quiet(move t)
         let dir = t.join("d")?
@@ -364,6 +364,45 @@ test "a glance at damaged bytes finds nothing, and leaves the verdict to a read"
                 assert base.Drives.glance(1, ask).is_none()
                 assert base.Drives.read(1, .Stat) is .Stat { s } && s.damaged == n - 1
                 assert base.Drives.read(1, ask) is .Damaged
+            }
+        }
+    }
+}
+
+priv fn cached(n: u64) -> bool needs { base.Drives } { base.Drives.glance(1, .Read { id: bid(n), shard: 0, off: 262144, len: 1 }).is_some() }
+
+test "long reads bring the right bytes past the page cache, and what is read twice stays in it" {
+    provide { std.sys.Host, std.os.Libc, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-straight")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("d")?
+        let size: u64 = 700001
+        provide { Drives.Live([open_with(dir, 1, Config { capacity: 33554432, segment: 1048576, large: 65536 })?]) } {
+            for n in 0..6 {
+                assert all_ok(base.Drives.write(1, [put(n, size)]))
+                let data = bytes_of(n, size)
+                assert base.Drives.read(1, .Read { id: bid(n), shard: 0, off: 0, len: 1 }) is .Data { .. }
+                // Not where the page cache can't be passed by, such as on tmpfs.
+                let straight = !cached(n)
+                for again in [false, true] {
+                    assert base.Drives.read(1, .Read { id: bid(n), shard: 0, off: 131072, len: 262144 }) is .Data { off, data: d } && off == 131072 && d == data[131072..393216]
+                    if straight { assert cached(n) == again }
+                }
+                for k in 0..40 {
+                    let off = mix(n * 100 + k) % size
+                    let len = 1 + mix(n * 100 + k + 50) % (size - off)
+                    assert base.Drives.read(1, .Read { id: bid(n), shard: 0, off, len }) is .Data { off: from, data: d } && from <= off && d == data[from..from + d.len()] && from + d.len() >= off + len
+                }
+            }
+            let path = std.path.join(dir, "large")
+            let all = std.sys.Fs.read(path)?
+            for n in 0..2 {
+                let want = bytes_of(n, 16)
+                let at: u64 = 0
+                while all[at..at + 16] != want { at += base.BLOCK }
+                assert zeros(path, at + 300000, 1)
+                for _ in 0..3 { assert base.Drives.read(1, .Read { id: bid(n), shard: 0, off: 262144, len: 262144 }) is .Damaged }
+                assert base.Drives.read(1, .Read { id: bid(n), shard: 0, off: 0, len: 262144 }) is .Data { .. }
             }
         }
     }

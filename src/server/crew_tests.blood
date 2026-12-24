@@ -117,7 +117,7 @@ test "every role on this machine has exactly one seat" {
 
 test "with disks, no seat is shared by a disk and anything else" {
     let s = Seats { node: 0, gates: 2, blobs_at_gates: true, disks: [7, 9], linked: false }
-    assert s.count() == 15
+    assert s.count() == s.gates + 3 + 2 * (1 + READERS)
     let id = base.BlobId { session: 1, seq: 1 }
     let read = base.DiskReq.Read { id, shard: 0, off: 0, len: 1 }
     let seen: Vec<u64> = [s.store(), s.log()]
@@ -132,6 +132,15 @@ test "with disks, no seat is shared by a disk and anything else" {
     assert s.of(letter(base.at_lane(0, .Blob, 1), read)) == .Some(1)
     assert s.of(letter(base.at_lane(0, .Blob, 2), read)).is_none()
     assert s.of(letter(base.at(0, .Wal), read)) == .Some(s.log())
+}
+
+test "every reader's seat leads back to its disk's first reader, and no other seat does" {
+    for gates in 1..4 { for disks in 0..4 { for linked in [false, true] {
+        let s = Seats { node: 0, gates, blobs_at_gates: true, disks: Vec.filled(disks, 7), linked }
+        let firsts: Vec<Option<u64>> = Vec.filled(s.count() + 2, .None)
+        for i in 0..disks { for j in 0..READERS { firsts[s.reader(i, j)] = .Some(s.reader(i, 0)) } }
+        for seat in 0..firsts.len() { assert s.readers_of(seat) == firsts[seat] }
+    } } }
 }
 
 priv fn stranger(path: str, method: str) -> base.Mail {

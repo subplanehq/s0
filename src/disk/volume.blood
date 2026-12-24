@@ -79,6 +79,43 @@ priv fn direct_flag() -> i32 { if std.os.host_arch_raw() is .Some(a) && a is .Aa
 /// Shorter writes share one sync. One by one past the page cache, uploads of 115 KB were up to 27% slower.
 const DIRECT_MIN: u64 = 131072
 
+/// Past the page cache a long read costs a fifth of the CPU. `kept` is for what is read again and again: that goes
+/// through the page cache, and stays there.
+pub layer std.sys.Fs.Straight(kept: bool): std.sys.Fs needs { std.sys.Fs, Volume, std.os.Libc } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if into.is_empty() && len >= DIRECT_MIN && len % base.BLOCK == 0 && at % base.BLOCK == 0 {
+            let here = kept || read_now(fd, at + len / 2 / base.BLOCK * base.BLOCK, base.BLOCK).is_some()
+            if (if here { read_whole(fd, at, len, 0) } else { read_aligned(fd, at, len) }) is .Some(b) { into = move b; return len }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+priv fn read_aligned(fd: std.os.Fd, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { Volume, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return .None }
+    let raw = fd.borrow().raw_fd()
+    let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok() ?? 0
+    if (try Volume.fcntl(raw, SET_FLAGS, flags | direct_flag())).ok().is_none() { return .None }
+    let b = read_whole(fd, at, len, base.BLOCK)
+    let _ = (try Volume.fcntl(raw, SET_FLAGS, flags)).ok()
+    b
+}
+/// With one system call, where `Fs.read_at` makes one for every 64 KiB.
+priv fn read_whole(fd: std.os.Fd, at: u64, len: u64, align: u64) -> Option<std.bytes.Bytes> needs { Volume, std.os.Libc } {
+    let b = std.bytes.Bytes.with_capacity(len + align)
+    let skip: u64 = 0
+    if align > 0 {
+        b.push_byte(0)
+        let front = b.slice_mut(0, 1)
+        let addr = Volume.copy(mut front, [], 0)
+        skip = up(addr, align) - addr
+        b.resize(skip, 0)
+    }
+    if (try b.read_at(fd.borrow().raw_fd(), at, len)).ok() != .Some(len) { return .None }
+    b.consume(skip)
+    .Some(move b)
+}
+
 /// Through the page cache, a burst of uploads made reads wait for seconds.
 pub layer std.sys.Fs.Direct(move mem: Shared<Mutex<std.bytes.Bytes>>): std.sys.Fs needs { std.sys.Fs, Volume } {
     let big: Shared<Mutex<Set<i32>>> = Shared.new_mutex<Set<i32>>(Set.new())
