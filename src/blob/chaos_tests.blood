@@ -141,13 +141,13 @@ priv fn tell_state(mut w: World, c: base.Cluster) {
     took(mut w, move o.mail)
 }
 
+/// What the disks of `ME` say is believed: they check it in the same process.
 priv fn fall_ill(mut w: World, mut t: std.Tape, m: u32, machines: u32) {
     let left: Vec<u32> = []
     for n in 0..machines { left.push(n) }
     for _ in 0..m {
-        // The blob actor trusts the disks of its own machine: they compare what they read in the same process.
         let n = left.swap_remove(t.pick(left.len())) ?? 0
-        let how: Ill = if w.mistake is .OneMore { .Dead } else { match t.pick(4) { 0 => .Dead, 1 => .Hung, _ => if n == ME.node { .Hung } else { [Ill.Lies, Ill.Cut][t.pick(2)] } } }
+        let how: Ill = if w.mistake is .OneMore { .Dead } else { match t.pick(4) { 0 => .Dead, 1 => .Hung, 2 if n != ME.node => .Lies, 3 if n != ME.node => .Cut, _ => .Hung } }
         w.ill.push((n, how))
         for d in w.a.state.disks {
             if d.node != n { continue }
@@ -164,6 +164,8 @@ priv fn run(mut t: std.Tape, mistake: Mistake) -> (bool, u64) {
     let w = World { a: Blob.new(ME, c.clone(), t.pick(1000)), disks: fake.Disks.new(), net: proof.Chaos.new([0u64, 30, 8][t.pick(3)], [0u64, 20][t.pick(2)]),
         now: base.Now { mono: 1_000_000, wall: 0 }, ill: [], mistake, answers: [], want: Map.new(), stored: [], ok: true, why: "" }
     if mistake is .NoPromise { w.a.state.promise = 0 }
+    // The less the uploads may hold, the smaller their pieces.
+    w.a.hold = [HOLD, 1500000, 100000][t.pick(3)]
     let lost = if mistake is .OneMore { m + 1 } else { t.pick(m.to_u64() + 1).to_u32() }
     let early = t.bool() && !(mistake is .OneMore)
     if early { for _ in 0..t.pick(3) { step(mut w, mut t) }; fall_ill(mut w, mut t, lost, machines) }
@@ -179,6 +181,7 @@ priv fn run(mut t: std.Tape, mistake: Mistake) -> (bool, u64) {
             let at: u64 = 0
             while at < n {
                 let k = std.num.min(1 + t.pick(700000), n - at)
+                for _ in 0..100 { if room(w, u) >= at + k || refused(w, u) { break }; k = std.num.min(k, std.num.max(room(w, u), at + 1) - at); step(mut w, mut t) }
                 send(mut w, u, .Chunk { data: data.slice(at, at + k) })
                 at += k
                 if t.bool() { step(mut w, mut t) }
@@ -219,6 +222,13 @@ priv fn run(mut t: std.Tape, mistake: Mistake) -> (bool, u64) {
     if !w.ok && mistake is .None { let _ = dbg("${w.why}: machines $machines, ill ${std.text.show(w.ill)}") }
     (w.ok, w.stored.len())
 }
+
+priv fn room(w: World, id: u64) -> u64 {
+    let n: u64 = 0
+    for x in w.answers { if x.0 == id && x.1 is .Room { bytes } { n += bytes } }
+    n
+}
+priv fn refused(w: World, id: u64) -> bool { w.answers.any({ x => x.0 == id && x.1 is .Failed { .. } }) }
 
 priv fn load(mut w: World, mut t: std.Tape, id: u64, blob: base.BlobRef, off: u64, len: u64) -> Option<Vec<u8>> {
     w.answers = []

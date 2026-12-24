@@ -12,6 +12,8 @@ pub struct Rescue {
     pub lost: bool
     state: base.Cluster
     run: Option<Restore>
+    /// Until the first look at the clock, which counts from the start of the machine, and not of the server.
+    first: Option<u64>
     due: u64
     sure: base.LogPos
     then: base.LogPos
@@ -23,7 +25,7 @@ pub struct Rescue {
 }
 
 pub fn Rescue.new(me: base.Addr, state: base.Cluster, lost: bool, seed: u64) -> Rescue {
-    Rescue { me, lost, state: state.clone(), run: .None, due: HOUR + std.hash.mix64(seed) % HOUR, sure: NIL, then: NIL, asked: [], last: "", good: 0, bad: 0, flaw: .None }
+    Rescue { me, lost, state: state.clone(), run: .None, first: .Some(HOUR + std.hash.mix64(seed) % HOUR), due: std.u64.MAX, sure: NIL, then: NIL, asked: [], last: "", good: 0, bad: 0, flaw: .None }
 }
 
 pub fn Rescue.confirmed(mut a: Rescue, at: base.LogPos) { if at.index > a.sure.index { a.sure = at } }
@@ -99,17 +101,16 @@ priv fn tell_askers(mut a: Rescue, now: base.Now, mut out: base.Out) {
 
 priv fn wind_up(mut a: Rescue, now: base.Now, mut out: base.Out) {
     if !(a.run is .Some(x) && x.over()) { return }
-    let .Some(r) = a.run.clone() else { return }
-    if !r.dry && (r.phase is .Done) { tell_askers(mut a, now, mut out); return }
-    if r.dry && !a.lost && r.end().index < a.then.index {
-        r.doubts.push("the log goes up to ${a.then.index}, and only ${r.end().index} was found")
-        a.run = .Some(r.clone())
-    }
-    tell_askers(mut a, now, mut out)
+    if a.run is .Some(x) && !x.dry && (x.phase is .Done) { tell_askers(mut a, now, mut out); return }
+    let .Some(r0) = std.mem.take(mut a.run) else { return }
+    let r = move r0
+    if r.dry && !a.lost && r.end().index < a.then.index { r.doubts.push("the log goes up to ${a.then.index}, and only ${r.end().index} was found") }
     a.last = r.report()
+    let good = (r.phase is .Done) && r.doubts.is_empty()
+    a.run = .Some(move r)
+    tell_askers(mut a, now, mut out)
     a.run = .None
     if a.lost { return }
-    let good = (r.phase is .Done) && r.doubts.is_empty()
     if good { a.good += 1 } else { a.bad += 1 }
     a.due = now.mono + if good { WEEK } else { SOONER }
     out.send(base.at(a.me.node, .Observe), 0, .Read, .Stats { stats: [("restore_trials_good", a.good), ("restore_trials_bad", a.bad), ("restore_trial_ok", if good { 1 } else { 0 })] })
@@ -130,6 +131,7 @@ impl base.Actor for Rescue {
     }
 
     fn on_time(mut a: Rescue, now: base.Now, mut out: base.Out) {
+        if std.mem.take(mut a.first) is .Some(wait) { a.due = now.mono + wait }
         if a.run.is_none() && !a.lost && now.mono >= a.due && !a.state.groups.is_empty() {
             if chosen(a) { launch(mut a, true, [], false) } else { a.due = now.mono + HOUR }
         }

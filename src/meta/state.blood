@@ -18,6 +18,8 @@ pub struct Frozen {
     pub mem: Mem
     pub at: base.LogPos
     pub rest: Rest
+    /// The number of the newest answer then.
+    pub answered: u64
     pub settled: Vec<u8>
 }
 
@@ -26,7 +28,7 @@ pub struct Asked { pub a: u64, pub b: u64, pub client: bool }
 pub fn asked(r: base.ReqId) -> Asked {
     if r.client == (0, 0) { Asked { a: r.session, b: r.seq, client: false } } else { Asked { a: r.client.0, b: r.client.1, client: true } }
 }
-@derive(std.Draw, bind.Pack)
+@derive(Eq, std.Draw, bind.Pack)
 pub struct Seen { pub who: Asked, pub session: u64, pub seq: u64, pub at_ms: u64, pub answer: Vec<u8> }
 
 /// May go once every kept checkpoint is at least this new.
@@ -43,7 +45,9 @@ pub struct Session { pub n: u64, pub node: u32, pub lane: u32, pub fenced: bool 
 pub struct Usage { pub bucket: u64, pub objects: u64, pub bytes: u64 }
 
 /// The part of the state in `base.Checkpoint.rest`. `spent` and `kept` are as new as the table list,
-/// everything else is as of the flushed entry. `packs` is empty here, because the checkpoint lists them itself.
+/// everything else is as of the flushed entry. `packs` is empty here, because the checkpoint lists them itself, and so
+/// is `seen`: `Answers` follow. Those forgotten since the flushed entry are missing there and `floors` has them: a
+/// leader that starts from the checkpoint first goes on to the entry that names it.
 @derive(std.Draw, bind.Pack)
 pub struct Rest {
     pub format: u32
@@ -66,7 +70,10 @@ pub struct Rest {
     pub spent: Vec<Spent>
     pub kept: Vec<Kept>
 }
-pub const FORMAT: u32 = 1
+/// 1 has the answers in `seen`. A cluster below level 2 still writes it.
+pub const FORMAT: u32 = 2
+@derive(bind.Pack)
+priv struct Stored { rest: Rest, answers: Vec<u8> }
 
 pub struct State {
     pub at: base.LogPos
@@ -82,11 +89,7 @@ pub struct State {
     pub sessions: Map<u64, Session>
     pub shut: Vec<u64>
     pub floors: Map<u64, u64>
-    /// Oldest first. `seen` has the number of the newest one of each request, and `forgot` that of the one before the first.
-    pub answers: std.VecDeque<Seen>
-    pub seen: Map<Asked, u64>
-    pub forgot: u64
-    pub seen_bytes: u64
+    pub answers: Answers
     pub packs: Map<base.BlobId, base.PackRef>
     pub cluster: base.Cluster
 
@@ -101,9 +104,7 @@ pub struct State {
     pub runs: Vec<(u64, u64)>
     pub spent: std.OrderedMap<base.BlobId, Spent>
     pub kept: Vec<Kept>
-    pub base: Option<Rest>
-    /// The rows of the last flush. The tables have nothing newer for these keys, but their small bodies are in packs, which cost more to read.
-    pub recent: Option<Mem>
+    pub base: Option<(Rest, u64)>
     /// Flushed rows, freed a few at a time: all at once would hold everyone up.
     pub waste: Vec<Mem>
 }
@@ -112,9 +113,9 @@ pub fn State.new() -> State {
     let zero = base.LogPos { term: 0, index: 0 }
     State {
         at: zero, pos: 0, at_ms: 0, docs_ver: 1, opened: 0, buckets: std.BTreeMap.new(), dropped: [], usage: Map.new(), docs: std.BTreeMap.new(),
-        acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), answers: std.VecDeque.new(), seen: Map.new(), forgot: 0,
-        seen_bytes: 0, packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
-        ver: 0, flushed: zero, tables: [], runs: [], recent: .None, waste: [], spent: std.OrderedMap.new(), kept: [], base: .None,
+        acked: (0, 0), sessions: Map.new(), shut: [], floors: Map.new(), answers: Answers.new(),
+        packs: Map.new(), cluster: base.Cluster.empty(), mem: Mem.new(), frozen: .None,
+        ver: 0, flushed: zero, tables: [], runs: [], waste: [], spent: std.OrderedMap.new(), kept: [], base: .None,
     }
 }
 
@@ -125,7 +126,7 @@ pub fn State.fenced(s: State, session: u64) -> bool {
 }
 
 pub fn State.earlier(s: State, r: base.ReqId) -> Option<base.MetaRsp> {
-    if s.seen.get_cloned(asked(r)) is .Some(n) && s.answers.get(n - s.forgot - 1) is .Some(x) {
+    if s.answers.find(asked(r)) is .Some(x) {
         return .Some(try { base.decode<base.MetaRsp>(x.answer)? } catch { std.Malformed { .. } => .Failed { fault: .Unknown } })
     }
     if s.floors.get_view(r.session) is .Some(n) && r.seq <= n { return .Some(base.MetaRsp.Failed { fault: .Unknown }) }
@@ -179,20 +180,11 @@ priv fn shut(mut s: State, generation: u64) {
     if at is .Some(i) { s.shut[i] = upto } else { s.shut.push(upto) }
 }
 
-priv fn keep(mut s: State, move x: Seen) {
-    s.seen_bytes += x.answer.len() + SEEN_COST
-    s.answers.push_back(move x)
-    let n = s.forgot + s.answers.len()
-    if s.answers.back() is .Some(last) { s.seen.insert(last.who, n) }
-}
 priv fn remember(mut s: State, r: base.ReqId, at_ms: u64, answer: Vec<u8>) {
-    keep(mut s, Seen { who: asked(r), session: r.session, seq: r.seq, at_ms, answer: answer.clone() })
+    s.answers.push(Seen { who: asked(r), session: r.session, seq: r.seq, at_ms, answer: answer.clone() })
     for _ in 0..4 {
-        if s.answers.front() is .Some(x) { if x.at_ms + REMEMBER_MS >= at_ms && s.seen_bytes <= REMEMBER_BYTES { return } }
-        let .Some(old) = s.answers.pop_front() else { return }
-        s.forgot += 1
-        s.seen_bytes -= old.answer.len() + SEEN_COST
-        if s.seen.get_cloned(old.who) == .Some(s.forgot) { let _ = s.seen.remove(old.who) }
+        if s.answers.oldest() is .Some(x) { if x.at_ms + REMEMBER_MS >= at_ms && s.answers.bytes <= REMEMBER_BYTES { return } }
+        let .Some(old) = s.answers.pop() else { return }
         if !s.fenced(old.session) && (s.floors.get_cloned(old.session) ?? 0) < old.seq { s.floors.insert(old.session, old.seq) }
     }
 }
@@ -231,7 +223,7 @@ priv fn take(mut s: State, move x: Effect, at: base.LogPos, pos: u64) {
         .Freeze => {
             if s.frozen.is_some() { return }
             let rest = s.rest()
-            s.frozen = .Some(Frozen { mem: std.mem.replace(mut s.mem, Mem.new()), at, rest: move rest, settled: [] })
+            s.frozen = .Some(Frozen { mem: std.mem.replace(mut s.mem, Mem.new()), at, rest: move rest, answered: s.answers.newest, settled: [] })
         }
         .Resolved { upto } => {
             let .Some(f) = std.mem.replace(mut s.frozen, .None) else { return }
@@ -359,8 +351,8 @@ priv fn edit_tables(mut s: State, e: base.Edit) {
         if std.mem.replace(mut s.frozen, .None) is .Some(f0) {
             let f = move f0
             for p in e.packs { f.rest.packs.push(p.clone()) }
-            if std.mem.replace(mut s.recent, .Some(move f.mem)) is .Some(old) { s.waste.push(move old) }
-            s.base = .Some(move f.rest)
+            s.waste.push(move f.mem)
+            s.base = .Some((move f.rest, f.answered))
         }
     }
     s.kept.push(Kept { blob: e.checkpoint, index: s.flushed.index, ver: s.ver, at_ms: s.at_ms })
@@ -371,24 +363,27 @@ priv fn edit_tables(mut s: State, e: base.Edit) {
 pub fn State.sum(s: State, e: base.Edit) -> base.Checkpoint {
     let spent = s.spent.values()
     for t in s.tables { if e.drop.contains(t.blob.id) { spent.push(Spent { blob: t.blob, ver: e.base + 1 }) } }
-    if e.flushed.index > s.flushed.index && s.frozen is .Some(f) { return summed(s, e, f.rest, spent, e.packs) }
-    if s.base is .Some(r) { return summed(s, e, r, spent, []) }
-    summed(s, e, s.rest(), spent, [])
+    if e.flushed.index > s.flushed.index && s.frozen is .Some(f) { return summed(s, e, f.rest, f.answered, spent, e.packs) }
+    if s.base is .Some(b) { return summed(s, e, b.0, b.1, spent, []) }
+    summed(s, e, s.rest(), s.answers.newest, spent, [])
 }
-priv fn summed(s: State, e: base.Edit, r: Rest, spent: Vec<Spent>, new: Vec<base.PackRef>) -> base.Checkpoint {
+priv fn summed(s: State, e: base.Edit, r: Rest, answered: u64, spent: Vec<Spent>, new: Vec<base.PackRef>) -> base.Checkpoint {
     let packs = r.packs.clone()
     for p in new { packs.push(p.clone()) }
     let kept: Vec<base.BlobRef> = []
     for k in s.kept { kept.push(k.blob) }
-    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: r.encoded(spent, s.kept), kept: move kept }
+    let rest = r.encoded(spent, s.kept, s.floors.entries(), s.answers, answered, s.cluster.level >= 2)
+    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: move rest, kept: move kept }
 }
 
-/// `base.encode` of the same with other `spent` and `kept`, and without `packs`. It can hold 16 MiB of answers, so there is no copy.
-priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>) -> Vec<u8> {
+/// `base.encode` of `Stored`, or of a `Rest` in format 1, with these parts instead of its own, and without `packs`.
+priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>, floors: Vec<(u64, u64)>, a: Answers, upto: u64, tight: bool) -> Vec<u8> {
+    let answers = if tight { a.packed(upto) } else { [] }
+    let seen = if tight { [] } else { a.listed(upto) }
     let out: buf<u8> = std.buf.new<u8>()
-    out.reserve(65536 + r.seen.len() * 128)
+    out.reserve(65536 + answers.len() + seen.len() * 128)
     let none: Vec<base.PackRef> = []
-    bind.Pack.pack(r.format, mut out)
+    bind.Pack.pack(if tight { FORMAT } else { 1u32 }, mut out)
     bind.Pack.pack(r.pos, mut out)
     bind.Pack.pack(r.at_ms, mut out)
     bind.Pack.pack(r.docs_ver, mut out)
@@ -400,33 +395,40 @@ priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>) -> Vec<u8> {
     bind.Pack.pack(r.acked, mut out)
     bind.Pack.pack(r.sessions, mut out)
     bind.Pack.pack(r.shut, mut out)
-    bind.Pack.pack(r.floors, mut out)
-    bind.Pack.pack(r.seen, mut out)
+    bind.Pack.pack(floors, mut out)
+    bind.Pack.pack(seen, mut out)
     bind.Pack.pack(none, mut out)
     bind.Pack.pack(r.cluster, mut out)
     bind.Pack.pack(spent, mut out)
     bind.Pack.pack(kept, mut out)
+    if tight { bind.Pack.pack(answers, mut out) }
     bind.derive.vec_from_buf(move out)
 }
 
 pub fn State.rest(s: State) -> Rest {
     let r = Rest {
         format: FORMAT, pos: s.pos, at_ms: s.at_ms, docs_ver: s.docs_ver, opened: s.opened, buckets: [], dropped: s.dropped.clone(), usage: s.usage.values(), docs: [],
-        acked: s.acked, sessions: s.sessions.values(), shut: s.shut.clone(), floors: s.floors.entries(), seen: [], packs: s.packs.values(), cluster: s.cluster.clone(),
+        acked: s.acked, sessions: s.sessions.values(), shut: s.shut.clone(), floors: [], seen: [], packs: s.packs.values(), cluster: s.cluster.clone(),
         spent: s.spent.values(), kept: s.kept.clone(),
     }
     s.buckets.for_each { _, b => r.buckets.push(b.clone()) }
     s.docs.for_each { _, d => r.docs.push(d.clone()) }
-    r.seen.reserve(s.answers.len())
-    for i in 0..s.answers.len() { if s.answers.get(i) is .Some(x) { r.seen.push(x.to_owned()) } }
     r
 }
 
 pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.Malformed } {
-    let r = base.decode<Rest>(c.rest)?
-    r.packs = c.packs.clone()
-    if r.format != FORMAT { fail std.Malformed { at: 0 } }
+    if c.rest.is_empty() { fail std.Malformed { at: 0 } }
     let s = State.new()
+    let r = match c.rest[0] {
+        1 => base.decode<Rest>(c.rest)?,
+        2 => {
+            let Stored { rest, answers } = base.decode<Stored>(c.rest)?
+            s.answers = Answers.load(answers)?
+            rest
+        }
+        _ => fail std.Malformed { at: 0 }
+    }
+    r.packs = c.packs.clone()
     s.at = c.at
     s.pos = r.pos
     s.at_ms = r.at_ms
@@ -440,7 +442,7 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     for x in r.sessions { s.sessions.insert(x.n, x) }
     s.shut = r.shut.clone()
     for f in r.floors { s.floors.insert(f.0, f.1) }
-    for x in r.seen { keep(mut s, x.clone()) }
+    for x in std.mem.take(mut r.seen) { s.answers.push(x.clone()) }
     for p in c.packs { s.packs.insert(p.blob.id, p.clone()) }
     s.cluster = c.cluster.clone()
     s.ver = c.ver
@@ -450,6 +452,7 @@ pub fn State.load(c: base.Checkpoint, blob: base.BlobRef) -> State fails { std.M
     for x in r.spent { s.spent.insert(x.blob.id, x) }
     s.kept = r.kept.clone()
     s.kept.push(Kept { blob, index: c.at.index, ver: c.ver, at_ms: r.at_ms })
-    s.base = .Some(move r)
+    let answered = s.answers.newest
+    s.base = .Some((move r, answered))
     s
 }
