@@ -32,8 +32,16 @@ priv fn plan(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
     out
 }
 
+/// What to read of one part of an encrypted object. Each part has a key of its own.
+priv struct Leg { envelope: Vec<u8>, size: u64, off: u64, len: u64, body: Vec<base.Extent> }
+
 /// An answer in progress.
 priv struct Down {
+    /// The parts still to read, after the one in `fetch`, with what opens them.
+    legs: Vec<Leg>
+    leg: u64
+    envelope: Vec<u8>
+    head: Option<base.Head>
     fetch: Vec<Fetch>
     next: u64
     /// The blob being read, or 0.
@@ -51,7 +59,57 @@ priv struct Down {
     given: u64
 }
 priv fn no_down() -> Down {
-    Down { fetch: [], next: 0, cur: 0, coming: 0, later: 0, crc: 0, unsent: 0, open: .None, status: 200, headers: [], length: 0, given: 0 }
+    Down { legs: [], leg: 0, envelope: [], head: .None, fetch: [], next: 0, cur: 0, coming: 0, later: 0, crc: 0, unsent: 0, open: .None, status: 200, headers: [], length: 0, given: 0 }
+}
+
+/// Sets up reading `len` bytes from byte `from`. Fails if `h` doesn't have the right key, also when there is nothing to read.
+priv fn aim(a: S3, mut d: Down, x: base.Object, h: base.Head, from: u64, len: u64) fails { base.Fault } {
+    let whole = x.crypt.is_empty() || x.parts.is_empty()
+    let opener = crypt.open(a.ring, x.crypt, h, x.size, if whole { from } else { 0 }, if whole { len } else { 0 })?
+    if len == 0 { return }
+    if whole {
+        let (s_from, s_len) = opener.span()
+        d.fetch = plan(x.body, s_from, s_len)
+        d.open = .Some(move opener)
+        if d.fetch.is_empty() { fail .Damaged }
+        return
+    }
+    let at: u64 = 0
+    let next: u64 = 0
+    for p in x.parts {
+        if at >= from + len { break }
+        let used = at + p.size > from && p.size > 0
+        let want = crypt.stored_size(p.crypt, p.size)
+        let have: u64 = 0
+        let body: Vec<base.Extent> = []
+        while have < want && next < x.body.len() {
+            have += x.body[next].len()
+            if used { body.push(x.body[next].clone()) }
+            next += 1
+        }
+        if have != want { fail .Damaged }
+        if used {
+            let off = if from > at { from - at } else { 0 }
+            d.legs.push(Leg { envelope: p.crypt.clone(), size: p.size, off, len: std.num.min(p.size, from + len - at) - off, body: move body })
+        }
+        at += p.size
+    }
+    if d.legs.is_empty() { fail .Damaged }
+    d.envelope = x.crypt.clone()
+    d.head = .Some(h.clone())
+    next_leg(a, mut d)?
+}
+
+priv fn next_leg(a: S3, mut d: Down) fails { base.Fault } {
+    let l = d.legs[d.leg].clone()
+    let .Some(h) = d.head else { fail base.s3("InternalError") }
+    let opener = crypt.open_part(a.ring, d.envelope, l.envelope, h, l.size, l.off, l.len)?
+    let (from, len) = opener.span()
+    d.leg += 1
+    d.fetch = plan(l.body, from, len)
+    d.next = 0
+    d.open = .Some(move opener)
+    if d.fetch.is_empty() { fail .Damaged }
 }
 
 /// Headers that say what an object is.
@@ -83,7 +141,7 @@ priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
 }
 
 /// The leader confirmed the object and the caller may read it.
-priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out: base.Out) fails { base.Fault } {
+priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
     if x.deleted {
         let h: Vec<(str, str)> = [("x-amz-delete-marker", "true"), ("x-amz-version-id", x.vid.clone())]
         if o.r.vid.is_some() { h.push(("last-modified", http_date(x.modified_ms))) }
@@ -97,6 +155,7 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
         for i in 0..q.1.len() { if q.1.byte(i) < ' ' || q.1.byte(i) == 127 { fail refuse("InvalidArgument", "Header value cannot be represented") } }
     }
     let h = object_headers(o, x)
+    if latest { expiry(o, x, mut h) }
     match judge_read(o.r.head, "", x.etag, x.modified_ms) {
         .Failed => fail refuse("PreconditionFailed", "At least one of the pre-conditions you specified did not hold"),
         .NotModified => return reply(mut a, mut o, base.Answer { status: 304, headers: move h, body: [] }, mut out),
@@ -147,21 +206,15 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, now: base.Now, mut out
     d.status = status
     d.headers = move h
     d.length = len
-    let opener = crypt.open(a.ring, x.crypt, o.r.head, x.size, from, len)?
+    aim(a, mut d, x, o.r.head, from, if o.r.op is .HeadObject { 0 } else { len })?
     if o.r.op is .HeadObject {
         out.reply(o.http, o.id, .HttpAct { a: .Answer { status, headers: all_headers(o, d.headers), length: .Some(len), body: [], last: true } })
         o.done = true
         return
     }
-    if len > 0 {
-        let (s_from, s_len) = opener.span()
-        d.fetch = plan(x.body, s_from, s_len)
-        d.open = .Some(move opener)
-    }
     o.down = move d
     o.stage = .Send
     if len == 0 { return give(mut a, mut o, [], true, now, mut out)? }
-    if o.down.fetch.is_empty() { fail .Damaged }
     fetch_next(mut a, mut o, now, mut out)?
 }
 
@@ -223,14 +276,17 @@ priv fn on_data(mut a: S3, mut o: Op, id: u64, data: Vec<u8>, last: bool, now: b
 
 /// Turns stored bytes into the client's bytes and sends them.
 priv fn opened(mut a: S3, mut o: Op, data: Vec<u8>, now: base.Now, mut out: base.Out) fails { base.Fault } {
+    // `last` ends one body: the object's, or that of one part.
     let last = o.down.next == o.down.fetch.len()
+    let end = last && o.down.leg == o.down.legs.len()
     let plain: Vec<u8> = []
     let .Some(k0) = std.mem.replace(mut o.down.open, .None) else { fail base.s3("InternalError") }
     let k = move k0
     let bad = k.feed(data, last, mut plain)
     o.down.open = .Some(move k)
     if bad is .Some(f) { fail f.clone() }
-    give(mut a, mut o, move plain, last, now, mut out)?
+    if last && !end { next_leg(a, mut o.down)? }
+    give(mut a, mut o, move plain, end, now, mut out)?
 }
 
 /// Hands bytes to the client, or to the upload half of a copy. The status line waits for the first of them, so that a blob that

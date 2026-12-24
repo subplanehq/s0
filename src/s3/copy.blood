@@ -67,7 +67,9 @@ priv fn source_head(h: base.Head) -> base.Head {
 
 /// Whether a copy onto itself would change anything.
 priv fn changes_something(h: base.Head) -> bool fails { base.Fault } {
-    if replaces(h, "x-amz-metadata-directive")? || replaces(h, "x-amz-tagging-directive")? { return true }
+    if replaces(h, "x-amz-metadata-directive")? { return true }
+    // S3 doesn't count tags. `PutObjectTagging` is there for them.
+    let _ = replaces(h, "x-amz-tagging-directive")?
     for x in h.headers {
         if x.0.starts_with("x-amz-server-side-encryption") || x.0 == "x-amz-storage-class" || x.0.starts_with("x-amz-object-lock-") || x.0 == "x-amz-checksum-algorithm" { return true }
     }
@@ -125,13 +127,7 @@ priv fn start_copy(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, now: base.Now, 
     prepare_upload(mut a, mut o, .Some(len))?
     let d = no_down()
     d.length = len
-    let opener = crypt.open(a.ring, x.crypt, source_head(o.r.head), x.size, from, len)?
-    if len > 0 {
-        let (s_from, s_len) = opener.span()
-        d.fetch = plan(x.body, s_from, s_len)
-        d.open = .Some(move opener)
-        if d.fetch.is_empty() { fail .Damaged }
-    }
+    aim(a, mut d, x, source_head(o.r.head), from, len)?
     o.down = move d
     o.stage = .Copy
     if len == 0 { return give(mut a, mut o, [], true, now, mut out)? }

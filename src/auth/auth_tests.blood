@@ -82,6 +82,19 @@ test "published presigned URL" {
     assert presign(request("GET", "/test.txt", "", [("host", "examplebucket.s3.amazonaws.com")], 0), keys, 86400, at_time(THEN)) == q
 }
 
+test "the payload's hash counts even if the client doesn't name it as signed" {
+    let d = example_directory()
+    let hash = std.enc.hex_str(std.crypto.sha256(b"hi"))
+    let h = request("PUT", "/k", "", [("host", "h"), ("x-amz-date", "20130524T000000Z"), ("x-amz-content-sha256", hash.clone())], 2)
+    let scope = "20130524/us-east-1/s3/aws4_request"
+    let canon = std.bytes.of_str("PUT\n/k\n\nhost:h\nx-amz-date:20130524T000000Z\n\nhost;x-amz-date\n$hash")
+    let sig = signature(signing_key(SECRET, "20130524", "us-east-1", "s3"), "20130524T000000Z", scope, canon)
+    h.headers.push(("authorization", "AWS4-HMAC-SHA256 Credential=$ACCESS/$scope, SignedHeaders=host;x-amz-date, Signature=$sig"))
+    assert code_of(authenticate(d, h, at_time(THEN))) == ""
+    for x in mut h.headers { if x.0 == "x-amz-content-sha256" { x.1 = std.enc.hex_str(std.crypto.sha256(b"ho")) } }
+    assert code_of(authenticate(d, h, at_time(THEN))) == "SignatureDoesNotMatch"
+}
+
 priv fn chunked_example(trailer: bool) -> (base.Head, Vec<u8>) {
     let kind = if trailer { "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" } else { "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" }
     let headers: Vec<(str, str)> = [("host", "s3.amazonaws.com"), ("x-amz-date", "20130524T000000Z"), ("x-amz-storage-class", "REDUCED_REDUNDANCY"),

@@ -211,6 +211,35 @@ test "S3 hears when a client is reset, and its slot serves the next one" {
     }
 }
 
+/// Counts reads.
+layer std.sys.Net.Counted(move n: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(n, { mut x => x += 1 })
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
+test "an idle connection is looked at once a second" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+        let reads = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move reads)
+        let poll = std.sys.Poll.open()?
+        let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0) })?
+        w.start(mut poll)?
+        let c = std.os.into_raw(move std.sys.Net.connect(std.sys.SocketAddr.localhost(w.port()), .None)?)
+        let y = Toy { ops: Map.new(), gone: 0, done: 0 }
+        provide { std.sys.Net.Counted(reads.share()) } {
+            for t in 0..1000u64 { spin(mut w, mut y, mut poll, base.Now { mono: t * 10_000, wall: t * 10 }, true)? }
+        }
+        let n = std.sync.Shared.with_mutex(reads, { mut x => x })
+        assert w.busy() == 1 && n >= 9 && n <= 12
+        std.sys.Net.close_quiet(move std.os.from_raw(c))
+        w.stop(mut poll)
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
 test "tokens: ours, the listener's, and nobody else's" {
     let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0) })?
     assert w.owns(std.sys.Token { raw: LISTENER }) && w.owns(std.sys.Token { raw: MINE | 5 })

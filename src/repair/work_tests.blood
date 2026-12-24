@@ -147,3 +147,26 @@ test "nothing is thrown away when a shard can't be built, and strangers' orders 
         !built(mut w, mut t, 3) && !built(mut w, mut t, 4)
     }
 }
+
+/// Bytes that machine 0 read in two seconds of work with a limit of 20 MB/s.
+priv fn read_in(mut t: std.Tape, class: base.Class) -> u64 {
+    let w = net_of(place.example(3, 4), 0, 0)
+    change(mut w, .Setting { name: "repair-limit", value: "20000000" })
+    let g = w.c.groups[0].clone()
+    let at: u64 = 0
+    for i in 0..g.disks.len() { if w.c.node_of(g.disks[i]) == 0 { at = i } }
+    for i in 0u64..100u64 { let _ = store(mut w, i + 1, 0, 1048576) }
+    w.disks.wipe(g.disks[at])
+    let all = w.want.clone()
+    for i in 0..all.len() {
+        w.net.add([base.Mail { from: ASKER, to: base.at(0, .Repair), id: i + 1, class, msg: .Repair { m: .Build { blob: all[i].0, shard: at.to_u8(), disk: g.disks[at], from: .None } } }])
+    }
+    for _ in 0..200 { tick(mut w, mut t, 1000) }
+    w.nodes[0].count.bytes
+}
+test "unhurried work keeps to its limit, and urgent work doesn't wait" {
+    verify.property(.{ name: "limit", trials: 1 }) { mut t =>
+        let slow = read_in(mut t, .Background)
+        slow > 30_000_000 && slow < 50_000_000 && read_in(mut t, .Upload) == 100 * 1048576
+    }
+}

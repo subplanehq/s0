@@ -1,0 +1,359 @@
+/// A real `Gc` and a real `Blob` with disks and metadata in memory, among gateways that start uploads, finish
+/// them late or never, and a leader that writes tables. Mail arrives in any order, and disks stop answering.
+namespace gc
+
+priv const ME: base.Addr = base.Addr { node: 0, role: .Gc, lane: 0 }
+
+/// An upload that wasn't committed yet. `late` shards are still on their way.
+priv struct Upload { blob: base.BlobRef, key: str, late: Vec<u64>, part: bool }
+
+priv struct World {
+    a: Gc
+    c: base.Cluster
+    blob: blob.Blob
+    meta: fake.Meta
+    disks: fake.Disks
+    net: proof.Chaos
+    now: base.Now
+    leads: bool
+    sessions: Vec<u64>
+    seq: u64
+    uploads: Vec<Upload>
+    /// Everything ever written, with its owner.
+    all: Vec<(base.BlobRef, Vec<u8>)>
+    term: u64
+    /// The leader's own: written and not named yet, and named.
+    flushing: Vec<base.BlobRef>
+    named: Vec<base.BlobRef>
+}
+
+priv fn world(flaw: Flaw) -> World {
+    let c = place.example(4, 1)
+    let w = World { a: Gc.new(ME), c: c.clone(), blob: blob.Blob.new(base.at(0, .Blob), c.clone(), 1), meta: fake.Meta.new(), disks: fake.Disks.new(), net: proof.Chaos.new(12, 12),
+        now: base.Now { mono: 1_000_000, wall: 1_000_000 }, leads: true, sessions: [], seq: 0, uploads: [], all: [], term: 1, flushing: [], named: [] }
+    w.a.flaw = flaw
+    w.a.sweep.every = 10_000_000
+    w.a.sweep.grace_ms = 20_000
+    w.a.state = c.clone()
+    let _ = change(mut w, .CreateBucket { name: "b", owner: "root", locks: false })
+    piece(mut w)
+    w
+}
+priv fn change(mut w: World, move c: base.Change) -> base.MetaRsp { commit(mut w, 0, move c) }
+priv fn commit(mut w: World, session: u64, move c: base.Change) -> base.MetaRsp {
+    w.seq += 1
+    w.meta.answer(w.now, .Commit { req: base.ReqId { session, seq: w.seq, client: (0, 0) }, docs: 0, change: move c })
+}
+
+/// Puts one shard on a disk.
+priv fn land(mut w: World, b: base.BlobRef, kind: base.BlobKind, owner: Vec<u8>, shard: u64, disk: u32) {
+    let to = base.at_lane(w.c.node_of(disk), .Disk, disk)
+    let head = base.ShardHead { blob: b, shard: shard.to_u8(), kind, owner: owner.clone(), map_ver: w.c.map_ver, own: [], all: [] }
+    let o = base.Out.new(to)
+    let hung = std.mem.take(mut w.disks.hung)
+    w.disks.on_mail(w.now, base.Mail { from: ME, to, id: 0, class: .Read, msg: .DiskReq { r: .Put { head: move head, data: [1] } } }, mut o)
+    w.disks.hung = move hung
+}
+priv fn disks_of(w: World, b: base.BlobRef) -> Vec<u32> { if w.c.group_at(b.group) is .Some(g) { w.c.groups[g].disks.clone() } else { [] } }
+priv fn fresh(mut w: World, session: u64, group: u64) -> base.BlobRef {
+    w.seq += 1
+    let g = w.c.groups[group % w.c.groups.len()].clone()
+    base.BlobRef { id: base.BlobId { session, seq: w.seq }, group: g.id, code: g.code, unit: 4096, len: 1 }
+}
+priv fn write(mut w: World, b: base.BlobRef, kind: base.BlobKind, owner: Vec<u8>) {
+    let at = disks_of(w, b)
+    for i in 0..at.len() { land(mut w, b, kind, owner, i, at[i]) }
+    w.all.push((b, owner.clone()))
+}
+/// A new leader starts with a piece of the log.
+priv fn piece(mut w: World) {
+    let b = fresh(mut w, base.leader_session(0, w.term), 0)
+    write(mut w, b, .Piece, [1])
+}
+
+priv fn upload(mut w: World, session: u64, key: str, group: u64, late: Vec<u64>, part: bool) {
+    let b = fresh(mut w, session, group)
+    let owner = base.owner_of("b", std.bytes.of_str(key))
+    let at = disks_of(w, b)
+    let wait: Vec<u64> = []
+    for i in 0..at.len() { if late.contains(i) { wait.push(i) } else { land(mut w, b, .Data, owner, i, at[i]) } }
+    w.all.push((b, owner.clone()))
+    w.uploads.push(Upload { blob: b, key: key.clone(), late: move wait, part })
+}
+priv fn land_late(mut w: World, i: u64) {
+    let u = w.uploads[i].clone()
+    let at = disks_of(w, u.blob)
+    for s in u.late { land(mut w, u.blob, .Data, base.owner_of("b", std.bytes.of_str(u.key)), s, at[s]) }
+    w.uploads[i].late = []
+}
+/// The gateway commits. It has no idea what happened in between.
+priv fn finish(mut w: World, i: u64) {
+    land_late(mut w, i)
+    let .Ok(u) = try w.uploads.remove(i) else { return }
+    let key = std.bytes.of_str(u.key)
+    let c: base.Change = if u.part {
+        .PutPart { bucket: "b", key: move key, upload: "u", part: base.Part { n: 1, size: 1, etag: "p", modified_ms: 0, body: [.Whole { blob: u.blob }], sums: [], crypt: [] } }
+    } else { .Put { bucket: "b", key: move key, obj: base.Object.new(1, "e", [.Whole { blob: u.blob }]), cond: base.Cond.none(), import: false } }
+    let _ = commit(mut w, u.blob.id.session, move c)
+}
+
+/// What the present leader needs of its own: named tables, and its piece of the log.
+priv fn is_named(w: World, id: base.BlobId) -> bool {
+    for b in w.named { if b.id == id { return true } }
+    for b in w.flushing { if b.id == id { return false } }
+    id.session == base.leader_session(0, w.term)
+}
+
+/// The blobs that metadata names, by looking at all that were ever written.
+priv fn needed(mut w: World) -> Vec<base.BlobRef> {
+    let ask: Vec<(base.BlobId, Vec<u8>)> = []
+    for x in w.all { ask.push((x.0.id, x.1.clone())) }
+    let .Named { keep } = w.meta.answer(w.now, .Named { blobs: move ask }) else { return [] }
+    let .Garbage { blobs } = w.meta.answer(w.now, .Garbage { max: 100_000 }) else { return [] }
+    keep.retain { id => { let old = false; for g in blobs { if g.id == id { old = true } }; !old } }
+    let out: Vec<base.BlobRef> = []
+    for x in w.all { if keep.contains(x.0.id) || is_named(w, x.0.id) { out.push(x.0) } }
+    out
+}
+priv fn safe(mut w: World) -> bool {
+    for b in needed(mut w) {
+        let at = disks_of(w, b)
+        for i in 0..at.len() { if !w.disks.has(at[i], b.id, i.to_u8()) { return false } }
+    }
+    true
+}
+/// Blobs that take space for nothing.
+priv fn left(mut w: World) -> u64 {
+    let keep = needed(mut w)
+    let n: u64 = 0
+    for x in w.all {
+        if keep.contains(x.0) { continue }
+        let there = false
+        for d in w.c.disks { for i in 0u8..12 { if w.disks.has(d.id, x.0.id, i) { there = true } } }
+        if there { n += 1 }
+    }
+    n
+}
+
+priv fn hand(mut w: World, move m: base.Mail) {
+    let o = base.Out.new(m.to)
+    let now = w.now
+    match m.to.role {
+        .Gc => w.a.on_mail(now, move m, mut o),
+        .Blob => w.blob.on_mail(now, move m, mut o),
+        .Disk => w.disks.on_mail(now, move m, mut o),
+        .Meta => {
+            let .MetaReq { r } = m.msg else { return }
+            let rsp: base.MetaRsp = if w.leads { w.meta.answer(now, r) } else { .Failed { fault: .NotLeader { hint: 1 } } }
+            // The stand-in knows nothing of the leader's own blobs.
+            if rsp is .Named { keep } && r is .Named { blobs } {
+                let all = keep.clone()
+                for x in blobs { if is_named(w, x.0) { all.push(x.0) } }
+                rsp = .Named { keep: move all }
+            }
+            o.reply(m.from, m.id, .MetaRsp { r: move rsp })
+        }
+        _ => return,
+    }
+    w.net.add(move o.mail)
+}
+/// Delivers up to `n` messages and moves time on.
+priv fn tick(mut w: World, mut t: std.Tape, n: u64, us: u64) {
+    for _ in 0..n {
+        if w.net.is_empty() { break }
+        let .Some(m) = w.net.next(mut t) else { continue }
+        hand(mut w, move m)
+    }
+    // What was on its way when its session was fenced arrives before the next round. README.md, limit 1.
+    if w.a.sweep.stage is .Rest { for i in 0..w.uploads.len() { if w.uploads[i].blob.id.session < w.a.sweep.book.fenced { land_late(mut w, i) } } }
+    w.now.mono += us
+    w.now.wall += us / 1000
+    let now = w.now
+    let o = base.Out.new(ME)
+    w.a.on_time(now, mut o)
+    let p = base.Out.new(base.at(0, .Blob))
+    w.blob.on_time(now, mut p)
+    w.net.add(move o.mail)
+    w.net.add(move p.mail)
+}
+
+/// One thing that a gateway, the leader or a disk does.
+priv fn happen(mut w: World, mut t: std.Tape) {
+    match t.pick(14) {
+        0 => {
+            let .Session { n } = w.meta.answer(w.now, .OpenSession { node: 1, lane: 0 }) else { return }
+            if w.sessions.len() >= 3 { w.sessions.drop_front(1) }
+            w.sessions.push(n)
+        }
+        1 | 2 | 3 => {
+            if w.sessions.is_empty() || w.uploads.len() > 6 { return }
+            let late: Vec<u64> = []
+            if t.bool() { late.push(t.pick(8)) }
+            let s = w.sessions[t.pick(w.sessions.len())]
+            // README.md, limit 2.
+            if s < w.a.sweep.book.fenced { return }
+            upload(mut w, s, "k${t.pick(3)}", t.pick(1000), late, t.pick(4) == 0)
+            // It may also have gone to a disk that isn't in the group any more.
+            if t.pick(4) == 0 {
+                let u = w.uploads[w.uploads.len() - 1].clone()
+                if u.late.is_empty() { return }
+                land(mut w, u.blob, .Data, base.owner_of("b", std.bytes.of_str(u.key)), u.late[0], w.c.disks[t.pick(w.c.disks.len())].id)
+                w.uploads.truncate(w.uploads.len() - 1)
+            }
+        }
+        4 | 5 => if !w.uploads.is_empty() { finish(mut w, t.pick(w.uploads.len())) },
+        6 => if !w.uploads.is_empty() { land_late(mut w, t.pick(w.uploads.len())) },
+        7 => { let _ = change(mut w, .Delete { bucket: "b", key: std.bytes.of_str("k${t.pick(3)}"), vid: .None, cond: base.Cond.none(), bypass: false }) }
+        8 => {
+            let key = std.bytes.of_str("k0")
+            if t.bool() { let _ = change(mut w, .StartUpload { bucket: "b", key: move key, upload: "u", obj: base.Object.new(0, "", []) }) }
+            else { let _ = change(mut w, .Abort { bucket: "b", key: move key, upload: "u" }) }
+        }
+        9 => {
+            let b = fresh(mut w, base.leader_session(0, w.term), t.pick(1000))
+            write(mut w, b, .Table, base.owner_of("", []))
+            w.flushing.push(b)
+        }
+        10 => if !w.flushing.is_empty() {
+            w.named.push(w.flushing[0])
+            w.flushing.drop_front(1)
+            if w.named.len() > 2 { w.named.drop_front(1) }
+        },
+        11 => {
+            // The old leader's flush can't be named any more.
+            w.term += 1
+            w.flushing = []
+            piece(mut w)
+        }
+        12 => w.disks.hung = if t.bool() { [w.c.disks[t.pick(w.c.disks.len())].id] } else { [] },
+        _ => w.leads = t.pick(4) > 0,
+    }
+}
+
+priv fn runs(flaw: Flaw, trials: u64) -> verify.Proof<()> {
+    verify.check(.{ name: "cleanup", seed: 5, trials }) { mut t =>
+        let w = world(flaw)
+        let good = true
+        for _ in 0..150 {
+            if t.pick(3) == 0 { happen(mut w, mut t) }
+            let n = t.pick(12)
+            let us = t.pick(3_000_000)
+            tick(mut w, mut t, n, us)
+            if !safe(mut w) { good = false; break }
+        }
+        if good {
+            // Everything calms down. A new leader has won, and gateways never come back.
+            w.disks.hung = []
+            w.leads = true
+            w.term += 1
+            w.flushing = []
+            piece(mut w)
+            for i in 0..w.uploads.len() { land_late(mut w, i) }
+            w.net.lose = 0
+            for _ in 0..500 { tick(mut w, mut t, 60, 1_000_000) }
+            good = safe(mut w) && left(mut w) == 0
+        }
+        good
+    }
+}
+test "random runs: nothing that is needed goes, and all else does" { runs(.None, 400).assert_ok() }
+priv fn caught(flaw: Flaw) needs { std.test.Asserts } { verify.breaks("$flaw", runs(flaw, 400), .{}).assert_caught() }
+test "caught: looks for references without a fence" { caught(.NoFence) }
+test "caught: sweeps what it has just fenced" { caught(.SweepAtOnce) }
+test "caught: takes the present leader's unfinished table for garbage" { caught(.AnyTerm) }
+
+/// Runs without anything unexpected.
+priv fn calm(mut w: World, ticks: u64) {
+    let t = std.Tape.replaying([])
+    w.net.lose = 0
+    w.net.repeat = 0
+    for _ in 0..ticks { tick(mut w, mut t, 60, 1_000_000) }
+}
+
+/// The only shard of an abandoned upload lies on a disk that is away while its session is swept.
+priv fn silent_disk_is_swept_later(flaw: Flaw) -> bool {
+    let w = world(flaw)
+    let .Session { n } = w.meta.answer(w.now, .OpenSession { node: 1, lane: 0 }) else { return false }
+    let b = fresh(mut w, n, 0)
+    let owner = base.owner_of("b", [107])
+    let disk = disks_of(w, b)[0]
+    land(mut w, b, .Data, owner, 0, disk)
+    w.all.push((b, owner.clone()))
+    w.disks.hung = [disk]
+    calm(mut w, 1000)
+    w.disks.hung = []
+    calm(mut w, 300)
+    left(mut w) == 0
+}
+/// An object is deleted while a disk with a shard of it is away, long after its session was swept.
+priv fn garbage_is_freed_later(flaw: Flaw) -> bool {
+    let w = world(flaw)
+    let .Session { n } = w.meta.answer(w.now, .OpenSession { node: 1, lane: 0 }) else { return false }
+    upload(mut w, n, "k", 0, [], false)
+    finish(mut w, 0)
+    calm(mut w, 200)
+    if !safe(mut w) || w.a.sweep.book.swept <= n { return false }
+    w.disks.hung = [disks_of(w, w.all[1].0)[0]]
+    let _ = change(mut w, .Delete { bucket: "b", key: [107], vid: .None, cond: base.Cond.none(), bypass: false })
+    calm(mut w, 100)
+    w.disks.hung = []
+    calm(mut w, 200)
+    left(mut w) == 0
+}
+test "a disk that was away is cleaned later, and each rule that sees to it is needed" {
+    assert silent_disk_is_swept_later(.None) && !silent_disk_is_swept_later(.SkipSilent)
+    assert garbage_is_freed_later(.None) && !garbage_is_freed_later(.ForgetEarly)
+}
+
+test "garbage of a group with a dead machine doesn't hold up the rest" {
+    let w = world(.None)
+    w.a.want = 4
+    let g = w.c.groups[0].clone()
+    w.disks.hung = [g.disks[0]]
+    let other: u64 = 0
+    for i in 0..w.c.groups.len() { if !w.c.groups[i].disks.contains(g.disks[0]) { other = i } }
+    let .Session { n } = w.meta.answer(w.now, .OpenSession { node: 1, lane: 0 }) else { assert false; return }
+    for i in 0..13 {
+        upload(mut w, n, "k", if i < 9 { 0 } else { other }, [], false)
+        finish(mut w, 0)
+    }
+    calm(mut w, 200)
+    // All it can: three of the other group.
+    assert w.a.freed == 3
+    w.disks.hung = []
+    calm(mut w, 200)
+    assert w.a.freed == 12 && left(mut w) == 0
+}
+
+test "waits while metadata is being restored" {
+    let w = world(.None)
+    let .Session { n } = w.meta.answer(w.now, .OpenSession { node: 1, lane: 0 }) else { assert false; return }
+    for _ in 0..3 { upload(mut w, n, "k", 0, [], false); finish(mut w, 0) }
+    upload(mut w, n, "never", 1, [], false)
+    w.a.state.jobs.push(base.Job { id: 1, kind: "restore", target: "", done: 0, total: 0, paused: false, note: "" })
+    calm(mut w, 200)
+    assert w.a.freed == 0 && w.a.orphans == 0
+    w.a.state.jobs = []
+    calm(mut w, 200)
+    assert w.a.freed == 2 && w.a.orphans == 1 && left(mut w) == 0
+}
+
+test "looks at old blobs again once a month" {
+    let w = world(.None)
+    let .Session { n } = w.meta.answer(w.now, .OpenSession { node: 1, lane: 0 }) else { assert false; return }
+    calm(mut w, 200)
+    assert w.a.sweep.book.swept > n
+    // A shard comes back, for example from a disk that was away.
+    upload(mut w, n, "k", 0, [], false)
+    calm(mut w, 200)
+    assert left(mut w) == 1
+    w.now.wall += FULL_MS
+    calm(mut w, 200)
+    assert left(mut w) == 0
+}
+
+test "sessions between two numbers, across a restore" {
+    assert sessions(0, 3) == [1, 2] && sessions(0, 0).is_empty() && sessions(3, 6) == [3, 4, 5] && sessions(6, 6).is_empty()
+    let g = 1u64 << 40
+    assert sessions(3, g + 5) == [3, g + 3, 4, g + 4]
+}
