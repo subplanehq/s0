@@ -161,6 +161,23 @@ test "a client may delete each page before it asks for the next" {
     assert b.change(.DropBucket { name: "box" }) is .Done { .. }
 }
 
+test "a null version as the marker, also when it is gone" {
+    let b = box(["a", "a"], true)
+    let id = b.meta.buckets[0].id
+    // A null version between two others, as a bucket gets by suspending versions for a while.
+    b.meta.buckets[0].versioning = .Suspended
+    put(mut b, "a")
+    b.meta.buckets[0].versioning = .On
+    put(mut b, "a")
+    assert id > 0
+    let first = doc(get(mut b, .ListObjectVersions, [("max-keys", "2")]))
+    assert first.get_text("NextVersionIdMarker") == .Some("null")
+    let rest: Vec<(str, str)> = [("key-marker", "a"), ("version-id-marker", "null")]
+    assert doc(get(mut b, .ListObjectVersions, rest)).all("Version").len() == 2
+    let _ = b.change(.Delete { bucket: "box", key: [97], vid: .Some("null"), cond: base.Cond.none(), bypass: false })
+    assert doc(get(mut b, .ListObjectVersions, rest)).all("Version").len() == 3
+}
+
 test "uploads in progress" {
     let b = box([], false)
     for u in ["u1", "u2"] { let _ = b.change(.StartUpload { bucket: "box", key: [97], upload: u.clone(), obj: base.Object.new(0, "", []) }) }
