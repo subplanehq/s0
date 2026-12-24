@@ -176,8 +176,9 @@ impl Crew for MemoryStore {
 
 priv const VOTERS: u64 = 3
 priv const SOON_US: u64 = 3_000_000
+priv const LONG_US: u64 = 15_000_000
 
-pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, pub gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, disks: Vec<u32>, pub offered: Vec<base.Disk>, pub gone: Vec<u32>, opened: bool, promised: bool, wrong: bool, began: u64, time: u64 }
+pub struct DiskStore<M> { node: u32, voter: u32, meta: M, raft: Vec<raft.Raft>, control: control.Control, root: RootMaker, repair: repair.Repair, pub gc: gc.Gc, pub life: lifecycle.Lifecycle, mover: migrate.Migrate, teller: notify.Notify, copier: replicate.Replicate, roots: Vec<base.Mail>, old: bool, rescue: restore.Rescue, lost: Option<base.Voter>, quiet: bool, last: Saved, disks: Vec<u32>, pub offered: Vec<base.Disk>, pub gone: Vec<u32>, opened: bool, promised: bool, wrong: bool, asked_for: bool, began: u64, time: u64 }
 
 pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control.Control, move root: Root, ring: crypt.Ring, random: [u8; 32], saved: Saved, lost: Option<base.Voter>, disks: Vec<u32>) -> DiskStore<M> {
     let node = c.me.node
@@ -190,7 +191,7 @@ pub fn DiskStore.new<M>(move meta: M, move r: Option<raft.Raft>, move c: control
     let rescue = restore.Rescue.new(base.at(node, .Restore), saved.state, lost.is_some(), seed ^ 1)
     let quiet = lost.is_some() || saved.sealed()
     let fixer = repair.Repair.new(base.at(node, .Repair), c.state.clone(), seed)
-    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root, ring), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), disks: disks.clone(), offered: [], gone: [], opened: false, promised: false, wrong: false, began: 0, time: 0 }
+    DiskStore { node, voter, meta: move meta, raft: move logs, control: move c, root: RootMaker.new(node, move root, ring), repair: move fixer, gc: gc.Gc.new(base.at(node, .Gc)), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)), mover: migrate.Migrate.new(base.at(node, .Migrate), ring, random), teller: notify.Notify.new(base.at(node, .Notify), ring, std.crypto.hmac_sha256(random, b"notify")), copier: replicate.Replicate.new(base.at(node, .Replicate), ring, saved.state), roots: [], old, rescue: move rescue, lost, quiet, last: saved.clone(), disks: disks.clone(), offered: [], gone: [], opened: false, promised: false, wrong: false, asked_for: false, began: 0, time: 0 }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
@@ -281,9 +282,17 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         if c.wrong { lines.push("s0: the restored log is on other disks than this machine's old one, which doesn't work yet. Restore on another machine") }
         let root = c.root.take_notice()
         if !root.is_empty() { lines.push(move root) }
+        if !c.asked_for && c.time - c.began > LONG_US {
+            c.asked_for = true
+            let missing = c.control.awaited()
+            if !missing.is_empty() { lines.push("s0: serves no clients yet, because the new cluster still waits for ${std.text.join(missing, ", ")}. If they are in a cluster already, this machine has lost its disks. Then empty its data folders, start it with --join and a token from `s0 token create`, and see `s0 help machine`") }
+        }
         std.text.join(lines, "\n")
     }
     fn ready(c: DiskStore<M>) -> bool {
+        // The machine that founds a cluster has to wait for the others. If it had one before and lost its disks, they don't
+        // come, and without this it would serve an empty store in the place of the old one.
+        if c.control.state.id.is_empty() { return false }
         if c.voter == 0 && c.control.state.voters.len() < VOTERS && c.time - c.began < SOON_US { return false }
         if c.root.refused || (!c.root.checked && !c.quiet && c.time - c.began < SOON_US) { return false }
         c.old || c.root.done

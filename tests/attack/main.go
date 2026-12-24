@@ -126,13 +126,7 @@ func main() {
 	defer stop()
 	ended := make(chan struct{})
 	go func() { w.Run(ctx, *clients); close(ended) }()
-	if len(chosen) > 0 || *moves {
-		if len(chosen) == 0 {
-			<-ctx.Done()
-		} else {
-			c.Attack(ctx, chosen, *moves, *single)
-		}
-	}
+	c.Attack(ctx, chosen, *moves, *single)
 	<-ended
 	c.report("attack over after %d requests, %d locks ended", w.count.Load(), w.unlocked.Load())
 	if took, err = c.Ready(90 * time.Second); err != nil {
@@ -210,7 +204,7 @@ func fatal(err error) {
 func (c *Cluster) pauses(h History) {
 	var ends []int64
 	for _, o := range h.Ops {
-		if o.Out == Ok && strings.HasPrefix(o.Key, "probe/") {
+		if o.Do == "put" && o.Out == Ok && strings.HasPrefix(o.Key, "probe/") {
 			ends = append(ends, o.End)
 		}
 	}

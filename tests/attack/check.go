@@ -47,6 +47,7 @@ type Page struct {
 	Vals   []int64  `json:"vals"`
 	Start  int64    `json:"start"`
 	End    int64    `json:"end"`
+	why    string
 }
 
 // Version is one row of the final listing of versions, newest first within a key.

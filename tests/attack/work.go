@@ -263,6 +263,12 @@ func (w *Work) copy(from, to *hotKey) Op {
 	o := Op{Do: "put", Bucket: to.bucket, Key: to.key, Val: v, If: Any}
 	w.try(w.machine(), w.root, &o, Call{Method: "PUT", Path: "/" + to.bucket + "/" + to.key, Head: map[string]string{
 		"X-Amz-Copy-Source": "/" + from.bucket + "/" + from.key, "X-Amz-Copy-Source-If-Match": `"` + from.tag + `"`}})
+	if o.Out != Ok && strings.Contains(o.On, " ") {
+		// Sent again, it finds the source as it is by then, whatever the first one did.
+		o.Out = Unknown
+		w.add(o)
+		return o
+	}
 	source := Op{Do: "get", On: o.On, Bucket: from.bucket, Key: from.key, Val: v, If: Any, Out: o.Out, Start: o.Start, End: o.End, Why: "as the source of a copy"}
 	switch o.Out {
 	case Ok:
@@ -416,7 +422,7 @@ func (w *Work) page(m *Machine, b, prefix, after string, most int) (Page, bool) 
 		q["start-after"] = after
 	}
 	a := w.try(m, w.root, &o, Call{Method: "GET", Path: "/" + b, Query: q})
-	p := Page{On: m.Name, Bucket: b, Prefix: prefix, After: after, Start: o.Start, End: o.End}
+	p := Page{On: m.Name, Bucket: b, Prefix: prefix, After: after, Start: o.Start, End: o.End, why: o.Why}
 	if o.Out != Ok {
 		if o.Out != Unknown && !o.skewed {
 			w.fail("listing %s on %s: %s", b, m.Name, o.Out)
@@ -636,8 +642,13 @@ func (w *Work) Finish() {
 			after := ""
 			for {
 				p, ok := w.page(m, b, "", after, 1000)
+				// A machine whose role just changed drops its connections for a moment.
+				for i := 0; i < 20 && !ok; i++ {
+					time.Sleep(500 * time.Millisecond)
+					p, ok = w.page(m, b, "", after, 1000)
+				}
 				if !ok {
-					w.fail("the last listing of %s on %s got no answer", b, m.Name)
+					w.fail("the last listing of %s on %s got no answer: %s", b, m.Name, p.why)
 				}
 				if !ok || !p.More {
 					break

@@ -283,6 +283,9 @@ func (c *Cluster) Attack(ctx context.Context, kinds []string, moves, single bool
 			nap(ctx, span(2*time.Second, 8*time.Second))
 		}
 	}()
+	if len(kinds) == 0 {
+		<-ctx.Done()
+	}
 	for ctx.Err() == nil {
 		nap(ctx, span(500*time.Millisecond, 5*time.Second))
 		var mend []func()
@@ -331,8 +334,77 @@ func (c *Cluster) rows(ctx context.Context) map[string]map[string]any {
 	return nil
 }
 
+func (c *Cluster) join(m *Machine, members []*Machine) bool {
+	v, err := c.Admin(some(members, 1)[0], 5*time.Second, "token.create", nil)
+	if err != nil {
+		return false
+	}
+	m.life++
+	m.token, _ = v["token"].(string)
+	c.report("move: %s joins as %s", m.Name, m.name())
+	if err := c.Start(m); err != nil {
+		c.fail("start of %s: %v", m.Name, err)
+	}
+	return true
+}
+
+// swap takes all disks from a machine. It first starts with its old command, as a service would, and must serve nobody
+// then. After that it joins as a new one and takes the place of the old one.
+func (c *Cluster) swap(ctx context.Context) {
+	m := c.victim()
+	if rand.IntN(3) == 0 {
+		m = c.machines[0]
+	}
+	if !m.member() {
+		return
+	}
+	old := m.name()
+	c.report("move: %s loses its disks", old)
+	m.Kill()
+	m.wipe()
+	if err := c.Start(m); err != nil {
+		c.fail("start of %s: %v", m.Name, err)
+	}
+	nap(ctx, span(0, 8*time.Second))
+	m.Kill()
+	m.wipe()
+	var others []*Machine
+	for _, x := range c.Members() {
+		if x != m {
+			others = append(others, x)
+		}
+	}
+	for !c.join(m, others) {
+		time.Sleep(time.Second)
+	}
+	var tidy time.Time // when the attack was over
+	for {
+		rows := c.rows(context.Background())
+		err := fmt.Errorf("%s is %v", old, rows[old]["state"])
+		if rows[old] != nil && rows[old]["state"] == "down" {
+			_, err = c.Admin(some(others, 1)[0], 5*time.Second, "machine.replace", map[string]string{"machine": old, "with": m.name()})
+		}
+		if err == nil || rows[old] == nil {
+			c.report("move: %s takes the place of %s", m.name(), old)
+			return
+		}
+		if !tidy.IsZero() && time.Since(tidy) > 2*time.Minute {
+			c.fail("%s can't take the place of %s: %v", m.name(), old, err)
+			return
+		}
+		if tidy.IsZero() && ctx.Err() != nil {
+			tidy = time.Now()
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // move lets a machine join, or makes one leave, while other things break.
 func (c *Cluster) move(ctx context.Context) {
+	if rand.IntN(3) == 0 && c.healthy() {
+		c.swap(ctx)
+		return
+	}
 	members := c.Members()
 	grow := len(members) == c.first || len(members) < len(c.machines) && rand.IntN(2) == 0
 	if grow {
@@ -342,16 +414,7 @@ func (c *Cluster) move(ctx context.Context) {
 				m = x
 			}
 		}
-		v, err := c.Admin(some(members, 1)[0], 5*time.Second, "token.create", nil)
-		if err != nil {
-			return
-		}
-		token, _ := v["token"].(string)
-		m.life++
-		m.token = token
-		c.report("move: %s joins as %s", m.Name, m.name())
-		if err := c.Start(m); err != nil {
-			c.fail("start of %s: %v", m.Name, err)
+		if !c.join(m, members) {
 			return
 		}
 		m.setMember(true)
@@ -387,10 +450,7 @@ func (c *Cluster) move(ctx context.Context) {
 			nap(ctx, span(0, 5*time.Second))
 			m.gone()
 			c.report("move: %s is out", m.name())
-			old, _ := filepath.Glob(filepath.Join(m.dir, "disk*"))
-			for _, d := range old {
-				os.RemoveAll(d)
-			}
+			m.wipe()
 			return
 		}
 		nap(ctx, 500*time.Millisecond)
@@ -421,4 +481,16 @@ func (c *Cluster) leave() {
 		}
 		nap(ctx, time.Second)
 	}
+}
+
+func (m *Machine) wipe() {
+	old, _ := filepath.Glob(filepath.Join(m.dir, "disk*"))
+	for _, d := range old {
+		os.RemoveAll(d)
+	}
+}
+
+func (c *Cluster) healthy() bool {
+	v, err := c.Admin(some(c.Members(), 1)[0], 5*time.Second, "status", nil)
+	return err == nil && v["health"] == "ok"
 }
