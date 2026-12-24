@@ -119,6 +119,16 @@ on systemctl start s0
 answers
 client verify
 
+say "with a wrong key, s0 stops and stays stopped"
+on sh -c 'systemctl stop s0 && cp -p /etc/s0/keys /root/right && printf "s0-keys 1\ns0 1 raw %s\n" "$(head -c 32 /dev/urandom | base64)" > /etc/s0/keys'
+on systemctl start s0 || true
+sleep 5
+on systemctl show -p ActiveState,ExecMainStatus,NRestarts s0 | tr '\n' ' '; echo
+[ "$(on systemctl show -p ActiveState,ExecMainStatus,NRestarts s0 | sort | tr '\n' ' ')" = "ActiveState=failed ExecMainStatus=2 NRestarts=0 " ]
+on sh -c 'cp -p /root/right /etc/s0/keys && systemctl reset-failed s0 && systemctl start s0'
+answers
+client verify
+
 say "remove, and install again on the same disks"
 install --remove
 on test -f /mnt/disk1/s0.label
@@ -127,6 +137,8 @@ refused "its key file is missing" --data /mnt/disk1 --data /mnt/disk2
 MINIO_ROOT_USER="$key" MINIO_ROOT_PASSWORD="$secret" install --keys /root/keys --data /mnt/disk1 --data /mnt/disk2 --address localhost --port 19443
 docker cp -q "$m:/etc/s0/ca.crt" "$work/ca.crt"
 client verify
-[ "$(on sha256sum /etc/s0/keys)" = "$sum" ] && [ "$(print)" = "$first" ]
+[ "$(on sha256sum /etc/s0/keys)" = "$sum" ]
+# The journal also has the print of the wrong key by now, so only the last one counts.
+[ "$(on journalctl -u s0 --no-pager -o cat | sed -n 's/^s0: encryption key .*print //p' | tail -1)" = "$first" ]
 unsealed
 echo "all passed"

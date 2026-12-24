@@ -22,7 +22,7 @@ Every install has a key file. s0 seals users' secret keys with it, the root user
 | Kubernetes | the secret `s0-keys` | you, with one command |
 
 - **All machines of a cluster need the same file.** A machine that joins needs a copy.
-- **An existing file is never replaced.** If the data is there and the file is missing, the installer and the container refuse to go on. s0 itself doesn't notice: with a wrong key it starts, and can't read the secrets. So don't change the file by hand, except to add a version.
+- **An existing file is never replaced.** If the data is there and the file is missing, the installer and the container refuse to go on. With a wrong key, s0 says which one is missing and doesn't start. Put the right file back. If it is gone for good, see [If the key file is lost](../docs/encryption.md#if-the-key-file-is-lost).
 - **Keep the backup away from backups of the data.** Who has both can read the secret keys.
 - **To go without,** use `install.sh --no-keys`, or `S0_KEYS=none` for a container.
 
@@ -126,7 +126,7 @@ The nodes need the image: put it in your own registry and change `image:`, or lo
 kubectl create secret generic s0-keys --from-file=keys
 ```
 
-Don't make a new one if the volumes hold data already: use the old file. The cluster can't check that for you.
+Don't make a new one if the volumes hold data already: use the old file. With another one, s0 doesn't start.
 
 **One machine:** one pod with its own volumes.
 
@@ -182,7 +182,7 @@ They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and
 | Three machines with systemd on Ubuntu 24.04: installed in 15 s by script, one cut off from the network, all restarted, upgraded one by one | All 8,189 confirmed writes there |
 | The same three: both disks of one machine swapped for blank ones, one after the other | Healthy again 12 s and 9 s after the start. With another machine stopped, all 8,189 writes there |
 | Kubernetes cluster, on k3s with one node: the leader's pod lost, a rolling restart, all pods lost at once and back with new addresses | All 19,191 confirmed writes there. No client error, longest pause 3.2 s. An earlier run had one error in the rolling restart |
-| Encryption key: made once, kept by a second install and a new container, the same on all machines of a cluster. Missing: refused | Yes, in all six tests. The root secret key isn't found in the data folders. Without a key, the same search finds it |
+| Encryption key: made once, kept by a second install and a new container, the same on all machines of a cluster. Missing or wrong: refused | Yes, in all six tests. The root secret key isn't found in the data folders. Without a key, the same search finds it |
 | The binary starts on Debian 12 and Rocky Linux 9 | Yes, with an earlier build. The installer wasn't run there |
 
 **Not tested:** separate computers and real networks (all machines were containers on one), power cuts, a machine lost for good, Let's Encrypt, your own certificates with `install.sh`, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
