@@ -1,5 +1,226 @@
-/// Metrics, health and the audit log. An `Actor` for `Role.Observe`, plus the writer that does I/O.
+/// Metrics, health and the audit log. An `Actor` for `Role.Observe`, plus `trail.blood`, which writes the log file.
+///
+/// A gateway sends a request here instead of to `S3` if `mine` says so. The answer goes straight back to `Http`.
+///
+///     /s0/health/live       this process answers
+///     /s0/health/ready      this machine can serve clients
+///     /s0/health/cluster    a majority of the voters is up. With `?maintenance=true`: one more machine may stop
+///     /s0/metrics           for Prometheus, with the bearer token from the settings
+///
+/// `/minio/health/...` answers the same, for load balancers that already ask MinIO. Health needs no key, so its
+/// answers say nothing but yes or no.
+///
+/// Rules kept here:
+/// - Metrics are refused if there is no token. There is no open default.
+/// - A machine isn't "not ready" because of another one. Otherwise one dead machine would take all out of service.
+/// - The audit log never holds a query, a header or a body, because that is where secrets are.
+/// - Strangers can't fill memory or push the useful lines out: refusals are limited per second, and what is
+///   left out is counted.
 namespace observe
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// News older than this doesn't count, in microseconds. Every role reports once a second.
+priv const FRESH: u64 = 5_000_000
+/// Refused requests per second that get a line of their own.
+pub const REFUSED_MAX: u64 = 200
+/// Lines waiting for the writer. More are only counted.
+pub const LINES_MAX: u64 = 10_000
+/// Longest field of a line, in bytes.
+priv const FIELD_MAX: u64 = 1024
+
+pub struct Config {
+    pub release: str
+    /// Asked for by `/s0/metrics`. Empty refuses everybody.
+    pub token: str
+    /// `s0 server --memory`, which has no log and no cluster.
+    pub memory: bool
+}
+
+priv struct Source { from: base.Addr, at: u64, stats: Vec<(str, u64)> }
+
+pub struct Observe {
+    pub me: base.Addr
+    cfg: Config
+    sources: Vec<Source>
+    state: Option<base.Cluster>
+    began: u64
+    lines: Vec<str>
+    /// The current second of `mono`, and the refusals written in it.
+    second: u64
+    refused: u64
+    /// Not written, since the last line that said so.
+    skipped: u64
+    written: u64
+    lost: u64
+}
+
+pub fn Observe.new(me: base.Addr, move cfg: Config) -> Observe {
+    Observe { me, cfg: move cfg, sources: [], state: .None, began: 0, lines: [], second: 0, refused: 0, skipped: 0, written: 0, lost: 0 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Page { Live, Ready, Cluster, Metrics }
+
+priv fn page(path: str) -> Option<Page> {
+    match path {
+        "/s0/health/live" | "/minio/health/live" => .Some(.Live),
+        "/s0/health/ready" | "/minio/health/ready" => .Some(.Ready),
+        "/s0/health/cluster" | "/minio/health/cluster" => .Some(.Cluster),
+        "/s0/metrics" => .Some(.Metrics),
+        _ => .None,
+    }
+}
+
+/// Whether this request is for `Observe` and not for `S3`. `domain` is the one under which buckets may be named
+/// in `Host`: there, the same path is an object of somebody's bucket.
+pub fn mine(h: base.Head, domain: str) -> bool {
+    if h.method != "GET" && h.method != "HEAD" { return false }
+    if page(h.path).is_none() { return false }
+    if domain.is_empty() { return true }
+    let host = std.text.ascii_lower_str(h.header("host") ?? "")
+    let colon = host.find(":") ?? host.len()
+    !host[..colon].ends_with(".${std.text.ascii_lower_str(domain)}")
+}
+
+impl base.Actor for Observe {
+    fn on_mail(mut a: Observe, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        if a.began == 0 { a.began = now.mono }
+        match m.msg {
+            .Stats { stats } => {
+                if m.from.node != a.me.node { return }
+                for i in 0..a.sources.len() {
+                    if a.sources[i].from == m.from { a.sources[i].at = now.mono; a.sources[i].stats = stats.clone(); return }
+                }
+                a.sources.push(Source { from: m.from, at: now.mono, stats: stats.clone() })
+            }
+            .State { s } => {
+                let newer = if a.state is .Some(old) { s.generation > old.generation || s.ver >= old.ver } else { true }
+                if newer { a.state = .Some(s.clone()) }
+            }
+            .Audit { at_ms, who, action, resource, status, peer } => note(mut a, now, Entry { at_ms, who: who.clone(), action: action.clone(), resource: resource.clone(), status, peer: peer.clone() }),
+            .HttpEv { e } => if e is .Head { head } { serve(a, now, m.from, m.id, head, mut out) },
+            _ => {}
+        }
+    }
+    fn on_time(mut a: Observe, now: base.Now, mut out: base.Out) {
+        let _ = out.me
+        if a.began == 0 { a.began = now.mono }
+        turn_second(mut a, now)
+    }
+}
+
+// ---- health
+
+priv fn stat(a: Observe, now: base.Now, name: str) -> Option<u64> {
+    for s in a.sources {
+        if now.mono - std.num.min(s.at, now.mono) > FRESH { continue }
+        for x in s.stats { if x.0 == name { return .Some(x.1) } }
+    }
+    .None
+}
+
+priv fn log_works(a: Observe, now: base.Now) -> bool {
+    a.cfg.memory || (stat(a, now, "raft_broken") == .Some(0) && stat(a, now, "raft_doubt") == .Some(0))
+}
+
+/// Can this machine serve clients? Other machines don't matter here.
+pub fn Observe.ready(a: Observe, now: base.Now) -> bool {
+    if stat(a, now, "s3_requests").is_none() { return false }
+    if a.cfg.memory { return true }
+    let .Some(c) = a.state else { return false }
+    let votes = false
+    for v in c.voters { if v.node == a.me.node { votes = true } }
+    if votes && !log_works(a, now) { return false }
+    for n in c.nodes { if n.id == a.me.node { return n.state is .Up | .Leaving } }
+    false
+}
+
+/// Can the cluster take writes, as far as this machine knows?
+pub fn Observe.quorum(a: Observe, now: base.Now) -> bool {
+    if a.cfg.memory { return a.ready(now) }
+    let .Some(c) = a.state else { return false }
+    let up: u64 = 0
+    for v in c.voters { for n in c.nodes { if n.id == v.node && (n.state is .Up | .Leaving) { up += 1 } } }
+    !c.id.is_empty() && up * 2 > c.voters.len()
+}
+
+/// Could one more machine stop without a client noticing? Never for a machine alone.
+pub fn Observe.spare(a: Observe, now: base.Now) -> bool {
+    if !a.quorum(now) { return false }
+    let .Some(c) = a.state else { return false }
+    if c.promise == 0 || c.voters.len() < 3 { return false }
+    for n in c.nodes { if n.state is .Down | .Leaving { return false } }
+    !c.groups.any({ g => g.disks != g.from })
+}
+
+priv fn serve(a: Observe, now: base.Now, to: base.Addr, id: u64, h: base.Head, mut out: base.Out) {
+    let .Some(p) = page(h.path) else { return answer(to, id, h, 404, "text/plain", "", mut out) }
+    if p == Page.Metrics {
+        let given = h.header("authorization") ?? ""
+        let cut = given.floor_char_boundary(std.num.min(given.len(), 7))
+        let scheme = given[..cut].clone()
+        let good = std.text.ascii_lower_str(scheme) == "bearer " && !a.cfg.token.is_empty() && same(given[cut..].trim(), a.cfg.token)
+        if !good { return answer(to, id, h, 403, "text/plain", if a.cfg.token.is_empty() { "Metrics are off. Start s0 with a token in S0_METRICS_TOKEN.\n" } else { "Metrics need the bearer token from S0_METRICS_TOKEN.\n" }, mut out) }
+        return answer(to, id, h, 200, "text/plain; version=0.0.4; charset=utf-8", metrics(a, now), mut out)
+    }
+    let maintenance = h.query.split("&").contains("maintenance=true")
+    let good = match p { .Live | .Metrics => true, .Ready => a.ready(now), .Cluster => if maintenance { a.spare(now) } else { a.quorum(now) } }
+    // MinIO's status for "this machine may not stop now".
+    let status: u32 = if good { 200 } else if p == Page.Cluster && maintenance { 412 } else { 503 }
+    answer(to, id, h, status, "text/plain", if good { "yes\n" } else { "no\n" }, mut out)
+}
+
+/// Hashes first, so that the time says nothing about how much of the token was right.
+priv fn same(x: str, y: str) -> bool { std.crypto.sha256(std.bytes.of_str(x)) == std.crypto.sha256(std.bytes.of_str(y)) }
+
+priv fn answer(to: base.Addr, id: u64, h: base.Head, status: u32, kind: str, body: str, mut out: base.Out) {
+    let headers: Vec<(str, str)> = [("content-type", kind.clone()), ("cache-control", "no-store")]
+    out.reply(to, id, .HttpAct { a: .Answer { status, headers, length: .Some(body.len()), body: if h.method == "HEAD" { [] } else { std.bytes.of_str(body) }, last: true } })
+}
+
+// ---- audit log
+
+priv struct Entry { at_ms: u64, who: str, action: str, resource: str, status: u32, peer: str }
+
+@derive(std.Json)
+priv struct Line { at: str, who: str, action: str, resource: str, status: u32, peer: str }
+@derive(std.Json)
+priv struct Gap { at: str, action: str, count: u64 }
+
+priv fn iso(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(ms, 9_000_000_000_000).to_i64() * 1_000_000 }) }
+
+/// Cuts a path before a signature that a broken client has put into it, and shortens long ones.
+priv fn harmless(s: str) -> str {
+    let end = s.len()
+    let low = std.text.ascii_lower_str(s)
+    for word in ["x-amz-", "awsaccesskeyid", "signature=", "signature%3d", "secret"] { end = std.num.min(end, low.find(word) ?? end) }
+    if end < s.len() { return "${s[..s.floor_char_boundary(std.num.min(end, FIELD_MAX))]}[cut]" }
+    if s.len() > FIELD_MAX { "${s[..s.floor_char_boundary(FIELD_MAX)]}[cut]" } else { s.clone() }
+}
+
+priv fn turn_second(mut a: Observe, now: base.Now) {
+    let s = now.mono / 1_000_000
+    if s == a.second { return }
+    a.second = s
+    a.refused = 0
+    if a.skipped > 0 && a.lines.len() < LINES_MAX {
+        a.lines.push(std.json.encode(Gap { at: iso(now.wall), action: "audit.skipped", count: a.skipped }))
+        a.skipped = 0
+    }
+}
+
+priv fn note(mut a: Observe, now: base.Now, e: Entry) {
+    turn_second(mut a, now)
+    // What was done always gets a line. What was refused can come from anybody, as often as they like.
+    let refused = e.status >= 400
+    if a.lines.len() >= LINES_MAX || (refused && a.refused >= REFUSED_MAX) { a.skipped += 1; a.lost += 1; return }
+    if refused { a.refused += 1 }
+    a.written += 1
+    a.lines.push(std.json.encode(Line { at: iso(e.at_ms), who: harmless(e.who), action: harmless(e.action), resource: harmless(e.resource), status: e.status, peer: harmless(e.peer) }))
+}
+
+/// The lines to write now, one JSON object each. Empty if there are none.
+pub fn Observe.take_lines(mut a: Observe) -> str {
+    let s = ""
+    for l in std.mem.take(mut a.lines) { s.push(l); s.push("\n") }
+    s
+}

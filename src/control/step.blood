@@ -1,0 +1,499 @@
+/// What the leader decides. One step at a time: it proposes changes, waits until they are confirmed, and looks again.
+/// Everything a job needs is in cluster state, so the next leader goes on where this one stopped.
+namespace control
+
+priv fn lead(mut a: Control, term: u64) {
+    a.term = .Some(term)
+    a.led_at = a.now.mono
+    a.open = 0
+    a.queue = []
+    a.answers = []
+    a.asked = []
+    a.guests = []
+    a.outs = []
+    a.settled = []
+    a.news = []
+    a.gone = []
+    a.planned = .None
+    a.plan_due = 0
+    a.voters_due = 0
+    a.hand_over = false
+    a.welcome = []
+    a.seen = Map.new()
+    // Nobody is silent yet.
+    for n in a.state.nodes { a.seen.insert(n.id, Seen { at: a.now.mono, have: 0, disks: [], disks_at: Map.new() }) }
+}
+
+/// What was proposed may or may not happen. Whoever waits is told that nobody knows.
+priv fn yield_lead(mut a: Control, hint: u32, mut out: base.Out) {
+    let _ = hint
+    for w in a.answers { if w.msg is .AdminRsp { .. } { say_no(w.to, w.id, 503, "the leader changed, so look at `s0 status` before trying again", mut out) } }
+    for q in a.asked { say_no(q.from, q.id, 503, "the leader changed, try again", mut out) }
+    a.term = .None
+    a.answers = []
+    a.asked = []
+    a.guests = []
+    a.queue = []
+    a.open = 0
+}
+
+priv fn heard(mut a: Control, node: u32, have: u64, release: str, disks: Vec<(u32, base.DiskStat)>) {
+    let s = a.seen.remove(node) ?? Seen { at: 0, have: 0, disks: [], disks_at: Map.new() }
+    s.at = a.now.mono
+    s.have = have
+    for d in disks {
+        if a.state.node_of(d.0) != node { continue }
+        s.disks.retain { x => x.0 != d.0 }
+        s.disks.push(d)
+        s.disks_at.insert(d.0, a.now.mono)
+    }
+    a.seen.insert(node, move s)
+    for n in a.state.nodes { if n.id == node && n.release != release && release.len() <= 64 { a.releases.insert(node, release.clone()) } }
+}
+
+priv fn propose(mut a: Control, ops: Vec<base.ClusterOp>, mut out: base.Out) {
+    let .Some(term) = a.term else { return }
+    let all: Vec<base.Op> = []
+    for op in ops { all.push(.Cluster { op: op.clone() }) }
+    if all.is_empty() { return }
+    a.open += all.len()
+    out.send(base.at(a.me.node, .Log), term, .Read, .LogReq { r: .Propose { ops: move all } })
+}
+
+/// Takes at most one step. Called every tick and with every command.
+priv fn step(mut a: Control, mut out: base.Out) {
+    if a.term.is_none() || a.load.is_some() { return }
+    if a.open > 0 && !(a.flaw == .StaleCheck && !a.asked.is_empty()) { return }
+    if !a.queue.is_empty() {
+        let ops = a.queue.remove(0) catch { NotFound { .. } => return }
+        propose(mut a, ops, mut out)
+        return
+    }
+    if a.state.id.is_empty() { start(mut a, mut out); return }
+    // Commands first: they are checked against what is confirmed, with nothing on its way.
+    while !a.asked.is_empty() {
+        let q = a.asked.remove(0) catch { NotFound { .. } => return }
+        let (ops, status, json) = command(mut a, q.r, mut out)
+        if ops.is_empty() { out.reply(q.from, q.id, .AdminRsp { r: base.AdminRsp { status, json } }); continue }
+        a.answers.push(Answer { to: q.from, id: q.id, msg: .AdminRsp { r: base.AdminRsp { status, json } } })
+        propose(mut a, ops, mut out)
+        return
+    }
+    let ops = guests(mut a, mut out)
+    if ops.is_empty() { ops = health(mut a) }
+    if ops.is_empty() { ops = progress(mut a) }
+    if ops.is_empty() { ops = finish(a) }
+    if ops.is_empty() { ops = voters(mut a, mut out) }
+    if ops.is_empty() { ops = layout(mut a) }
+    if ops.is_empty() { ops = promise(a) }
+    if ops.is_empty() { ops = level(a) }
+    if ops.is_empty() { ops = scrubs(a) }
+    propose(mut a, ops, mut out)
+}
+
+/// The first change of all. With a list of machines, it waits for all of them, blank, and takes them in at once.
+priv fn start(mut a: Control, mut out: base.Out) {
+    if a.founding.is_empty() { return }
+    let c = base.Cluster.empty()
+    let ops = a.founding.clone()
+    for op in ops { place.apply(mut c, op) }
+    for name in a.expect { if !a.guests.any({ g => g.node.name == name && blank(g) }) { return } }
+    for name in a.expect {
+        for g in a.guests {
+            if g.node.name != name || c.nodes.any({ n => n.name == name }) { continue }
+            let (more, node) = admit(c, g)
+            for op in more { place.apply(mut c, op); ops.push(op.clone()) }
+            a.welcome.push((g.from, g.id, node))
+        }
+    }
+    a.guests = []
+    let _ = out.me
+    propose(mut a, ops, mut out)
+}
+priv fn blank(g: Guest) -> bool { !g.disks.is_empty() && !g.disks.any({ d => !(d.state is .Empty) }) && g.node.key.len() == 32 }
+
+/// The next unused number for a `node`, `disk` or `voter`. The counter also covers those that are gone.
+priv fn next(c: base.Cluster, name: str) -> u32 {
+    let n = number(place.setting(c, "next-$name") ?? "")
+    if n == base.NO_NODE { n = if name == "node" { 0 } else { 1 } }
+    match name {
+        "node" => for x in c.nodes { n = std.num.max(n, x.id + 1) },
+        "disk" => for x in c.disks { n = std.num.max(n, x.id + 1) },
+        _ => for x in c.voters { n = std.num.max(n, x.id + 1) },
+    }
+    n
+}
+
+/// A machine that was accepted, with its disks. Numbers are never used twice, so the counters go first.
+priv fn admit(c: base.Cluster, g: Guest) -> (Vec<base.ClusterOp>, u32) {
+    let id = next(c, "node")
+    let disk = next(c, "disk")
+    let ops: Vec<base.ClusterOp> = [.Setting { name: "next-node", value: "${id + 1}" }, .Setting { name: "next-disk", value: "${disk.to_u64() + g.disks.len()}" }]
+    for i in 0..g.disks.len() { ops.push(.SetDisk { disk: base.Disk { id: disk + i.to_u32(), node: id, state: .Up, ..g.disks[i].clone() } }) }
+    // It holds no data until there are three.
+    ops.push(.SetNode { node: base.Node { id, state: .Waiting, ..g.node.clone() } })
+    (move ops, id)
+}
+
+priv fn guests(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
+    // Those that were let in last time are in the state now.
+    let welcome = std.mem.take(mut a.welcome)
+    for w in welcome { if a.state.nodes.any({ n => n.id == w.2 }) { out.reply(w.0, w.1, .Control { m: .Joined { node: w.2, s: a.state.clone() } }) } }
+    while !a.guests.is_empty() {
+        let g = a.guests.remove(0) catch { NotFound { .. } => break }
+        // A member asking again didn't get the answer, or has a new disk.
+        let known: Option<base.Node> = .None
+        for n in a.state.nodes { if n.key == g.node.key && !n.key.is_empty() { known = .Some(n.clone()) } }
+        if known is .Some(n) {
+            if g.from.node != n.id { out.reply(g.from, g.id, .Control { m: .Joined { node: n.id, s: a.state.clone() } }); continue }
+            let ops = moved(a.state, n, g.node)
+            if ops.is_empty() { ops = new_disks(a.state, n.id, g.disks) }
+            if !ops.is_empty() { return ops }
+            continue
+        }
+        let hash = std.crypto.sha256(g.secret).to_vec()
+        let why = refuse_guest(a, g, hash)
+        if why is .Some(w) { out.reply(g.from, g.id, .Control { m: .Refused { why: w.clone() } }); continue }
+        let (ops, id) = admit(a.state, g)
+        for t in a.state.tokens {
+            if t.hash != hash { continue }
+            ops.push(if t.left <= 1 { .DropToken { hash: hash.clone() } } else { .SetToken { token: base.Token { left: t.left - 1, ..t.clone() } } })
+        }
+        a.welcome.push((g.from, g.id, id))
+        a.seen.insert(id, Seen { at: a.now.mono, have: 0, disks: [], disks_at: Map.new() })
+        return ops
+    }
+    []
+}
+
+priv fn refuse_guest(a: Control, g: Guest, hash: Vec<u8>) -> Option<str> {
+    let open = false
+    for t in a.state.tokens { if std.crypto.ct_eq(t.hash, hash) && t.left > 0 && t.until_ms > a.now.wall { open = true } }
+    if !open { return .Some("the join token is unknown, used up or too old. Make a new one with `s0 token create`") }
+    if g.node.key.len() != 32 || g.node.name.is_empty() || g.node.name.len() > 64 || g.node.addr.is_empty() || g.node.addr.len() > 256 || g.node.zone.len() > 64 || g.node.release.len() > 64 { return .Some("its name, address, zone or key is missing or too long") }
+    if a.state.nodes.any({ n => n.name == g.node.name }) { return .Some("a machine named ${g.node.name} is already in the cluster") }
+    if number(g.node.name) != base.NO_NODE { return .Some("a machine's name can't be a number") }
+    if g.disks.is_empty() || g.disks.len() > 256 { return .Some("it needs between 1 and 256 data folders") }
+    if !blank(g) { return .Some("a data folder isn't blank. Nothing was changed on it") }
+    if a.state.nodes.len() >= 1000 { return .Some("the cluster is full") }
+    for n in a.state.nodes { if !near(n.release, g.node.release) { return .Some("release ${g.node.release} is more than one step away from ${n.release} on ${n.name}") } }
+    .None
+}
+
+/// A member that started with another address, zone or name. Its number and key stay.
+priv fn moved(c: base.Cluster, n: base.Node, x: base.Node) -> Vec<base.ClusterOp> {
+    let y = base.Node { addr: x.addr.clone(), zone: x.zone.clone(), name: x.name.clone(), ..n.clone() }
+    // A name that another machine has, or that looks like a number, would make commands unclear.
+    if y.name.is_empty() || y.name.len() > 64 || number(y.name) != base.NO_NODE || c.nodes.any({ o => o.id != n.id && o.name == y.name }) { y.name = n.name.clone() }
+    if y.addr.len() > 256 || y.addr.is_empty() { y.addr = n.addr.clone() }
+    if y.zone.len() > 64 { y.zone = n.zone.clone() }
+    if y == n { [] } else { [.SetNode { node: move y }] }
+}
+
+/// Blank disks of a member. One at the path of a known disk replaces it.
+priv fn new_disks(c: base.Cluster, node: u32, disks: Vec<base.Disk>) -> Vec<base.ClusterOp> {
+    let id = next(c, "disk")
+    let first = id
+    let ops: Vec<base.ClusterOp> = []
+    for d in disks {
+        if !(d.state is .Empty) || d.serial.is_empty() || d.path.is_empty() || ops.len() > 256 { continue }
+        if c.disks.any({ x => x.node == node && x.path == d.path && x.serial == d.serial }) { continue }
+        for x in c.disks {
+            if x.node != node || x.path != d.path { continue }
+            for j in c.jobs { if j.kind == "wipe" && j.target == "${x.id}" { ops.push(.DropJob { id: j.id }) } }
+            if !(x.state is .Out) { ops.push(.SetDisk { disk: base.Disk { state: .Out, ..x.clone() } }) }
+        }
+        ops.push(.SetDisk { disk: base.Disk { id, node, state: .Up, ..d.clone() } })
+        id += 1
+    }
+    if id == first { return [] }
+    let all: Vec<base.ClusterOp> = [.Setting { name: "next-disk", value: "$id" }]
+    all.append_move(move ops)
+    all
+}
+
+priv fn silent(a: Control, node: u32) -> u64 { if a.seen.get_view(node) is .Some(s) { a.now.mono - std.num.min(s.at, a.now.mono) } else { a.now.mono - a.led_at } }
+
+/// Machines that went silent or came back, and disks that failed.
+priv fn health(mut a: Control) -> Vec<base.ClusterOp> {
+    let ops: Vec<base.ClusterOp> = []
+    let gone: Vec<u32> = []
+    let members: u64 = 0
+    for n in a.state.nodes {
+        if !(n.state is .Leaving) { members += 1 }
+        let quiet = silent(a, n.id)
+        let state = n.state
+        if (n.state is .Up) && quiet > SILENT { state = .Down }
+        if (n.state is .Down) && quiet < SILENT { state = .Up }
+        if (n.state is .Down) && quiet > GONE { gone.push(n.id) }
+        let release = a.releases.remove(n.id) ?? n.release.clone()
+        if state != n.state || release != n.release { ops.push(.SetNode { node: base.Node { state, release, ..n.clone() } }) }
+    }
+    a.gone = move gone
+    if !ops.is_empty() { return ops }
+    // Two machines can't outvote each other, so the second one waits for the third.
+    if members >= 3 { for n in a.state.nodes { if n.state is .Waiting { ops.push(.SetNode { node: base.Node { state: .Up, ..n.clone() } }) } } }
+    if !ops.is_empty() { return ops }
+    for o in std.mem.take(mut a.outs) { for d in a.state.disks { if d.id == o.0 && !(d.state is .Out) { ops.push(.SetDisk { disk: base.Disk { state: .Out, ..d.clone() } }) } } }
+    if !ops.is_empty() || a.now.mono < a.led_at + HUNG { return ops }
+    for d in a.state.disks {
+        if !((d.state is .Up) || (d.state is .Leaving)) { continue }
+        let up = a.state.nodes.any({ n => n.id == d.node && (n.state is .Up) })
+        if !up || silent(a, d.node) > 3 * SECOND { continue }
+        let .Some(s) = a.seen.get_view(d.node) else { continue }
+        // Only after it has answered once under this leader. Then an answer was possible.
+        let .Some(last) = s.disks_at.lookup(d.id) else { continue }
+        if a.now.mono < last + HUNG { continue }
+        let c = a.state.clone()
+        let op: base.ClusterOp = .SetDisk { disk: base.Disk { state: .Out, ..d.clone() } }
+        place.apply(mut c, op)
+        // It may only be slow. So it is given up only if everything can still be read without it.
+        if readable(c) { return [move op] }
+    }
+    []
+}
+/// Every group still has enough shards on disks that count.
+priv fn readable(c: base.Cluster) -> bool {
+    let good: Set<u32> = Set.new()
+    for d in c.disks { if ((d.state is .Up) || (d.state is .Leaving)) && c.nodes.any({ n => n.id == d.node && !(n.state is .Down) }) { let _ = good.insert(d.id) } }
+    for g in c.groups {
+        let n: u64 = 0
+        for i in 0..g.disks.len() { if good.contains(g.from[i]) { n += 1 } }
+        if n < g.code.data() { return false }
+    }
+    true
+}
+
+/// What `Repair` says about groups and jobs.
+priv fn progress(mut a: Control) -> Vec<base.ClusterOp> {
+    let ops: Vec<base.ClusterOp> = []
+    if !a.settled.is_empty() && a.now.mono >= a.settle_due {
+        let ids = std.mem.take(mut a.settled)
+        if a.settled_ver == a.state.map_ver {
+            let want: Set<u32> = Set.new()
+            for i in ids { let _ = want.insert(i) }
+            let groups: Vec<base.Group> = []
+            for g in a.state.groups { if want.contains(g.id) && !place.settled(g) && groups.len() < CHUNK { groups.push(g.clone()) } }
+            // Each change sends the whole state to every machine, so small steps are gathered.
+            a.settle_due = a.now.mono + 2 * SECOND
+            if !groups.is_empty() { ops.push(.Settled { groups: move groups }) }
+        }
+    }
+    for n in std.mem.take(mut a.news) {
+        for j in a.state.jobs {
+            if j.id != n.0 { continue }
+            if n.4 {
+                if j.kind == "scrub" { ops.push(.Setting { name: "scrub-last", value: "${a.now.wall}" }) }
+                ops.push(.DropJob { id: j.id })
+            } else if j.done != n.1 || j.total != n.2 || j.note != n.3 { ops.push(.SetJob { job: base.Job { done: n.1, total: n.2, note: n.3.clone(), ..j.clone() } }) }
+        }
+    }
+    for t in a.state.tokens { if t.until_ms <= a.now.wall || t.left == 0 { ops.push(.DropToken { hash: t.hash.clone() }) } }
+    ops
+}
+priv const CHUNK: u64 = 500
+
+/// Disks that a group still names, or a voter.
+priv fn in_use(c: base.Cluster) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for g in c.groups { for d in g.disks { let _ = out.insert(d) }; for d in g.from { let _ = out.insert(d) } }
+    for v in c.voters { let _ = out.insert(v.log_disk); let _ = out.insert(v.note_disk) }
+    out
+}
+
+/// Jobs that are done: machines and disks that nothing refers to any more.
+priv fn finish(a: Control) -> Vec<base.ClusterOp> {
+    let c = a.state
+    let ops: Vec<base.ClusterOp> = []
+    let used = in_use(c)
+    for j in c.jobs {
+        match j.kind {
+            "remove" => {
+                let id = number(j.target)
+                let busy = c.disks.any({ d => d.node == id && used.contains(d.id) }) || c.voters.any({ v => v.node == id })
+                if busy && a.flaw != .DropEarly { continue }
+                for d in c.disks { if d.node == id { ops.push(.DropDisk { id: d.id }) } }
+                ops.push(.DropNode { id })
+                ops.push(.DropJob { id: j.id })
+            }
+            "disk" => if !used.contains(number(j.target)) { ops.push(.DropDisk { id: number(j.target) }); ops.push(.DropJob { id: j.id }) },
+            // Nobody goes on with the old cluster. Until then `Gc` frees nothing, and there is one voter.
+            "restore" => if !c.nodes.any({ n => if a.seen.get_view(n.id) is .Some(s) { s.have < c.generation << 40 } else { true } }) { ops.push(.DropJob { id: j.id }) },
+            // It has stopped, or it isn't going to.
+            "stop" => {
+                let id = number(j.target)
+                if silent(a, id) > 3 * SECOND || a.now.wall > j.total { ops.push(.DropJob { id: j.id }) }
+            }
+            _ => {}
+        }
+        if !ops.is_empty() { return ops }
+    }
+    // A failed disk stays listed until it has been replaced.
+    for d in c.disks {
+        if !(d.state is .Out) || used.contains(d.id) { continue }
+        let home = c.nodes.any({ n => n.id == d.node })
+        let replaced = c.disks.any({ x => x.node == d.node && x.path == d.path && x.id > d.id })
+        if !home || replaced { ops.push(.DropDisk { id: d.id }) }
+    }
+    ops
+}
+
+// ---- voters ----
+
+/// The voters that a running change is after, from its job.
+priv fn wanted_voters(c: base.Cluster) -> Option<Vec<base.Voter>> {
+    for j in c.jobs {
+        if j.kind != "voters" { continue }
+        let out: Vec<base.Voter> = []
+        for part in j.note.split(" ") {
+            let x = part.split(":")
+            if x.len() != 4 { return .None }
+            out.push(base.Voter { id: number(x[0]), node: number(x[1]), log_disk: number(x[2]), note_disk: number(x[3]) })
+        }
+        return .Some(move out)
+    }
+    .None
+}
+priv fn same(x: Vec<base.Voter>, y: Vec<base.Voter>) -> bool { x.len() == y.len() && !x.any({ v => !y.contains(v) }) }
+
+/// Which voters there should be. The present ones if no better set exists.
+priv fn choose(a: Control) -> Vec<base.Voter> {
+    let c = a.state
+    let count = place.voters_of(std.num.max(a.last.promise, c.promise))
+    let got = place.choose_voters(c, a.gone, count)
+    if got.len() < count.to_u64() {
+        // With too few machines, a voter that is only dead stays, because dropping it wouldn't help.
+        let leaving = false
+        for v in c.voters {
+            let stays = c.nodes.any({ n => n.id == v.node && !(n.state is .Leaving) }) && active(c, v.log_disk) && active(c, v.note_disk)
+            if !stays { leaving = true }
+        }
+        if !leaving { return c.voters.clone() }
+        if got.len() % 2 == 0 && got.len() > 0 { let _ = got.pop() catch { NotFound { .. } => return [] } }
+    }
+    got
+}
+
+priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
+    // Raft names the first voter by itself, right after the start.
+    if a.state.voters.is_empty() || a.planned.is_none() || a.state.jobs.any({ j => j.kind == restore.JOB }) { return [] }
+    let want = choose(a)
+    if want.is_empty() { return [] }
+    let job: Option<base.Job> = .None
+    for j in a.state.jobs { if j.kind == "voters" { job = .Some(j.clone()) } }
+    let target = wanted_voters(a.state)
+    let good = if target is .Some(t) { t.len() == want.len() && !want.any({ w => !t.any({ v => v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk }) }) } else { false }
+    if !good {
+        if same(want, a.state.voters) { return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
+        // Numbers are never used twice, so a new voter gets its number in the log before anyone hears of it.
+        let id = next(a.state, "voter")
+        if a.flaw == .SameVoter { id = 1; while a.state.voters.any({ v => v.id == id }) { id += 1 } }
+        let note = ""
+        for w in want {
+            let n = w.id
+            for v in a.state.voters { if v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk { n = v.id } }
+            for v in target ?? [] { if v.node == w.node && v.log_disk == w.log_disk && v.note_disk == w.note_disk { n = v.id } }
+            if n == 0 { n = id; id += 1 }
+            if !note.is_empty() { note.push(" ") }
+            note.push("$n:${w.node}:${w.log_disk}:${w.note_disk}")
+        }
+        a.voters_due = 0
+        let n = if job is .Some(j) { j.id } else { a.at.index + 1 }
+        return [.Setting { name: "next-voter", value: "$id" }, .SetJob { job: base.Job { id: n, kind: "voters", target: "", done: 0, total: want.len(), paused: false, note: move note } }]
+    }
+    let t = target ?? []
+    if same(t, a.state.voters) { return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
+    if a.now.mono < a.voters_due { return [] }
+    a.voters_due = a.now.mono + SECOND
+    // A machine runs one voter. If it gets a new one, for a new log disk, the old one leaves first.
+    let now: Vec<base.Voter> = []
+    for v in t { if !a.state.voters.any({ x => x.node == v.node && x.id != v.id }) { now.push(v) } }
+    // Raft forgets this when the leader changes, so it is said again until it is done.
+    if !now.is_empty() { out.send(base.at(a.me.node, .Log), 0, .Read, .LogReq { r: .SetVoters { voters: move now } }) }
+    []
+}
+
+// ---- data ----
+
+priv fn options(a: Control) -> place.Options { place.Options { gone: a.gone.clone(), per_disk: a.per_disk, even: place.setting(a.state, "rebalance-paused") != .Some("1"), ..place.OPTIONS } }
+
+/// Where data goes, whenever machines, disks or settings have changed.
+priv fn layout(mut a: Control) -> Vec<base.ClusterOp> {
+    if a.now.mono < a.plan_due { return [] }
+    if a.planned is .Some(p) && p.0 == a.state.ver && p.1 == a.gone { return [] }
+    let p = place.plan_with(a.state, options(a))
+    a.last = Look { short: p.short, stuck: p.stuck, usable: p.usable, could: p.could, promise: p.promise }
+    a.planned = .Some((a.state.ver, a.gone.clone()))
+    // Planning for many disks takes a while, so it isn't done after every little change.
+    a.plan_due = a.now.mono + a.state.disks.len() * 10_000
+    if p.changed.is_empty() { return [] }
+    let want: Set<u32> = Set.new()
+    for i in p.changed { let _ = want.insert(i) }
+    let part: Vec<base.Group> = []
+    for g in p.groups {
+        if !want.contains(g.id) { continue }
+        part.push(g.clone())
+        if part.len() == CHUNK { a.queue.push([.PutGroups { groups: std.mem.take(mut part) }]) }
+    }
+    if !part.is_empty() { a.queue.push([.PutGroups { groups: move part }]) }
+    a.queue.remove(0) catch { NotFound { .. } => [] }
+}
+
+/// The promise rises last, and falls first.
+priv fn promise(a: Control) -> Vec<base.ClusterOp> {
+    let c = a.state
+    let most = place.allowed(c)
+    if c.promise > most { return [.SetPromise { m: most }] }
+    let want = a.last.promise
+    if a.last.short || a.last.stuck > 0 || want <= c.promise || want > most { return [] }
+    if a.planned is .Some(p) && p.0 == c.ver {} else { return [] }
+    if a.flaw != .RaiseEarly {
+        if c.groups.any({ g => !place.settled(g) }) || c.voters.len() < place.voters_of(want).to_u64() { return [] }
+        let .Some(k) = place.kept(c) else { return [] }
+        if k < want { return [] }
+    }
+    [.SetPromise { m: want }]
+}
+
+// ---- scrubs ----
+
+/// Every shard is read again a while after the last time ended. The clock starts with the cluster.
+priv fn scrubs(a: Control) -> Vec<base.ClusterOp> {
+    let c = a.state
+    let days = std.num.parse_u64(place.setting(c, "scrub-days") ?? "") catch { std.Malformed { .. } => SCRUB_DAYS, std.Overflow { .. } => SCRUB_DAYS }
+    if days == 0 || c.groups.is_empty() || !c.jobs.is_empty() || c.groups.any({ g => !place.settled(g) }) { return [] }
+    let last = std.num.parse_u64(place.setting(c, "scrub-last") ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if last == 0 { return [.Setting { name: "scrub-last", value: "${a.now.wall}" }] }
+    if a.now.wall / 86_400_000 < last / 86_400_000 + days { return [] }
+    [scrub_job(a)]
+}
+priv fn scrub_job(a: Control) -> base.ClusterOp { .SetJob { job: base.Job { id: a.at.index + 1, kind: "scrub", target: "", done: 0, total: 0, paused: false, note: "" } } }
+
+// ---- upgrades ----
+
+/// Releases are `major.minor.patch`. Machines may be one minor release apart.
+priv fn near(x: str, y: str) -> bool {
+    let a = parts(x)
+    let b = parts(y)
+    if a.is_none() || b.is_none() { return x == y }
+    let (lo, hi) = if (a ?? (0, 0)).0 < (b ?? (0, 0)).0 { (a ?? (0, 0), b ?? (0, 0)) } else { (b ?? (0, 0), a ?? (0, 0)) }
+    if lo.0 == hi.0 { return std.num.max(lo.1, hi.1) - std.num.min(lo.1, hi.1) <= 1 }
+    hi.0 - lo.0 == 1 && hi.1 == 0
+}
+priv fn parts(s: str) -> Option<(u64, u64)> {
+    let x = s.split(".")
+    if x.len() < 2 { return .None }
+    try { .Some((std.num.parse_u64(x[0])?, std.num.parse_u64(x[1])?)) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// New formats go on a day after the last machine was upgraded, unless the operator holds them back.
+priv fn level(a: Control) -> Vec<base.ClusterOp> {
+    let c = a.state
+    let due = place.setting(c, "upgrade-at")
+    let one = !c.nodes.any({ n => n.release != a.release })
+    if a.level <= c.level || !one { return if due.is_some() { [.Setting { name: "upgrade-at", value: "" }] } else { [] } }
+    let .Some(at) = due else { return [.Setting { name: "upgrade-at", value: "${a.now.wall + SETTLE_IN}" }] }
+    if place.setting(c, "upgrade-hold") == .Some("1") { return [] }
+    let t = std.num.parse_u64(at) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }
+    if a.now.wall < t { [] } else { [.SetLevel { level: a.level }, .Setting { name: "upgrade-at", value: "" }] }
+}
