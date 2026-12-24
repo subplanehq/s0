@@ -58,6 +58,9 @@ pub struct Meta {
     own: u64
     missing: u64
     rest_until: u64
+    worked: u64
+    /// Changes that wait until the flush catches up with the writes. Without that, memory has no limit.
+    held: Vec<u64>
     look_again: u64
     moving: u64
     left: Map<base.BlobId, u64>
@@ -71,7 +74,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
         gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], rounds: [],
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
-        tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
+        tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, worked: 0, held: [], look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
     }
 }
 pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
@@ -91,13 +94,14 @@ impl base.Actor for Meta {
                 if busy { wait_for_state(mut a, move e) } else { on_log(mut a, id, move e, now, mut out) }
             }
             .BlobRsp { r } => {
-                if on_work(mut a, id, r, now) { work(mut a, now, mut out) } else {
+                if on_work(mut a, id, r, now) { work(mut a, a.tune.steps, now, mut out) } else {
                     on_blob(mut a, id, r, now, mut out)
-                    if a.job.is_some() { work(mut a, now, mut out) }
+                    if a.job.is_some() { work(mut a, a.tune.steps, now, mut out) }
                 }
             }
             _ => return
         }
+        work_between(mut a, now, mut out)
         settle(mut a, now, mut out)
     }
 
@@ -117,7 +121,7 @@ impl base.Actor for Meta {
             if !f.idle { out.send(blob_at(a), id, .Read, .BlobReq { r: .Cancel }) }
             retry(mut a, move f, now, mut out)
         }
-        work(mut a, now, mut out)
+        work(mut a, a.tune.steps, now, mut out)
         settle(mut a, now, mut out)
         throw_away(mut a.s)
     }
@@ -209,6 +213,7 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.tasks = Map.new()
     a.open = Map.new()
     a.ready = std.VecDeque.new()
+    a.held = []
     a.gates = Gates.new()
     a.ops = []
     a.sent = std.VecDeque.new()
@@ -397,7 +402,11 @@ priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
 
 priv fn settle(mut a: Meta, now: base.Now, mut out: base.Out) {
     let .Some(term) = a.term else { return }
-    while a.ready.pop_front() is .Some(id) { run(mut a, id, now, mut out) }
+    let full = a.s.frozen.is_some() && a.s.mem.bytes / a.tune.most > a.tune.flush_bytes
+    if !full { for id in std.mem.take(mut a.held) { a.ready.push_back(id) } }
+    while a.ready.pop_front() is .Some(id) {
+        if full && (if a.tasks.get_view(id) is .Some(t) { t.q is .Commit { .. } } else { false }) { a.held.push(id) } else { run(mut a, id, now, mut out) }
+    }
     if !a.ops.is_empty() { out.send(log_at(a), term, .Read, .LogReq { r: .Propose { ops: std.mem.take(mut a.ops) } }) }
     if a.rounds.len() < ROUNDS && !a.asking.is_empty() {
         let id = new_id(mut a)
