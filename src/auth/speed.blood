@@ -36,3 +36,25 @@ pub fn bench_permit(mut b: std.perf.Bencher) -> u64 {
     while b.step() { if permit(mut m, r, .None, [], SPEED_NOW) { n += 1 } }
     n
 }
+
+/// 64 KB as current AWS clients send it: unsigned chunks with a CRC32 at the end.
+pub fn bench_chunks(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_directory()
+    let plain: Vec<u8> = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(65536))
+    let h = base.Head { method: "PUT", path: "/box/k", query: "", headers: [("host", "s0.example.com"), ("x-amz-decoded-content-length", "65536"), ("x-amz-trailer", "x-amz-checksum-crc32")], length: .Some(65600), peer: "192.0.2.1", tls: true }
+    sign(mut h, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "us-east-1" }, "STREAMING-UNSIGNED-PAYLOAD-TRAILER", SPEED_NOW)
+    let who = authenticate(d, h, SPEED_NOW).ok() ?? base.Identity.nobody()
+    let wire = std.bytes.of_str("10000\r\n")
+    wire.push_bytes(plain)
+    wire.push_bytes(std.bytes.of_str("\r\n0\r\nx-amz-checksum-crc32:${std.enc.base64_str(sum_of(.Crc32, plain), .Standard)}\r\n\r\n"))
+    let n: u64 = 0
+    while b.step() {
+        if Body.new(d, h, who) is .Ok(x0) {
+            let x = x0.clone()
+            let out: Vec<u8> = []
+            if x.take(wire.clone(), mut out).is_none() && x.finish() is .Ok(_) { n += out.len() }
+        }
+    }
+    assert n > 0
+    n
+}
