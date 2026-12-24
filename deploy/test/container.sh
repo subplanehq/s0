@@ -82,6 +82,14 @@ if once -e S0_KEYS_FILE=/nope s0; then exit 1; fi
 grep -q "can't read the key file /nope" "$work/said"
 if once s0 server --data /data --internal 127.0.0.1:9001 --join token; then exit 1; fi
 grep -q "needs the same encryption key file" "$work/said"
+
+say "with a wrong key, or none, s0 doesn't start"
+once --entrypoint s0-entrypoint s0 make-keys /var/lib/s0/keys
+if once s0; then exit 1; fi
+grep '^s0: ' "$work/said" | tail -3
+if grep -q "ready on" "$work/said"; then exit 1; fi
+if once -e S0_KEYS=none s0; then exit 1; fi
+if grep -q "ready on" "$work/said"; then exit 1; fi
 once --entrypoint mv s0 /var/lib/s0/away /var/lib/s0/keys
 dc start 2>/dev/null
 healthy
@@ -95,4 +103,10 @@ S0_KEYS=none dc up -d 2>/dev/null
 healthy
 dc exec -T s0 grep -rqaF -e "$MINIO_ROOT_PASSWORD" /data
 if dc exec -T s0 test -e /var/lib/s0/keys; then exit 1; fi
+
+say "a key added later"
+once s0 make-keys /var/lib/s0/keys
+dc up -d --force-recreate 2>/dev/null
+healthy
+[ "$(print | wc -w)" = 1 ]
 echo "all passed"
