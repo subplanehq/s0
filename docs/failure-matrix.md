@@ -11,7 +11,7 @@ The list from [README §6](../README.md#6-failures-the-design-must-handle). "Sim
 | | Slow, not dead | Disks that take up to 1.5 s, and slow links | `blob` |
 | Disks | A write that is reported and lost | Yes | `wal`, `raft` |
 | | Torn write | Yes | `wal`, `disk` |
-| | Failed sync | Yes | `wal`, `disk` |
+| | Failed sync | Yes, also of a voter's log, whose disk is then replaced | `wal`, `disk` |
 | | A changed byte | Yes, in shards | `disk` |
 | | All data disks of a machine lost | Yes | `repair` |
 | | Full | No | `disk` |

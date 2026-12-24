@@ -51,7 +51,7 @@ If no group could take new blobs without the lost machines, they lose their data
 | A machine's log named a metadata save that had been freed. It missed no entries, so nobody sent it a newer save. Once it led, nothing was confirmed any more (seeds 2076 and 2697) | Fixed in `raft` and `meta`, #157 |
 | A deleted blob left shards on disks that its group had moved away from. Repair couldn't complete it and couldn't let go of it, so a machine could never be removed (seed 10366) | Fixed in `repair`, #158 |
 | A machine loaded a metadata save so late that it had been freed. Then it led, but `control` asked for that save for ever and decided nothing (seed 21838) | Fixed in `control`, #166 |
-| The disk with a voter's log failed a sync. The log fell silent, but nobody told `control`, so the voter was never replaced (seed 23938, and 3 of 100 more once the simulator looked for it) | OPEN |
+| The disk with a voter's log failed a sync. The log fell silent, but nobody told `control`, so the voter was never replaced (seed 23938, and 3 of 100 more once the simulator looked for it) | Fixed in `wal`, `raft` and `control`, #167 |
 
 ## Limits
 
