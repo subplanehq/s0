@@ -13,6 +13,8 @@
 /// - A folder with other files in it is refused.
 /// - A label says `ready` before the first client is let in. From then on the log of a voter has to be there.
 /// - A machine that began to join a cluster never starts one of its own.
+/// - A blank folder beside labelled ones is a new disk, for example after a swap. It gets a label with disk 0 and a new
+///   serial, and is offered to the cluster. Once the state names that serial, the folder is in use.
 namespace server
 
 priv const MAGIC: [u8] = b"s0fl"
@@ -73,10 +75,10 @@ pub enum Start {
     /// All blank, or a first start that never got through. Nothing was ever confirmed here.
     /// `joining` if it had begun to join a cluster.
     Fresh { joining: bool }
-    /// `disks[i]` is the number of folder `i`.
-    Again { node: u32, seed: Vec<u8>, disks: Vec<u32>, saved: Saved, vote: Option<Vote> }
+    /// `disks[i]` is the number of the disk in `dirs[i]`. The folders in `blank` wait for a number.
+    Again { node: u32, seed: Vec<u8>, dirs: Vec<str>, disks: Vec<u32>, blank: Vec<str>, saved: Saved, vote: Option<Vote> }
 }
-/// This machine votes. `log` and `note` are places in the list of folders. A `blank` voter has no log yet, and what is
+/// This machine votes. `log` and `note` are places in `Start.Again.dirs`. A `blank` voter has no log yet, and what is
 /// left there belongs to an earlier voter. A `lost` one had a log and it is gone, so this machine must not vote.
 @derive(Copy, Eq)
 pub struct Vote { pub voter: base.Voter, pub log: u64, pub note: u64, pub blank: bool, pub lost: bool }
@@ -88,20 +90,27 @@ pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
     let joining = false
     for l in looks {
         if l.bad { fail BadSetting { why: "${l.path} has an s0 label or state file that is damaged or from another version" } }
-        if l.label is .Some(x) { if x.ready { ready = true }; if x.node == base.NO_NODE { joining = true } }
+        if l.label is .Some(x) { if x.ready && x.disk != 0 { ready = true }; if x.node == base.NO_NODE { joining = true } }
         if l.label.is_none() && l.strangers { fail BadSetting { why: "${l.path} has other files in it. s0 needs an empty folder of its own" } }
     }
     if !ready { return .Fresh { joining } }
     let first: Option<Label> = .None
+    let dirs: Vec<str> = []
     let disks: Vec<u32> = []
+    let blank: Vec<str> = []
+    let used: Vec<Look> = []
     let best: Option<Saved> = .None
     let seal = restore.Seal.new()
     for l in looks {
-        let .Some(x) = l.label else { fail BadSetting { why: "${l.path} is empty, but other folders belong to a cluster. Adding or replacing a disk doesn't work yet" } }
+        let .Some(x) = l.label else { blank.push(l.path.clone()); continue }
+        // Its label says nothing about the log.
+        if x.disk == 0 { continue }
         if first is .Some(f) && (f.cluster != x.cluster || f.node != x.node || f.seed != x.seed) { fail BadSetting { why: "${l.path} belongs to another machine or cluster than the other folders" } }
         if !l.shards { fail BadSetting { why: "${l.path} has lost its shards folder. s0 won't start with an empty disk in its place" } }
         if disks.contains(x.disk) { fail BadSetting { why: "${l.path} holds the same disk as another folder" } }
         disks.push(x.disk)
+        dirs.push(l.path.clone())
+        used.push(l.clone())
         // A crash may have come between two labels. The lower number then means that the new log isn't there yet.
         let voter = if first is .Some(f) { std.num.min(f.voter, x.voter) } else { x.voter }
         let lost = if first is .Some(f) { std.num.max(f.lost, x.lost) } else { x.lost }
@@ -113,23 +122,44 @@ pub fn judge(looks: Vec<Look>) -> Start fails { BadSetting } {
     let .Some(me) = first else { fail BadSetting { why: "no folder has a label" } }
     let .Some(found) = best else { fail BadSetting { why: "no folder holds the cluster state" } }
     let saved = Saved { seal: move seal, ..found }
+    // New disks: the cluster has given them a number, or will.
+    for l in looks {
+        let .Some(x) = l.label else { continue }
+        if x.disk != 0 { continue }
+        if x.cluster != me.cluster || x.node != me.node || x.seed != me.seed { fail BadSetting { why: "${l.path} belongs to another machine or cluster than the other folders" } }
+        let id: u32 = 0
+        for d in saved.state.disks { if d.node == me.node && d.path == l.path && d.serial == x.serial && !(d.state is .Out) { id = d.id } }
+        if id == 0 { blank.push(l.path.clone()) } else { disks.push(id); dirs.push(l.path.clone()); used.push(l.clone()) }
+    }
+    for i in 0..disks.len() {
+        if !saved.state.id.is_empty() && !saved.state.disks.any({ d => d.id == disks[i] }) { fail BadSetting { why: "${dirs[i]} holds a disk that this cluster has replaced. Empty the folder to use it as a new disk" } }
+    }
     let vote: Option<Vote> = .None
     if control.voter_on(saved.state, me.node) is .Some(v) {
-        let log = place_of(looks, disks, v.log_disk, "Raft log")?
-        let note = place_of(looks, disks, v.note_disk, "voter's note")?
+        let swapped = looks.any({ l => saved.state.disks.any({ d => (d.id == v.log_disk || d.id == v.note_disk) && !disks.contains(d.id) && d.path == l.path }) })
+        if swapped {
+            // Half of what a voter has to remember went with the old disk. A restore would put its log here.
+            let gone: Vec<u32> = []
+            for d in saved.state.disks { if !disks.contains(d.id) { gone.push(d.id) } }
+            let .Some(w) = restore.seat(saved.state, me.node, v.id, gone) else { fail BadSetting { why: "no disk of this machine works" } }
+            vote = .Some(Vote { voter: w, log: place_of(used, disks, w.log_disk, "Raft log")?, note: place_of(used, disks, w.note_disk, "voter's note")?, blank: false, lost: true })
+            return .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, saved, vote }
+        }
+        let log = place_of(used, disks, v.log_disk, "Raft log")?
+        let note = place_of(used, disks, v.note_disk, "voter's note")?
         // Voter numbers only go up, so a lower one means that the saved state is older than the log.
         if v.id < me.voter { fail BadSetting { why: "the cluster state on these folders is older than the Raft log" } }
-        let blank = v.id != me.voter && v.id != saved.log
-        let lost = !blank && (v.id == me.lost || !looks[log].log)
-        if !blank && !lost && !looks[note].note { fail BadSetting { why: "the voter's note is missing from its folder" } }
-        vote = .Some(Vote { voter: v, log, note, blank, lost })
+        let empty = v.id != me.voter && v.id != saved.log
+        let lost = !empty && (v.id == me.lost || !used[log].log)
+        if !empty && !lost && !used[note].note { fail BadSetting { why: "the voter's note is missing from its folder" } }
+        vote = .Some(Vote { voter: v, log, note, blank: empty, lost })
     }
-    .Again { node: me.node, seed: me.seed.clone(), disks, saved, vote }
+    .Again { node: me.node, seed: me.seed.clone(), dirs, disks, blank, saved, vote }
 }
 
 priv fn place_of(looks: Vec<Look>, disks: Vec<u32>, disk: u32, what: str) -> u64 fails { BadSetting } {
     for i in 0..disks.len() { if disks[i] == disk && i < looks.len() { return i } }
-    fail BadSetting { why: "the folder with the $what (disk $disk) isn't among the --data folders" }
+    fail BadSetting { why: "the folder with the $what (disk $disk) isn't among the --data folders. If that disk is gone, put an empty one in its place, at the same path" }
 }
 
 pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -142,7 +172,7 @@ pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
             "log" => { l.log = !std.sys.Fs.list(std.path.join(path, "log"))?.is_empty(); l.strangers = true }
             "note" => { l.note = !std.sys.Fs.list(std.path.join(path, "note"))?.is_empty(); l.strangers = true }
             // A new file system has the last one. The others are left by a write that a crash cut short.
-            "s0.lock" | "s0.label.new" | "s0.state.new" | "lost+found" | "audit" => {}
+            "s0.lock" | "s0.label.new" | "s0.state.new" | "lost+found" | "audit" | "log.lost" => {}
             _ => { l.strangers = true }
         }
     }
@@ -220,13 +250,50 @@ pub fn become_voter(dirs: Vec<str>, v: Vote) needs { std.sys.Fs } fails { std.sy
 
 /// The log of voter `v` is gone, and a restore needs an empty place for a new one. The labels say so first: without
 /// that, the next start would take the empty log for the real one, and vote against what this voter has confirmed.
+/// A log that is still there, because only the note is gone, is kept as `log.lost`.
 pub fn lose_log(dirs: Vec<str>, v: Vote) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    let first = false
     for d in dirs {
         let .Some(x) = look(d)?.label else { fail BadSetting { why: "$d has lost its label" } }
-        if x.lost != v.voter.id { put_label(d, Label { lost: v.voter.id, ..x })? }
+        if x.lost != v.voter.id { first = true; put_label(d, Label { lost: v.voter.id, ..x })? }
+    }
+    let log = std.path.join(dirs[v.log], "log")
+    if first && std.sys.Fs.exists(log)? && !std.sys.Fs.list(log)?.is_empty() {
+        let old = std.path.join(dirs[v.log], "log.lost")
+        clear(old)?
+        std.sys.Fs.rename(log, old)?
     }
     for d in [std.path.join(dirs[v.log], "log"), std.path.join(dirs[v.note], "note")] { clear(d)?; std.sys.Fs.create_dir_mode(d, 0o700)? }
 }
+
+/// Labels a blank folder as a new disk of this machine, and answers how to offer it. One that was labelled before keeps
+/// its serial. `like` is the label of another folder, and `random` has 8 fresh bytes.
+pub fn new_disk(l: Look, like: Label, random: [u8]) -> base.Disk needs { std.sys.Fs } fails { std.sys.IoError } requires random.len() == 8 {
+    let serial = if l.label is .Some(x) { x.serial.clone() } else { std.enc.hex_str(random) }
+    if l.label.is_none() { put_label(l.path, Label { disk: 0, ready: false, voter: 0, lost: 0, serial: serial.clone(), ..like.clone() })? }
+    for d in ["log", "note", "shards"] { let p = std.path.join(l.path, d); if !std.sys.Fs.exists(p)? { std.sys.Fs.create_dir_mode(p, 0o700)? } }
+    base.Disk { id: 0, node: like.node, path: l.path.clone(), serial, size: 0, ssd: true, state: .Empty }
+}
+
+/// The folders of new disks take the numbers that the cluster gave them. `like` is the label of an older folder.
+pub fn number_disks(dirs: Vec<str>, disks: Vec<u32>, like: Label) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } requires dirs.len() == disks.len() {
+    for i in 0..dirs.len() {
+        let .Some(x) = look(dirs[i])?.label else { fail BadSetting { why: "${dirs[i]} has lost its label" } }
+        if x.disk == 0 { put_label(dirs[i], Label { disk: disks[i], serial: x.serial.clone(), ..like.clone() })? }
+    }
+}
+
+/// Whether the operator allowed this disk to be erased, by the newest state on any folder.
+pub fn to_wipe(looks: Vec<Look>, disk: u32) -> bool {
+    let best: Option<Saved> = .None
+    for l in looks { if l.state is .Some(s) && (if best is .Some(b) { newer(s, b) } else { true }) { best = .Some(s.clone()) } }
+    let .Some(s) = best else { return false }
+    disk != 0 && s.state.jobs.any({ j => j.kind == "wipe" && j.target == "$disk" }) && s.state.disks.any({ d => d.id == disk && (d.state is .Out) })
+}
+
+/// The operator said that everything on this disk may go. The label goes last, so a crash can't leave a half-empty disk
+/// that looks like a new one.
+pub fn wipe(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { for d in ["log", "note", "log.lost", "shards", "s0.state", "s0.label"] { clear(std.path.join(dir, d))? } }
 
 /// The log that a restore wrote is in use from now on. Call it before `Raft` starts.
 pub fn own_log(dirs: Vec<str>, v: Vote) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
