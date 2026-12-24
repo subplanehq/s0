@@ -79,8 +79,8 @@ pub struct Gateway {
 
 /// `random` is 32 fresh bytes from the system. Upload IDs and encryption keys come from it.
 /// `state` is the cluster state for the `Blob` actor, or `None` if the store has the blobs.
-pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], state: Option<base.Cluster>) -> Gateway {
-    let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), crypt.Ring.none(), 0)
+pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: crypt.Ring, state: Option<base.Cluster>) -> Gateway {
+    let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), move ring, 0)
     a.mix(random)
     a.domain = domain.clone()
     let blobs: Vec<blob.Blob> = []
@@ -109,7 +109,7 @@ priv fn tick_one<A: base.Actor>(mut a: A, me: base.Addr, now: base.Now, mut todo
 }
 
 /// `s0 server --memory`: metadata and blobs in memory, gone when the process ends.
-pub struct MemoryStore { node: u32, meta: fake.Meta, blob: fake.Blob }
+pub struct MemoryStore { node: u32, meta: fake.Meta, blob: fake.Blob, log: fake.Log, pub life: lifecycle.Lifecycle }
 
 /// `first` are the changes that make the root user, see `auth.first_docs`.
 pub fn MemoryStore.new(node: u32, first: Vec<base.Change>, now: base.Now) -> MemoryStore fails { base.Fault } {
@@ -118,7 +118,7 @@ pub fn MemoryStore.new(node: u32, first: Vec<base.Change>, now: base.Now) -> Mem
         let req = base.ReqId { session: 0, seq: i + 1, client: (0, 0) }
         if meta.answer(now, .Commit { req, docs: 0, change: first[i].clone() }) is .Failed { fault } { fail fault.clone() }
     }
-    MemoryStore { node, meta: move meta, blob: fake.Blob.new(1) }
+    MemoryStore { node, meta: move meta, blob: fake.Blob.new(1), log: fake.Log.new(), life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)) }
 }
 
 impl Crew for MemoryStore {
@@ -128,23 +128,27 @@ impl Crew for MemoryStore {
         match m.to.role {
             .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
             .Blob => base.Actor.on_mail(mut c.blob, now, move m, mut out),
+            .Log => base.Actor.on_mail(mut c.log, now, move m, mut out),
+            .Lifecycle => base.Actor.on_mail(mut c.life, now, move m, mut out),
             _ => refuse(move m, mut out),
         }
     }
     fn tick(mut c: MemoryStore, now: base.Now, mut todo: Vec<base.Mail>) {
         tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
         tick_one(mut c.blob, base.at(c.node, .Blob), now, mut todo)
+        tick_one(mut c.log, base.at(c.node, .Log), now, mut todo)
+        tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
     }
     fn news(mut c: MemoryStore) -> Option<Saved> { let _ = c.node; .None }
     fn notice(mut c: MemoryStore) -> str { let _ = c.node; "" }
 }
 
 /// The store of a machine with data disks. `M` is the `Meta` actor.
-pub struct DiskStore<M> { node: u32, meta: M, raft: raft.Raft, steward: Steward }
+pub struct DiskStore<M> { node: u32, meta: M, raft: raft.Raft, steward: Steward, pub life: lifecycle.Lifecycle }
 
 pub fn DiskStore.new<M>(move meta: M, move r: raft.Raft, move steward: Steward) -> DiskStore<M> {
     let node = r.me.node
-    DiskStore { node, meta: move meta, raft: move r, steward: move steward }
+    DiskStore { node, meta: move meta, raft: move r, steward: move steward, life: lifecycle.Lifecycle.new(base.at(node, .Lifecycle)) }
 }
 
 impl<M: base.Actor> Crew for DiskStore<M> {
@@ -154,6 +158,7 @@ impl<M: base.Actor> Crew for DiskStore<M> {
             .Meta => base.Actor.on_mail(mut c.meta, now, move m, mut out),
             .Log => base.Actor.on_mail(mut c.raft, now, move m, mut out),
             .Control => base.Actor.on_mail(mut c.steward, now, move m, mut out),
+            .Lifecycle => base.Actor.on_mail(mut c.life, now, move m, mut out),
             _ => refuse(move m, mut out),
         }
     }
@@ -161,6 +166,7 @@ impl<M: base.Actor> Crew for DiskStore<M> {
         tick_one(mut c.raft, base.at(c.node, .Log), now, mut todo)
         tick_one(mut c.meta, base.at(c.node, .Meta), now, mut todo)
         tick_one(mut c.steward, base.at(c.node, .Control), now, mut todo)
+        tick_one(mut c.life, base.at(c.node, .Lifecycle), now, mut todo)
     }
     fn news(mut c: DiskStore<M>) -> Option<Saved> { c.steward.take_saved() }
     fn notice(mut c: DiskStore<M>) -> str { c.steward.take_notice() }

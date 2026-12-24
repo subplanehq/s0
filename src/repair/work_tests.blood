@@ -1,0 +1,172 @@
+namespace repair
+
+test "margin agrees with the rule that confirms a write" {
+    verify.property(.{ name: "margin", trials: 500 }) { mut t =>
+        let c = place.example(6, 4)
+        let code: base.Code = if t.bool() { .C84 } else { .C44 }
+        let disks: Vec<u32> = []
+        let there: Vec<bool> = []
+        let nodes: Vec<u32> = []
+        for _ in 0..code.total() {
+            let d = c.disks[t.pick(c.disks.len())].id
+            disks.push(d)
+            there.push(t.pick(5) != 0)
+            if there[there.len() - 1] { nodes.push(c.node_of(d)) }
+        }
+        for m in 1u32..5u32 {
+            let ours = if margin(code.data(), nodes) is .Some(x) { x >= m } else { false }
+            // More machines than there are can't be lost.
+            if place.safe(c, code, disks, there, m) != ours { return false }
+        }
+        true
+    }
+}
+
+/// Up to 4 wrong shards whose own checksums fit. `forged` also makes the blob's checksums fit one of them.
+priv fn solves(mut t: std.Tape, forged: bool) -> bool {
+    let code: base.Code = match t.pick(3) { 0 => .C84, 1 => .C44, _ => .Copies { n: 3 } }
+    let len = 1 + t.pick(if t.bool() { 60000 } else { 1500000 })
+    let b = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code, unit: coding.unit_for(.Data, len), len }
+    let data = noise(len, len)
+    let n = code.total()
+    let all = shards(b, data, 0, n)
+    let size = coding.shard_size(b)
+    let off = t.pick((size + STRETCH - 1) / STRETCH) * STRETCH
+    let end = std.num.min(off + STRETCH, size)
+    let sums = all[0].0.all.clone()
+    let have: Vec<(u8, Vec<u8>)> = []
+    let wrong = t.pick(n - code.data() + 1)
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    for i in 0..n {
+        let s = order.swap_remove(t.pick(order.len())) ?? 0
+        let d = all[s].1.slice(off, end)
+        if i < wrong { if t.bool() { d[t.pick(d.len())] ^= 1 } else { continue } }
+        have.push((s.to_u8(), move d))
+    }
+    if forged {
+        have[0].1[0] ^= 1
+        for h in mut have { if h.0.to_u64() < code.data() { h.1[0] ^= 1; sums[blob.covered(b, h.0, off).entry] ^= 1; break } }
+    }
+    let .Some(got) = solve(b, off, have, sums) else { return false }
+    for s in 0..n { if derive(code, got, s.to_u8()) != all[s].1.slice(off, end) { return false } }
+    true
+}
+test "any shards that are enough give the right bytes, whatever the others say" {
+    verify.property(.{ name: "solve", trials: 120 }) { mut t => solves(mut t, false) }
+    verify.breaks("wrong checksums of the blob", verify.check(.{ name: "forged", seed: 5, trials: 60, shrink_replays: 0 }) { mut t => solves(mut t, true) }, .{}).assert_caught()
+}
+
+priv fn rebuilds(mut t: std.Tape) -> bool {
+    let shape = [(12u32, 2u32), (3u32, 4u32), (3u32, 1u32)][t.pick(3)]
+    let w = net_of(place.example(shape.0, shape.1), 0, 0)
+    let b = store(mut w, 1, 0, [1u64, 5000, 300000, 1048576, 3500000][t.pick(5)] + t.pick(3))
+    let n = w.c.groups[0].disks.len()
+    let i = t.pick(n)
+    let d = w.c.groups[0].disks[i]
+    let size = coding.shard_size(b)
+    let from: Option<u32> = .None
+    match t.pick(4) {
+        0 => w.disks.wipe(d),
+        1 => { let _ = w.disks.damage(d, b.id, i.to_u8(), t.pick(size)) }
+        // Its own checksums fit, but the bytes are wrong.
+        2 => {
+            let .Head { head } = tell_disk(mut w, d, .Head { id: b.id, shard: i.to_u8() }) else { return false }
+            let bad = noise(size, 5)
+            w.disks.wipe(d)
+            let _ = tell_disk(mut w, d, .Put { head: base.ShardHead { own: coding.block_sums(bad, base.BLOCK), ..head }, data: move bad })
+        }
+        // It is still on another disk.
+        _ => {
+            w.disks.wipe(d)
+            let good = shards(b, w.want[0].1, 0, n)
+            for x in w.c.disks { if !w.c.groups[0].disks.contains(x.id) { from = .Some(x.id); let _ = tell_disk(mut w, x.id, .Put { head: good[i].0.clone(), data: good[i].1.clone() }); break } }
+        }
+    }
+    // As many others as the code allows are wrong too.
+    let left = n - b.code.data() - 1
+    for _ in 0..t.pick(left + 1) { let j = t.pick(n); if j != i { let _ = w.disks.damage(w.c.groups[0].disks[j], b.id, j.to_u8(), t.pick(size)) } }
+    build(mut w, 10, b, i.to_u8(), from)
+    if !built(mut w, mut t, 10) { return false }
+    for j in 0..n { if j != i { build(mut w, 20 + j, b, j.to_u8(), .None) } }
+    for j in 0..n { if j != i && !built(mut w, mut t, 20 + j) { return false } }
+    whole(mut w)
+}
+test "a lost, damaged or wrong shard is rebuilt, for every code and size" {
+    verify.property(.{ name: "rebuild", trials: 80 }) { mut t => rebuilds(mut t) }
+}
+
+priv fn scrubs(mut t: std.Tape, look: bool) -> bool {
+    let w = net_of(place.example(6, 4), 0, 0)
+    let b = store(mut w, 1, 0, 700000 + t.pick(900000))
+    let size = coding.shard_size(b)
+    let bad: Vec<u8> = []
+    for _ in 0..t.pick(4) {
+        let i = t.pick(12)
+        if bad.contains(i.to_u8()) { continue }
+        bad.push(i.to_u8())
+        let d = w.c.groups[0].disks[i]
+        match t.pick(3) {
+            0 => { let _ = w.disks.damage(d, b.id, i.to_u8(), t.pick(size)) }
+            1 => w.disks.wipe(d),
+            _ => {
+                let .Head { head } = tell_disk(mut w, d, .Head { id: b.id, shard: i.to_u8() }) else { return false }
+                let x = noise(size, 5)
+                w.disks.wipe(d)
+                let _ = tell_disk(mut w, d, .Put { head: base.ShardHead { own: coding.block_sums(x, base.BLOCK), ..head }, data: move x })
+            }
+        }
+    }
+    w.net.add([base.Mail { from: ASKER, to: base.at(2, .Repair), id: 5, class: .Background, msg: .Repair { m: .Scrub { blob: b } } }])
+    let .Some(.Scrubbed { bad: found, .. }) = answer(mut w, mut t, 5) else { return false }
+    let f = found.clone()
+    f.sort()
+    bad.sort()
+    if look { f == bad } else { f.is_empty() }
+}
+test "a scrub names exactly the wrong shards" {
+    verify.property(.{ name: "scrub", trials: 40 }) { mut t => scrubs(mut t, true) }
+    verify.breaks("finds nothing", verify.check(.{ name: "blind", seed: 1, trials: 20, shrink_replays: 0 }) { mut t => scrubs(mut t, false) }, .{}).assert_caught()
+}
+
+test "nothing is thrown away when a shard can't be built, and strangers' orders are refused" {
+    verify.property(.{ name: "too few", trials: 10 }) { mut t =>
+        let w = net_of(place.example(3, 4), 0, 0)
+        let b = store(mut w, 1, 0, 100000)
+        let g = w.c.groups[0].clone()
+        for i in 0..5 { if !w.disks.damage(g.disks[i], b.id, i.to_u8(), 7) { return false } }
+        for i in 5..8 { let _ = w.disks.damage(g.disks[i], b.id, i.to_u8(), 5000 + i) }
+        // The first block is good in three shards only.
+        build(mut w, 1, b, 0, .None)
+        if built(mut w, mut t, 1) || !w.disks.has(g.disks[0], b.id, 0) { return false }
+        // Another disk than the map says, and a blob that makes no sense.
+        w.net.add([base.Mail { from: ASKER, to: base.at(w.c.node_of(g.disks[1]), .Repair), id: 2, class: .Read, msg: .Repair { m: .Build { blob: b, shard: 0, disk: g.disks[1], from: .None } } }])
+        if built(mut w, mut t, 2) { return false }
+        build(mut w, 3, base.BlobRef { len: std.u64.MAX, ..b }, 0, .None)
+        build(mut w, 4, base.BlobRef { id: base.BlobId { session: 9, seq: 9 }, ..b }, 0, .None)
+        !built(mut w, mut t, 3) && !built(mut w, mut t, 4)
+    }
+}
+
+/// Bytes that machine 0 read in two seconds of work with a limit of 20 MB/s.
+priv fn read_in(mut t: std.Tape, class: base.Class) -> u64 {
+    let w = net_of(place.example(3, 4), 0, 0)
+    change(mut w, .Setting { name: "repair-limit", value: "20000000" })
+    let g = w.c.groups[0].clone()
+    let at: u64 = 0
+    for i in 0..g.disks.len() { if w.c.node_of(g.disks[i]) == 0 { at = i } }
+    for i in 0u64..100u64 { let _ = store(mut w, i + 1, 0, 1048576) }
+    w.disks.wipe(g.disks[at])
+    let all = w.want.clone()
+    for i in 0..all.len() {
+        w.net.add([base.Mail { from: ASKER, to: base.at(0, .Repair), id: i + 1, class, msg: .Repair { m: .Build { blob: all[i].0, shard: at.to_u8(), disk: g.disks[at], from: .None } } }])
+    }
+    for _ in 0..200 { tick(mut w, mut t, 1000) }
+    w.nodes[0].count.bytes
+}
+test "unhurried work keeps to its limit, and urgent work doesn't wait" {
+    verify.property(.{ name: "limit", trials: 1 }) { mut t =>
+        let slow = read_in(mut t, .Background)
+        slow > 30_000_000 && slow < 50_000_000 && read_in(mut t, .Upload) == 100 * 1048576
+    }
+}

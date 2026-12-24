@@ -1,0 +1,280 @@
+/// A small cluster for the tests: a real `Repair` on every machine, a real `Blob`, and disks in memory,
+/// joined by a network that can lose, repeat and reorder mail.
+namespace repair
+
+priv const ASKER: base.Addr = base.Addr { node: 0, role: .Client, lane: 9 }
+priv const UPLOADER: base.Addr = base.Addr { node: 0, role: .S3, lane: 0 }
+priv const WRITER: base.Addr = base.Addr { node: 0, role: .Blob, lane: 0 }
+
+/// Mistakes that the checks must notice.
+@derive(Copy, Eq, Show)
+priv enum Mistake {
+    None
+    /// Disks say that they stored what they dropped.
+    FalseSync
+    /// Old copies vanish as soon as the map changes.
+    EarlyFree
+    /// Nobody leads, so nobody looks.
+    NoSweep
+}
+
+priv struct Net {
+    c: base.Cluster
+    nodes: Vec<Repair>
+    writer: blob.Blob
+    disks: fake.Disks
+    net: proof.Chaos
+    now: base.Now
+    /// Machines that are off.
+    off: Vec<u32>
+    /// What arrived for roles that nobody plays.
+    got: Vec<base.Mail>
+    /// What each blob holds, and its reference once it is confirmed.
+    want: Vec<(base.BlobRef, Vec<u8>)>
+    uploads: Map<u64, Vec<u8>>
+    mistake: Mistake
+    /// News of the map reaches the uploader only after this time.
+    held: Vec<(u64, base.Mail)>
+    lag: u64
+}
+
+priv fn net_of(c: base.Cluster, lose: u64, repeat: u64) -> Net {
+    let nodes: Vec<Repair> = []
+    for n in c.nodes { nodes.push(Repair.new(base.at(n.id, .Repair), c.clone(), n.id.to_u64() + 1)) }
+    Net { c: c.clone(), nodes: move nodes, writer: blob.Blob.new(WRITER, c.clone(), 3), disks: fake.Disks.new(), net: proof.Chaos.new(lose, repeat),
+        now: base.Now { mono: 1_000_000, wall: 0 }, off: [], got: [], want: [], uploads: Map.new(), mistake: .None, held: [], lag: 0 }
+}
+
+@overflow(wrap) priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let x = seed * 0x9e3779b97f4a7c15 + 1
+    for _ in 0..n { x ^= x << 13; x ^= x >> 7; x ^= x << 17; out.push((x & 0xff).to_u8()) }
+    out
+}
+
+/// The heads and shards of a blob, as an upload makes them.
+priv fn shards(b: base.BlobRef, data: Vec<u8>, ver: u64, n: u64) -> Vec<(base.ShardHead, Vec<u8>)> {
+    let parts = coding.split(b, data)
+    let k = b.code.data()
+    let size = coding.shard_size(b)
+    // Every entry of `all` is found through the same rule that readers use.
+    let all: Vec<u32> = []
+    for _ in 0..(b.len + blob.WIDE - 1) / blob.WIDE + k + 1 { all.push(0) }
+    let most: u64 = 0
+    for s in 0..k {
+        let at: u64 = 0
+        while at < size {
+            let c = blob.covered(b, s.to_u8(), at)
+            if c.real > 0 { all[c.entry] = coding.crc32(0, parts[s].view_of()[at..at + c.real]); most = std.num.max(most, c.entry + 1) }
+            at += blob.WIDE
+        }
+    }
+    all.truncate(most)
+    let out: Vec<(base.ShardHead, Vec<u8>)> = []
+    for i in 0..n {
+        let d = if k == 1 { parts[0].clone() } else { parts[i].clone() }
+        out.push((base.ShardHead { blob: b, shard: i.to_u8(), kind: .Data, owner: base.owner_of("b", [1, 2]), map_ver: ver, own: coding.block_sums(d, base.BLOCK), all: all.clone() }, move d))
+    }
+    out
+}
+
+/// Puts a blob on the disks directly.
+priv fn store(mut w: Net, seq: u64, group: u64, len: u64) -> base.BlobRef {
+    let g = w.c.groups[group].clone()
+    let b = base.BlobRef { id: base.BlobId { session: 7, seq }, group: g.id, code: g.code, unit: coding.unit_for(.Data, len), len }
+    let data = noise(len, seq + len)
+    let all = shards(b, data, w.c.map_ver, g.disks.len())
+    for i in 0..all.len() { let _ = tell_disk(mut w, g.disks[i], .Put { head: all[i].0.clone(), data: all[i].1.clone() }) }
+    w.want.push((b, move data))
+    b
+}
+priv fn tell_disk(mut w: Net, disk: u32, move r: base.DiskReq) -> base.DiskRsp {
+    let to = base.at_lane(w.c.node_of(disk), .Disk, disk)
+    let o = base.Out.new(to)
+    w.disks.on_mail(w.now, base.Mail { from: ASKER, to, id: 1, class: .Read, msg: .DiskReq { r: move r } }, mut o)
+    if o.mail.is_empty() { return .Broken { why: "hung" } }
+    if o.mail[0].msg is .DiskRsp { r: x } { x.clone() } else { .Missing }
+}
+priv fn right_at(w: Net, b: base.BlobRef, i: u64, disk: u32) -> bool { w.disks.has(disk, b.id, i.to_u8()) }
+
+/// Whether every shard of every blob is where the map has it, and is byte for byte what it should be.
+priv fn whole(mut w: Net) -> bool {
+    let all = w.want.clone()
+    for x in all {
+        let .Some(i) = w.c.group_at(x.0.group) else { return false }
+        let g = w.c.groups[i].clone()
+        let good = shards(x.0, x.1, 0, g.disks.len())
+        for s in 0..g.disks.len() {
+            let .Head { head } = tell_disk(mut w, g.disks[s], .Head { id: x.0.id, shard: s.to_u8() }) else { return false }
+            if head.own != good[s].0.own || head.all != good[s].0.all || head.blob != x.0 { return false }
+            if !(tell_disk(mut w, g.disks[s], .Check { id: x.0.id, shard: s.to_u8() }) is .Ok) { return false }
+        }
+    }
+    true
+}
+
+/// Hands mail to whoever plays its role.
+priv fn hand(mut w: Net, move m: base.Mail) {
+    if w.off.contains(m.to.node) || w.off.contains(m.from.node) { return }
+    let o = base.Out.new(m.to)
+    let now = w.now
+    match m.to.role {
+        .Repair => { for r in mut w.nodes { if r.me.node == m.to.node { r.on_mail(now, m.clone(), mut o) } } }
+        .Blob => w.writer.on_mail(now, move m, mut o),
+        .Disk => {
+            let write = m.msg is .DiskReq { r } && r is .Put { .. } | .Seal { .. } && m.from.role is .Repair
+            if write && w.mistake is .FalseSync { o.reply(m.from, m.id, .DiskRsp { r: .Stored }) } else { w.disks.on_mail(now, move m, mut o) }
+        }
+        .S3 => { stored(mut w, m.id, m.msg); return }
+        .Observe => return,
+        _ => { w.got.push(move m); return }
+    }
+    w.net.add(move o.mail)
+}
+/// 10 ms, with up to `n` messages.
+priv fn tick(mut w: Net, mut t: std.Tape, n: u64) {
+    for _ in 0..n {
+        if w.net.is_empty() { break }
+        let .Some(m) = w.net.next(mut t) else { continue }
+        hand(mut w, move m)
+    }
+    w.now.mono += 10_000
+    let held = std.mem.take(mut w.held)
+    for h in move held { if h.0 <= w.now.mono { w.net.add([h.1.clone()]) } else { w.held.push(move h) } }
+    let now = w.now
+    let sent: Vec<base.Mail> = []
+    for r in mut w.nodes {
+        if w.off.contains(r.me.node) { continue }
+        let o = base.Out.new(r.me)
+        r.on_time(now, mut o)
+        sent.append_move(move o.mail)
+    }
+    if !w.off.contains(WRITER.node) {
+        let o = base.Out.new(WRITER)
+        w.writer.on_time(now, mut o)
+        sent.append_move(move o.mail)
+    }
+    w.net.add(move sent)
+}
+/// Starts an upload through the real `Blob`.
+priv fn upload(mut w: Net, id: u64, len: u64) {
+    let data = noise(len, id * 31 + len)
+    w.uploads.insert(id, data.clone())
+    w.net.add([base.Mail { from: UPLOADER, to: WRITER, id, class: .Upload, msg: .BlobReq { r: .Put { session: 5, kind: .Data, owner: base.owner_of("b", [1, 2]), data: move data } } }])
+}
+/// From here on, a confirmed blob may never be lost.
+priv fn stored(mut w: Net, id: u64, m: base.Msg) {
+    if m is .BlobRsp { r: .Stored { blob: b, .. } } && w.uploads.remove(id) is .Some(d) { w.want.push((b, move d)) }
+    if m is .BlobRsp { r: .Failed { .. } } { let _ = w.uploads.remove(id) }
+}
+priv fn build(mut w: Net, id: u64, b: base.BlobRef, shard: u8, from: Option<u32>) {
+    let .Some(i) = w.c.group_at(b.group) else { return }
+    let disk = w.c.groups[i].disks[shard.to_u64()]
+    w.net.add([base.Mail { from: ASKER, to: base.at(w.c.node_of(disk), .Repair), id, class: .Upload, msg: .Repair { m: .Build { blob: b, shard, disk, from } } }])
+}
+priv fn answer(mut w: Net, mut t: std.Tape, id: u64) -> Option<base.RepairMsg> {
+    for _ in 0..3000 {
+        for m in w.got { if m.id == id && m.msg is .Repair { m: r } { return .Some(r.clone()) } }
+        tick(mut w, mut t, 50)
+    }
+    .None
+}
+priv fn built(mut w: Net, mut t: std.Tape, id: u64) -> bool { if answer(mut w, mut t, id) is .Some(.Built { ok, .. }) { ok } else { false } }
+
+// ---- the leader, with a stand-in for `Control` ----
+
+priv const LEADER: u32 = 0
+
+/// Applies a change and tells everyone, as `Control` does through the log.
+priv fn change(mut w: Net, op: base.ClusterOp) {
+    let old = w.c.clone()
+    place.apply(mut w.c, op)
+    if w.mistake is .EarlyFree {
+        for g in old.groups {
+            let .Some(i) = w.c.group_at(g.id) else { continue }
+            let now = w.c.groups[i].disks.clone()
+            for d in g.disks { if !now.contains(d) { let ids: Vec<base.BlobId> = []; for x in w.want { if x.0.group == g.id { ids.push(x.0.id) } }; let _ = tell_disk(mut w, d, .Free { ids: move ids }) } }
+        }
+    }
+    tell_all(mut w)
+}
+priv fn tell_all(mut w: Net) {
+    let mail: Vec<base.Mail> = []
+    for n in w.c.nodes {
+        if w.off.contains(n.id) { continue }
+        for r in [base.Role.Repair, base.Role.Blob] {
+            if r is .Blob && n.id != WRITER.node { continue }
+            let m = base.Mail { from: base.at(n.id, .Control), to: base.at(n.id, r), id: 0, class: .Read, msg: .State { s: w.c.clone() } }
+            if r is .Blob && w.lag > 0 { w.held.push((w.now.mono + w.lag, move m)) } else { mail.push(move m) }
+        }
+    }
+    w.net.add(move mail)
+}
+priv fn elect(mut w: Net, node: u32, leads: bool) {
+    if w.mistake is .NoSweep { return }
+    let e: base.LogEv = if leads { .Led { term: 1 } } else { .Lost { term: 1, hint: base.NO_NODE } }
+    w.net.add([base.Mail { from: base.at(node, .Control), to: base.at(node, .Repair), id: 0, class: .Read, msg: .LogEv { e: move e } }])
+}
+/// Does what `Control` does with news from `Repair`.
+priv fn steer(mut w: Net) {
+    let got = std.mem.take(mut w.got)
+    let done: Vec<base.Group> = []
+    for m in move got {
+        if m.msg is .Control { m: .Settled { map_ver, groups } } && map_ver == w.c.map_ver {
+            for g in w.c.groups { if groups.contains(g.id) && !place.settled(g) { done.push(g.clone()) } }
+        }
+        else if m.msg is .Control { m: .JobAt { id, done: n, total, note, over } } {
+            let jobs = w.c.jobs.clone()
+            for j in jobs { if j.id == id && (n != j.done || over) { change(mut w, if over { .DropJob { id } } else { .SetJob { job: base.Job { done: n, total, note: note.clone(), ..j.clone() } } }) } }
+        }
+        else { w.got.push(move m) }
+    }
+    if !done.is_empty() { change(mut w, .Settled { groups: move done }) }
+}
+/// Gives every shard that needs one a new disk.
+priv fn replan(mut w: Net) {
+    let p = place.plan(w.c)
+    let new: Vec<base.Group> = []
+    for g in p.groups { if w.c.group_at(g.id) is .Some(i) { if w.c.groups[i] != g { new.push(g.clone()) } } else { new.push(g.clone()) } }
+    if !new.is_empty() { change(mut w, .PutGroups { groups: move new }) }
+}
+priv fn set_disk(mut w: Net, id: u32, state: base.DiskState) {
+    let disks = w.c.disks.clone()
+    for d in disks { if d.id == id { change(mut w, .SetDisk { disk: base.Disk { state, ..d.clone() } }) } }
+}
+priv fn set_node(mut w: Net, id: u32, state: base.NodeState) {
+    let nodes = w.c.nodes.clone()
+    for n in nodes { if n.id == id { change(mut w, .SetNode { node: base.Node { state, ..n.clone() } }) } }
+}
+/// Every group is settled and every shard in place.
+priv fn healed(mut w: Net) -> bool {
+    for g in w.c.groups { if !place.settled(g) { return false } }
+    whole(mut w)
+}
+priv fn heal(mut w: Net, mut t: std.Tape, ticks: u64) -> bool {
+    for i in 0..ticks {
+        tick(mut w, mut t, 400)
+        steer(mut w)
+        if i % 100 == 99 && healed(mut w) { return true }
+    }
+    false
+}
+/// Every shard of every blob is on its new disk or still on its old one. A planned move never takes this away.
+priv fn covered_all(w: Net) -> bool {
+    for x in w.want {
+        let .Some(i) = w.c.group_at(x.0.group) else { return false }
+        for s in 0..w.c.groups[i].disks.len() { if !right_at(w, x.0, s, w.c.groups[i].disks[s]) && !right_at(w, x.0, s, w.c.groups[i].from[s]) { return false } }
+    }
+    true
+}
+/// Shards on disks where the map doesn't have them.
+priv fn astray(mut w: Net) -> u64 {
+    let n: u64 = 0
+    let disks = w.c.disks.clone()
+    for d in disks {
+        if d.state is .Out { continue }
+        let .Holds { shards: all, .. } = tell_disk(mut w, d.id, .Holds { after: START, max: 10000 }) else { continue }
+        for h in all { if w.c.group_at(h.blob.group) is .Some(g) && w.c.groups[g].disks[h.shard.to_u64()] != d.id { n += 1 } }
+    }
+    n
+}

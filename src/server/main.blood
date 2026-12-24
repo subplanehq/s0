@@ -3,9 +3,6 @@ namespace server
 
 pub const RELEASE: str = "0.1.0"
 
-/// Whether `--data` keeps data. `Meta` and the disks behind it are still stand-ins that forget everything.
-const DURABLE: bool = false
-
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 1 && (args[0] == "--version" || args[0] == "version") {
@@ -17,21 +14,23 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         return 2
     }
     try {
-        provide { std.tasks.PoolTasks, web.Peers.Live } {
+        provide { std.tasks.PoolTasks, web.Peers.Live, disk.Volume } {
             let s = parse(args[1..], std.tasks.Tasks.width())?
-            if !s.memory && !DURABLE { fail BadSetting { why: "--data doesn't work yet: the parts that keep objects on disk aren't joined. Use --memory to try s0" } }
             check_port(s.listen)?
+            let ring = open_keys(s)?
             if s.memory {
                 let c = fresh_memory()?
+                c.life.day_ms = s.day_ms
                 std.sys.Stdio.eprintln("s0 $RELEASE: everything is in memory and is lost when the server stops")
-                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { gates: s.gates, blobs_at_gates: false, disks: [] }, .Memory { c: move c }, .None)? }
+                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { gates: s.gates, blobs_at_gates: false, disks: [] }, .Memory { c: move c }, .None, ring)? }
             } else {
                 let locks = lock_all(s.data)?
                 defer unlock_all(move locks)
-                let (m, w) = open_machine(s)?
+                let (m, w, drives) = open_machine(s)?
+                m.store.life.day_ms = s.day_ms
                 let seats = Seats { gates: s.gates, blobs_at_gates: true, disks: m.disks.clone() }
                 let state = m.state.clone()
-                provide { fake.Drives.Memory, wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move m.store, dirs: s.data.clone() }, .Some(state))? }
+                provide { disk.Drives.Live(move drives), wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move m.store, dirs: s.data.clone() }, .Some(state), ring)? }
             }
         }
     } catch {
@@ -47,6 +46,27 @@ priv fn check_port(a: std.sys.SocketAddr) needs { std.sys.Net } fails { BadSetti
         std.sys.IoError { .. } => fail BadSetting { why: "can't listen on ${a.text()}. Is another server using it?" }
     }
     std.sys.Net.close_quiet(move probe)
+}
+
+/// The server's encryption keys. All of them load, or s0 doesn't start.
+priv fn open_keys(s: Settings) -> crypt.Ring needs { std.sys.Host } fails { BadSetting, std.sys.IoError } {
+    let ring = crypt.Ring.none()
+    if !s.keys.is_empty() {
+        if std.sys.Fs.stat(s.keys)?.mode & 0o077 != 0 { fail BadSetting { why: "others can read ${s.keys}. Run: chmod 600 ${s.keys}" } }
+        let text = try { std.text.from_utf8(std.sys.Fs.read(s.keys)?)? } catch { std.Malformed { .. } => fail BadSetting { why: "${s.keys} isn't a text file" }, _ => ? }
+        let vault: Option<crypt.Vault> = .None
+        if std.sys.Env.var("VAULT_ADDR") is .Some(url) { vault = .Some(crypt.Vault { url: url.clone(), token: std.sys.Env.var("VAULT_TOKEN") ?? "" }) }
+        ring = try { provide { fake.Outbound.Down } { crypt.load(text, vault)? } } catch {
+            crypt.BadKeys { line, why } => fail BadSetting { why: "${s.keys}, line $line: $why" }
+            base.Unreachable { .. } => fail BadSetting { why: "keys from Vault don't work yet, because s0 can't call other servers yet" }
+        }
+        for p in ring.prints() { std.sys.Stdio.eprintln("s0: encryption key ${p.name}, version ${p.version}${if p.next { ", not used yet" } else { "" }}, print ${p.print}") }
+        std.sys.Stdio.eprintln("s0: the cryptography that s0 uses is unaudited. Don't rely on it for real secrets")
+    }
+    ring.always = s.encrypt_all
+    ring.plain_http = s.customer_keys_over_http
+    ring.customer_opt_in = s.block_customer_keys
+    ring
 }
 
 /// The changes that make the root user, and the lines that tell the operator a key that was made up here.
@@ -66,10 +86,10 @@ priv fn fresh_memory() -> MemoryStore needs { std.sys.Host } fails { BadSetting,
 }
 
 /// What the data folders of this machine turned into.
-priv struct Machine { store: DiskStore<fake.Meta>, state: base.Cluster, disks: Vec<u32> }
+priv struct Machine { store: DiskStore<meta.Meta>, state: base.Cluster, disks: Vec<u32> }
 
 /// Reads the folders, makes a cluster if they are blank, and opens the log.
-priv fn open_machine(s: Settings) -> (Machine, wal.Wal) needs { std.sys.Host } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn open_machine(s: Settings) -> (Machine, wal.Wal, Vec<disk.Disk>) needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let looks: Vec<Look> = []
     for d in s.data { looks.push(look(d)?) }
     let start = judge(looks)?
@@ -87,6 +107,23 @@ priv fn open_machine(s: Settings) -> (Machine, wal.Wal) needs { std.sys.Host } f
     let me: Option<base.Voter> = .None
     for v in saved.state.voters { if v.node == node { me = .Some(v) } }
     let .Some(voter) = me else { fail BadSetting { why: "this machine isn't a voter, and that doesn't work yet" } }
+    let drives: Vec<disk.Disk> = []
+    for i in 0..disks.len() {
+        // Folders on one file system share its space evenly.
+        let room: u64 = 0
+        let sharing: u64 = 0
+        let dev = std.sys.Fs.stat(s.data[i])?.dev
+        for d in s.data { if std.sys.Fs.stat(d)?.dev == dev { sharing += 1; room += size_of_shards(d)? } }
+        let dir = std.path.join(s.data[i], "shards")
+        let d = try {
+            if sharing == 1 { disk.open(dir, disks[i])? } else {
+                let .Some(free) = disk.free_in(dir) else { fail BadSetting { why: "can't find out how big the disk under $dir is" } }
+                disk.open_with(dir, disks[i], disk.Config.for_size((room + free) / 100 * 98 / sharing))?
+            }
+        } catch { disk.NotOurs { why } => fail BadSetting { why }, _ => ? }
+        drives.push(move d)
+    }
+    make_ready(s.data)?
     let (w, found) = wal.open(std.path.join(s.data[log], "log"), std.path.join(s.data[note], "note"))?
     // Also after a first start that ended before the cluster was confirmed. The label kept its ID.
     let plan: Vec<base.ClusterOp> = []
@@ -101,20 +138,27 @@ priv fn open_machine(s: Settings) -> (Machine, wal.Wal) needs { std.sys.Host } f
     let r = raft.Raft.new(voter, found, saved.state, std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0))
     let state = saved.state.clone()
     let steward = Steward.new(node, s.gates.to_u32(), disks, move plan, root_docs()?, move saved)
-    (Machine { store: DiskStore.new(fake.Meta.new(), move r, move steward), state: move state, disks: move disks }, move w)
+    (Machine { store: DiskStore.new(meta.Meta.new(base.at(node, .Meta), std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)), move r, move steward), state: move state, disks: move disks }, move w, move drives)
+}
+
+priv fn size_of_shards(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shards = std.path.join(dir, "shards")
+    let n: u64 = 0
+    for e in std.sys.Fs.list(shards)? { n += std.sys.Fs.stat(std.path.join(shards, e.name))?.len }
+    n
 }
 
 /// What a thread needs to start.
 priv enum Seat {
     Gate { seat: u64, poll: std.sys.Poller, w: web.Web, c: Gateway }
     Memory { seat: u64, poll: std.sys.Poller, c: MemoryStore }
-    Disks { seat: u64, poll: std.sys.Poller, c: DiskStore<fake.Meta>, dirs: Vec<str> }
+    Disks { seat: u64, poll: std.sys.Poller, c: DiskStore<meta.Meta>, dirs: Vec<str> }
     Worker { seat: u64, poll: std.sys.Poller, work: Work }
 }
-priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<fake.Meta>, dirs: Vec<str> } }
+priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
 /// Runs until the operator stops the server. Answers the exit status.
-fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Cluster>) -> u8 needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore } fails { std.sys.IoError } {
+fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Cluster>, ring: crypt.Ring) -> u8 needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore } fails { std.sys.IoError } {
     // Before the threads, so that they inherit the blocked signals. The store's poller watches for them.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -128,7 +172,7 @@ fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Clus
             let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
             let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.sys.io(.Invalid, "random numbers") }
             web.Web.start(mut w, mut poll)?
-            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(0, i.to_u32(), s.domain, seed, state) })
+            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(0, i.to_u32(), s.domain, seed, ring.clone(), state) })
         }
         let poll = open_poll(mut wakers)?
         if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), SIGNALS, std.sys.Interest.of(.Readable).with(.Edge))? }
