@@ -93,7 +93,7 @@ func (w *Work) within(limit time.Duration, m *Machine, k Key, o *Op, c Call) Ans
 	if o.Start == 0 {
 		o.Start = w.now()
 	}
-	clock := m.Shift()
+	clock := m.clock()
 	a, err := m.Do(ctx, k, c)
 	o.End = w.now()
 	switch {
@@ -112,7 +112,7 @@ func (w *Work) within(limit time.Duration, m *Machine, k Key, o *Op, c Call) Ans
 	default:
 		o.Out, o.Why = Void, fmt.Sprintf("status %d %s", a.Status, a.Code)
 		// The clock may jump between signing and checking.
-		o.skewed = a.Status == 403 && (a.Code == "RequestTimeTooSkewed" || clock != m.Shift())
+		o.skewed = a.Status == 403 && (a.Code == "RequestTimeTooSkewed" || clock != m.clock())
 		if !o.skewed && (a.Status != 403 || k == w.root && o.Do != "unlock") {
 			w.fail("%s %s on %s: status %d %.300s", c.Method, c.Path, m.Name, a.Status, a.Body)
 		}
@@ -547,7 +547,7 @@ func (w *Work) lock(ctx context.Context, who int) {
 		body := content(1, 100+rand.IntN(100_000))
 		o := Op{Do: "lock"}
 		m := w.machine()
-		until := time.Now().Add(span(5*time.Second, 12*time.Second)).Truncate(time.Second)
+		until := w.Now().Add(span(5*time.Second, 12*time.Second)).Truncate(time.Second)
 		if m.Shift() > 0 {
 			continue
 		}
@@ -562,7 +562,7 @@ func (w *Work) lock(ctx context.Context, who int) {
 			d := Op{Do: "unlock"}
 			m := w.machine()
 			w.try(m, w.root, &d, Call{Method: "DELETE", Path: key, Query: map[string]string{"versionId": id}, Head: map[string]string{"X-Amz-Bypass-Governance-Retention": "true"}})
-			early := w.began.Add(time.Duration(d.End)).Before(until)
+			early := w.began.Add(time.Duration(d.End + w.passed.Load())).Before(until)
 			if d.Out == Ok {
 				if early {
 					w.fail("a lock on %s until %s ended %v early on %s", key, until.Format("15:04:05"), time.Until(until), m.Name)
