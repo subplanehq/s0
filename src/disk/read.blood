@@ -18,10 +18,20 @@ priv fn look(v: Shared<Mutex<View>>, id: base.BlobId, units: u64) -> Vec<Found1>
 priv struct Got { found: Found1, rec: Rec, head: base.ShardHead, b: std.bytes.Bytes }
 
 priv fn fetch(site: Site, log: std.os.Fd, f: Found1) -> Option<Got> needs { std.sys.Fs } {
+    let (at, len) = extent_of(f)
+    parse(site, f, read_some(log, at, len))
+}
+
+/// The whole blocks that hold a record.
+priv fn extent_of(f: Found1) -> (u64, u64) {
     let at = f.spot.place * UNIT
     let from = at / base.BLOCK * base.BLOCK
-    let b = read_some(log, from, up(at + f.spot.units.to_u64() * UNIT, base.BLOCK) - from)
-    b.consume(at - from)
+    (from, up(at + f.spot.units.to_u64() * UNIT, base.BLOCK) - from)
+}
+
+/// `b` begins at the block that holds the start of the record.
+priv fn parse(site: Site, f: Found1, move b: std.bytes.Bytes) -> Option<Got> {
+    b.consume(f.spot.place * UNIT % base.BLOCK)
     let .Some(r) = get_rec(b.view_of(), f.no, (f.spot.place % site.units()).to_u32(), site.mark(f.spot.place / site.units())) else { return .None }
     if r.kind is .Lost | .Freed { return .None }
     let .Some(h) = unpack_head(rec_head(b.view_of(), r)) else { return .None }
@@ -51,15 +61,14 @@ priv fn with_shard<R>(c: Cell, id: base.BlobId, shard: u8, use1: |Got, std.os.Fd
     fail .Bad
 }
 
+priv fn small_piece(g: Got, from: u64, to: u64) -> Option<Vec<u8>> {
+    let .Some(d) = rec_data(g.b.view_of(), g.rec) else { return .None }
+    if !sums_match(g.head.own, from / base.BLOCK, d[from..to]) { return .None }
+    .Some(base.copy_of(d[from..to]))
+}
+
 priv fn piece(g: Got, big: std.os.Fd, from: u64, to: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if g.rec.kind is .Small {
-        let .Some(d) = rec_data(g.b.view_of(), g.rec) else { return .None }
-        if !sums_match(g.head.own, from / base.BLOCK, d[from..to]) { return .None }
-        // `to_vec` copies byte by byte.
-        let out: Vec<u8> = Vec.with_capacity(to - from)
-        out.push_bytes(d[from..to])
-        return .Some(move out)
-    }
+    if g.rec.kind is .Small { return small_piece(g, from, to) }
     let b = read_some(big, g.rec.ext * base.BLOCK + from, up(to - from, base.BLOCK))
     b.truncate(to - from)
     if !sums_match(g.head.own, from / base.BLOCK, b.view_of()) { return .None }
@@ -96,24 +105,56 @@ priv fn remember(c: Cell, id: base.BlobId, shard: u8, g: Got) {
     Shared.with_mutex(c.h) { mut h => h.keep(move k) }
 }
 
-priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let from = off / base.BLOCK * base.BLOCK
-    let found: Option<(Found1, u64, u64, Vec<u32>)> = Shared.with_mutex(c.h) { mut h =>
+/// Where a large shard's bytes are, and their checksums.
+priv struct Span1 { ext: u64, from: u64, to: u64, own: Vec<u32> }
+
+priv fn known(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<Span1> {
+    let found: Option<(Found1, Span1)> = Shared.with_mutex(c.h) { mut h =>
         if !h.slots.is_empty() && h.slots[slot_of(id, shard)] is .Some(k) && k.id == id && k.shard == shard && off <= k.len && len <= k.len - off {
+            let from = off / base.BLOCK * base.BLOCK
             let to = std.num.min(up(off + len, base.BLOCK), k.len)
-            .Some((k.at, k.ext, to, k.own.view_of()[from / base.BLOCK..up(to, base.BLOCK) / base.BLOCK].to_vec()))
+            .Some((k.at, Span1 { ext: k.ext, from, to, own: k.own.view_of()[from / base.BLOCK..up(to, base.BLOCK) / base.BLOCK].to_vec() }))
         } else { .None }
     }
-    let .Some((at, ext, to, own)) = found else { return .None }
+    let .Some((at, s)) = found else { return .None }
     // A segment number never repeats, so the same place is the same record.
-    let now = look(c.v, id, c.site.units())
-    if !now.contains(at) { return .None }
+    if look(c.v, id, c.site.units()).contains(at) { .Some(move s) } else { .None }
+}
+
+priv fn right(s: Span1, move b: std.bytes.Bytes) -> Option<(u64, Vec<u8>)> {
+    b.truncate(s.to - s.from)
+    if sums_match(s.own, 0, b.view_of()) { .Some((s.from, std.bytes.Bytes.into_vec(move b))) } else { .None }
+}
+
+priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(s) = known(c, id, shard, off, len) else { return .None }
     let files = c.take()?
     defer c.give(move files)
-    let b = read_some(files.big, ext * base.BLOCK + from, up(to - from, base.BLOCK))
-    b.truncate(to - from)
-    if !sums_match(own, 0, b.view_of()) { return .None }
-    .Some((from, std.bytes.Bytes.into_vec(move b)))
+    right(s, read_some(files.big, s.ext * base.BLOCK + s.from, up(s.to - s.from, base.BLOCK)))
+}
+
+/// Finds nothing rather than wait, and calls nothing damaged: whoever may wait reads it again.
+fn glance(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<base.DiskRsp> needs { Volume } {
+    let had: Option<Files> = Shared.with_mutex(c.files) { mut p => (try p.idle.pop_linear()).ok() }
+    let .Some(files) = move had else { return .None }
+    defer c.give(move files)
+    let got: Option<(u64, Vec<u8>)> = if known(c, id, shard, off, len) is .Some(s) {
+        let b = read_now(files.big, s.ext * base.BLOCK + s.from, up(s.to - s.from, base.BLOCK))
+        if move b is .Some(b) { right(s, move b) } else { .None }
+    } else { glance_small(c, files.log, id, shard, off, len) }
+    if move got is .Some((from, data)) { .Some(.Data { off: from, data: move data }) } else { .None }
+}
+
+priv fn glance_small(c: Cell, log: std.os.Fd, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<(u64, Vec<u8>)> needs { Volume } {
+    let seen = look(c.v, id, c.site.units())
+    if seen.len() != 1 { return .None }
+    let (at, n) = extent_of(seen[0])
+    let .Some(b) = read_now(log, at, n) else { return .None }
+    let .Some(g) = parse(c.site, seen[0], move b) else { return .None }
+    let size = g.rec.len.to_u64()
+    if g.head.blob.id != id || g.head.shard != shard || !(g.rec.kind is .Small) || off > size || len > size - off { return .None }
+    let from = off / base.BLOCK * base.BLOCK
+    if small_piece(g, from, std.num.min(up(off + len, base.BLOCK), size)) is .Some(d) { .Some((from, d)) } else { .None }
 }
 
 priv fn check(c: Cell, id: base.BlobId, shard: u8) -> base.DiskRsp needs { std.sys.Fs } {

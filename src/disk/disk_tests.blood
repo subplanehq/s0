@@ -311,3 +311,60 @@ test "a large shard read in pieces, after a free and after damage" {
         Cell.done(move c)
     }
 }
+
+test "a glance finds nothing or the same bytes as a read, while shards come, go and move" {
+    provide { std.sys.Host, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-glance")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("d")?
+        provide { Drives.Live([open_with(dir, 1, Config { capacity: 4194304, segment: 262144, large: 65536 })?]) } {
+            let sizes: [u64; 6] = [10, 4096, 9000, 60000, 70000, 131072]
+            let hits: [u64; 2] = [0, 0]
+            for n in 0..600 {
+                let size = sizes[mix(n) % 6]
+                let reqs: Vec<base.DiskReq> = [put(n, size)]
+                if n >= 12 { reqs.push(.Free { ids: [bid(n - 12)] }) }
+                let _ = base.Drives.write(1, reqs)
+                let _ = base.Drives.idle(1)
+                for k in n.saturating_sub(14)..=n {
+                    let len = sizes[mix(k) % 6]
+                    let off = mix(n * 31 + k) % len
+                    let ask = base.DiskReq.Read { id: bid(k), shard: 0, off, len: 1 + mix(n + k) % (len - off) }
+                    let seen = base.Drives.glance(1, ask)
+                    let read = base.Drives.read(1, ask)
+                    if seen is .Some(.Data { off: a, data: x }) {
+                        assert read is .Data { off: b, data: y } && a == b && x == y
+                        hits[if len >= 65536 { 1 } else { 0 }] += 1
+                    } else { assert seen.is_none() }
+                }
+                assert base.Drives.glance(1, .Read { id: bid(n), shard: 1, off: 0, len: 1 }).is_none()
+                assert base.Drives.glance(1, .Read { id: bid(n), shard: 0, off: size, len: 1 }).is_none()
+            }
+            if std.os.target() is .Linux { assert hits[0] > 1000 && hits[1] > 1000 }
+        }
+    }
+}
+
+test "a glance at damaged bytes finds nothing, and leaves the verdict to a read" {
+    provide { std.sys.Host, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-glance")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("d")?
+        provide { Drives.Live([open_with(dir, 1, Config { capacity: 4194304, segment: 262144, large: 65536 })?]) } {
+            assert all_ok(base.Drives.write(1, [put(1, 9000), put(2, 70000)]))
+            for n in 1..3 {
+                let ask = base.DiskReq.Read { id: bid(n), shard: 0, off: 0, len: 9000 }
+                assert base.Drives.read(1, ask) is .Data { .. }
+                let path = std.path.join(dir, if n == 1 { "log" } else { "large" })
+                let all = std.sys.Fs.read(path)?
+                let want = bytes_of(n, 9000)
+                let at: u64 = 0
+                while at + 9000 < all.len() && all[at..at + 16] != want[0..16] { at += 1 }
+                assert zeros(path, at + 5000, 1)
+                assert base.Drives.glance(1, ask).is_none()
+                assert base.Drives.read(1, .Stat) is .Stat { s } && s.damaged == n - 1
+                assert base.Drives.read(1, ask) is .Damaged
+            }
+        }
+    }
+}
