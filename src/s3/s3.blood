@@ -201,7 +201,9 @@ priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: bas
     } else if std.mem.replace(mut a.loading, .None) is .Some(l0) {
         let l = l0.clone()
         if rsp is .Docs { docs, ver } {
-            for d in docs { l.docs.push(d.clone()) }
+            // A key that can't be read lets nobody in. The others still work.
+            let (all, _) = open_docs(a, docs)
+            for d in all { l.docs.push(d.clone()) }
             if ver < l.ver { l.ver = ver }
             l.left -= 1
             if l.left > 0 { a.loading = .Some(move l) } else { a.dir = auth.Directory.load(move l.docs, l.ver) }
@@ -269,11 +271,38 @@ priv fn client_of(o: Op, n: u64) -> (u64, u64) {
     (word(h, 0), word(h, 8))
 }
 
+/// Documents of these spaces hold secrets, so they are stored encrypted if the server has a key.
+priv fn seal_doc(mut a: S3, c: base.Change) -> base.Change {
+    let .PutDoc { space, name, body, if_ver } = c else { return c.clone() }
+    if !listed(" key session setting ", space) { return c.clone() }
+    .PutDoc { space: space.clone(), name: name.clone(), body: crypt.seal_doc(a.ring, space, name, body, draw(mut a)), if_ver }
+}
+
+/// The documents as they were before `seal_doc`, and why some can't be read.
+priv fn open_docs(a: S3, docs: Vec<base.Doc>) -> (Vec<base.Doc>, Option<base.Fault>) {
+    let out: Vec<base.Doc> = []
+    let bad: Option<base.Fault> = .None
+    for d in docs {
+        match crypt.open_doc(a.ring, d.space, d.name, d.body) {
+            .Ok(body) => {
+                let plain = d.clone()
+                plain.body = body.clone()
+                out.push(move plain)
+            }
+            .Err(f) => { bad = .Some(f.clone()) }
+        }
+    }
+    (out, bad)
+}
+
 /// Wraps a change so that it takes effect at most once.
 priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     o.changes += 1
     let seq = next_id(mut a)
-    .Commit { req: base.ReqId { session: o.session, seq, client: client_of(o, o.changes) }, docs: o.docs, change: move c }
+    // An answer that holds something random can't be given again, so a client that asks again gets a new upload.
+    let once = (c is .StartUpload { .. }) || !o.up.cover.is_empty()
+    let change = seal_doc(mut a, c)
+    .Commit { req: base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }, docs: o.docs, change: move change }
 }
 
 /// `true` if the question was asked again or waits, so there is nothing to hand on.
@@ -334,7 +363,12 @@ priv fn on_answer(mut a: S3, id: u64, from: u32, rsp: base.MetaRsp, now: base.No
     if k.op == 0 { return own(mut a, k.slot, rsp, now, mut out) }
     let .Some(o) = a.ops.remove(k.op) else { return }
     if k.slot < o.answers.len() && o.answers[k.slot].is_none() {
-        o.answers[k.slot] = .Some(rsp.clone())
+        let plain = rsp.clone()
+        if rsp is .Docs { docs, ver } {
+            let (all, bad) = open_docs(a, docs)
+            plain = if bad is .Some(f) { .Failed { fault: f.clone() } } else { .Docs { docs: all.clone(), ver } }
+        }
+        o.answers[k.slot] = .Some(move plain)
         o.open -= 1
         if o.open == 0 {
             let all: Vec<base.MetaRsp> = []
@@ -371,7 +405,12 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, h: base.Head, now: base.Now,
     let blank = base.S3Req { op: .Options, bucket: "", key: [], vid: .None, args: [], head: h.clone(), who: base.Identity.nobody(), token: token.clone() }
     let o = Op { id, http, raw: h.clone(), r: move blank, at: now, stage: .Start, session: 0, moved: now.mono, ended: h.length == .Some(0) }
     match route(h, a.domain) {
-        .Err(f) => refuse_op(mut a, mut o, f, now, mut out),
+        .Err(f) => {
+            // Strangers don't learn what is supported. Users that this machine hasn't heard of yet get the wrong reason once.
+            o.sure = true
+            let known: Result<base.Identity, base.Fault> = if ready(a) { auth.authenticate(a.dir, h, now) } else { .Ok(base.Identity.nobody()) }
+            refuse_op(mut a, mut o, if known is .Err(g) { g.clone() } else { f.clone() }, now, mut out)
+        }
         .Ok(r) => {
             o.r = r.clone()
             o.r.token = move token
@@ -513,8 +552,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
             ask(mut a, mut o, .Commit, [move q], now, mut out)
         }
         _ => {
-            // Parts can't be encrypted yet, and nobody may believe that they are.
-            if (o.r.op is .CreateMultipartUpload) && o.settings is .Some(b) && crypt.begin(a.ring, b, o.r.head, draw(mut a))?.is_some() { fail refuse("NotImplemented", "Encrypted multipart uploads aren't supported here.") }
+            if (o.r.op is .CreateMultipartUpload) && o.settings is .Some(b) && crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) { o.up.envelope = s.envelope.clone() }
             if o.whole || o.ended || !has_body(o.r.op) { return step(mut a, mut o, now, mut out)? }
             o.check = .Some(auth.Body.new(a.dir, o.raw, o.r.who)?)
             if o.r.head.length is .Some(n) && n > 2 * body_max(o.r.op) { fail too_big(o.r.op) }
@@ -626,10 +664,24 @@ priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
         _ => listing.answer(now, o.r, o.body, o.seen),
     }
     match s {
-        .Reply { answer } => reply(mut a, mut o, answer, mut out),
+        .Reply { answer } => {
+            let x = answer.clone()
+            if x.status == 200 && (o.r.op is .CreateMultipartUpload) { x.headers.append_move(crypt.headers(o.up.envelope)) }
+            if x.status == 200 && (o.r.op is .CompleteMultipartUpload) && o.seen[o.seen.len() - 1] is .Done { obj, .. } && obj is .Some(made) {
+                x.headers.append_move(crypt.headers(made.crypt))
+                expiry(o, made, mut x.headers)
+            }
+            reply(mut a, mut o, x, mut out)
+        }
         .Ask { asks } => {
             let qs: Vec<base.MetaReq> = []
             for q in asks {
+                if q is .Commit { change, .. } && change is .StartUpload { bucket: b, key, upload, obj } {
+                    let x = obj.clone()
+                    x.crypt = o.up.envelope.clone()
+                    qs.push(commit(mut a, mut o, .StartUpload { bucket: b.clone(), key: key.clone(), upload: upload.clone(), obj: move x }))
+                    continue
+                }
                 if q is .Commit { change, .. } { qs.push(commit(mut a, mut o, change.clone())) } else { qs.push(with_docs(q, o.docs)) }
             }
             if qs.is_empty() || o.seen.len() > 100_000 { fail base.s3("InternalError") }
@@ -643,13 +695,15 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
     match o.stage {
         .Find => {
             if o.r.op is .CopyObject | .UploadPartCopy { return start_copy(mut a, mut o, all, now, mut out)? }
-            if all[0] is .Found { obj, bucket: b, .. } {
+            if all[0] is .Found { obj, bucket: b, latest } {
                 o.settings = .Some(b.clone())
                 o.extra = tag_keys(obj)
                 judge(a, o)?
                 o.judged = true
                 if obj.deleted && o.r.vid.is_none() && !may_list(a, o, o.r.bucket, o.r.key, o.settings) { fail refuse("AccessDenied", "Access Denied") }
-                return if o.r.op is .GetObject | .HeadObject { send_object(mut a, mut o, obj, now, mut out)? } else { allowed(mut a, mut o, now, mut out)? }
+                // The attributes tell the checksum and the sizes, so they need the customer's key too.
+                if (o.r.op is .GetObjectAttributes) && !obj.deleted { let _ = crypt.open(a.ring, obj.crypt, o.r.head, obj.size, 0, 0)? }
+                return if o.r.op is .GetObject | .HeadObject { send_object(mut a, mut o, obj, latest, now, mut out)? } else { allowed(mut a, mut o, now, mut out)? }
             }
             if all[0] is .Bucket { bucket: b } {
                 o.settings = .Some(b.clone())
