@@ -111,12 +111,24 @@ pub fn Gateway.new(node: u32, lane: u32, domain: str, random: [u8], move ring: c
     let a = s3.S3.new(base.at_lane(node, .S3, lane), auth.Directory.empty(), move ring, 0)
     a.mix(random)
     a.domain = domain.clone()
+    a.patient = true
     let blobs: Vec<blob.Blob> = []
     if state is .Some(s) { blobs.push(blob.Blob.new(base.at_lane(node, .Blob, lane), s.clone(), std.bytes.load_u64_le(random, 0))) }
     let keep: Vec<Keeper> = []
     if keeper is .Some(docs) { keep.push(Keeper.new(docs)) }
     Gateway { s3: move a, keeper: move keep, blobs: move blobs }
 }
+
+/// Does the work that is better done for many requests at once: always when `idle`, otherwise only once it piles up.
+pub fn Gateway.catch_up(mut c: Gateway, now: base.Now, idle: bool, mut todo: Vec<base.Mail>) {
+    if !c.s3.is_behind() || (!idle && c.s3.unhashed() < UNHASHED) { return }
+    let out = base.Out.new(c.s3.me)
+    c.s3.hash(now, mut out)
+    todo.append_move(move out.mail)
+}
+pub fn Gateway.is_behind(c: Gateway) -> bool { c.s3.is_behind() }
+/// More than this, and data falls out of the second level cache (1 to 2 MB a core) before it is hashed.
+priv const UNHASHED: u64 = 1048576
 
 impl Crew for Gateway {
     fn plays(c: Gateway, to: base.Addr) -> bool { to == c.s3.me || (!c.keeper.is_empty() && (to.role is .Meta)) || (!c.blobs.is_empty() && to == base.at_lane(c.s3.me.node, .Blob, c.s3.me.lane)) }

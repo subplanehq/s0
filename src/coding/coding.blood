@@ -169,6 +169,32 @@ pub fn crc_join_by(poly: u64, shift: u64, a: u64, b: u64) -> u64
     pmul(poly, top, shift, a) ^ b
 }
 
+@overflow(wrap)
+priv fn crc32_shifts(len: u64) -> [[u32; 256]; 4] {
+    let t: [[u32; 256]; 4] = [[0; 256]; 4]
+    let shift = crc_shift(CRC32, len)
+    for k in 0u64..4 { for v in 0u64..256 { t[k][v] = pmul(CRC32, 1 << 31, shift, v << (8 * k)).to_u32() } }
+    t
+}
+priv const SHIFT_BLOCK: [[u32; 256]; 4] = crc32_shifts(4096)
+priv const SHIFT_WIDE: [[u32; 256]; 4] = crc32_shifts(16384)
+priv fn shifted(t: [[u32; 256]; 4], a: u32) -> u32 {
+    t[0][(a & 255).to_u64()] ^ t[1][((a >> 8) & 255).to_u64()] ^ t[2][((a >> 16) & 255).to_u64()] ^ t[3][(a >> 24).to_u64()]
+}
+/// CRC32 of what `a` is of, followed by the 4 KiB or 16 KiB that `b` is of.
+pub fn crc32_join_block(a: u32, b: u32) -> u32 { shifted(SHIFT_BLOCK, a) ^ b }
+pub fn crc32_join_wide(a: u32, b: u32) -> u32 { shifted(SHIFT_WIDE, a) ^ b }
+
+/// Goes on from `so_far` with `len` bytes, of which `sums` has each block of 4 KiB.
+pub fn crc32_of_blocks(so_far: u32, sums: [u32], len: u64) -> u32
+    requires sums.len() == (len + 4095) / 4096
+{
+    let sum = so_far
+    for i in 0..len / 4096 { sum = crc32_join_block(sum, sums[i]) }
+    if len % 4096 > 0 { sum = crc_join(CRC32, sum.to_u64(), sums[len / 4096].to_u64(), len % 4096).to_u32() }
+    sum
+}
+
 pub const CRC32: u64 = 0xedb88320
 pub const CRC32C: u64 = 0x82f63b78
 pub const CRC64NVME: u64 = 0x9a6c9329ac4bc9b5

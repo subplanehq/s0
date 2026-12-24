@@ -2,8 +2,10 @@ namespace blob
 
 priv const TINY: u64 = 16384
 
+/// `sums` are those of its blocks, or none.
+priv struct Came { data: Vec<u8>, sums: Vec<u32> }
 priv struct Feed {
-    parts: Vec<Vec<u8>>
+    parts: Vec<Came>
     part: u64
     at: u64
     left: u64
@@ -11,37 +13,41 @@ priv struct Feed {
 }
 priv fn new_feed(keep: bool) -> Feed { Feed { parts: [], part: 0, at: 0, left: 0, keep } }
 
-priv fn add(mut f: Feed, move data: Vec<u8>) {
+priv fn add(mut f: Feed, move data: Vec<u8>, move sums: Vec<u32>) {
     if data.is_empty() { return }
     f.left += data.len()
     let n = f.parts.len()
-    if n > f.part && data.len() < TINY && f.parts[n - 1].len() < TINY { f.parts[n - 1].append_copy(data) } else { f.parts.push(move data) }
+    if n > f.part && data.len() < TINY && f.parts[n - 1].data.len() < TINY {
+        f.parts[n - 1].data.append_copy(data)
+        f.parts[n - 1].sums = []
+    } else { f.parts.push(Came { data: move data, sums: move sums }) }
 }
 
-priv fn next_whole(f: Feed) -> u64 { if f.at == 0 && f.part < f.parts.len() { f.parts[f.part].len() } else { 0 } }
+priv fn next_whole(f: Feed) -> u64 { if f.at == 0 && f.part < f.parts.len() { f.parts[f.part].data.len() } else { 0 } }
 
-priv fn take(mut f: Feed, n: u64, size: u64) -> Vec<u8>
+/// With the sums, if this is a part just as it came.
+priv fn take(mut f: Feed, n: u64, size: u64) -> Came
     requires n <= f.left && n <= size
-    ensures { r => r.len() == size }
+    ensures { r => r.data.len() == size }
 {
     f.left -= n
     if !f.keep && n == size && n > 0 && next_whole(f) == n {
-        let data = std.mem.take(mut f.parts[f.part])
+        let whole = std.mem.replace(mut f.parts[f.part], Came { data: [], sums: [] })
         f.part += 1
         forget_taken(mut f)
-        return move data
+        return move whole
     }
     let out = Vec.with_capacity<u8>(size)
     while out.len() < n {
-        let here = f.parts[f.part].len()
+        let here = f.parts[f.part].data.len()
         let m = std.num.min(n - out.len(), here - f.at)
-        out.push_bytes(f.parts[f.part].view_of()[f.at..f.at + m])
+        out.push_bytes(f.parts[f.part].data.view_of()[f.at..f.at + m])
         f.at += m
         if f.at == here { f.part += 1; f.at = 0 }
     }
     forget_taken(mut f)
     if size > n { out.append_move(Vec.zeroed_u8(size - n)) }
-    out
+    Came { data: move out, sums: [] }
 }
 priv fn forget_taken(mut f: Feed) { if !f.keep && f.part > 0 { f.parts.drop_front(f.part); f.part = 0 } }
 
@@ -51,15 +57,15 @@ priv fn rewind(mut f: Feed)
     f.part = 0
     f.at = 0
     f.left = 0
-    for p in f.parts { f.left += p.len() }
+    for p in f.parts { f.left += p.data.len() }
 }
 
 priv fn put_back(mut f: Feed, move front: Vec<Vec<u8>>)
     requires !f.keep && f.part == 0
 {
-    if f.at > 0 { f.parts[0] = part_of(f.parts[0], f.at, f.parts[0].len()); f.at = 0 }
-    front.retain { p => !p.is_empty() }
-    for p in front { f.left += p.len() }
-    front.append_move(std.mem.take(mut f.parts))
-    f.parts = move front
+    if f.at > 0 { f.parts[0] = Came { data: part_of(f.parts[0].data, f.at, f.parts[0].data.len()), sums: [] }; f.at = 0 }
+    let all: Vec<Came> = []
+    for p in move front { if !p.is_empty() { f.left += p.len(); all.push(Came { data: move p, sums: [] }) } }
+    all.append_move(std.mem.take(mut f.parts))
+    f.parts = move all
 }

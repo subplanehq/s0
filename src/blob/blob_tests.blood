@@ -76,6 +76,26 @@ test "a streamed blob gets room as it goes, and holds no more than its window" {
     assert read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
 }
 
+test "a single disk gets each piece without a copy, and refuses one that differs from its sums" {
+    for wrong in [false, true] {
+        let b = fake.Bench.new()
+        let a = Blob.new(ME, place.example(1, 1), 1)
+        let data = noise(5 * PIECE + 5000, 4)
+        b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Open { session: 7, kind: .Data, owner: [], size: data.len() } })
+        for i in 0u64..6 {
+            let piece = data.slice(i * PIECE, std.num.min((i + 1) * PIECE, data.len()))
+            let sums = coding.block_sums(piece, base.BLOCK)
+            if wrong && i == 3 { piece[70000] ^= 1 }
+            b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Blocks { data: move piece, sums: move sums } })
+        }
+        b.send(mut a, ME, ASKER, 1, .BlobReq { r: .Close })
+        let r = last_of(mut b)
+        if wrong { assert r is .Failed { .. }; assert a.busy() == 0; continue }
+        let .Stored { blob, crc } = r else { assert false; return }
+        assert crc == coding.crc32(0, data) && read(mut b, mut a, 2, blob, 0, data.len()) == Result<Vec<u8>, base.Fault>.Ok(move data)
+    }
+}
+
 test "many slow uploads hold little together, and every one arrives whole" {
     for (machines, per) in [(1u32, 1u32), (6, 2)] {
         let b = fake.Bench.new()

@@ -84,28 +84,23 @@ priv fn part_size(code: base.Code, unit: u32, len: u64) -> u64 {
 
 /// `None` if the parity doesn't give the data back. Then this machine's memory or processor can't be trusted, and
 /// nothing may be confirmed.
-pub fn Stripe.make(code: base.Code, unit: u32, off: u64, move flat: Vec<u8>, len: u64, mut sums: Sums) -> Option<Stripe>
+/// `known` are the sums of the blocks of `flat`, if whoever sent it has them. Only a single shard can go by them.
+pub fn Stripe.make(code: base.Code, unit: u32, off: u64, move flat: Vec<u8>, len: u64, known: Vec<u32>, mut sums: Sums) -> Option<Stripe>
     requires len > 0 && len <= flat.len() && flat.len() == code.data() * part_size(code, unit, len) && sums.own.len() == code.total()
 {
     let k = code.data()
     let size = flat.len() / k
-    let shift4 = coding.crc_shift(coding.CRC32, base.BLOCK)
-    let shift16 = coding.crc_shift(coding.CRC32, WIDE)
     for s in 0..k {
-        let own = coding.block_sums(flat.view_of()[s * size..(s + 1) * size], base.BLOCK)
+        let own = if k == 1 && known.len() == (size + base.BLOCK - 1) / base.BLOCK { known.clone() } else { coding.block_sums(flat.view_of()[s * size..(s + 1) * size], base.BLOCK) }
         let at: u64 = 0
         while at < size {
             let real = some_of(len, s * size + at, std.num.min(WIDE, size - at))
             if real == 0 { break }
-            let sum: u32 = 0
-            let done: u64 = 0
-            while done + base.BLOCK <= real {
-                sum = coding.crc_join_by(coding.CRC32, shift4, sum.to_u64(), own[(at + done) / base.BLOCK].to_u64()).to_u32()
-                done += base.BLOCK
-            }
+            let done = real / base.BLOCK * base.BLOCK
+            let sum = coding.crc32_of_blocks(0, own[at / base.BLOCK..(at + done) / base.BLOCK], done)
             if done < real { sum = coding.crc32(sum, flat.view_of()[s * size + at + done..s * size + at + real]) }
             sums.all.push(sum)
-            sums.crc = if real == WIDE { coding.crc_join_by(coding.CRC32, shift16, sums.crc.to_u64(), sum.to_u64()).to_u32() }
+            sums.crc = if real == WIDE { coding.crc32_join_wide(sums.crc, sum) }
                 else { coding.crc_join(coding.CRC32, sums.crc.to_u64(), sum.to_u64(), real).to_u32() }
             at += WIDE
         }
