@@ -185,3 +185,22 @@ test "the log hears that its checkpoint is gone, but not that it can't be read f
     assert says_gone(.Gone).len() == 1
     for f in [base.Fault.Busy, .Damaged, .Unprotected, .Unknown] { assert says_gone(f.clone()).is_empty() }
 }
+
+test "a quick look at a bucket needs no round, and a change judged by it is refused in another term" {
+    let w = with_bucket()
+    send(mut w, 0, 2, .GetBucket { name: "x", quick: true })
+    let .Some(.Bucket { term, .. }) = told(mut w, 2) else { assert false; return }
+    assert term == w.term && w.confirms.is_empty()
+    send(mut w, 0, 3, .GetBucket { name: "none", quick: true })
+    assert told(mut w, 3).is_none() && w.confirms.len() == 1
+    let .Commit { req, docs, change, .. } = put_x(4, "a", base.Cond.none()) else { assert false; return }
+    send(mut w, 0, 4, .Commit { req, docs, change: change.clone(), term })
+    confirm(mut w, 1)
+    assert told(mut w, 4) is .Some(.Done { .. })
+    elect(mut w, 0)
+    send(mut w, 0, 5, .Commit { req: base.ReqId { seq: 5, ..req }, docs, change: change.clone(), term })
+    assert told(mut w, 5) is .Some(.Failed { fault: .StaleTerm })
+    // What has happened is told again, whatever the term.
+    send(mut w, 0, 6, .Commit { req, docs, change: change.clone(), term })
+    assert told(mut w, 6) is .Some(.Done { .. })
+}
