@@ -1,0 +1,122 @@
+namespace meta
+
+priv struct Shop { a: Meta, now: base.Now, index: u64, seq: u64, blobs: Map<base.BlobId, Vec<u8>>, open: Map<u64, Vec<u8>>, rounds: u64, pages: Vec<base.Page>, failed: u64 }
+
+/// All mail of a round is answered at once. `rounds` counts those that read from the blob store.
+priv fn serve(mut w: Shop, move first: Vec<(base.Addr, u64, base.Msg)>) {
+    let todo = move first
+    while !todo.is_empty() {
+        let out = base.Out.new(ME)
+        for (from, id, msg) in std.mem.take(mut todo) { base.Actor.on_mail(mut w.a, w.now, base.Mail { from, to: ME, id, class: .Read, msg: move msg }, mut out) }
+        todo = answers(mut w, move out)
+    }
+}
+priv fn kept_blob(mut w: Shop, move data: Vec<u8>) -> base.Msg {
+    w.seq += 1
+    let blob = base.BlobRef { id: base.BlobId { session: 1, seq: w.seq }, group: 0, code: .C44, unit: 0, len: data.len() }
+    let crc = std.hash.crc32(data)
+    w.blobs.insert(blob.id, move data)
+    .BlobRsp { r: .Stored { blob, crc } }
+}
+priv fn answers(mut w: Shop, move out: base.Out) -> Vec<(base.Addr, u64, base.Msg)> {
+    let back: Vec<(base.Addr, u64, base.Msg)> = []
+    let reads = false
+    for m in move out.mail {
+        match m.msg {
+            .LogReq { r } => match r {
+                .Propose { ops } => {
+                    let entries: Vec<base.Entry> = []
+                    for op in ops { w.index += 1; entries.push(base.Entry { pos: base.LogPos { term: 1, index: w.index }, tag: base.FIRST_TAG, op: op.clone() }) }
+                    back.push((m.to, 0, .LogEv { e: .Committed { entries: move entries } }))
+                }
+                .Confirm => back.push((m.to, m.id, .LogEv { e: .ReadOk { clock: w.now.wall } })),
+                _ => {}
+            },
+            .BlobReq { r } => match r {
+                .Put { data, .. } => back.push((m.to, m.id, kept_blob(mut w, data.clone()))),
+                .Open { .. } => { w.open.insert(m.id, []); back.push((m.to, m.id, .BlobRsp { r: .Room { bytes: 1 << 30 } })) }
+                .Chunk { data } => { let _ = w.open.modify(m.id) { x => x.push_bytes(data) } }
+                .Close => { let all = w.open.remove(m.id) ?? []; back.push((m.to, m.id, kept_blob(mut w, move all))) }
+                .Read { blob, off, len, .. } => {
+                    reads = true
+                    let d: Vec<u8> = if w.blobs.get_view(blob.id) is .Some(b) { b.slice(off, off + len) } else { [] }
+                    back.push((m.to, m.id, .BlobRsp { r: .Data { data: move d, last: true } }))
+                }
+                _ => {}
+            },
+            .MetaRsp { r } => match r { .Page { page } => w.pages.push(page.clone()), .Failed { .. } => w.failed += 1, _ => {} },
+            _ => {}
+        }
+    }
+    if reads { w.rounds += 1 }
+    back
+}
+priv fn pass_turn(mut w: Shop) {
+    w.now.mono += 10_000
+    let out = base.Out.new(ME)
+    base.Actor.on_time(mut w.a, w.now, mut out)
+    let more = answers(mut w, move out)
+    serve(mut w, move more)
+}
+priv fn asked_for(id: u64, move r: base.MetaReq) -> (base.Addr, u64, base.Msg) { (base.at(0, .S3), id, .MetaReq { r: move r }) }
+priv fn write(id: u64, move c: base.Change) -> (base.Addr, u64, base.Msg) { asked_for(id, .Commit { req: base.ReqId { session: 1, seq: id, client: (0, 0) }, docs: 0, change: move c }) }
+priv fn folders(id: u64) -> (base.Addr, u64, base.Msg) {
+    asked_for(id, .List { q: base.ListReq { kind: .Keys, bucket: "x", prefix: std.bytes.of_str("w/"), delimiter: [47], after: [], after_id: "", max: 1000 }, docs: 0 })
+}
+
+const FOLDERS: u64 = 300
+/// Every folder has a block of its own, and nothing is in memory.
+priv fn cold() -> Shop {
+    let w = Shop { a: Meta.new(ME, 1), now: base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }, index: 1, seq: 0, blobs: Map.new(), open: Map.new(), rounds: 0, pages: [], failed: 0 }
+    let log = base.at(0, .Log)
+    serve(mut w, [(log, 0, .LogEv { e: .Start { checkpoint: .None, at: base.LogPos { term: 0, index: 0 } } }),
+        (log, 0, .LogEv { e: .Committed { entries: [base.Entry { pos: base.LogPos { term: 1, index: 1 }, tag: base.FIRST_TAG, op: .Noop }] } }),
+        (log, 0, .LogEv { e: .Led { term: 1 } }), write(1, .CreateBucket { name: "x", owner: "o", locks: false })])
+    let long = std.text.from_utf8_lossy(Vec.filled(6000, 121u8))
+    for i in 0..FOLDERS * 3 {
+        let obj = base.Object { headers: [("x-amz-meta-a", long.clone())], ..base.Object.new(1, "e", []) }
+        serve(mut w, [write(i + 2, .Put { bucket: "x", key: std.bytes.of_str("w/${i / 3 + 1000}/$i"), obj: move obj, cond: base.Cond.none(), import: false })])
+    }
+    w.a.tune.flush_bytes = 1
+    let turns: u64 = 0
+    while turns < 2000 && (turns == 0 || !w.a.s.mem.rows.is_empty() || w.a.s.frozen.is_some() || w.a.job.is_some()) { turns += 1; pass_turn(mut w) }
+    assert w.a.s.mem.rows.is_empty() && w.a.s.frozen.is_none() && !w.a.s.tables.is_empty()
+    w.a.c = Cache.new(w.a.c.limit)
+    w.a.c.only(w.a.s.tables)
+    w.rounds = 0
+    w
+}
+
+test "a page of folders is read in a few rounds and not in one for each folder" {
+    let w = cold()
+    serve(mut w, [folders(5000)])
+    assert w.pages.len() == 1 && w.pages[0].prefixes.len() == FOLDERS && !w.pages[0].more
+    assert w.rounds < 30
+}
+
+test "a crowd of listings is answered in portions, and only a few of them load" {
+    let w = cold()
+    let crowd: Vec<(base.Addr, u64, base.Msg)> = []
+    for i in 0..100u64 { crowd.push(folders(5000 + i)) }
+    serve(mut w, move crowd)
+    assert w.a.loads <= LOADS && w.pages.len() <= LISTS
+    let ticks: u64 = 0
+    while w.pages.len() < 100 && ticks < 200 {
+        let before = w.pages.len()
+        pass_turn(mut w)
+        ticks += 1
+        assert w.a.loads <= LOADS && w.pages.len() - before <= LISTS
+    }
+    assert w.pages.all({ p => p.prefixes.len() == FOLDERS }) && w.pages.len() == 100 && w.failed == 0
+    assert w.a.loads == 0 && w.a.lists.is_empty()
+}
+
+test "listings that wait are told when the lead is lost" {
+    let w = cold()
+    let crowd: Vec<(base.Addr, u64, base.Msg)> = []
+    for i in 0..100u64 { crowd.push(folders(5000 + i)) }
+    serve(mut w, move crowd)
+    let done = w.pages.len()
+    serve(mut w, [(base.at(0, .Log), 0, .LogEv { e: .Lost { term: 1, hint: 7 } })])
+    assert w.failed + done == 100 && w.a.loads == 0 && w.a.lists.is_empty()
+}
