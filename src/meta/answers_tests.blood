@@ -35,6 +35,7 @@ priv fn like_a_list(mut t: std.Tape, slip: bool) -> bool {
     }
     let upto = t.pick(all.len() + 1)
     let Ok(b) = try Answers.load(a.packed(if slip && upto > 0 { upto - 1 } else { upto })) else { return false }
+    if a.listed(upto) != all[std.num.min(gone, upto)..upto].to_vec() { return false }
     for i in gone..upto { if b.pop() != .Some(all[i].clone()) { return false } }
     b.pop().is_none() && b.bytes == 0 && b.by.len() == 0
 }
@@ -57,19 +58,21 @@ test "damaged packed answers never trap" {
     }
 }
 
-test "a checkpoint with the answers of format 1 is still read" {
+test "below level 2 a checkpoint still has format 1, and both say the same" {
     let s = State.new()
     for i in 0..600 { s.answers.push(Seen { who: Asked { a: 7, b: i, client: i % 3 == 0 }, session: 7, seq: i, at_ms: 1000 + i, answer: [1, 2, (i % 256).to_u8()] }) }
     s.floors.insert(5, 9)
     let e = base.Edit { base: 0, flushed: base.LogPos { term: 1, index: 1 }, add: [], drop: [], packs: [], drop_packs: [], checkpoint: NO_BLOB }
-    let c = s.sum(e)
-    let want = print_of(State.load(c, NO_BLOB)?)
-    let r = s.rest()
-    r.format = 1
-    r.floors = [(5, 9)]
-    let left = s.answers.clone()
-    while left.pop() is .Some(x) { r.seen.push(move x) }
-    let old = State.load(base.Checkpoint { rest: base.encode(r), ..c }, NO_BLOB)?
-    assert old.answers.newest == 600 && old.floors.get_cloned(5) == .Some(9)
-    assert print_of(old) == want
+    let old = s.sum(e)
+    let r = base.decode<Rest>(old.rest)?
+    assert r.format == 1 && r.floors == [(5, 9)] && r.seen == s.answers.listed(600) && r.seen.len() == 600
+    place.apply(mut s.cluster, .SetLevel { level: 2 })
+    let new = s.sum(e)
+    assert new.rest[0] == 2
+    // When this changes, older machines can't read it: see `format_tests` in the server.
+    assert std.hash.crc32c(new.rest) == 240464204
+    let (a, b) = (State.load(old, NO_BLOB)?, State.load(new, NO_BLOB)?)
+    assert a.answers.newest == 600 && a.floors.get_cloned(5) == .Some(9)
+    b.cluster = a.cluster.clone()
+    assert print_of(a) == print_of(b)
 }

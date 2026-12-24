@@ -70,7 +70,7 @@ pub struct Rest {
     pub spent: Vec<Spent>
     pub kept: Vec<Kept>
 }
-/// 1 has the answers in `seen`.
+/// 1 has the answers in `seen`. A cluster below level 2 still writes it.
 pub const FORMAT: u32 = 2
 @derive(bind.Pack)
 priv struct Stored { rest: Rest, answers: Vec<u8> }
@@ -372,15 +372,18 @@ priv fn summed(s: State, e: base.Edit, r: Rest, answered: u64, spent: Vec<Spent>
     for p in new { packs.push(p.clone()) }
     let kept: Vec<base.BlobRef> = []
     for k in s.kept { kept.push(k.blob) }
-    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: r.encoded(spent, s.kept, s.floors.entries(), s.answers.packed(answered)), kept: move kept }
+    let rest = r.encoded(spent, s.kept, s.floors.entries(), s.answers, answered, s.cluster.level >= 2)
+    base.Checkpoint { ver: e.base + 1, at: e.flushed, tag: base.FIRST_TAG, tables: edited(s.tables, e), packs: move packs, cluster: r.cluster.clone(), rest: move rest, kept: move kept }
 }
 
-/// `base.encode` of `Stored`, with these parts instead of its own, and without `packs`.
-priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>, floors: Vec<(u64, u64)>, answers: Vec<u8>) -> Vec<u8> {
+/// `base.encode` of `Stored`, or of a `Rest` in format 1, with these parts instead of its own, and without `packs`.
+priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>, floors: Vec<(u64, u64)>, a: Answers, upto: u64, tight: bool) -> Vec<u8> {
+    let answers = if tight { a.packed(upto) } else { [] }
+    let seen = if tight { [] } else { a.listed(upto) }
     let out: buf<u8> = std.buf.new<u8>()
-    out.reserve(65536 + answers.len())
+    out.reserve(65536 + answers.len() + seen.len() * 128)
     let none: Vec<base.PackRef> = []
-    bind.Pack.pack(r.format, mut out)
+    bind.Pack.pack(if tight { FORMAT } else { 1u32 }, mut out)
     bind.Pack.pack(r.pos, mut out)
     bind.Pack.pack(r.at_ms, mut out)
     bind.Pack.pack(r.docs_ver, mut out)
@@ -393,12 +396,12 @@ priv fn Rest.encoded(r: Rest, spent: Vec<Spent>, kept: Vec<Kept>, floors: Vec<(u
     bind.Pack.pack(r.sessions, mut out)
     bind.Pack.pack(r.shut, mut out)
     bind.Pack.pack(floors, mut out)
-    bind.Pack.pack(r.seen, mut out)
+    bind.Pack.pack(seen, mut out)
     bind.Pack.pack(none, mut out)
     bind.Pack.pack(r.cluster, mut out)
     bind.Pack.pack(spent, mut out)
     bind.Pack.pack(kept, mut out)
-    bind.Pack.pack(answers, mut out)
+    if tight { bind.Pack.pack(answers, mut out) }
     bind.derive.vec_from_buf(move out)
 }
 
