@@ -61,4 +61,5 @@ One JSON object per line, in `audit/audit.log` in the first data folder. Only th
 - **No query, header or body is ever written,** because secrets are there. A signature that a broken client puts into the path is cut off.
 - At most 200 refusals a second get a line. The rest are counted in a line `audit.skipped`, so a flood can't hide what was done.
 - A file turns over at 64 MiB, and 10 are kept. Copy them elsewhere to keep more.
+- Lines are written once a second, so a crash can lose the last second.
 - `peer` is the proxy's address if a proxy is in front and s0 doesn't know it as trusted.

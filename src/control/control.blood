@@ -83,6 +83,8 @@ pub struct Control {
     vow_kept: u64
     /// The cluster was restored, and this process still belongs to the old one.
     anew: bool
+    /// The voter here that lost its log.
+    unlogged: Option<u32>
     /// This machine as the server knows it, if that may have changed.
     mine: Option<base.Node>
     told: bool
@@ -118,12 +120,16 @@ pub struct Control {
     settled_ver: u64
     settle_due: u64
     news: Vec<(u64, u64, u64, str, bool)>
+    /// When this machine last stood still for a while. What it knows of the others is older than that.
+    woke: u64
     /// Machines that have been silent for so long that their data is rebuilt.
     gone: Vec<u32>
     plan_due: u64
     planned: Option<(u64, Vec<u32>)>
     last: Look
     voters_due: u64
+    /// Voters whose log is gone.
+    lost: Vec<u32>
     /// Jobs whose machine has stopped.
     rested: Vec<u64>
     /// This machine is about to stop, so another one should lead.
@@ -142,10 +148,10 @@ priv struct Look { short: bool, stuck: u64, usable: u64, could: Option<u32>, pro
 pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Control {
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
-        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, mine: .None, told: false, say: [], stop: false,
+        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, unlogged: .None, mine: .None, told: false, say: [], stop: false,
         beat: 0, beats: 0, stats: Map.new(), broken: [], offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
-        settle_due: 0, news: [], gone: [], plan_due: 0, planned: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, rested: [], hand_over: false,
+        settle_due: 0, news: [], woke: 0, gone: [], plan_due: 0, planned: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, lost: [], rested: [], hand_over: false,
         founding: [], expect: [],
     }
 }
@@ -193,6 +199,9 @@ pub fn Control.sealed(a: Control) -> bool { a.anew || !a.seal.allows(a.state.gen
 pub fn Control.restored(a: Control) -> bool { a.anew && a.vow_kept == a.vows }
 /// The server's address, zone or name may have changed since the last start. The cluster is told until it knows.
 pub fn Control.here(mut a: Control, move n: base.Node) { a.mine = .Some(move n) }
+/// The log of this voter, on this machine, is gone, and the cluster goes on without it. The leader drops it and
+/// adds one with a new number. Then `voter_on` names that one, and it starts with an empty log.
+pub fn Control.log_lost(mut a: Control, v: base.Voter) { a.unlogged = .Some(v.id) }
 /// Lines for the operator.
 pub fn Control.take_notices(mut a: Control) -> Vec<str> { std.mem.take(mut a.say) }
 /// The operator wants this machine to stop now, and that is safe.
@@ -383,6 +392,9 @@ priv fn report(mut a: Control, mut out: base.Out) {
         let n = a.state.nodes[a.beats / 10 % a.state.nodes.len()].id
         if n != a.me.node { out.send(base.at(n, .Control), 1, .Read, .Control { m: move m }) }
     }
+    if a.unlogged is .Some(v) && a.state.voters.any({ x => x.id == v && x.node == a.me.node }) {
+        for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: .LogLost { node: a.me.node, voter: v } }) }
+    }
     for b in a.broken { for n in to { out.send(base.at(n, .Control), 0, .Read, .Control { m: .DiskOut { node: a.me.node, disk: b.0, why: b.1.clone() } }) } }
     for x in a.state.nodes {
         if x.id != a.me.node { continue }
@@ -425,6 +437,7 @@ priv fn on_control(mut a: Control, m: base.Mail, c: base.ControlMsg, mut out: ba
         .Settled { map_ver, groups } => if leads && m.from.node == a.me.node && map_ver == a.state.map_ver { a.settled = groups.clone(); a.settled_ver = map_ver },
         .JobAt { id, done, total, note, over } => if leads && m.from.node == a.me.node { a.news.retain { n => n.0 != id }; a.news.push((id, done, total, note.clone(), over)) },
         .DiskOut { node, disk, why } => if leads && m.from.node == node && a.state.node_of(disk) == node && active(a.state, disk) && !a.outs.any({ o => o.0 == disk }) { a.outs.push((disk, why.clone())) },
+        .LogLost { node, voter } => if leads && m.from.node == node && node != a.me.node && !a.lost.contains(voter) && a.state.voters.any({ v => v.id == voter && v.node == node }) { a.lost.push(voter) },
         .Seal { generation } => {
             let answer = a.seal.ask(a.me.node, m.from, m.id, generation)
             a.vows += 1
@@ -455,9 +468,27 @@ priv fn pass_back(mut a: Control, m: base.Mail, mut out: base.Out) -> bool {
     false
 }
 
+/// Sets the clock. If this machine stood still, like a virtual machine that was paused, that is nobody's silence:
+/// not that of the others, and not its own. Otherwise a leader would call itself down, and as the only voter it
+/// could then store nothing any more, not even that it is back.
+priv fn wake(mut a: Control, now: base.Now) {
+    let gap = now.mono.saturating_sub(a.now.mono)
+    if a.term.is_some() && gap > 2 * SECOND {
+        a.woke = now.mono
+        a.led_at += gap
+        for n in a.state.nodes {
+            let .Some(s) = a.seen.remove(n.id) else { continue }
+            s.at += gap
+            for d in s.disks { if s.disks_at.lookup(d.0) is .Some(t) { s.disks_at.insert(d.0, t + gap) } }
+            a.seen.insert(n.id, move s)
+        }
+    }
+    a.now = now
+}
+
 impl base.Actor for Control {
     fn on_mail(mut a: Control, now: base.Now, move m: base.Mail, mut out: base.Out) {
-        a.now = now
+        wake(mut a, now)
         match m.msg {
             // A voter that is about to stop has nothing more to say.
             .LogEv { e } => if m.from.node == a.me.node && !a.sealed() { on_log(mut a, e, mut out) },
@@ -482,7 +513,7 @@ impl base.Actor for Control {
     }
 
     fn on_time(mut a: Control, now: base.Now, mut out: base.Out) {
-        a.now = now
+        wake(mut a, now)
         for x in std.mem.take(mut a.safe) { out.reply(x.0, x.1, .Control { m: x.2.clone() }) }
         // It isn't part of the new cluster before it has started again, so it doesn't say so either.
         if a.anew { return }

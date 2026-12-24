@@ -1,7 +1,7 @@
 # Running s0: install, grow, repair, upgrade, move in
 
 **Date:** 2026-12-23
-**Status:** design proposal, waiting for the owner. Nothing here was measured on s0. The commands exist, and `s0 help` shows them as they are. `migrate` and `target` wait for the server to include those parts.
+**Status:** design proposal, waiting for the owner. Nothing here was measured on s0. The commands exist, and `s0 help` shows them as they are. `target` waits for the server to include that part.
 
 Labels: **measured**, **modelled** (a TLA+ model within small bounds), **derived** (arithmetic in [growth.py](operations/growth.py)), **proposed** (judgment). Steps and commands are proposed unless marked otherwise.
 
