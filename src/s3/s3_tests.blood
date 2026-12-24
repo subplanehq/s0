@@ -279,6 +279,82 @@ test "a slow download goes on to its next part when others have started since" {
     assert finish(mut r, slow, []).done
 }
 
+priv struct Client { id: u64, body: Vec<u8>, get: bool, granted: u64, sent: u64, ended: bool, unread: u64, got: Vec<u8>, status: u32, done: bool, gone: bool }
+
+priv fn hear(mut r: Rig, mut all: Vec<Client>) {
+    let mail = std.mem.take(mut r.b.out)
+    for m in mail {
+        let .HttpAct { a: act } = m.msg else { continue }
+        for i in 0..all.len() {
+            if all[i].id != m.id { continue }
+            match act {
+                .Take { bytes } => { all[i].granted += bytes }
+                .Answer { status, body, last, .. } => {
+                    all[i].status = status
+                    all[i].done = last
+                    if all[i].get { all[i].got.push_bytes(body); all[i].unread += body.len() }
+                }
+                .Body { data, last } => { all[i].got.push_bytes(data); all[i].unread += data.len(); all[i].done = last }
+                .Abort => { all[i].gone = true }
+            }
+        }
+    }
+}
+
+priv fn tell(mut r: Rig, id: u64, move e: base.HttpEv) { r.b.send(mut r.a, ME, WEB, id, .HttpEv { e: move e }) }
+
+/// What the requests may hold depends on how many there are, and that changes with every event.
+priv fn crowd(mut t: std.Tape) -> bool {
+    let r = rig_with_bucket(false)
+    let up = between(call(mut r, "POST", "/box/big?uploads", [], []).text(), "<UploadId>", "</UploadId>")
+    let part = noise(5_242_880, 1)
+    let list = "<CompleteMultipartUpload>"
+    for i in 1..4 { list.push("<Part><PartNumber>$i</PartNumber><ETag>${call(mut r, "PUT", "/box/big?partNumber=$i&uploadId=$up", [], part).header("etag")}</ETag></Part>") }
+    list.push("</CompleteMultipartUpload>")
+    assert call(mut r, "POST", "/box/big?uploadId=$up", [], std.bytes.of_str(list)).status == 200
+    let all: Vec<Client> = []
+    // The windows of uploads get smaller from 32 requests on.
+    let many = t.pick(3) == 0
+    let steps = t.pick(if many { 400 } else { 150 })
+    for n in 0..100_000 {
+        if n >= steps && all.all({ c => c.gone || (c.done && c.unread == 0) }) { break }
+        if n < steps && all.len() < (if many { 80 } else { 12 }) && t.pick(if many { 2 } else { 4 }) == 0 {
+            let get = t.pick(if many { 8 } else { 2 }) == 0
+            let body = if get { [] } else { part.slice(0, t.pick(if many { 1_500_000 } else { part.len() + 1 })) }
+            let id = open(mut r, head_of(if get { "GET" } else { "PUT" }, if get { "/box/big" } else { "/box/k$n" }, [], .Some(body.len()), true))
+            all.push(Client { id, body: move body, get, granted: 0, sent: 0, ended: false, unread: 0, got: [], status: 0, done: false, gone: false })
+            hear(mut r, mut all)
+        }
+        if all.is_empty() { continue }
+        let i = if n < steps { t.pick(all.len()) } else { n % all.len() }
+        if all[i].gone { continue }
+        let most = if n < steps { [65536u64, 131072, 1048576, 4194304, 1 + t.pick(3_000_000)][t.pick(5)] } else { 8388608 }
+        if n < steps && t.pick(40) == 0 { all[i].gone = true; tell(mut r, all[i].id, .Gone) }
+        else if all[i].get && all[i].unread > 0 {
+            let k = std.num.min(all[i].unread, most)
+            all[i].unread -= k
+            tell(mut r, all[i].id, .Sent { bytes: k })
+        } else if !all[i].get && all[i].sent < std.num.min(all[i].body.len(), all[i].granted) {
+            let to = std.num.min(std.num.min(all[i].body.len(), all[i].granted), all[i].sent + most)
+            let d = all[i].body.slice(all[i].sent, to)
+            all[i].sent = to
+            tell(mut r, all[i].id, .Body { data: move d })
+        } else if !all[i].get && !all[i].ended && all[i].sent == all[i].body.len() {
+            all[i].ended = true
+            tell(mut r, all[i].id, .End)
+        }
+        hear(mut r, mut all)
+    }
+    for c in all {
+        if c.gone { continue }
+        if !c.done || c.status != 200 || (c.get && (c.got.len() != 3 * part.len() || c.got[part.len()..2 * part.len()] != part[..] || c.got[2 * part.len()..] != part[..])) { return false }
+    }
+    r.a.ops.is_empty() && r.a.blobs.is_empty()
+}
+test "slow uploads and downloads share what they may hold, whatever comes first" {
+    verify.property(seed: 41, trials: 40) { mut t => crowd(mut t) }
+}
+
 test "new work moves to a new session long before the old one ends, and a running upload keeps its own" {
     let r = rig_with_bucket(false)
     let old = r.a.session
