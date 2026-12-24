@@ -43,12 +43,13 @@ If no group could take new blobs without the lost machines, they lose their data
 | A machine was marked up before it had heard that it was let in, and a leader that had been paused marked itself down | Fixed in `control`, #129 |
 | After an outage, machines marked down were never used again, so nothing could be written | Fixed in `blob`, #131 |
 | A leader died just after confirming a new group map. The next one could store no log piece, because the disks refused its older map, and so never led | Fixed in `blob`, `control` and `raft`, #138, #140, #142 |
-| Metadata saved twice at one place in the log: the log kept naming the first save, which was freed a day later. Any restart after that couldn't load the metadata | Reported to `raft`, seeds 47 and 104 |
-| A machine that was no longer wanted as a voter stopped voting while Raft was just making it one. Nothing could be confirmed again | Reported to `control`, seed 1505 |
+| Metadata saved twice at one place in the log: the log kept naming the first save, which was freed a day later. Any restart after that couldn't load the metadata | Reported to `raft`, which has a fix |
+| One machine died while another was paused and marked down. The paused one came back, but the blob store kept waiting for the dead one, so nothing was confirmed any more | Reported to `blob` |
+| A machine that was no longer wanted as a voter stopped voting while Raft was just making it one. Nothing could be confirmed again | Fixed in `control` and `raft`, #148 |
 
 ## Limits
 
-- **Not in it yet:** restore, cleanup of orphans, encryption, uploads in parts and lifecycle rules.
+- **Not in it yet:** restore, encryption, uploads in parts and lifecycle rules.
 - **Not `server`'s own threads.** `machine.blood` passes mail between the crews by itself, so mistakes in how threads hand it on don't show here. `wire` isn't in it either: mail arrives whole or not at all.
-- **Last long run,** 2026-12-24: seeds 1 to 10,000 on main `85cc314`, no broken promise.
+- **Last long run,** 2026-12-24: seeds 1 to 10,000 on main `85cc314`, no broken promise. That was the version without an operator. This one has seen about 3,000 seeds. What still fails are the faults above that aren't fixed yet, nearly all in seeds with `brisk`.
 - **Runs are samples, not a proof.** A mistake in the parts that needs a rare order of events can stay unseen. Of the mistakes that can be planted in Raft (`raft.Flaw`), `ForgetVote`, `IgnoreDoubt` and `CountOldTerms` weren't noticed in 400 seeds. The model and the runs in `src/raft` cover those.

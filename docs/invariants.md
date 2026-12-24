@@ -18,6 +18,6 @@ The nine promises of [README §4](../README.md#4-promises), as rules that a prog
 
 - **Requests between machines** (promise 8) are tested in `src/wire`, not here.
 - **`If-Match`, copies, uploads in parts and version listings** aren't used by the simulated clients.
-- **Cleanup of orphans** (promise 6), blobs that no key ever named, begins only after a day, so no run gets there. Cleanup of what was deleted or merged does run, with old states kept for 3 seconds instead of a day.
+- **Cleanup** (promise 6) runs with shorter times than in a real cluster: old states of the metadata are kept for 3 seconds and sessions for 4, both instead of a day.
 - **The loss of every metadata disk at once** (promise 1) needs `src/restore`, which no run uses yet.
 - **Governance locks and legal holds** aren't used by the simulated clients.
