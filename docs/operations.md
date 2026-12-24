@@ -173,19 +173,28 @@ s0 restore                # needs a majority of the old voter machines to answer
 
 ### Steps
 
-1. **Check:** `s0 migrate check` reads settings, users and sizes, and lists what can't move, such as objects encrypted with customer keys. A small read-only script finds hidden objects on MinIO's disks.
-2. **Copy early** while clients still use MinIO.
-3. **Freeze writes on MinIO, then switch clients to s0.** Reads continue throughout. Writes stop for as long as the switch takes.
-4. s0 serves what it has and asks MinIO for the rest. Its own writes and deletes always win.
-5. **Compare everything again,** including what was copied early, then cut over.
-6. **Going back** is possible until cutover, because s0 repeats its writes on MinIO. It waits until MinIO has caught up.
+Built in [src/migrate](../src/migrate/), not connected to the server yet.
 
-A model of one key found no lost write, wrong read or returned delete in this order. All six planted mistakes were caught (modelled, [spike 7](spikes/07-lose-all-metadata.md)). It covers one key without versions.
+1. **Check:** `s0 migrate check --from http://minio:9000` lists the settings that can't move. Its key comes from `S0_FROM_ACCESS_KEY` and `S0_FROM_SECRET_KEY`. What can't move among the objects shows up in `s0 migrate status` during the first copy.
+2. **Copy early:** `s0 migrate start --from http://minio:9000`, while clients still use MinIO. s0 keeps comparing and copying.
+3. **Stop all writes to MinIO.** Reads may go on. Then run [hidden.sh](../src/migrate/hidden.sh) on MinIO's machine. It lists the objects that MinIO hides. Store the list on MinIO.
+4. **Compare everything again:** `s0 migrate freeze --hidden BUCKET/hidden.txt`. When `s0 migrate status` says `ready`, nothing differs any more. Writes stop until then, so for at least one comparison of all names.
+5. **Switch clients to s0.** Its own writes and deletes always win. If a client asks for something that is missing, s0 asks MinIO for it.
+6. **Going back:** stop clients, then `s0 migrate back --frozen`. s0 has repeated its writes on MinIO, and sends the last ones.
+7. **The end:** `s0 migrate cutover --yes`. After this there is no way back.
+
+What can't move stops the move at step 4, with a reason for each. `--accept` goes on without it.
+
+A model of one key, searched to the end, found no lost write or wrong read in this order. All six mistakes planted in [spike 7](spikes/07-lose-all-metadata.md) were caught. The code itself went through 1,500 random stories with crashes and lost answers against a pretend MinIO.
 
 **Limits**
 - s0 needs its own free space. Converting MinIO's disks in place is not offered.
-- Keeping version IDs, dates and ETags needs an import path that only the migration may use.
-- Going back can't restore MinIO's own version IDs for objects written on s0.
+- Users and their keys don't move by themselves. Create them on s0 with the same keys.
+- Objects encrypted with customer keys can't move, because s0 doesn't have the keys. Objects that MinIO encrypted itself need an encryption key on s0.
+- Of a hidden object only the newest version moves. MinIO doesn't list the older ones.
+- Notification and replication settings don't move, as they name other servers.
+- Going back brings the newest state of each object, with new version IDs. Changes of only tags or locks don't go back.
+- While both servers are in use, a version that was deleted by its ID on s0 can come back, if it was the only one.
 
 **MinIO settings on one machine:** proposed, s0 accepts `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `server /data` and MinIO's health addresses. MinIO's multi-machine compose files are not accepted, as they rely on a fixed list of machines and disks. The list must be translated once.
 

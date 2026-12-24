@@ -41,11 +41,19 @@ priv fn cancel(mut a: Migrate, now: base.Now, mut out: base.Out) {
     for id in asks { let _ = a.asks.remove(id) }
     rest(mut a, now, 0)
 }
+/// Answers whoever asked for the check, once.
+priv fn tell_trial(mut a: Migrate, r: base.AdminRsp, mut out: base.Out) {
+    if a.trial is .Some(t0) {
+        let t = t0.clone()
+        if t.2 != 0 { out.reply(t.1, t.2, .AdminRsp { r: r.clone() }) }
+        a.trial = .Some((t.0.clone(), t.1, 0))
+    }
+}
 /// The pass can't go on. The next one begins anew.
 priv fn halt(mut a: Migrate, why: str, now: base.Now, mut out: base.Out) {
     a.trouble = why.clone()
     if a.pass.kind is .Check {
-        if a.trial is .Some(t) { out.reply(t.1, t.2, .AdminRsp { r: refused(502, why) }) }
+        tell_trial(mut a, refused(502, why), mut out)
         a.trial = .None
     }
     cancel(mut a, now, mut out)
@@ -411,9 +419,10 @@ priv fn end_pass(mut a: Migrate, now: base.Now, mut out: base.Out) {
     if a.pass.faults == 0 { a.trouble = "" }
     let slow = std.num.clamp(9 * took, 60 * SECOND, 3600 * SECOND)
     if p is .Check {
-        if a.trial is .Some(t) { out.reply(t.1, t.2, .AdminRsp { r: base.AdminRsp { status: 200, json: status(a) } }) }
+        rest(mut a, now, 0)
+        tell_trial(mut a, base.AdminRsp { status: 200, json: status(a) }, mut out)
         a.trial = .None
-        return rest(mut a, now, 0)
+        return
     }
     let .Some(s0) = a.saved else { return rest(mut a, now, 0) }
     let s = s0.clone()
@@ -424,8 +433,9 @@ priv fn end_pass(mut a: Migrate, now: base.Now, mut out: base.Out) {
             // Only the last look counts, and only if clients had stopped before it began.
             else if clean && a.pass.frozen { s.buckets = a.pass.ours.clone(); a.pass.kind = .Late; a.next = .Some(move s) }
         }
-        .Late => { a.pass.kind = .Compare; if fine { s.phase = .Ready; a.next = .Some(move s) } }
+        .Late => { a.pass.kind = .Compare; if fine { s.phase = .Ready; s.accept = false; a.next = .Some(move s) } }
         .Push => {
+            // What a client of s0 wrote is asked about anew. The earlier yes was about the old server's objects.
             if fine { s.pushed = a.pass.pos; a.next = .Some(s.clone()) }
             if s.phase is .Ready { pause = slow }
             else if clean { s.phase = .WentBack; s.server.secret = ""; a.next = .Some(move s) }
@@ -463,13 +473,21 @@ pub fn refused(code: u32, why: str) -> base.AdminRsp {
     base.AdminRsp { status: code, json: std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b)) }
 }
 priv fn arg(r: base.AdminReq, name: str) -> str { for x in r.args { if x.0 == name { return x.1.clone() } }; "" }
+priv fn given(r: base.AdminReq, name: str) -> bool { arg(r, name) is "true" | "yes" }
 priv fn listed(s: str) -> Vec<str> { let v: Vec<str> = []; for p in s.split(",") { if !p.is_empty() { v.push(p.clone()) } }; v }
 
 priv fn command(mut a: Migrate, from: base.Addr, id: u64, r: base.AdminReq, now: base.Now, mut out: base.Out) {
+    // A dry run finds out whether the order would be carried out, and leaves everything as it was.
+    let dry = !arg(r, "dry-run").is_empty()
+    let next = a.next.clone()
+    let n = a.n
     match try { order(mut a, r, now)? } {
         .Err(x) => out.reply(from, id, .AdminRsp { r: x.clone() }),
-        .Ok(now_known) => {
+        .Ok(known) => {
+            let now_known = known
+            if dry && r.name != "migrate.check" { a.next = move next; a.n = n; now_known = true }
             if now_known { out.reply(from, id, .AdminRsp { r: base.AdminRsp { status: 200, json: status(a) } }); return }
+            a.pass.kind = .Compare
             if a.next.is_some() { a.waiting.push((from, id)) } else if a.trial is .Some(t0) { a.trial = .Some((t0.0.clone(), from, id)) }
             cancel(mut a, now, mut out)
         }
@@ -492,7 +510,7 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
             if s.aws_region.is_empty() { s.aws_region = "us-east-1" }
             if r.name == "migrate.check" { a.trial = .Some((move s, a.me, 0)); return false }
             a.n = Totals { passes: 0, copied: 0, bytes: 0, dropped: 0, unverified: 0, fetched: 0, pushed: 0 }
-            a.next = .Some(Saved { phase: .Copy, server: move s, buckets: listed(arg(r, "bucket")), hidden: [], accept: false, pushed: 0, at_ms: now.wall, who: r.who.clone(), plain: arg(r, "plain") == "yes" })
+            a.next = .Some(Saved { phase: .Copy, server: move s, buckets: listed(arg(r, "bucket")), hidden: [], accept: false, pushed: 0, at_ms: now.wall, who: r.who.clone(), plain: given(r, "s3-only") })
         }
         "migrate.freeze" => {
             if !(p is .Copy | .Final) { fail refused(409, "There is no copy to finish.") }
@@ -504,7 +522,7 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
             let s = s0.clone()
             s.phase = if a.flaw == .NoFinalCompare || (a.flaw == .TrustEarlyCopy && a.n.passes > 0) { .Ready } else { .Final }
             s.hidden = move lists
-            s.accept = arg(r, "accept") == "yes"
+            s.accept = given(r, "accept")
             a.next = .Some(move s)
         }
         "migrate.cutover" => {
@@ -517,15 +535,15 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
         "migrate.back" => {
             let .Some(s0) = a.saved else { fail refused(409, "There is no move.") }
             let s = s0.clone()
-            if p is .Ready {
-                if arg(r, "frozen") != "yes" { fail refused(400, "First stop all clients of s0. Then add --frozen yes, and the last writes go to the old server.") }
+            if p is .Ready | .Back {
+                if !given(r, "frozen") { fail refused(400, "First stop all clients of s0. Then add --frozen, and the last writes go to the old server.") }
+                s.accept = given(r, "accept")
                 s.phase = if a.flaw == .RollBackEarly { .WentBack } else { .Back }
             } else if p is .Copy | .Final { s.phase = .WentBack; s.server.secret = "" } else { fail refused(409, "The old server is out of use. There is no way back.") }
             a.next = .Some(move s)
         }
         _ => fail refused(404, "There is no such command."),
     }
-    a.pass.kind = .Compare
     false
 }
 
@@ -535,12 +553,17 @@ priv fn phase_name(p: Phase) -> str {
 /// What to do next, in words.
 priv fn hint(a: Migrate) -> str {
     if !a.broken.is_empty() { return a.broken.clone() }
+    if a.pass.kind is .Check {
+        if !(a.stage is .Rest) { return "The old server is being checked, ${a.pass.names.len()} more buckets to go. See `s0 migrate status`." }
+        if !a.trouble.is_empty() { return "The check didn't get to its end, see `trouble`." }
+        return if a.pass.stuck == 0 { "Every setting can move. Start with `s0 migrate start`." } else { "Everything but the `problems` can move. Start with `s0 migrate start`." }
+    }
     match phase(a) ?? (return "Nothing moves. Start with `s0 migrate start`.") {
         .Copy => if a.n.passes == 0 { "The first copy is being made. Clients go on using the old server." } else { "The copy is kept up to date. When you are ready, stop all writes to the old server and run `s0 migrate freeze`." },
-        .Final => if (a.last.stuck > 0 || a.pass.stuck > 0) && !accepts(a) { "Some things can't move, see `problems`. Fix them, or run `s0 migrate freeze` again with --accept yes to go on without them." } else { "Keep the old server free of writes. s0 compares until nothing differs." },
+        .Final => if (a.last.stuck > 0 || a.pass.stuck > 0) && !accepts(a) { "Some things can't move, see `problems`. Fix them, or run `s0 migrate freeze` again with --accept to go on without them." } else { "Keep the old server free of writes. s0 compares until nothing differs." },
         .Ready => "Clients can use s0 now. New writes also go to the old server from time to time. End with `s0 migrate cutover`, or return with `s0 migrate back`.",
         .Cutover => "The old server is being let go.",
-        .Back => "Keep clients of s0 stopped. The last writes go to the old server.",
+        .Back => if a.last.stuck > 0 || a.pass.stuck > 0 { "The old server refuses some objects, see `problems`. Copy them yourself, or run `s0 migrate back` again with --accept to go back without them." } else { "Keep clients of s0 stopped. The last writes go to the old server." },
         .WentBack => "Clients can use the old server again.",
         .Done => "The move is complete. The old server isn't needed any more.",
     }

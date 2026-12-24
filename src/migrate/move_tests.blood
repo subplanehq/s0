@@ -247,6 +247,15 @@ test "orders at the wrong time are refused" {
     assert w.order("migrate.start", from_old()).status == 409
     assert w.order("migrate.cutover", []).status == 409
     assert w.order("migrate.freeze", []).status == 400
+    // Asked only what would happen, nothing does.
+    assert w.order("migrate.freeze", [("hidden", "none"), ("dry-run", "true")]).status == 200
+    w.wait(3000)
+    assert w.at() == "copying"
+    assert_same(good(w.order("migrate.freeze", [("hidden", "none")])), "")
+    assert_same(w.reach("ready"), "")
+    assert w.order("migrate.cutover", [("dry-run", "true")]).status == 200
+    w.wait(3000)
+    assert w.at() == "ready"
     assert !w.order("migrate.status", []).json.contains("secret")
 }
 test "without encryption keys an encrypted object isn't stored in the clear" {
@@ -256,4 +265,30 @@ test "without encryption keys an encrypted object isn't stored in the clear" {
     w.wait(3000)
     assert w.look("plain", "a", .None).is_none()
     assert status(w.p.a).contains("it is encrypted on the old server, and s0 has no key")
+}
+test "a yes to leaving things behind on the way here is no yes on the way back" {
+    let w = filled(8)
+    w.p.m.refuses = "mine"
+    let t = Truth { all: [] }
+    assert_same(good(w.order("migrate.start", from_old())), "")
+    assert_same(good(w.order("migrate.freeze", [("hidden", "plain/hidden.txt"), ("accept", "yes")])), "")
+    assert_same(w.reach("ready"), "")
+    write_new(mut w, mut t, "plain", "mine", .Some([1, 2]))
+    assert_same(good(w.order("migrate.back", [("frozen", "yes")])), "")
+    w.wait(100000)
+    assert w.at() == "going back" && status(w.p.a).contains("plain/mine: the old server refuses it: InvalidTag")
+    assert_same(good(w.order("migrate.back", [("frozen", "yes"), ("accept", "yes")])), "")
+    assert_same(w.reach("went back"), "")
+}
+test "a check of very many buckets answers in time, and the status tells the rest" {
+    let w = world(9, .None)
+    for i in 0..600 { w.p.m.bucket("bucket-$i", "") }
+    w.p.m.buckets[599].settings = [("notification", "<NotificationConfiguration><QueueConfiguration><Queue>q</Queue></QueueConfiguration></NotificationConfiguration>")]
+    let began = w.b.now.mono
+    let r = w.order("migrate.check", from_old())
+    assert_same(good(r), "")
+    assert w.b.now.mono - began < 30_000_000 && r.json.contains("more buckets to go")
+    w.wait(120000)
+    let s = w.order("migrate.status", [])
+    assert s.json.contains("bucket-599: its notification settings don't move") && s.json.contains("Everything but the `problems` can move")
 }

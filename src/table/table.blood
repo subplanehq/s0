@@ -285,6 +285,9 @@ priv fn count(block: [u8]) -> u64 fails { std.Malformed } {
 /// All rows of a block, in order.
 pub fn rows(block: [u8]) -> Vec<Row> fails { std.Malformed } {
     let n = count(block)?
+    rows_of(block, n)?
+}
+priv fn rows_of(block: [u8], n: u64) -> Vec<Row> fails { std.Malformed } {
     let out = Vec.with_capacity<Row>(n)
     let at = BLOCK_HEAD
     for i in 0..n {
@@ -298,21 +301,98 @@ pub fn rows(block: [u8]) -> Vec<Row> fails { std.Malformed } {
     move out
 }
 
-/// The newest row of exactly this key, from the block that `Index.seek` named. Like `rows`, without building the others.
-pub fn find(block: [u8], key: [u8]) -> Option<Row> fails { std.Malformed } {
-    let n = count(block)?
+/// Rows between two marks, at least.
+const STEP: u64 = 8
+
+/// One row that a search can start behind: where the next row begins, how many follow, and where its key ends in `Block.keys`.
+@derive(Copy)
+priv struct Mark { next: u32, left: u32, key_end: u32 }
+
+/// A block to search again and again, in memory. The checksum and the order are checked once, in `open`.
+pub struct Block {
+    bytes: Vec<u8>
+    marks: Vec<Mark>
+    /// The whole keys of the marked rows, one after another.
+    keys: Vec<u8>
+}
+
+pub fn Block.open(move bytes: Vec<u8>) -> Block fails { std.Malformed } {
+    let n = count(bytes)?
+    let marks: Vec<Mark> = []
+    let keys: Vec<u8> = []
+    let now: Vec<u8> = []
+    let last_pos: u64 = 0
     let at = BLOCK_HEAD
-    let now = Vec.with_capacity<u8>(key.len() + 64)
-    for _ in 0..n {
-        let c = cut(block, at, now.len())?
+    let marked = at
+    let since: u64 = 0
+    for i in 0..n {
+        let c = cut(bytes, at, now.len())?
+        let same = c.shared == now.len() && c.val == c.key
+        // `find` counts on both: keys go up, and `shared` leaves nothing out.
+        if i > 0 && c.shared < now.len() && (c.val == c.key || bytes[c.key] <= now[c.shared]) { fail std.Malformed { at } }
+        if i > 0 && same && c.pos >= last_pos { fail std.Malformed { at } }
         now.truncate(c.shared)
-        now.push_bytes(block[c.key..c.val])
-        match std.bytes.cmp(now, key) {
-            .Less => {}
-            .Equal => return .Some(Row { key: move now, pos: c.pos, dead: c.dead, val: block[c.val..c.end].to_vec() })
-            .Greater => return .None
-        }
+        now.push_bytes(bytes.view_of()[c.key..c.val])
+        last_pos = c.pos
         at = c.end
+        since += 1
+        // The second rule keeps the marks under a quarter of the block, however long its keys are.
+        if since >= STEP && at - marked >= 4 * now.len() {
+            keys.push_bytes(now)
+            marks.push(Mark { next: at.to_u32(), left: (n - i - 1).to_u32(), key_end: keys.len().to_u32() })
+            marked = at
+            since = 0
+        }
+    }
+    Block { bytes: move bytes, marks: move marks, keys: move keys }
+}
+
+/// Bytes it takes in memory, about.
+pub fn Block.size(b: Block) -> u64 { b.bytes.len() + b.keys.len() + b.marks.len() * 12 }
+
+/// All rows, in order.
+pub fn Block.rows(b: Block) -> Vec<Row> fails { std.Malformed } { rows_of(b.bytes, std.bytes.load_u32_le(b.bytes, 4).to_u64())? }
+
+priv fn Block.mark_key(b: Block, i: u64) -> [u8]
+    requires i < b.marks.len()
+{ b.keys.view_of()[(if i == 0 { 0 } else { b.marks[i - 1].key_end.to_u64() })..b.marks[i].key_end.to_u64()] }
+
+/// The newest row of exactly this key, from the block that `Index.seek` named.
+pub fn Block.find(b: Block, key: [u8]) -> Option<Row> fails { std.Malformed } {
+    // Behind the last mark with a smaller key. Not an equal one: a newer row of the key may come before it.
+    let lo: u64 = 0
+    let hi = b.marks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(b.mark_key(mid), key) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let d = b.bytes.view_of()
+    let at = BLOCK_HEAD
+    let left = std.bytes.load_u32_le(d, 4).to_u64()
+    // The length of the key before, and how much of it is the start of `key`. That key is always smaller than `key`.
+    let len: u64 = 0
+    let fits: u64 = 0
+    if lo > 0 {
+        let m = b.marks[lo - 1]
+        at = m.next.to_u64()
+        left = m.left.to_u64()
+        let k = b.mark_key(lo - 1)
+        len = k.len()
+        fits = std.bytes.common_prefix_len(k, key)
+    }
+    for _ in 0..left {
+        let c = cut(d, at, len)?
+        len = c.shared + c.val - c.key
+        at = c.end
+        // It differs from `key` where the one before did, so it is smaller too.
+        if c.shared > fits { continue }
+        // It grew at a place where the one before still agreed with `key`.
+        if c.shared < fits { return .None }
+        let more = std.bytes.common_prefix_len(d[c.key..c.val], key[fits..])
+        fits += more
+        if fits == len {
+            if len == key.len() { return .Some(Row { key: key.to_vec(), pos: c.pos, dead: c.dead, val: d[c.val..c.end].to_vec() }) }
+        } else if fits == key.len() || d[c.key + more] > key[fits] { return .None }
     }
     .None
 }

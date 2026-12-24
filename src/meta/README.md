@@ -52,14 +52,15 @@ These runs are samples, not proofs.
 | What | Result |
 |---|---|
 | PUT of 4 KiB, 64 at a time, flushes included | 79,000 to 89,000 a second |
-| Lookups from tables in memory, 200,000 keys | 103,000 to 113,000 a second |
+| Lookups from tables in memory, 200,000 keys | 369,000 to 388,000 a second (102,000 to 107,000 before blocks were searched by halving, same machine, runs in turn) |
 | Listing, pages of 1,000 keys | 1,200 to 1,300 pages a second |
 | Longest pause caused by a flush | 35 to 40 ms |
 | Start from a 5 MB checkpoint | 50 ms |
 
 ## Limits
 
-- **Lookups are slower than the design assumes:** 1.3 million GETs a second need about ten times more. Most of a lookup goes into walking through a 16 KiB block row by row. Finding a place in the block by halving would help first.
+- **Lookups are slower than the design assumes:** 1.3 million GETs a second need about 3.5 times more than one leader answers here. Finding the row is no longer the main cost. Decoding the object and passing it on is.
+- **A block's checksum is checked when it arrives, not on every read.** So memory that goes bad later isn't noticed in a cached block.
 - **No table cache on the SSD.** Blocks are cached in memory, 256 MiB of them. After a failover the cache is cold.
 - **A checkpoint must fit in one blob** of 64 MiB: all buckets, documents, open sessions and remembered answers, and the lists of tables and packs. With 4 KiB objects, the list of packs alone gets there at a few billion objects.
 - **A voter that was down** for more than a day while nothing was written may need a checkpoint that is gone. It recovers with the next flush.
