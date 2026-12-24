@@ -87,6 +87,7 @@ They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and
 | Container: first start until healthy | 1.5 s |
 | Container: stop, kill, new container, either program dying | All 2,051 confirmed writes there |
 | systemd on Ubuntu 24.04 and 22.04: kill, upgrade, missing disks, remove and install again | All 1,227 and 1,413 confirmed writes there |
+| Kubernetes, on k3s 1.33 with one node: pod deleted, pod killed, deleted and applied again | All 1,082 confirmed writes there |
 | The binary starts on Debian 12 and Rocky Linux 9 | Yes. The installer wasn't run there |
 
 **Not tested:** power cuts, a real reboot (the machines were containers), Let's Encrypt, your own certificates, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
