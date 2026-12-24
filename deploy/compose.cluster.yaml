@@ -1,0 +1,49 @@
+# Three machines as containers on one computer, to try a cluster out: docker compose -f compose.cluster.yaml up -d
+# It survives losing a container, but not this computer. For real machines, see "A cluster" in README.md.
+# Needs MINIO_ROOT_USER, MINIO_ROOT_PASSWORD and S0_BOOTSTRAP_SECRET (16 random characters or more), for example in .env
+name: s0-cluster
+# The same list on every machine. Only the first start uses it, and only the first name creates the cluster.
+x-machines: &machines "s0-1=${S0_SUBNET:-10.88.77}.11:9001,s0-2=${S0_SUBNET:-10.88.77}.12:9001,s0-3=${S0_SUBNET:-10.88.77}.13:9001"
+x-machine: &machine
+  image: ${S0_IMAGE:-s0:0.1.0}
+  restart: unless-stopped
+  stop_grace_period: 30s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment:
+    MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set a root user name}
+    MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set a root password}
+    S0_BOOTSTRAP_SECRET: ${S0_BOOTSTRAP_SECRET:?set 16 random characters or more, for example from openssl rand -hex 16}
+    S0_NAME: ${S0_NAME:-localhost}
+services:
+  s0-1:
+    <<: *machine
+    command: [server, --data, /data1, --data, /data2, --name, s0-1, --internal, "${S0_SUBNET:-10.88.77}.11:9001", --bootstrap, *machines]
+    networks: { machines: { ipv4_address: "${S0_SUBNET:-10.88.77}.11" } }
+    ports: ["127.0.0.1:${S0_PORT_1:-9443}:9443"]
+    volumes: ["disk-1a:/data1", "disk-1b:/data2", "proxy:/var/lib/s0"]
+  s0-2:
+    <<: *machine
+    command: [server, --data, /data1, --data, /data2, --name, s0-2, --internal, "${S0_SUBNET:-10.88.77}.12:9001", --bootstrap, *machines]
+    networks: { machines: { ipv4_address: "${S0_SUBNET:-10.88.77}.12" } }
+    ports: ["127.0.0.1:${S0_PORT_2:-9444}:9443"]
+    volumes: ["disk-2a:/data1", "disk-2b:/data2", "proxy:/var/lib/s0"]
+  s0-3:
+    <<: *machine
+    command: [server, --data, /data1, --data, /data2, --name, s0-3, --internal, "${S0_SUBNET:-10.88.77}.13:9001", --bootstrap, *machines]
+    networks: { machines: { ipv4_address: "${S0_SUBNET:-10.88.77}.13" } }
+    ports: ["127.0.0.1:${S0_PORT_3:-9445}:9443"]
+    volumes: ["disk-3a:/data1", "disk-3b:/data2", "proxy:/var/lib/s0"]
+networks:
+  machines:
+    ipam: { config: [{ subnet: "${S0_SUBNET:-10.88.77}.0/24" }] }
+volumes:
+  disk-1a:
+  disk-1b:
+  disk-2a:
+  disk-2b:
+  disk-3a:
+  disk-3b:
+  # Shared, so that all three proxies have certificates from one authority.
+  proxy:
