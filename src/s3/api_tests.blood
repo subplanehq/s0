@@ -64,6 +64,28 @@ test "who may list a key but not read it hears that it is missing" {
     assert signed(mut r, ann, "GET", "/box/k", [], []).status == 403
 }
 
+test "a request that isn't supported tells strangers nothing, and a read goes on with a header nobody knows" {
+    let r = real_rig()
+    assert as_root(mut r, "PUT", "/box", []).status == 200
+    let odd: Vec<(str, str)> = [("x-amz-foo", "bar")]
+    assert signed(mut r, ROOT_KEYS, "GET", "/", odd, []).status == 200
+    assert signed(mut r, ROOT_KEYS, "GET", "/box?location", odd, []).status == 200
+    assert signed(mut r, ROOT_KEYS, "PUT", "/box/k", odd, [1]).text().contains("NotImplemented")
+    for name in ["x-amz-checksum-foo", "x-amz-if-foo", "x-amz-expected-foo", "x-amz-copy-source-foo", "x-amz-server-side-encryption-foo", "x-amz-part-foo"] {
+        assert signed(mut r, ROOT_KEYS, "GET", "/box/k", [(name.clone(), "bar")], []).status >= 400
+    }
+    for x in [("GET", "/"), ("PUT", "/box/k")] {
+        assert signed(mut r, (ROOT_KEYS.0.clone(), "wrong"), x.0, x.1, odd, []).text().contains("SignatureDoesNotMatch")
+        // Added after signing.
+        let h = head_of(x.0, x.1, [("host", "localhost")], .Some(0), false)
+        auth.sign(mut h, auth.Keys { access: ROOT_KEYS.0, secret: ROOT_KEYS.1, token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256([])), r.b.now)
+        h.headers.push(("x-amz-foo", "bar"))
+        let id = open(mut r, h)
+        assert finish(mut r, id, []).status == 403
+    }
+    assert r.a.ops.is_empty()
+}
+
 test "a copy needs the right to read its source" {
     let r = real_rig()
     for b in ["/mine", "/theirs"] { assert as_root(mut r, "PUT", b, []).status == 200 }
