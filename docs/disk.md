@@ -52,6 +52,6 @@ The server has no setting for it yet.
 | The same with an SSD in front | 24 disks, 25 lives each: the same |
 | 13 kinds of lying disks, 30 disks each, some lies at every position | Never wrong bytes. Failed syncs and wrong reads lose nothing. One bad write cost at most 9 shards |
 | Model of what a start finds, 2.2 million states | Holds. The real disk was compared with it on about 6,100 steps |
-| Mistakes planted in the code | All that change what users see are caught |
+| 34 mistakes planted in the code | 33 caught. The last one, in how two lists are joined, changes nothing because another rule covers it |
 
 Not tested: real NVMe drives and hard disks, real power cuts, disks above 256 MB with real data, and how fast shards move on.
