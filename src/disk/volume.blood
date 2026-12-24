@@ -56,6 +56,17 @@ priv fn give_back(path: str, at: u64, len: u64) -> bool needs { std.sys.Fs, Volu
     } else { false }
 }
 
+/// Blocks that are there already can be written side by side, but while a file grows, one write waits for the other.
+priv fn lengthen(path: str, at: u64, len: u64) needs { std.sys.Fs, Volume } {
+    if !(std.os.target() is .Linux) { return }
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWrite)
+    if move fd is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        // Without it everything still works, only slower.
+        let _ = try Volume.fallocate(fd.borrow().raw_fd(), 0, at, len)
+    }
+}
+
 /// Only what the page cache holds. A miss, a part of it and any error are all `None`.
 priv fn read_now(fd: std.os.Fd, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { Volume } {
     if !(std.os.target() is .Linux) { return .None }
@@ -122,7 +133,8 @@ priv fn read_whole(fd: std.os.Fd, at: u64, len: u64, align: u64) -> Option<std.b
 }
 
 /// Through the page cache, a burst of uploads made reads wait for seconds.
-pub layer std.sys.Fs.Direct(move mem: Shared<Mutex<std.bytes.Bytes>>): std.sys.Fs needs { std.sys.Fs, Volume } {
+/// `spare` holds a buffer for each write that ran at the same time as others.
+pub layer std.sys.Fs.Direct(move spare: Shared<Mutex<Vec<std.bytes.Bytes>>>): std.sys.Fs needs { std.sys.Fs, Volume } {
     let big: Shared<Mutex<Set<i32>>> = Shared.new_mutex<Set<i32>>(Set.new())
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         let fd = std.sys.Fs.open(path, how)?
@@ -137,7 +149,9 @@ pub layer std.sys.Fs.Direct(move mem: Shared<Mutex<std.bytes.Bytes>>): std.sys.F
         if bytes.len() >= DIRECT_MIN && bytes.len() % base.BLOCK == 0 && at % base.BLOCK == 0 && Shared.with_mutex(big, { mut b => b.contains(raw) }) {
             let flags = (try Volume.fcntl(raw, GET_FLAGS, 0)).ok() ?? 0
             if (try Volume.fcntl(raw, SET_FLAGS, flags | direct_flag())).ok().is_some() {
-                let n = Shared.with_mutex(mem) { mut m => write_aligned(mut m, raw, at, bytes) }
+                let m = Shared.with_mutex(spare) { mut s => (try s.pop()).ok() } ?? std.bytes.Bytes.new()
+                let n = write_aligned(mut m, raw, at, bytes)
+                Shared.with_mutex(spare) { mut s => s.push(move m) }
                 let _ = (try Volume.fcntl(raw, SET_FLAGS, flags)).ok()
                 if n is .Some(n) { return n }
             }
