@@ -77,13 +77,16 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
             if seat == 0 { std.sys.Stdio.eprintln("s0 $RELEASE: ready on http://${addr.text()}") }
         }
         let sockets = base.Out.new(http)
-        for e in events { if web.Web.owns(w, e.token) { web.Web.ready(mut w, mut poll, e, t, mut sockets) } }
+        for e in events { if web.Web.owns(w, e.token) { web.Web.ready(mut w, mut poll, e, t, mut sockets, { fd => p.enter(seat, fd) }) } }
         let came: Vec<base.Mail> = []
-        p.collect(seat, mut came)
+        let callers: Vec<i32> = []
+        p.collect_all(seat, mut came, mut callers)
+        for fd in callers { web.Web.adopt(mut w, mut poll, fd, t, mut sockets) }
+        if !callers.is_empty() && until.is_some() { web.Web.stop(mut w, mut poll) }
         sort_in(c, move came, mut todo, mut late)
         if t.mono >= next {
             next = t.mono + TICK_US
-            web.Web.on_time(mut w, mut poll, t, mut sockets)
+            web.Web.on_time(mut w, mut poll, t, mut sockets, { fd => p.enter(seat, fd) })
             Crew.tick(mut c, t, mut todo)
         }
         sort_in(c, move sockets.mail, mut todo, mut late)
@@ -103,6 +106,7 @@ pub fn run_gateway(p: Post, seat: u64, mut poll: std.sys.Poller, mut w: web.Web,
             sort_in(c, move more.mail, mut todo, mut late)
             if todo.is_empty() { room = late.take(room, mut todo) }
         }
+        p.leave(seat, web.Web.left(mut w))
         if until is .Some(end) { if web.Web.busy(w) == 0 || t.mono >= end { return } }
         else if p.stopping() {
             web.Web.stop(mut w, mut poll)
