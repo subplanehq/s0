@@ -340,8 +340,31 @@ test "a voter whose checkpoint is gone gets the leader's, and keeps its log" {
     assert asked(o) == 0
 }
 
-/// Whether a leader without a checkpoint asks someone else to lead. `both`: the others have none either.
-priv fn hands_over(both: bool) -> bool {
+/// What `Control` hears after it asks for a checkpoint that the log has left behind. Nobody else may hear anything.
+priv fn restarts(mut o: One) -> Vec<base.LogEv> {
+    o.sent.clear()
+    give(mut o, base.Mail { from: base.at(1, .Control), to: base.at(1, .Log), id: 0, class: .Read, msg: .LogReq { r: .Gone { checkpoint: blob(38) } } })
+    let out: Vec<base.LogEv> = []
+    for m in o.sent { assert m.to == base.at(1, .Control); if m.msg is .LogEv { e } { out.push(e.clone()) } }
+    out
+}
+test "Control alone begins again if it asks for a checkpoint that the log has left behind" {
+    let o = behind()
+    hear(mut o, 2, .Append { term: 2, prev: base.LogPos { term: 1, index: 5 }, entries: [fence(2, 6)], commit: 5, round: 1 })
+    let ev = restarts(mut o)
+    assert ev.len() == 2 && ev[0] is .Start { checkpoint: .Some(b), at } && b == blob(39) && at.index == 1
+    assert ev[1] is .Committed { entries } && entries.len() == 1 && entries[0].op is .Voters { .. }
+    // A new leader that can't confirm anything yet says again what its log leads to.
+    let o = behind()
+    elect(mut o)
+    assert o.a.part == .Leader && !o.a.led && o.a.commit < 2
+    let ev = restarts(mut o)
+    assert ev.len() == 2 && ev[0] is .Start { .. } && ev[1] is .Ahead { term, entries } && term == o.a.hard.term && entries.len() == 1
+}
+
+/// Whether a leader without a checkpoint asks someone else to lead. `both`: the others have none either. `who` says
+/// that it is gone.
+priv fn hands_over(both: bool, who: base.Role) -> bool {
     let o = behind()
     elect(mut o)
     for v in [2u32, 3] {
@@ -351,7 +374,7 @@ priv fn hands_over(both: bool) -> bool {
     assert o.a.led
     o.sent.clear()
     for _ in 0..5 {
-        req(mut o, 0, .Gone { checkpoint: blob(39) })
+        give(mut o, base.Mail { from: base.at(1, who), to: base.at(1, .Log), id: 0, class: .Read, msg: .LogReq { r: .Gone { checkpoint: blob(39) } } })
         for v in [2u32, 3] { yes(mut o, v, 6, o.a.round) }
         wait(mut o, 100)
     }
@@ -359,5 +382,5 @@ priv fn hands_over(both: bool) -> bool {
     assert !o.sent.any({ m => m.msg is .Raft { m: x } && x is .Install { .. } })
     o.sent.any({ m => m.msg is .Raft { m: x } && x is .LeadNow { .. } })
 }
-test "a leader without a checkpoint hands over, but not in circles" { assert hands_over(false)
-    assert !hands_over(true) }
+test "a leader without a checkpoint hands over, but not in circles" { assert hands_over(false, .Meta) && hands_over(false, .Control)
+    assert !hands_over(true, .Meta) && !hands_over(true, .Control) }
