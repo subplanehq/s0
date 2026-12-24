@@ -350,6 +350,45 @@ test "a read from the wrong block loses nothing" { provide { std.sim.SimDisk, Li
 test "a read from the wrong segment loses nothing" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.WrongRead { by: 32768, back: false }, true, 30) == .None } }
 test "a place that can't be read any more never gives wrong bytes" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } { assert lies(.Unreadable, false, 30) == .None } }
 
+/// The same small disk again and again, with the lie at every position in turn: in a short piece of work, or in a start.
+priv fn everywhere(lie: Lie, at_start: bool, strict: bool, most: u64) -> Option<str> needs { std.sim.Disk, std.sys.Fs, std.sys.Random, Lies } {
+    let t = Tally { runs: 0, told: 0, lost: 0, most: 0, back: 0 }
+    for seed in 0..6 { for nth in 1u64..60 {
+        let was = t.told
+        let bad = try {
+            std.sim.Disk.run(.Reset)?
+            Lies.arm(.Honest, 0)
+            let l = Life { rnd: mix(seed), blobs: [], next: 1, cleaned: 0, cuts: 0, ops: 0 }
+            let c = Cell.of(open_with("/d", 1, TIGHT)?)
+            let w = l.work(c, 12)
+            if at_start { Cell.done(move c); Lies.arm(lie, nth); c = Cell.of(open_again()?) }
+            else { Lies.arm(lie, nth); let _ = l.work(c, 8) }
+            if Lies.told() { t.told += 1 }
+            // A start that missed something writes over it now.
+            if at_start && w.is_none() { w = l.work(c, 3) }
+            Cell.done(move c)
+            c = Cell.of(open_with("/d", 1, TIGHT)?)
+            if w.is_none() { w = l.after_lie(c, strict, mut t) }
+            Cell.done(move c)
+            w
+        } catch { std.sys.IoError { path, .. } => .Some("can't use $path"), NotOurs { why } => .Some(why.clone()) }
+        if bad is .Some(w) { return .Some("seed $seed, position $nth: $w") }
+        // Past the last read or write.
+        if was == t.told && nth > 40 { break }
+    } }
+    let _ = dbg("$lie: ${t.told} told, at most ${t.most} lost at once")
+    assert t.told > 50 && t.most <= most
+    .None
+}
+test "a wrong read anywhere in a start loses nothing" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } {
+    assert everywhere(.WrongRead { by: 4096, back: false }, true, true, 0) == .None
+    assert everywhere(.WrongRead { by: 32768, back: true }, true, true, 0) == .None
+} }
+test "a write into a neighbour segment costs only what was in it, wherever it happens" { provide { std.sim.SimDisk, Lies.Live(), std.sys.SimFs, std.sys.Fs.LyingDisk, std.sys.Random.Fixed } {
+    assert everywhere(.Misplaced { by: 32768, back: true }, false, false, 12) == .None
+    assert everywhere(.Misplaced { by: 32768, back: false }, false, false, 12) == .None
+} }
+
 /// Whether the power cuts of `crash_tests.blood` notice that one file is never synced.
 priv fn notices(name: str) -> bool needs { std.sim.Disk, std.sys.Fs, std.sys.Random, Lies } {
     Lies.skip(name)
