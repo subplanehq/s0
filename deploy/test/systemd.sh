@@ -54,6 +54,9 @@ refused "not 9000" --data /mnt/disk1 --port 9000
 refused "private address" --data /mnt/disk1 --internal 8.8.8.8
 refused "address of this machine" --data /mnt/disk1 --internal 10.99.99.99
 refused "needs --internal" --data /mnt/disk1 --join token
+refused "isn't an s0 key file" --data /mnt/disk1 --keys /mnt/full/file
+refused "either --keys or --no-keys" --data /mnt/disk1 --keys /mnt/full/file --no-keys
+refused "same key file" --data /mnt/disk1 --internal "$(on hostname -i)" --join token
 MINIO_ROOT_USER=only refused "or neither" --data /mnt/disk1
 if on sh -c 'id s0 || ls /etc/s0 /usr/local/bin/s0' >/dev/null 2>&1; then echo "a refusal left something behind" >&2; exit 1; fi
 
@@ -72,6 +75,15 @@ say "who may read what"
 [ "$(on stat -c '%a %U' /etc/s0/root.env)" = "600 root" ]
 [ "$(on stat -c '%a %U' /mnt/disk1)" = "700 s0" ]
 [ "$(on ps -o user= -C s0,caddy | sort | tr -d ' \n')" = "s0s0-proxy" ]
+[ "$(on stat -c '%a %U' /etc/s0/keys)" = "600 s0" ]
+grep -q "BACK UP /etc/s0/keys" "$work/said"
+if grep -qF "$(on sed -n 's/^s0 1 raw //p' /etc/s0/keys)" "$work/said"; then echo "the installer shows the encryption key" >&2; exit 1; fi
+sum="$(on sha256sum /etc/s0/keys)"
+print() { on journalctl -u s0 --no-pager -o cat | sed -n 's/^s0: encryption key .*print //p' | sort -u; }
+first="$(print)"
+[ "$(wc -w <<< "$first")" = 1 ]
+unsealed() { if on grep -rqaF -e "$secret" /mnt/disk1 /mnt/disk2; then echo "the root secret key is on a disk" >&2; exit 1; fi; }
+unsealed
 if on journalctl -u s0 -u s0-proxy --no-pager | grep -F "$secret"; then echo "the secret key is in the journal" >&2; exit 1; fi
 on systemd-analyze security --no-pager s0.service s0-proxy.service 2>/dev/null | grep -i overall || true
 
@@ -90,6 +102,7 @@ sleep 2
 install
 wait "$load"
 client verify
+[ "$(on sha256sum /etc/s0/keys)" = "$sum" ]
 
 say "a reboot, with the disks mounted late"
 on systemctl stop s0
@@ -109,8 +122,11 @@ client verify
 say "remove, and install again on the same disks"
 install --remove
 on test -f /mnt/disk1/s0.label
-on rm -r /etc/s0
-MINIO_ROOT_USER="$key" MINIO_ROOT_PASSWORD="$secret" install --data /mnt/disk1 --data /mnt/disk2 --address localhost --port 19443
+on sh -c 'cp /etc/s0/keys /root/keys && rm -r /etc/s0'
+refused "its key file is missing" --data /mnt/disk1 --data /mnt/disk2
+MINIO_ROOT_USER="$key" MINIO_ROOT_PASSWORD="$secret" install --keys /root/keys --data /mnt/disk1 --data /mnt/disk2 --address localhost --port 19443
 docker cp -q "$m:/etc/s0/ca.crt" "$work/ca.crt"
 client verify
+[ "$(on sha256sum /etc/s0/keys)" = "$sum" ] && [ "$(print)" = "$first" ]
+unsealed
 echo "all passed"
