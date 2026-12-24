@@ -1,0 +1,60 @@
+namespace meta
+
+priv fn tidy(mut o: base.Object) { if o.pos % 3 == 0 { o.body.push(.Inline { data: Vec.filled(o.size % 5000, 7) }) } }
+
+priv fn reads_like_derived(mut t: std.Tape, slip: bool) -> bool {
+    let o: base.Object = t.draw<base.Object>()
+    tidy(mut o)
+    let v = base.encode(o)
+    let Ok(h) = try head(v) else { return false }
+    let Ok(b) = try bare_object(v) else { return false }
+    if h.size != o.size || h.deleted != o.deleted || b != bare(o) { return false }
+    let changed = base.Object { vid: "v9", pos: o.pos + (if slip { 1 } else { 0 }), modified_ms: 5, ..o.clone() }
+    if encode_as(o, "v9", o.pos, 5) != base.encode(changed) { return false }
+    if !same_body(CURRENT, v, o.body) { return false }
+    let p: base.Part = t.draw<base.Part>()
+    if !same_body(PART, base.encode(p), p.body) { return false }
+    let Ok(ps) = try pieces(CURRENT, v) else { return false }
+    let new: Vec<Option<base.Extent>> = []
+    let want = o.clone()
+    for i in 0..ps.len() {
+        if t.bool() { new.push(.None); continue }
+        let e: base.Extent = t.draw<base.Extent>()
+        want.body[i] = e.clone()
+        new.push(.Some(move e))
+    }
+    with_body(v, ps, new) == base.encode(want)
+}
+priv fn same_body(kind: u8, v: Vec<u8>, body: Vec<base.Extent>) -> bool {
+    let Ok(ps) = try pieces(kind, v) else { return false }
+    if ps.len() != body.len() { return false }
+    for i in 0..ps.len() {
+        if v.slice(ps[i].from, ps[i].to) != base.encode(body[i]) { return false }
+        let e: base.Extent = match ps[i].what {
+            .Inline { from, to } => .Inline { data: v.slice(from, to) },
+            .Packed { pack: p, off, len, crc } => .Packed { pack: p, off, len, crc },
+            .Whole { blob } => .Whole { blob },
+        }
+        if e != body[i] { return false }
+    }
+    true
+}
+priv fn like_derived(slip: bool) -> verify.Proof<()> { verify.check(.{ name: "values", seed: 61, trials: 1500 }) { mut t => reads_like_derived(mut t, slip) } }
+
+test "reading values in place agrees with decoding them, and the test notices a wrong field" {
+    like_derived(false).assert_ok()
+    verify.breaks("another position", like_derived(true), .{}).assert_caught()
+}
+
+test "damaged values never trap" {
+    verify.property(seed: 62, trials: 3000) { mut t =>
+        let v = if t.pick(3) == 0 { t.vec<u8>(60) { mut t => t.draw<u8>() } } else { base.encode(t.draw<base.Object>()) }
+        for _ in 0..t.uint_span(0, 3) { if !v.is_empty() { let i = t.pick(v.len()); v[i] = t.draw<u8>() } }
+        let _ = (try head(v)).is_ok()
+        let _ = (try pieces(PART, v)).is_ok()
+        let a = try { base.decode<base.Object>(v)? }
+        let b = try { bare_object(v)? }
+        let c = try { pieces(CURRENT, v)? }
+        if a is .Ok(o) { b is .Ok(x) && x == bare(o) && c.is_ok() } else { true }
+    }
+}

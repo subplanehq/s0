@@ -10,7 +10,7 @@ priv fn sample(i: u64) -> Row {
 }
 priv fn sampled(first: u64, of: u64) -> Vec<u8> {
     let b = Builder.new()
-    for i in 0..N { if i % of == first { b.add(sample(i)) } }
+    for i in 0..N { if i % of == first { add(mut b, sample(i)) } }
     b.finish()
 }
 
@@ -27,7 +27,10 @@ pub fn bench_table_rows(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         for i in 0..x.blocks() {
             let (at, len) = x.block(i)
-            n = n ^ (rows(t.view_of()[at..at + len]) ?? []).len()
+            let d = t.view_of()[at..at + len]
+            let c = Cursor.new()
+            if (try c.open(d)).is_err() { return 0 }
+            while c.next(d) ?? false { n = n ^ c.to }
         }
     }
     n
@@ -58,7 +61,7 @@ pub fn bench_table_find(mut b: std.perf.Bencher) -> u64 {
     let n: u64 = 0
     while b.step() {
         for k in keys {
-            if !x.may_have(k) { continue }
+            if !x.may_have(hash(k)) { continue }
             if (blocks[x.seek(k) ?? 0].find(k) ?? .None) is .Some(r) { n = n ^ r.pos }
         }
     }
@@ -70,7 +73,7 @@ pub fn bench_table_filter(mut b: std.perf.Bencher) -> u64 {
     let keys: Vec<Vec<u8>> = []
     for i in 0..N { keys.push(sample(i + N).key.clone()) }
     let n: u64 = 0
-    while b.step() { for k in keys { if x.may_have(k) { n = n ^ 1 } } }
+    while b.step() { for k in keys { if x.may_have(hash(k)) { n = n ^ 1 } } }
     n
 }
 
@@ -86,18 +89,25 @@ pub fn bench_table_merge(mut b: std.perf.Bencher) -> u64 {
         let m = Merge.new(4, true)
         let next: Vec<u64> = [0, 0, 0, 0]
         let out = Builder.new()
+        let block: Vec<(u64, u64)> = Vec.filled(4, (0, 0))
         loop {
-            match move m.pull() {
+            let (src, keep) = match m.pull() {
                 .Need { src } => {
                     if next[src] == xs[src].blocks() { m.end(src); continue }
                     let (at, len) = xs[src].block(next[src])
                     next[src] += 1
-                    m.feed(src, rows(from[src].view_of()[at..at + len]) ?? [])
+                    block[src] = (at, at + len)
+                    let d = from[src].view_of()[at..at + len]
+                    m.ready(src) { c => (try c.open(d)).is_ok() && (c.next(d) ?? false) }
+                    continue
                 }
-                .Keep { row } => out.add(move row)
-                .Drop { row } => { n = n ^ row.pos }
-                .Done => break
+                .Keep { src } => (src, true),
+                .Drop { src } | .Again { src } => (src, false),
+                .Done => break,
             }
+            let d = from[src].view_of()[block[src].0..block[src].1]
+            if keep { let h = m.head(src); out.add(h.key, h.pos, h.dead, d[h.from..h.to]) }
+            let _ = try m.step(src, d)
         }
         n = n ^ out.finish().len()
     }

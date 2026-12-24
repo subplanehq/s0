@@ -3,6 +3,7 @@ namespace meta
 const RETRY: u64 = 100_000
 const TRIES: u64 = 30
 const SILENT: u64 = 5_000_000
+const WASTE: u64 = 2000
 
 priv struct Task {
     id: u64
@@ -49,6 +50,8 @@ pub struct Meta {
     pub list_work: u64
 
     pub tune: Tune
+    /// Indexes of tables that the current job has written.
+    fresh: Vec<(base.BlobId, table.Index)>
     job: Option<Job>
     own: u64
     missing: u64
@@ -66,7 +69,7 @@ pub fn Meta.new(me: base.Addr, seed: u64) -> Meta {
         me, s: State.new(), c: Cache.new(268435456), loading: .None, term: .None, hint: base.NO_NODE, last_id: 0, tasks: Map.new(), open: Map.new(), ready: std.VecDeque.new(),
         gates: Gates.new(), next_pos: 1, next_session: 1, ops: [], sent: std.VecDeque.new(), repeats: Map.new(), fencing: Set.new(), asking: [], round: .None,
         fetches: Map.new(), fetching: Map.new(), waiting: Map.new(), list_work: LIST_WORK,
-        tune: Tune {}, job: .None, own: 0, missing: 0, rest_until: 0, look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
+        tune: Tune {}, fresh: [], job: .None, own: 0, missing: 0, rest_until: 0, look_again: 0, moving: 0, left: Map.new(), swept: [], dirty: .None,
     }
 }
 pub fn Meta.leads(a: Meta) -> bool { a.term.is_some() }
@@ -77,16 +80,17 @@ priv fn blob_at(a: Meta) -> base.Addr { base.at(a.me.node, .Blob) }
 
 impl base.Actor for Meta {
     fn on_mail(mut a: Meta, now: base.Now, move m: base.Mail, mut out: base.Out) {
-        match m.msg {
-            .MetaReq { r } => request(mut a, m.from, m.id, r, mut out),
+        let (from, id) = (m.from, m.id)
+        match move m.msg {
+            .MetaReq { r } => request(mut a, from, id, move r, mut out),
             .LogEv { e } => {
                 let busy = false
                 if a.loading is .Some(_) { busy = !(e is .Start { .. }) }
-                if busy { wait_for_state(mut a, e) } else { on_log(mut a, m.id, e, now, mut out) }
+                if busy { wait_for_state(mut a, move e) } else { on_log(mut a, id, move e, now, mut out) }
             }
             .BlobRsp { r } => {
-                if on_work(mut a, m.id, r, now) { work(mut a, now, mut out) } else {
-                    on_blob(mut a, m.id, r, now, mut out)
+                if on_work(mut a, id, r, now) { work(mut a, now, mut out) } else {
+                    on_blob(mut a, id, r, now, mut out)
                     if a.job.is_some() { work(mut a, now, mut out) }
                 }
             }
@@ -113,18 +117,26 @@ impl base.Actor for Meta {
         }
         work(mut a, now, mut out)
         settle(mut a, now, mut out)
+        throw_away(mut a.s)
     }
 }
 
-priv fn wait_for_state(mut a: Meta, e: base.LogEv) {
+priv fn throw_away(mut s: State) {
+    let .Some(m) = s.waste.try_pop() else { return }
+    let rest = move m
+    for _ in 0..WASTE { if rest.rows.pop_first().is_none() { return } }
+    s.waste.push(move rest)
+}
+
+priv fn wait_for_state(mut a: Meta, move e: base.LogEv) {
     let .Some(l0) = std.mem.replace(mut a.loading, .None) else { return }
     let l = move l0
-    l.later.push(e.clone())
+    l.later.push(move e)
     a.loading = .Some(move l)
 }
 
-priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base.Out) {
-    match e {
+priv fn on_log(mut a: Meta, id: u64, move e: base.LogEv, now: base.Now, mut out: base.Out) {
+    match move e {
         .Start { checkpoint, at } => {
             step_down(mut a, base.NO_NODE, mut out)
             a.s = State.new()
@@ -143,7 +155,7 @@ priv fn on_log(mut a: Meta, id: u64, e: base.LogEv, now: base.Now, mut out: base
             a.next_session = a.s.opened + 1
         }
         .Lost { hint, .. } => step_down(mut a, hint, mut out),
-        .Committed { entries } => for x in entries { on_entry(mut a, x, now, mut out) },
+        .Committed { entries } => for x in move entries { on_entry(mut a, x, now, mut out) },
         .ReadOk { clock } => on_round(mut a, id, .Some(clock), mut out),
         .ReadFailed { hint } => {
             a.hint = hint
@@ -167,6 +179,7 @@ priv fn on_entry(mut a: Meta, e: base.Entry, now: base.Now, mut out: base.Out) {
     if !quiet && a.dirty.is_none() { a.dirty = .Some(now.mono) }
     if a.s.ver != ver {
         a.c.only(a.s.tables)
+        while a.fresh.try_pop() is .Some(x) { a.c.add_index(x.0, move x.1) }
         out.send(log_at(a), 0, .Read, .LogReq { r: .Trim { at: a.s.flushed, checkpoint: a.s.kept[a.s.kept.len() - 1].blob } })
     }
     if a.term is .Some(t) && t == e.pos.term {
@@ -179,7 +192,7 @@ priv fn on_entry(mut a: Meta, e: base.Entry, now: base.Now, mut out: base.Out) {
             _ => return
         }
         let id = a.sent.pop_front() ?? 0
-        if id == a.own { a.own = 0 } else if id != 0 { finish(mut a, id, move rsp, mut out) }
+        if id == a.own { a.own = 0 } else if a.tasks.remove(id) is .Some(t) { finish(mut a, move t, move rsp, mut out) }
     }
 }
 
@@ -205,6 +218,7 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.fetching = Map.new()
     a.waiting = Map.new()
     a.job = .None
+    a.fresh = []
     a.own = 0
     a.missing = 0
     a.moving = 0
@@ -212,12 +226,12 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
     a.c.empty_to = Map.new()
 }
 
-priv fn request(mut a: Meta, from: base.Addr, id: u64, r: base.MetaReq, mut out: base.Out) {
+priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut out: base.Out) {
     if a.term.is_none() { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
     if a.open.contains((from, id)) { return }
-    let t = Task { id: new_id(mut a), who: [(from, id)], q: r.clone() }
+    let t = Task { id: new_id(mut a), who: [(from, id)], q: move r }
     let go = true
-    match r {
+    match t.q {
         .Commit { req, change, .. } => {
             if a.s.fenced(req.session) || a.fencing.contains(req.session) { return fail_to(from, id, .Fenced, mut out) }
             if req.session != 0 {
@@ -249,21 +263,20 @@ priv fn request(mut a: Meta, from: base.Addr, id: u64, r: base.MetaReq, mut out:
         _ => { a.asking.push(t.id); t.asked = true }
     }
     a.open.insert((from, id), t.id)
-    let tid = t.id
-    a.tasks.insert(tid, move t)
-    if go { advance(mut a, tid) }
+    if go { advance(mut a, move t) } else { a.tasks.insert(t.id, move t) }
 }
 
 priv fn fail_to(to: base.Addr, id: u64, f: base.Fault, mut out: base.Out) { out.reply(to, id, .MetaRsp { r: .Failed { fault: f.clone() } }) }
 
-priv fn advance(mut a: Meta, id: u64) {
-    let .Some(t) = a.tasks.remove(id) else { return }
-    while t.inside < t.passes.len() {
-        if !a.gates.enter(t.passes[t.inside], id) { a.tasks.insert(id, move t); return }
-        t.inside += 1
+priv fn advance(mut a: Meta, move t: Task) {
+    let id = t.id
+    let go = true
+    while go && t.inside < t.passes.len() {
+        go = a.gates.enter(t.passes[t.inside], id)
+        if go { t.inside += 1 }
     }
     a.tasks.insert(id, move t)
-    a.ready.push_back(id)
+    if go { a.ready.push_back(id) }
 }
 
 priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
@@ -271,31 +284,36 @@ priv fn propose(mut a: Meta, task: u64, move op: base.Op) {
     a.sent.push_back(task)
 }
 
-priv fn finish(mut a: Meta, id: u64, move rsp: base.MetaRsp, mut out: base.Out) {
-    let .Some(t) = a.tasks.remove(id) else { return }
+priv fn finish(mut a: Meta, move t: Task, move rsp: base.MetaRsp, mut out: base.Out) {
     if t.moves { a.moving -= std.num.min(a.moving, 1) }
+    for w in t.who { let _ = a.open.remove(w) }
     for i in 1..t.who.len() { out.reply(t.who[i].0, t.who[i].1, .MetaRsp { r: rsp.clone() }) }
     if !t.who.is_empty() { out.reply(t.who[0].0, t.who[0].1, .MetaRsp { r: move rsp }) }
-    for w in t.who { let _ = a.open.remove(w) }
-    if t.q is .Commit { change, .. } && change is .DropBucket { .. } { a.c.empty_to = Map.new() }
-    if t.q is .Commit { req, .. } && req.session != 0 { let _ = a.repeats.remove(asked(req)) }
+    if t.q is .Commit { req, change, .. } {
+        if change is .DropBucket { .. } { a.c.empty_to = Map.new() }
+        if req.session != 0 { let _ = a.repeats.remove(asked(req)) }
+    }
     for i in 0..t.inside {
         for next in a.gates.leave(t.passes[i]) {
-            let _ = a.tasks.modify(next) { x => x.inside += 1 }
-            advance(mut a, next)
+            let .Some(n0) = a.tasks.remove(next) else { continue }
+            let n = move n0
+            n.inside += 1
+            advance(mut a, move n)
         }
     }
 }
+priv fn failed(mut a: Meta, move t: Task, f: base.Fault, mut out: base.Out) { finish(mut a, move t, .Failed { fault: f.clone() }, mut out) }
 
 priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
-    let .Some(t) = a.tasks.remove(id) else { return }
-    a.c.wants = []
+    let .Some(t0) = a.tasks.remove(id) else { return }
+    let t = move t0
+    a.c.wants.clear()
+    let pos = a.next_pos
     if t.q is .Commit { req, docs, change } {
-        let stop: Option<base.Fault> = if a.s.fenced(req.session) || a.fencing.contains(req.session) { .Some(.Fenced) }
-            else if docs != 0 && docs < a.s.docs_ver { .Some(.StaleDocs { ver: a.s.docs_ver }) } else { .None }
-        if stop is .Some(f) { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: f.clone() }, mut out) }
-        let k = Case { pos: a.next_pos, wall: now.wall, clock: t.clock }
-        let v: Verdict = try { judge(a.s, mut a.c, k, change)? } catch {
+        if a.s.fenced(req.session) || a.fencing.contains(req.session) { return failed(mut a, move t, .Fenced, mut out) }
+        if docs != 0 && docs < a.s.docs_ver { let ver = a.s.docs_ver; return failed(mut a, move t, .StaleDocs { ver }, mut out) }
+        let who = req
+        let v: Verdict = try { judge(a.s, mut a.c, Case { pos, wall: now.wall, clock: t.clock }, change)? } catch {
             Wait { .. } => return hold(mut a, move t, now, mut out)
             NoClock { .. } => {
                 a.asking.push(id)
@@ -303,47 +321,30 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
                 a.tasks.insert(id, move t)
                 return
             }
-            Broken { .. } => { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: .Damaged }, mut out) }
+            Broken { .. } => return failed(mut a, move t, .Damaged, mut out)
         }
-        a.next_pos += 1
-        t.logged = true
-        a.tasks.insert(id, move t)
         // Refusals are remembered too. Otherwise a late copy of a refused PUT could succeed after its data was freed.
-        propose(mut a, id, .Apply { req, pos: k.pos, at_ms: now.wall, answer: base.encode(v.answer), effects: if v.effects.is_empty() { [] } else { base.encode(v.effects) } })
-        return
+        return log_change(mut a, move t, who, base.encode(v.answer), v.effects, now)
     }
-    if t.moves {
-        let effects: Vec<Effect> = []
-        if a.job is .Some(j) && t.q is .Lookup { bucket, key, .. } {
-            let r = try { moved(a.s, mut a.c, bucket, key, j.old.id, j.bytes)? } catch {
-                Wait { .. } => return hold(mut a, move t, now, mut out)
-                Broken { .. } => []
+    if t.moves || t.q is .Freed { .. } {
+        let effects: Vec<Effect> = try {
+            match t.q {
+                .Freed { blobs } => freed(a.s, mut a.c, blobs)?,
+                .Lookup { bucket, key, .. } => if a.job is .Some(j) { moved(a.s, mut a.c, bucket, key, j.old.id, j.bytes)? } else { [] },
+                _ => [],
             }
-            effects = move r
-        }
-        a.tasks.insert(id, move t)
-        if effects.is_empty() { return finish(mut a, id, .Ok, mut out) }
-        let pos = a.next_pos
-        a.next_pos += 1
-        return propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: base.encode(base.MetaRsp.Ok), effects: base.encode(effects) })
-    }
-    if t.q is .Freed { blobs } {
-        let effects: Vec<Effect> = try { freed(a.s, mut a.c, blobs)? } catch {
+        } catch {
             Wait { .. } => return hold(mut a, move t, now, mut out)
-            Broken { .. } => { a.tasks.insert(id, move t); return finish(mut a, id, .Failed { fault: .Damaged }, mut out) }
+            Broken { .. } => { if !t.moves { return failed(mut a, move t, .Damaged, mut out) }; [] }
         }
-        let pos = a.next_pos
-        a.next_pos += 1
-        t.logged = true
-        a.tasks.insert(id, move t)
-        propose(mut a, id, .Apply { req: OWN, pos, at_ms: now.wall, answer: base.encode(base.MetaRsp.Ok), effects: base.encode(effects) })
-        return
+        if t.moves && effects.is_empty() { return finish(mut a, move t, .Ok, mut out) }
+        return log_change(mut a, move t, OWN, base.encode(base.MetaRsp.Ok), effects, now)
     }
     let rsp: base.MetaRsp = try { query(a.s, mut a.c, t.q, a.list_work)? } catch {
         Wait { .. } => return hold(mut a, move t, now, mut out)
         Broken { .. } => .Failed { fault: .Damaged }
     }
-    if t.clock.is_some() { a.tasks.insert(id, move t); return finish(mut a, id, move rsp, mut out) }
+    if t.clock.is_some() { return finish(mut a, move t, move rsp, mut out) }
     if rsp is .Found { obj, .. } && !(obj.body.is_empty() || (obj.body[0] is .Inline { .. })) {
         for w in t.who { out.reply(w.0, w.1, .MetaRsp { r: .Early { obj: obj.clone() } }) }
     }
@@ -351,22 +352,37 @@ priv fn run(mut a: Meta, id: u64, now: base.Now, mut out: base.Out) {
     a.tasks.insert(id, move t)
 }
 
+priv fn log_change(mut a: Meta, move t: Task, req: base.ReqId, move answer: Vec<u8>, effects: Vec<Effect>, now: base.Now) {
+    t.logged = !t.moves
+    let id = t.id
+    a.tasks.insert(id, move t)
+    propose(mut a, id, .Apply { req, pos: a.next_pos, at_ms: now.wall, answer: move answer, effects: packed(effects) })
+    a.next_pos += 1
+}
+priv fn packed(effects: Vec<Effect>) -> Vec<u8> {
+    if effects.is_empty() { return [] }
+    let room: u64 = 16
+    for e in effects { room += if e is .Row { key, val, .. } { key.len() + val.len() + 32 } else { 256 } }
+    let out: buf<u8> = std.buf.new<u8>()
+    out.reserve(room)
+    bind.Pack.pack(effects, mut out)
+    bind.derive.vec_from_buf(move out)
+}
+
 priv fn on_round(mut a: Meta, id: u64, clock: Option<u64>, mut out: base.Out) {
-    let .Some(r) = a.round else { return }
-    if r.0 != id { return }
-    let who = r.1.clone()
-    a.round = .None
-    for w in who {
-        let .Some(t) = a.tasks.remove(w) else { continue }
+    let mine = if a.round is .Some(r) { r.0 == id } else { false }
+    if !mine { return }
+    let .Some(r) = std.mem.replace(mut a.round, .None) else { return }
+    for w in r.1 {
+        let .Some(t0) = a.tasks.remove(w) else { continue }
+        let t = move t0
+        if clock.is_none() { let hint = a.hint; failed(mut a, move t, .NotLeader { hint }, mut out); continue }
         t.clock = clock
-        let answer = std.mem.replace(mut t.answer, .None)
-        let judged = t.q is .Commit { .. }
-        a.tasks.insert(w, move t)
-        if clock.is_none() { finish(mut a, w, .Failed { fault: .NotLeader { hint: a.hint } }, mut out) }
-        else {
-            match move answer {
-                .Some(x) => finish(mut a, w, move x, mut out)
-                .None => { if judged { a.ready.push_back(w) } }
+        match move std.mem.replace(mut t.answer, .None) {
+            .Some(x) => finish(mut a, move t, move x, mut out),
+            .None => {
+                if t.q is .Commit { .. } { a.ready.push_back(w) }
+                a.tasks.insert(w, move t)
             }
         }
     }
@@ -397,12 +413,11 @@ priv fn ask_block(mut a: Meta, w: Want, who: u64, now: base.Now, mut out: base.O
 }
 
 priv fn start(mut a: Meta, w: Want, tries: u64, now: base.Now, mut out: base.Out) {
-    let blob: Option<base.BlobRef> = .None
-    for t in a.s.tables { if t.blob.id == w.blob { blob = .Some(t.blob) } }
-    let at: Option<(u64, u64)> = if blob is .Some(b) && w.block == INDEX { .Some((b.len - std.num.min(b.len, table.FOOTER), std.num.min(b.len, table.FOOTER))) } else { a.c.place(w) }
-    let .Some(b) = blob else { return arrived(mut a, w) }
-    let .Some(x) = at else { return arrived(mut a, w) }
-    read(mut a, b, Fetch { what: w, off: x.0, len: x.1, data: [], at: now.mono, tries, idle: false }, mut out)
+    let b = blob_of(a.s.tables, w.blob)
+    let foot = std.num.min(b.len, table.FOOTER)
+    let (off, len): (u64, u64) = if w.block == INDEX { (b.len - foot, foot) } else if a.c.index(w.blob) is .Some(x) && w.block < x.blocks() { x.block(w.block) } else { (0, 0) }
+    if len == 0 { return arrived(mut a, w) }
+    read(mut a, b, Fetch { what: w, off, len, data: [], at: now.mono, tries, idle: false }, mut out)
 }
 priv fn read(mut a: Meta, blob: base.BlobRef, move f: Fetch, mut out: base.Out) {
     let id = new_id(mut a)
@@ -416,7 +431,7 @@ priv fn retry(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
     let _ = a.fetching.remove(f.what)
     for id in a.waiting.remove(f.what) ?? [] {
         if id == 0 { a.missing -= std.num.min(a.missing, 1); continue }
-        finish(mut a, id, .Failed { fault: .Busy }, mut out)
+        if a.tasks.remove(id) is .Some(t) { failed(mut a, move t, .Busy, mut out) }
     }
 }
 
@@ -462,9 +477,8 @@ priv fn fetched(mut a: Meta, move f: Fetch, now: base.Now, mut out: base.Out) {
         a.c.add_block(w, move f.data)
         return arrived(mut a, w)
     }
-    let blob: Option<base.BlobRef> = .None
-    for t in a.s.tables { if t.blob.id == w.blob { blob = .Some(t.blob) } }
-    let .Some(b) = blob else { return arrived(mut a, w) }
+    let b = blob_of(a.s.tables, w.blob)
+    if b.len == 0 { return arrived(mut a, w) }
     let good = try {
         if f.off + table.FOOTER == b.len && f.len == table.FOOTER {
             let (off, len) = table.index_at(f.data, b.len)?
@@ -501,7 +515,9 @@ priv fn on_state(mut a: Meta, r: base.BlobRsp, now: base.Now, mut out: base.Out)
         match move s {
             .Ok(x) => {
                 a.s = move x
-                for e in l.later { on_log(mut a, 0, e, now, mut out) }
+                a.c.only(a.s.tables)
+                let later = std.mem.take(mut l.later)
+                for e in move later { on_log(mut a, 0, move e, now, mut out) }
                 return
             }
             .Err(_) => {}
