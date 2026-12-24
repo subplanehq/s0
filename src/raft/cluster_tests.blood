@@ -71,6 +71,8 @@ priv struct Machine {
     sure: u64
     ahead: Vec<base.LogPos>
     ahead_term: u64
+    /// The freed checkpoint that its `Meta` can't load.
+    lost: Option<base.BlobRef>
 }
 priv struct Flying { node: u32, life: u64, id: u64, piece: base.Piece, owner: Vec<u8>, crc: u32 }
 priv struct Reading { node: u32, life: u64, id: u64, need: u64, clock: u64 }
@@ -90,6 +92,8 @@ priv struct Sim {
     at: base.LogPos
     /// Its number. `Meta` can save itself again at the same place.
     saves: u64
+    /// Those before this one are freed.
+    kept: u64
     leaders: Map<u64, u32>
     pieces: Vec<base.Piece>
     flying: Vec<Flying>
@@ -106,6 +110,7 @@ priv struct Sim {
     installs: u64
     changes: u64
     aheads: u64
+    lost: u64
 }
 
 priv fn voter(id: u32, node: u32) -> base.Voter { base.Voter { id, node, log_disk: 0, note_disk: 0 } }
@@ -121,7 +126,7 @@ priv fn machine(me: base.Voter, move disk: Disk, seed: u64, p: Plan) -> Machine 
     // Small enough that a few entries need several messages and pieces.
     if p.small { actor.batch = 60; actor.piece = 90 }
     if flaw == .IgnoreDoubt { actor.doubt = false; actor.doubt_done = false }
-    Machine { me, actor: move actor, disk: move disk, old: .None, up: true, life: 0, told: 0, led: 0, skew: me.node.to_u64() * 50, sure: 0, ahead: [], ahead_term: 0 }
+    Machine { me, actor: move actor, disk: move disk, old: .None, up: true, life: 0, told: 0, led: 0, skew: me.node.to_u64() * 50, sure: 0, ahead: [], ahead_term: 0, lost: .None }
 }
 
 priv fn sim(plan: Plan) -> Sim {
@@ -135,8 +140,8 @@ priv fn sim(plan: Plan) -> Sim {
         if i <= plan.voters { d.hard = f.hard; d.entries = f.entries.clone(); d.note = base.Note { hard: f.hard, last: f.noted, doubt: false } }
         machines.push(machine(voter(i, i), move d, k * 77, plan))
     }
-    Sim { plan, net: proof.Chaos.new(if plan.faults { 20 } else { 0 }, if plan.faults { 20 } else { 0 }), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, truth: [], at: NIL, saves: 0,
-        leaders: Map.new(), pieces: [], flying: [], writes: [], reading: [], stamp: 0, voter: 5, lied: false, bad: "", reads: 0, doubts: 0, installs: 0, changes: 0, aheads: 0 }
+    Sim { plan, net: proof.Chaos.new(if plan.faults { 20 } else { 0 }, if plan.faults { 20 } else { 0 }), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, truth: [], at: NIL, saves: 0, kept: 0,
+        leaders: Map.new(), pieces: [], flying: [], writes: [], reading: [], stamp: 0, voter: 5, lied: false, bad: "", reads: 0, doubts: 0, installs: 0, changes: 0, aheads: 0, lost: 0 }
 }
 
 priv fn fail_with(mut s: Sim, why: str) { if s.bad.is_empty() { s.bad = why.clone() } }
@@ -153,7 +158,8 @@ priv fn restores(mut s: Sim) {
 
 priv fn judge(mut s: Sim, i: u64, id: u64, e: base.LogEv) {
     match e {
-        .Start { at, .. } => {
+        .Start { at, checkpoint } => {
+            s.machines[i].lost = if checkpoint is .Some(b) && b.id.seq < s.kept { s.lost += 1; checkpoint } else { .None }
             if at.index > s.truth.len() || (at.index > 0 && s.truth[at.index - 1].pos != at) { fail_with(mut s, "started at something unconfirmed") }
             if s.machines[i].told > 0 { s.installs += 1 }
             s.machines[i].told = at.index
@@ -429,13 +435,15 @@ priv fn step(mut s: Sim, mut t: std.Tape) {
                     ask_log(mut s, i, s.stamp, .Confirm)
                 }
                 6 => if s.plan.trims {
-                    if leading(s) is .Some(i) && t.pick(3) == 0 && s.machines[i].told > s.at.index + 2 {
+                    if leading(s) is .Some(i) && t.pick(3) == 0 && s.machines[i].lost.is_none() && s.machines[i].told > s.at.index + 2 {
                         s.at = s.truth[s.machines[i].told - 1 - t.pick(2)].pos
                         s.saves += 1
                         let at = s.at
                         s.pieces.retain { p => Span.of(p).last.index > at.index }
                     } else if t.pick(4) == 0 { s.saves += 1 }
                     tell_saved(mut s)
+                    if t.pick(3) == 0 { free(mut s) }
+                    tell_lost(mut s)
                 },
                 7 => if s.plan.moves { change(mut s, mut t) },
                 8 | 9 => for _ in 0..s.plan.rage { if s.plan.faults { fault(mut s, mut t) } },
@@ -453,8 +461,20 @@ priv fn saved(s: Sim) -> base.BlobRef { base.BlobRef { id: base.BlobId { session
 priv fn tell_saved(mut s: Sim) {
     let blob = saved(s)
     for i in 0..s.machines.len() {
-        if s.at.index > 0 && s.machines[i].told >= s.at.index { ask_log(mut s, i, 0, .Trim { at: s.at, checkpoint: blob }) }
+        if s.at.index > 0 && s.machines[i].lost.is_none() && s.machines[i].told >= s.at.index { ask_log(mut s, i, 0, .Trim { at: s.at, checkpoint: blob }) }
     }
+}
+
+/// The older checkpoints go once most voters' disks name the newest one.
+priv fn free(mut s: Sim) {
+    let all = members(s)
+    let n: u64 = 0
+    for m in s.machines { if has(all, m.me.id) && m.disk.checkpoint == .Some(saved(s)) { n += 1 } }
+    if n * 2 > all.len() { s.kept = s.saves }
+}
+
+priv fn tell_lost(mut s: Sim) {
+    for i in 0..s.machines.len() { if s.machines[i].up && s.machines[i].lost is .Some(b) { ask_log(mut s, i, 0, .Gone { checkpoint: b }) } }
 }
 
 /// Ends all faults. The cluster has to find a leader, confirm something new and bring everyone up to date.
@@ -465,8 +485,9 @@ priv fn settle(mut s: Sim, mut t: std.Tape) {
     s.net.cut = []
     for i in 0..s.machines.len() { if !s.machines[i].up { start(mut s, i) } }
     let goal: u64 = 0
-    for round in 0..600 {
+    for round in 0..800 {
         tick(mut s, 10)
+        if round % 10 == 0 { tell_lost(mut s) }
         for _ in 0..400 {
             if s.net.is_empty() && s.flying.is_empty() && s.writes.is_empty() { break }
             if s.net.next(mut t) is .Some(m) { deliver(mut s, move m) }
@@ -474,11 +495,12 @@ priv fn settle(mut s: Sim, mut t: std.Tape) {
             while !s.flying.is_empty() { land(mut s, mut t) }
         }
         if !s.bad.is_empty() { return }
-        if goal == 0 && round > 300 && leading(s) is .Some(i) { goal = s.truth.len() + 1; write(mut s, i, 1); tell_saved(mut s) }
+        if goal == 0 && round > 500 && leading(s) is .Some(i) && s.machines[i].lost.is_none() { goal = s.truth.len() + 1; write(mut s, i, 1); tell_saved(mut s) }
     }
     if goal == 0 || s.truth.len() < goal { fail_with(mut s, "stuck: ${s.truth.len()} of $goal ${picture(s)}"); return }
     for m in s.machines {
         if has(members(s), m.me.id) && (m.told != s.truth.len() || m.actor.doubt) { fail_with(mut s, "voter ${m.me.id} was left behind at ${m.told} of ${s.truth.len()}") }
+        if has(members(s), m.me.id) && m.lost.is_some() { fail_with(mut s, "voter ${m.me.id} never got a checkpoint that exists") }
         // Older checkpoints may be gone by now.
         if has(members(s), m.me.id) && m.disk.start == s.at && s.at.index > 0 && m.disk.checkpoint != .Some(saved(s)) { fail_with(mut s, "voter ${m.me.id} would start from an old checkpoint") }
     }
@@ -515,11 +537,11 @@ priv fn runs(name: str, plan: Plan, seed: u64, n: u64) -> verify.Proof<()> {
     }
 }
 
-priv struct Seen { aheads: u64, leaders: u64, three: u64, reads: u64, doubts: u64, installs: u64, changes: u64 }
+priv struct Seen { lost: u64, aheads: u64, leaders: u64, three: u64, reads: u64, doubts: u64, installs: u64, changes: u64 }
 
 /// Runs that must hold. Also counts whether the hard cases came up at all.
 priv fn holds(name: str, plan: Plan, seed: u64, n: u64) -> Seen needs { std.test.Asserts } {
-    let c = Seen { aheads: 0, leaders: 0, three: 0, reads: 0, doubts: 0, installs: 0, changes: 0 }
+    let c = Seen { lost: 0, aheads: 0, leaders: 0, three: 0, reads: 0, doubts: 0, installs: 0, changes: 0 }
     verify.check(.{ name: name.clone(), seed, trials: n }) { mut t =>
         let s = play(plan, mut t)
         c.leaders += s.leaders.len()
@@ -529,6 +551,7 @@ priv fn holds(name: str, plan: Plan, seed: u64, n: u64) -> Seen needs { std.test
         c.installs += s.installs
         c.changes += s.changes
         c.aheads += s.aheads
+        c.lost += s.lost
         t.show("why", s.bad)
         s.bad.is_empty()
     }.assert_ok()
@@ -537,7 +560,7 @@ priv fn holds(name: str, plan: Plan, seed: u64, n: u64) -> Seen needs { std.test
 
 test "three voters: nothing confirmed is lost, also with three leaders and more in a row" {
     let c = holds("three", PLAN, 11, 1000)
-    assert c.three > 500 && c.reads > 500 && c.installs > 30 && c.changes > 1500 && c.aheads > 500
+    assert c.three > 500 && c.reads > 500 && c.installs > 30 && c.changes > 1500 && c.aheads > 500 && c.lost > 30
 }
 test "five voters, more faults" {
     let c = holds("five", Plan { voters: 5, rage: 3, ..PLAN }, 12, 1000)
@@ -572,4 +595,5 @@ test "mistake: voters change before the leader's own entry" { caught("ChangeEarl
 test "mistake: voters are swapped at once" { caught("SwapVoters", Plan { flaw: .SwapVoters, ..PLAN }) }
 test "mistake: a new leader keeps its log to itself" { caught("NoAhead", Plan { flaw: .NoAhead, ..PLAN }) }
 test "mistake: a newer checkpoint for the same place is ignored" { caught("OldCheckpoint", Plan { flaw: .OldCheckpoint, ..PLAN }) }
+test "mistake: a voter without a checkpoint keeps it to itself" { caught("KeepsGone", Plan { flaw: .KeepsGone, ..PLAN }) }
 test "mistake: a late message cuts the log" { caught("CutOnLate", Plan { flaw: .CutOnLate, ..PLAN }) }

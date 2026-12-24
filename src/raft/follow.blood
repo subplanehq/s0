@@ -23,6 +23,8 @@ priv fn confirm(mut r: Raft, always: bool, mut out: base.Out) {
     let .Some(to) = r.leader else { return }
     let early = r.flaw == .AckEarly
     if r.part != .Follower || (!hard_synced(r) && !early) { return }
+    // First, so that a new leader knows it before it could hand the lead to this voter.
+    ask_newer(mut r, to, mut out)
     let upto = if early { r.agreed } else { std.num.min(r.durable, r.agreed) }
     if !always && upto <= r.told && r.round <= r.told_round && r.doubt_done == r.told_doubt { return }
     r.told = std.num.max(r.told, upto)
@@ -34,6 +36,17 @@ priv fn confirm(mut r: Raft, always: bool, mut out: base.Out) {
 priv fn refuse(mut r: Raft, from: base.Voter, upto: u64, mut out: base.Out) {
     // Otherwise the next heartbeat asks again.
     if hard_synced(r) { to_voter(r, from, .AppendRsp { term: r.hard.term, ok: false, upto, round: r.round, doubt: r.doubt_done, wall: r.now.wall }, mut out) }
+}
+
+/// Whether this voter's checkpoint was freed. Then its `Meta` knows nothing, and a restart wouldn't help.
+priv fn gone(r: Raft) -> bool { r.now.mono < r.gone_until }
+
+/// To say that it has nothing at all makes the leader send its checkpoint. All else goes on as usual meanwhile.
+priv fn ask_newer(mut r: Raft, to: base.Voter, mut out: base.Out) {
+    if !gone(r) || (r.gone_term == r.hard.term && r.now.mono < r.gone_ask) { return }
+    r.gone_ask = r.now.mono + PATIENCE
+    r.gone_term = r.hard.term
+    refuse(mut r, to, 0, mut out)
 }
 
 /// Doubt ends once this voter holds an entry of the current leader's own term, and everything it had
@@ -94,7 +107,17 @@ priv fn on_append(mut r: Raft, from: base.Voter, term: u64, prev: base.LogPos, e
 priv fn on_install(mut r: Raft, from: base.Voter, term: u64, checkpoint: base.BlobRef, at: base.LogPos, set: Vec<base.Voter>, round: u64, mut out: base.Out) {
     if at.term > term || !follow(mut r, from, term, mut out) { return }
     r.round = std.num.max(r.round, round)
-    if at.index > r.commit {
+    if gone(r) && r.checkpoint != .Some(checkpoint) && at.index >= r.log.start.index && r.log.term_at(at.index) == .Some(at.term) {
+        // The log itself is fine. Its own parts begin again from the leader's checkpoint.
+        let upto = std.num.max(r.commit, at.index)
+        r.trim = .None
+        trim_to(mut r, at, checkpoint, mut out)
+        if r.first_voters.is_none() && !set.is_empty() { r.first_voters = .Some(set.clone()) }
+        r.commit = at.index
+        r.agreed = std.num.max(r.agreed, at.index)
+        tell(mut out, .Start { checkpoint: .Some(checkpoint), at })
+        commit_to(mut r, upto, mut out)
+    } else if at.index > r.commit {
         r.agreed = std.num.max(r.agreed, at.index)
         if r.log.term_at(at.index) == .Some(at.term) { commit_to(mut r, at.index, mut out) }
         else {
