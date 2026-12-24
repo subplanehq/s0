@@ -9,7 +9,7 @@ priv const STALLED_US: u64 = 60_000_000
 priv const SPACES: [str; 5] = ["user", "key", "group", "policy", "session"]
 
 @derive(Copy, Eq, Show)
-priv enum Stage { Start, Find, Body, Form, Step, Missing, Call, Confirm, Upload, Copy, Commit, Send, Fresh }
+priv enum Stage { Start, Find, Body, Form, Step, Missing, Call, Confirm, Upload, Copy, Commit, Send, Fresh, Recheck }
 
 priv struct Op {
     id: u64
@@ -20,6 +20,9 @@ priv struct Op {
     at: base.Now
     stage: Stage
     docs: u64 = 0
+    /// Of the unconfirmed `settings`, or 0.
+    term: u64 = 0
+    held: Option<base.MetaReq> = .None
     session: u64
     tries: u64 = 0
 
@@ -204,7 +207,7 @@ priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
 
 priv fn with_docs(move q: base.MetaReq, ver: u64) -> base.MetaReq {
     match move q {
-        .Commit { req, change, .. } => .Commit { req, docs: ver, change: move change },
+        .Commit { req, change, term, .. } => .Commit { req, docs: ver, change: move change, term },
         .Lookup { bucket, key, vid, .. } => .Lookup { bucket: move bucket, key: move key, vid: move vid, docs: ver },
         .List { q, .. } => .List { q: move q, docs: ver },
         other => other,
@@ -269,7 +272,7 @@ priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     // An answer that holds something random can't be given again, so a client that asks again gets a new upload.
     let once = (c is .StartUpload { .. }) || !o.up.cover.is_empty()
     let change = seal_doc(mut a, move c)
-    .Commit { req: base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }, docs: o.docs, change: move change }
+    .Commit { req: base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }, docs: o.docs, change: move change, term: o.term }
 }
 
 priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut out: base.Out) -> bool {
@@ -297,6 +300,14 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
             a.asks.insert(id, move k)
             prepare(mut a, now, mut out)
             if ready(a) { wake(mut a, now, mut out) }
+            return true
+        }
+        .StaleTerm => {
+            let .Some(b) = a.ops.remove(k.op) else { return true }
+            b[0].held = .Some(move k.q)
+            let name = b[0].r.bucket.clone()
+            ask(mut a, mut b[0], .Recheck, [base.MetaReq.GetBucket { name }], now, mut out)
+            keep(mut a, move b, mut out)
             return true
         }
         _ => {
@@ -471,7 +482,7 @@ priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { ba
 
 priv fn find(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
     let qs: Vec<base.MetaReq> = []
-    if about_object(o.r.op) { qs.push(look(o)) } else { qs.push(.GetBucket { name: o.r.bucket.clone() }) }
+    if about_object(o.r.op) { qs.push(look(o)) } else { qs.push(.GetBucket { name: o.r.bucket.clone(), quick: o.r.op is .PutObject | .DeleteObject }) }
     if o.src is .Some(s) {
         qs.push(.Lookup { bucket: s.bucket.clone(), key: s.key.clone(), vid: s.vid.clone(), docs: o.docs })
         qs.push(.GetBucket { name: s.bucket.clone() })
@@ -718,18 +729,27 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
                 return allowed(mut a, mut o, now, mut out)?
             }
             if first is .Bucket { .. } {
-                let .Bucket { bucket: b } = move first else { return }
+                let .Bucket { bucket: b, term } = move first else { return }
                 o.settings = .Some(move b)
+                o.term = term
                 if o.r.op is .Options { return preflight(mut a, mut o, mut out)? }
                 if o.r.op is .PostObject {
                     o.form = .Some(auth.Form.new(raw(o))?)
                     o.stage = .Form
                     return open_file(mut a, mut o, o.body.clone(), now, mut out)?
                 }
-                judge(mut a, o)?
-                o.judged = true
-                if o.r.op is .UploadPart { take_upload(mut a, mut o, all, 1)? }
-                return allowed(mut a, mut o, now, mut out)?
+                let begun: Result<(), base.Fault> = try {
+                    judge(mut a, o)?
+                    o.judged = true
+                    if o.r.op is .UploadPart { take_upload(mut a, mut o, all, 1)? }
+                    allowed(mut a, mut o, now, mut out)?
+                }
+                if begun is .Err(f) {
+                    if term == 0 { fail f.clone() }
+                    o.judged = false
+                    ask(mut a, mut o, .Find, [base.MetaReq.GetBucket { name: o.r.bucket.clone() }], now, mut out)
+                }
+                return
             }
             let fault = fault_of(first)
             if fault.code() == "NoSuchKey" || fault.code() == "NoSuchVersion" {
@@ -761,6 +781,13 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
         .Commit => {
             let .Done { vid, obj, .. } = all[0] else { fail fault_of(all[0]) }
             if o.r.op is .DeleteObject { deleted(mut a, mut o, vid, obj, mut out) } else { uploaded(mut a, mut o, vid, mut out) }
+        }
+        .Recheck => {
+            let b = bucket_of(all[0])?
+            let .Some(q) = std.mem.replace(mut o.held, .None) else { fail base.s3("InternalError") }
+            if o.settings != .Some(b) { fail refuse("SlowDown", "The bucket has just changed, try again") }
+            let .Commit { req, docs, change, .. } = move q else { fail base.s3("InternalError") }
+            ask(mut a, mut o, .Commit, [base.MetaReq.Commit { req, docs, change: move change }], now, mut out)
         }
         .Confirm => {
             if all[0] is .Docs { ver, .. } && ver > a.dir.ver && !a.dir.fixed() {

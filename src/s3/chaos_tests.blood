@@ -6,6 +6,7 @@ priv enum Bug {
     NewIds
     Early
     OldUsers
+    OldTerm
 }
 
 const GATES: [u32; 2] = [0, 4]
@@ -21,6 +22,8 @@ priv struct World {
     blob: fake.Blob
     gates: Vec<S3>
     leader: u32
+    /// What the leader before this one still tells about the bucket.
+    old: Vec<(u32, u64, base.Bucket)>
     asks: Vec<Ask2>
     ann: (str, str)
     removed: u64
@@ -41,7 +44,7 @@ priv fn world(bug: Bug) -> World {
         gates.push(move a)
     }
     World { bug, now: r.b.now, turn: 0, net: proof.Chaos.new(6, 6), meta: std.mem.replace(mut r.b.meta, fake.Meta.new()), blob: fake.Blob.new(1000), gates: move gates,
-        leader: 1, asks: [], ann, removed: std.u64.MAX, wrong: "", fresh: 1_000_000 }
+        leader: 1, old: [], asks: [], ann, removed: std.u64.MAX, wrong: "", fresh: 1_000_000 }
 }
 
 priv fn body_of(val: u64) -> Vec<u8> {
@@ -136,7 +139,9 @@ priv fn deliver(mut w: World, move m: base.Mail) {
         .Blob => w.blob.on_mail(w.now, move m, mut out),
         .Meta => {
             if m.msg is .MetaReq { r } {
-                if m.to.node != w.leader { out.reply(m.from, m.id, .MetaRsp { r: .Failed { fault: .NotLeader { hint: if w.turn % 3 == 0 { base.NO_NODE } else { w.leader } } } }) }
+                if m.to.node != w.leader && r is .GetBucket { quick, .. } && quick && w.old.any({ x => x.0 == m.to.node }) {
+                    for x in w.old { if x.0 == m.to.node { out.reply(m.from, m.id, .MetaRsp { r: .Bucket { bucket: x.2.clone(), term: x.1 } }); break } }
+                } else if m.to.node != w.leader { out.reply(m.from, m.id, .MetaRsp { r: .Failed { fault: .NotLeader { hint: if w.turn % 3 == 0 { base.NO_NODE } else { w.leader } } } }) }
                 else {
                     let q = r.clone()
                     if w.bug == Bug.NewIds && q is .Commit { docs, change, .. } {
@@ -144,6 +149,7 @@ priv fn deliver(mut w: World, move m: base.Mail) {
                         q = .Commit { req: base.ReqId { session: 77, seq: w.fresh, client: (0, 0) }, docs, change: change.clone() }
                     }
                     if w.bug == Bug.OldUsers { q = with_docs(q, 0) }
+                    if w.bug == Bug.OldTerm && q is .Commit { req, docs, change, .. } { q = .Commit { req, docs, change: change.clone() } }
                     if q is .Lookup { .. } {
                         let guess = base.Object.new(8, "x", [.Inline { data: body_of(1_000_001) }])
                         if w.bug == Bug.Early && w.turn % 4 == 0 && w.meta.buckets.len() > 0 { out.reply(m.from, m.id, .MetaRsp { r: .Found { obj: move guess, latest: true, bucket: w.meta.buckets[0].clone() } }) }
@@ -198,8 +204,22 @@ priv fn story(bug: Bug) -> verify.Proof<()> {
                 start_ask(mut w, gate, key, what, ann)
             }
             match t.pick(30) {
-                0 | 1 => { w.leader = (1 + t.pick(3)).to_u32() }
+                0 | 1 => {
+                    let next = (1 + t.pick(3)).to_u32()
+                    if next != w.leader {
+                        w.old = [(w.leader, w.meta.term, w.meta.buckets[0].clone())]
+                        w.leader = next
+                        w.meta.term += 1
+                    }
+                }
                 2 => { let _ = w.meta.answer(w.now, .Fence { session: w.gates[t.pick(2)].session }) }
+                4 => {
+                    if w.removed == std.u64.MAX {
+                        let doc = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Deny\",\"Principal\":{\"AWS\":\"arn:aws:iam:::user/ann\"},\"Action\":\"s3:*\",\"Resource\":[\"arn:aws:s3:::box\",\"arn:aws:s3:::box/*\"]}]}"
+                        let _ = w.meta.answer(w.now, .Commit { req: base.ReqId { session: 78, seq: w.turn, client: (0, 0) }, docs: 0, change: .SetBucket { name: "box", setting: "policy", doc: base.copy_of(std.bytes.of_str(doc)) } })
+                        w.removed = w.turn
+                    }
+                }
                 3 => {
                     if w.removed == std.u64.MAX {
                         let _ = w.meta.answer(w.now, .Commit { req: base.ReqId { session: 78, seq: w.turn, client: (0, 0) }, docs: 0, change: .DropDoc { space: "key", name: w.ann.0.clone() } })
@@ -235,7 +255,7 @@ test "answers fit one correct store on a bad network" {
 }
 
 test "the bad network catches planted mistakes" {
-    for bug in [Bug.NewIds, Bug.Early, Bug.OldUsers] { verify.breaks("$bug", story(bug), .{}).assert_caught() }
+    for bug in [Bug.NewIds, Bug.Early, Bug.OldUsers, Bug.OldTerm] { verify.breaks("$bug", story(bug), .{}).assert_caught() }
 }
 
 test "every voter is asked, whichever is silent and whoever leads" {
