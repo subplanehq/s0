@@ -271,6 +271,18 @@ priv fn commit_to(mut r: Raft, to: u64, mut out: base.Out) {
     r.agreed = std.num.max(r.agreed, r.commit)
 }
 
+/// `Control` still waits for an older checkpoint, which is freed by now, while `Meta` and this log have moved on.
+/// So it alone begins again from the present one.
+priv fn start_control(r: Raft, mut out: base.Out) {
+    let to = base.at(r.me.node, .Control)
+    out.send(to, 0, .Read, .LogEv { e: .Start { checkpoint: r.checkpoint, at: r.log.start } })
+    let known = r.log.changes(r.log.start.index)
+    known.retain { x => x.pos.index <= r.commit }
+    if !known.is_empty() { out.send(to, 0, .Read, .LogEv { e: .Committed { entries: move known } }) }
+    // It forgets this with every `Start`.
+    if r.part == .Leader && !r.led { look_ahead(r, mut out) }
+}
+
 priv fn begin(mut r: Raft, now: base.Now, mut out: base.Out) {
     r.now = now
     if r.started { return }
@@ -311,7 +323,7 @@ priv fn on_log_req(mut r: Raft, from: base.Addr, id: u64, q: base.LogReq, mut ou
             r.gone_until = r.now.mono + GONE_FOR
             confirm(mut r, true, mut out)
             hand_over_gone(mut r, mut out)
-        },
+        } else if from == base.at(r.me.node, .Control) { start_control(r, mut out) },
         .Handoff => if r.part == .Leader { hand_over(mut r, mut out) },
         .SetVoters { voters } => if r.part == .Leader {
             r.target = if voters.is_empty() { .None } else { .Some(voters.clone()) }

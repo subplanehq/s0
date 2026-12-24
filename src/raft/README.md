@@ -26,7 +26,7 @@
 9. **A late message never cuts the log.** Only an entry with another term does.
 10. **A new leader first tells `Control` what its log holds:** every `Cluster` and `Voters` entry that isn't confirmed yet, as `Ahead`. The disks may already refuse an older group map than the newest one in the log, and no piece could be stored by the old one.
 11. **At one place in the log, the checkpoint sent last counts.** `Meta` can save itself twice at the same place, and frees the older one some day.
-12. **A voter whose checkpoint was freed** hears it from `Meta` as `Gone`. It keeps its log and still votes, and asks the leader for a newer checkpoint by saying once a second that it has nothing. Its own parts then begin again from the new one. A leader in that state hands over to a voter that has everything confirmed and a checkpoint. If there is none it stays, `s0_raft_checkpoint_gone` is 1 on every voter, and the cluster needs a restore.
+12. **A voter whose checkpoint was freed** hears it from `Meta` as `Gone`. It keeps its log and still votes, and asks the leader for a newer checkpoint by saying once a second that it has nothing. Its own parts then begin again from the new one. A leader in that state hands over to a voter that has everything confirmed and a checkpoint. If there is none it stays, `s0_raft_checkpoint_gone` is 1 on every voter, and the cluster needs a restore. `Control` reads its own copy, so it can be late: if it asks for a checkpoint that the log has left behind already, it alone gets a new `Start`, and the changes since.
 
 ## For the parts around it
 
