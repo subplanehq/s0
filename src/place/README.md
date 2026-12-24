@@ -18,7 +18,8 @@
 7. **A group never changes its code,** because its blobs can't. A new code means new groups, and the last group in the list has the current code. The one exception: a `Copies` group can get more copies, and then all its blobs do.
 8. **The promise in force is never lowered here.** If it can't be kept with what is left, the plan is `short`: it heals what it can and waits for machines. Only the setting `promise` lowers it.
 9. **The promise rises last,** once `kept` says that every group has it and the voters are there. If that would cost usable space, the plan says `could` and the operator decides.
-10. **`map_ver` goes up when `disks` change,** not when a group settles, so that uploads aren't interrupted for nothing.
+10. **Writes go on while machines are down.** For every set of as many machines as the promise counts, at least 4 groups work without them, and have enough shards off the voters' disks for pieces of the log. Groups that use every machine can't: 3+3+2 shards on three machines leave 5, and one more loss leaves 2. Below 17 machines the plan checks every set and adds 4+4 groups, or copies where the disks are too few. Beside 8+4 groups they take blobs only when nothing else can.
+11. **`map_ver` goes up when `disks` change,** not when a group settles, so that uploads aren't interrupted for nothing.
 
 ## Settings it reads
 
@@ -30,11 +31,14 @@
 ## Tested
 
 - Growing 1, 3, 4, 6, 12 machines and back, with 12 disks each, and 1 to 12 with one disk each. The promise in force is checked before, during and after each step by losing every set of machines.
-- 400 random clusters with mixed zones, sizes, dead and leaving machines, and new plans while shards are still moving. These are samples, not a proof. Three planted mistakes are caught.
+- 400 random clusters with mixed zones, sizes, dead and leaving machines, and new plans while shards are still moving. These are samples, not a proof. Four planted mistakes are caught.
+- 3 to 14 machines with 3, 4 and 6 disks each: with any allowed set of machines down, blobs and pieces of the log can still be written.
 - Usable space matches the table in `docs/operations.md`, and disks of two sizes fill evenly.
 
 ## Limits
 
 - A group can't be recoded. So a cluster with 8+4 groups can't shrink below 12 disks, and one with 4+4 can't below 8.
 - Groups are evened out by number of shards, not by bytes.
+- With 2 disks or fewer on each machine, every disk may belong to a voter. Then there is no group for pieces of the log, as `docs/architecture.md` says.
+- From 17 machines on, rule 10 rests on chance: many groups miss any three machines.
 - Zones are used for spreading. The promise counts machines only.

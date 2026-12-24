@@ -40,7 +40,8 @@ pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
             c.settings.retain { s => s.0 != name }
             if !value.is_empty() { c.settings.push((name.clone(), value.clone())) }
         }
-        .Restored { generation } => { if generation > c.generation { c.generation = generation } }
+        // A restore made every disk refuse older map versions, so that the old cluster can't write any more.
+        .Restored { generation } => { if generation > c.generation { c.generation = generation; c.map_ver = std.num.max(c.map_ver, generation << 32) } }
         .PutGroups { groups } => {
             let at: Map<u32, u64> = Map.new()
             for i in 0..c.groups.len() { at.insert(c.groups[i].id, i) }
@@ -144,6 +145,7 @@ pub fn setting(c: base.Cluster, name: str) -> Option<str> {
 }
 
 /// A cluster for tests: `machines` machines with `per` disks each, planned and ready. Disk IDs are `machine * 100 + n`.
+/// All its groups are ordinary ones. Those that take writes while machines are down come with the next `plan`.
 pub fn example(machines: u32, per: u32) -> base.Cluster {
     let c = base.Cluster.empty()
     apply(mut c, base.ClusterOp.Create { id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] })
@@ -153,7 +155,7 @@ pub fn example(machines: u32, per: u32) -> base.Cluster {
             apply(mut c, .SetDisk { disk: base.Disk { id: n * 100 + d, node: n, path: "/d$d", serial: "", size: 1 << 40, ssd: true, state: .Up } })
         }
     }
-    let p = plan_with(c, Options { per_disk: 24, ..OPTIONS })
+    let p = plan_with(c, Options { per_disk: 24, flaw: .NoSpare, ..OPTIONS })
     apply(mut c, .SetGroups { groups: p.groups.clone() })
     apply(mut c, .SetPromise { m: p.promise })
     c
