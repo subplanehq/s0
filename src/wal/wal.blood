@@ -2,7 +2,7 @@
 /// second sync can falsely succeed. A restart writes everything again that was not confirmed.
 namespace wal
 
-pub const SEGMENT: u64 = 67108864
+pub const SEGMENT: u64 = 16777216
 /// Kept for reuse, as many as the last trim gave back: overwriting syncs in half the time of growing a file.
 const SPARES_MIN: u64 = 2
 const SPARES_MAX: u64 = 8
@@ -41,20 +41,42 @@ priv fn put(dir: str, path: str, fresh: bool, at: u64, bytes: [u8]) needs { std.
     if fresh { sync_dir(dir)? }
 }
 
+/// `out` holds the file's bytes after `first`. Reads on until they are `want`, or less if the rest can't be read.
+priv fn fill(fd: std.os.Fd, first: u64, want: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let small = false
+    while out.len() < want {
+        let most = want - out.len()
+        let n = (try std.sys.Fs.read_at(fd, first + out.len(), if small { std.num.min(most, 65536) } else { most }, mut out)).ok() ?? 0
+        if n > 0 { continue }
+        // Smaller reads get closer to a bad sector.
+        if small || most <= 65536 { break }
+        small = true
+    }
+}
+
 /// What can be read of the file's first `most` bytes.
 priv fn read_some(path: str, most: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     out.clear()
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.num.min(std.sys.Fs.size(fd)?, most)
-    out.reserve(size)
-    let step: u64 = 1048576
-    while out.len() < size {
-        let n = try { std.sys.Fs.read_at(fd, out.len(), std.num.min(size - out.len(), step), mut out)? } catch { std.sys.IoError { .. } => 0 }
-        if n > 0 { continue }
-        // Smaller reads get closer to a bad sector.
-        if step == 65536 { break }
-        step = 65536
+    fill(fd, 0, std.num.min(std.sys.Fs.size(fd)?, most), mut out)
+}
+
+/// Reads a segment piece by piece, because after its end it can hold as much again from its last use.
+priv fn play(mut r: Replay, path: str, t: Top, next: Option<Top>, piece: u64, mut b: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    b.clear()
+    r.begin(t)
+    let first = r.at.bytes
+    loop {
+        let need: u64 = match r.follow(b.view_of(), first, size, t, next) { .More { bytes } => bytes, .Over { whole } => return whole }
+        b.consume(r.at.bytes - first)
+        first = r.at.bytes
+        let want = std.num.min(std.num.max(need, piece), size - first)
+        fill(fd, first, want, mut b)
+        if b.len() < want { size = first + b.len() }
     }
 }
 
@@ -85,7 +107,7 @@ priv fn read_note(path: str) -> Option<Slip> needs { std.sys.Fs } fails { std.sy
     try { get_slip(bytes)? } catch { Newer {} => fail newer(path) }
 }
 
-priv fn read_log(log_dir: str, want: Place) -> (Replay, Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_log(log_dir: str, want: Place, piece: u64) -> (Replay, Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let nos = list(log_dir, "log-")?
     let r = Replay.new(want)
     // A last segment without a whole head was being made when the power went.
@@ -104,8 +126,7 @@ priv fn read_log(log_dir: str, want: Place) -> (Replay, Vec<u64>) needs { std.sy
             if after.is_none() && (i + 1 < nos.len() || nos[i] != t.head.no + 1) { r.damaged = true }
             i += 1
         }
-        read_some(seg_path(log_dir, t.head.no), std.u64.MAX, mut bytes)?
-        if !r.segment(bytes, t, after) { break }
+        if !play(mut r, seg_path(log_dir, t.head.no), t, after, piece, mut bytes)? { break }
         top = after
     }
     (move r, move nos)
@@ -136,7 +157,7 @@ priv fn start(log_dir: str, note_dir: str, segment: u64, mut in_note: bool) -> (
     let had_note = std.sys.Fs.exists(note_path)?
     let slip: Option<Slip> = if had_note { read_note(note_path)? } else { .None }
     in_note = false
-    let (r, nos) = read_log(log_dir, if slip is .Some(s) { s.synced } else { Place { seg: 0, bytes: 0, mark: 0 } })?
+    let (r, nos) = read_log(log_dir, if slip is .Some(s) { s.synced } else { Place { seg: 0, bytes: 0, mark: 0 } }, segment / 64)?
     let at = r.at
     let room: u64 = 0
     let segs = r.segs.clone()

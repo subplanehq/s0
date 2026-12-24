@@ -183,7 +183,7 @@ priv fn Replay.apply(mut r: Replay, move rec: Rec) -> bool {
     true
 }
 
-pub fn Replay.segment(mut r: Replay, bytes: [u8], t: Top, next: Option<Top>) -> bool {
+pub fn Replay.begin(mut r: Replay, t: Top) {
     let h = t.head
     r.old = t.ver != MAGIC[7]
     if r.segs.is_empty() {
@@ -194,21 +194,30 @@ pub fn Replay.segment(mut r: Replay, bytes: [u8], t: Top, next: Option<Top>) -> 
         if r.want.seg < h.no { r.reached = true }
     }
     r.segs.push(Seg { no: h.no, prev: h.prev.index })
-    let at = Place { seg: h.no, bytes: t.body, mark: t.mark }
+    r.at = Place { seg: h.no, bytes: t.body, mark: t.mark }
+}
+
+pub enum Step {
+    /// Go on with at least this many bytes from `r.at`.
+    More { bytes: u64 }
+    Over { whole: bool }
+}
+
+/// `bytes` are those of the segment after `first`. All that can be read of it are `size`.
+pub fn Replay.follow(mut r: Replay, bytes: [u8], first: u64, size: u64, t: Top, next: Option<Top>) -> Step {
     loop {
-        r.at = at
-        if at == r.want { r.reached = true }
-        if next is .Some(n) && n.head.before == at { return true }
-        let .Some((rec, end, crc)) = get_rec(bytes, at.bytes, at.mark, t.ver) else { break }
+        if r.at == r.want { r.reached = true }
+        if next is .Some(n) && n.head.before == r.at { return .Over { whole: true } }
+        let i = r.at.bytes - first
+        let need = frame_len(bytes[i..])
+        if bytes.len() - i < need && need <= size - r.at.bytes { return .More { bytes: need } }
+        let .Some((rec, end, crc)) = get_rec(bytes, i, r.at.mark, t.ver) else { break }
         if !r.apply(move rec) { break }
-        at = Place { seg: h.no, bytes: end, mark: crc }
+        r.at = Place { seg: r.at.seg, bytes: first + end, mark: crc }
     }
-    if next.is_some() {
-        r.damaged = true
-        return false
-    }
+    if next.is_some() { r.damaged = true }
     // Whatever follows was never confirmed, or is left from the file's last use. New records overwrite it.
-    true
+    .Over { whole: next.is_none() }
 }
 
 pub struct Opening {

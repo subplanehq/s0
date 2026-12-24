@@ -22,7 +22,7 @@ pub struct Loaded {
 }
 
 priv fn nothing(no: u64, stuck: bool) -> Loaded {
-    Loaded { head: SegHead { no, free: true, moved: false }, listed: false, entries: [], end: 0, batch: 0, holes: if stuck { 1 } else { 0 }, from: 0, again: std.bytes.Bytes.new(), stuck, sure: false }
+    Loaded { head: SegHead { no, free: true, moved: false }, listed: false, entries: [], end: base.BLOCK / UNIT, batch: 0, holes: if stuck { 1 } else { 0 }, from: base.BLOCK / UNIT, again: std.bytes.Bytes.new(), stuck, sure: false }
 }
 
 /// Read again until two reads agree, because one wrong read must not make a good segment look empty.
@@ -67,76 +67,114 @@ priv fn load_once(site: Site, log: std.os.Fd, g: u64) -> Loaded needs { std.sys.
             return Loaded { head: h, listed: true, entries: es.clone(), end: site.units(), batch: 0, holes, from: 0, again: std.bytes.Bytes.new(), stuck: false, sure: false }
         }
     }
-    let whole = (try get_at(log, at, site.segment)).ok()
-    let unread = whole.is_none()
-    let b = whole ?? read_some(log, at, site.segment)
-    let out = scan(site, g, h, b.view_of())
+    let s = Scan { out: nothing(0, false), no: h.no, key, units: site.units(), torn: [], gaps: [], late: 0, i: base.BLOCK / UNIT, lost: .None }
+    let piece = std.num.max(site.segment / 128, base.BLOCK * 2)
+    let b = std.bytes.Bytes.with_capacity(piece * 2)
+    let c = std.bytes.Bytes.with_capacity(piece)
+    let unread = false
+    let sure = !stuck
+    let from: u64 = 0
+    while from < site.segment {
+        let had = b.len()
+        let n = std.num.min(piece, site.segment - from)
+        if (try add_at(log, at + from, n, mut b)).ok().is_none() {
+            unread = true
+            b.resize(had, 0)
+            b.push_bytes(read_some(log, at + from, n).view_of())
+        }
+        c.clear()
+        sure = sure && (try add_at(log, at + from, n, mut c)).ok().is_some() && b.view_of()[had..] == c.view_of()
+        if from == 0 { sure = sure && b.view_of()[0..base.BLOCK * 2] == front.view_of(); b.consume(base.BLOCK) }
+        from += n
+        if from == site.segment { sure = sure && c.view_of()[n - base.BLOCK..] == back.view_of() }
+        let first = from / UNIT - b.len() / UNIT
+        s.take(b.view_of(), first, from < site.segment)
+        b.consume(std.num.min((s.i - first) * UNIT, b.len()))
+    }
+    let out = s.end()
+    out.head = h
     out.holes += holes
     out.stuck = unread
-    out.sure = !stuck && !unread && b.view_of()[0..base.BLOCK * 2] == front.view_of() && b.view_of()[site.segment - base.BLOCK..] == back.view_of() && reads_same(log, at, b.view_of())
+    out.sure = sure && !unread
     out
 }
 
-priv const PIECE: u64 = 65536
-priv fn reads_same(log: std.os.Fd, at: u64, was: [u8]) -> bool needs { std.sys.Fs } {
-    let b = std.bytes.Bytes.with_capacity(PIECE)
-    let i: u64 = 0
-    while i < was.len() {
-        b.clear()
-        let n = (try std.sys.Fs.read_at(log, at + i, std.num.min(PIECE, was.len() - i), mut b)).ok() ?? 0
-        if n == 0 { return blank(was[i..]) }
-        if b.view_of() != was[i..i + n] { return false }
-        i += n
-    }
-    true
+/// Takes a segment without a list piece by piece, and keeps the bytes of its last batch.
+struct Scan {
+    out: Loaded
+    no: u64
+    key: u64
+    units: u64
+    torn: Vec<(Entry, u32)>
+    gaps: Vec<(u64, u64, u32)>
+    /// Where the last batch begins in the entries.
+    late: u64
+    i: u64
+    lost: Option<u64>
 }
 
-priv fn scan(site: Site, g: u64, h: SegHead, b: [u8]) -> Loaded {
+/// Everything up to the unit `to` is kept. `b` begins at the unit `first`.
+fn Scan.pass(mut s: Scan, b: [u8], first: u64, to: u64) {
+    s.out.again.resize((s.i - s.out.from) * UNIT, 0)
+    s.out.again.push_bytes(b[(s.i - first) * UNIT..std.num.min((to - first) * UNIT, b.len())])
+    s.i = to
+}
+
+/// `b` begins at the unit `first`. If there is `more`, it waits for the rest of a record that `b` only begins.
+fn Scan.take(mut s: Scan, b: [u8], first: u64, more: bool) {
     let block = base.BLOCK / UNIT
-    let out = Loaded { head: h, listed: false, entries: [], end: block, batch: 0, holes: 0, from: block, again: std.bytes.Bytes.new(), stuck: false, sure: false }
-    let torn: Vec<(Entry, u32)> = []
-    let gaps: Vec<(u64, u64, u32)> = []
-    // Where the last batch begins in `entries`.
-    let late: u64 = 0
-    let i = block
-    let lost: Option<u64> = .None
-    while i < site.units() {
-        let from = b[i * UNIT..]
-        let .Some(r) = get_rec(from, h.no, i.to_u32(), site.mark(g)) else {
-            if i % block != 0 && lost.is_none() && blank(from[0..UNIT]) { i = up(i, block) } else { lost = .Some(lost ?? i); i += 1 }
+    let end = first + b.len() / UNIT
+    while s.i < end {
+        let i = s.i
+        let from = b[(i - first) * UNIT..]
+        if more && from.len() < rec_claim(from, s.no, i.to_u32(), s.key) { return }
+        let .Some(r) = get_rec(from, s.no, i.to_u32(), s.key) else {
+            if i % block != 0 && s.lost.is_none() && blank(from[0..UNIT]) { s.pass(b, first, up(i, block)) } else { s.lost = .Some(s.lost ?? i); s.i += 1 }
             continue
         }
-        if r.batch > out.batch { out.batch = r.batch; out.from = lost ?? i; late = out.entries.len() }
-        if lost is .Some(at) { gaps.push((at, i, r.batch)); lost = .None }
+        if r.batch > s.out.batch {
+            s.out.batch = r.batch
+            s.late = s.out.entries.len()
+            if s.torn.is_empty() {
+                let at = (s.lost ?? i) / block * block
+                s.out.again.consume(std.num.min((at - s.out.from) * UNIT, s.out.again.len()))
+                s.out.from = at
+            }
+        }
+        if s.lost is .Some(at) { s.gaps.push((at, i, r.batch)); s.lost = .None }
         let units = rec_units(r)
         if r.kind is .Freed {
-            for d in get_dead(rec_head(from, r)) { out.entries.push(Entry { id: d.id, order: d.no, ext: d.place, at: i.to_u32(), units: units.to_u32(), len: 0, kind: .Freed, shard: 0 }) }
+            for d in get_dead(rec_head(from, r)) { s.out.entries.push(Entry { id: d.id, order: d.no, ext: d.place, at: i.to_u32(), units: units.to_u32(), len: 0, kind: .Freed, shard: 0 }) }
         } else {
             let e = Entry { id: NO_BLOB, order: r.order, ext: r.ext, at: i.to_u32(), units: units.to_u32(), len: r.len, kind: r.kind, shard: r.shard }
             let good = false
             if r.kind is .Lost {
                 if get_dead(rec_head(from, r)).get_view(0) is .Some(d) { e.id = d.id; good = true }
-            } else if unpack_head(rec_head(from, r)) is .Some(s) { e.id = s.blob.id; good = true }
-            if good { out.entries.push(e) } else { torn.push((e, r.batch)) }
+            } else if unpack_head(rec_head(from, r)) is .Some(h) { e.id = h.blob.id; good = true }
+            if good { s.out.entries.push(e) } else { s.torn.push((e, r.batch)) }
         }
-        i += units
-        out.end = std.num.min(up(i, base.BLOCK / UNIT), site.units())
+        s.pass(b, first, i + units)
+        s.out.end = std.num.min(up(i + units, block), s.units)
     }
-    // A record before the last batch was synced, so it is damaged and not torn, and whoever reads it will notice. One in
-    // the last batch was never confirmed. Empty records take its place, or it would look damaged later.
-    let last = out.entries.slice(late, out.entries.len())
-    out.entries.truncate(late)
-    for e in last { if (e.kind is .Small) && !is_whole(b, e, h.no, site.mark(g)) { torn.push((e, out.batch)) } else { out.entries.push(e) } }
-    for (e, n) in torn { if n < out.batch { out.holes += 1 }; out.from = std.num.min(out.from, e.at.to_u64()) }
-    out.from = out.from / block * block
-    out.again.push_bytes(b[out.from * UNIT..out.end * UNIT])
-    for (e, n) in torn { blot(mut out.again, out.from, h.no, site.mark(g), e.at.to_u64(), std.num.min(e.at.to_u64() + e.units.to_u64(), out.end), n) }
-    for (at, to, n) in gaps { if n < out.batch { out.holes += 1 } else { blot(mut out.again, out.from, h.no, site.mark(g), at, to, n) } }
+}
+
+/// A record before the last batch was synced, so it is damaged and not torn, and whoever reads it will notice. One in
+/// the last batch was never confirmed. Empty records take its place, or it would look damaged later.
+fn Scan.end(move s: Scan) -> Loaded {
+    let out = move s.out
+    out.again.resize((out.end - out.from) * UNIT, 0)
+    let last = out.entries.slice(s.late, out.entries.len())
+    out.entries.truncate(s.late)
+    for e in last { if (e.kind is .Small) && !is_whole(out.again.view_of()[(e.at.to_u64() - out.from) * UNIT..], e, s.no, s.key) { s.torn.push((e, out.batch)) } else { out.entries.push(e) } }
+    for (e, n) in s.torn {
+        if n < out.batch { out.holes += 1 }
+        blot(mut out.again, out.from, s.no, s.key, e.at.to_u64(), std.num.min(e.at.to_u64() + e.units.to_u64(), out.end), n)
+    }
+    for (at, to, n) in s.gaps { if n < out.batch { out.holes += 1 } else { blot(mut out.again, out.from, s.no, s.key, at, to, n) } }
     out
 }
 
-priv fn is_whole(b: [u8], e: Entry, no: u64, key: u64) -> bool {
-    let from = b[e.at.to_u64() * UNIT..]
+priv fn is_whole(from: [u8], e: Entry, no: u64, key: u64) -> bool {
     let .Some(r) = get_rec(from, no, e.at, key) else { return false }
     if unpack_head(rec_head(from, r)) is .Some(s) && rec_data(from, r) is .Some(d) { sums_match(s.own, 0, d) } else { false }
 }
