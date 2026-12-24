@@ -14,6 +14,7 @@ priv fn lead(mut a: Control, term: u64) {
     a.settled = []
     a.news = []
     a.gone = []
+    a.rested = []
     a.planned = .None
     a.plan_due = 0
     a.voters_due = 0
@@ -82,7 +83,7 @@ priv fn step(mut a: Control, mut out: base.Out) {
     let ops = guests(mut a, mut out)
     if ops.is_empty() { ops = health(mut a) }
     if ops.is_empty() { ops = progress(mut a) }
-    if ops.is_empty() { ops = finish(a) }
+    if ops.is_empty() { ops = finish(mut a) }
     if ops.is_empty() { ops = voters(mut a, mut out) }
     if ops.is_empty() { ops = layout(mut a) }
     if ops.is_empty() { ops = promise(a) }
@@ -302,8 +303,8 @@ priv fn in_use(c: base.Cluster) -> Set<u32> {
 }
 
 /// Jobs that are done: machines and disks that nothing refers to any more.
-priv fn finish(a: Control) -> Vec<base.ClusterOp> {
-    let c = a.state
+priv fn finish(mut a: Control) -> Vec<base.ClusterOp> {
+    let c = a.state.clone()
     let ops: Vec<base.ClusterOp> = []
     let used = in_use(c)
     for j in c.jobs {
@@ -319,10 +320,14 @@ priv fn finish(a: Control) -> Vec<base.ClusterOp> {
             "disk" => if !used.contains(number(j.target)) { ops.push(.DropDisk { id: number(j.target) }); ops.push(.DropJob { id: j.id }) },
             // Nobody goes on with the old cluster. Until then `Gc` frees nothing, and there is one voter.
             "restore" => if !c.nodes.any({ n => if a.seen.get_view(n.id) is .Some(s) { s.have < c.generation << 40 } else { true } }) { ops.push(.DropJob { id: j.id }) },
-            // It has stopped, or it isn't going to.
+            // Until the machine counts as down, only this job tells that it is missing. It goes as well when the machine
+            // is back already, or didn't stop in time.
             "stop" => {
                 let id = number(j.target)
-                if silent(a, id) > 3 * SECOND || a.now.wall > j.total { ops.push(.DropJob { id: j.id }) }
+                let quiet = silent(a, id)
+                if quiet > 3 * SECOND && !a.rested.contains(j.id) { a.rested.push(j.id) }
+                let back = a.rested.contains(j.id) && quiet < 2 * SECOND
+                if back || a.now.wall > j.total || !c.nodes.any({ n => n.id == id && !(n.state is .Down) }) { ops.push(.DropJob { id: j.id }) }
             }
             _ => {}
         }
