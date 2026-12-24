@@ -1,112 +1,69 @@
-/// Routes S3 requests, authorizes them, and moves object data. An `Actor` for `Role.S3`.
-///
-/// One request is one `Op`. It goes through stages, and each stage waits for one kind of mail:
-///
-///     Start ─► Find ─► allowed? ─► Body ─► Step ⟲            small operations: `bucket`, `listing`, `iam`
-///                         ├──────► Upload ─► Commit          object data in, see `put.blood`
-///                         ├──────► Copy ───► Commit          from one object to another, see `copy.blood`
-///                         └──────► Send                      object data out, see `get.blood`
-///
-/// Rules kept here:
-/// - Every request passes `authenticate` and `judge` before anything happens, whatever the operation.
-/// - Before a refusal, the leader confirms that our users and policies are the newest.
-/// - A change is sent again with the same request ID until the leader answers, or for `PATIENCE`. Then the
-///   client gets 503, which never says that nothing happened.
-/// - Nothing of an answer goes out before the leader has confirmed it.
 namespace s3
 
-/// Bytes on their way per request and direction.
 pub const WINDOW: u64 = 1048576
-/// A client may send more in steps of this, the length of a piece from `web` and of one on a disk.
 priv const GRANT: u64 = 262144
-/// How long a request waits for the leader. A failover takes about 4 s at worst.
-priv const PATIENCE: u64 = 20_000_000
-/// After this long without an answer, ask again.
-priv const RESEND: u64 = 1_000_000
-/// The leader ends sessions after about a day, so that forgotten blobs can go. New work moves to a new one well before.
-priv const SESSION_AGE: u64 = 43_200_000_000
-/// How long the blob store may be silent.
-priv const STALLED: u64 = 60_000_000
-/// Spaces of the documents that `auth` reads.
+priv const PATIENCE_US: u64 = 20_000_000
+priv const RESEND_US: u64 = 1_000_000
+priv const SESSION_AGE_US: u64 = 43_200_000_000
+priv const STALLED_US: u64 = 60_000_000
 priv const SPACES: [str; 5] = ["user", "key", "group", "policy", "session"]
 
 @derive(Copy, Eq, Show)
 priv enum Stage { Start, Find, Body, Form, Step, Missing, Call, Confirm, Upload, Copy, Commit, Send, Fresh }
 
-/// One request.
 priv struct Op {
     id: u64
     http: base.Addr
-    /// As it came. Signatures cover this one.
     raw: base.Head
     r: base.S3Req
     at: base.Now
     stage: Stage
-    /// How new the users and policies were that it was judged by.
     docs: u64 = 0
-    /// The gateway session that its blobs and changes belong to.
     session: u64
     tries: u64 = 0
 
-    // The leader's answers to the current round.
     open: u64 = 0
     answers: Vec<Option<base.MetaRsp>> = []
-    // What a small operation has seen so far.
     seen: Vec<base.MetaRsp> = []
-    /// Changes asked for so far, over all rounds.
     changes: u64 = 0
     settings: Option<base.Bucket> = .None
-    /// Condition keys about what the request works on, such as the tags of an existing object.
     extra: Vec<(str, str)> = []
     src: Option<Source> = .None
-    /// What the upload was started with, for parts.
     upload: Option<base.Object> = .None
     judged: bool = false
-    /// Waiting to be told that our documents are the newest.
     refusal: Option<base.Fault> = .None
     sure: bool = false
 
-    // The request body.
     granted: u64 = 0
     got: u64 = 0
     ended: bool = false
     body: Vec<u8> = []
     check: Option<auth.Body> = .None
     form: Option<auth.Form> = .None
-    /// The small body is all here.
     whole: bool = false
 
-    /// A question to another actor, or 0. See `call_out`.
     call: u64 = 0
-    /// The old server was asked for the key.
     fetched: bool = false
 
     up: Up = no_up()
     down: Down = no_down()
-    /// Blob work that must be cancelled if the request ends early.
     blobs: Vec<u64> = []
-    /// Last sign of life from the blob store.
     moved: u64
     started: bool = false
     done: bool = false
 }
 
-/// A question to the leader. `op` 0 means the actor's own. `to` is the machine that owes an answer, or
-/// `NO_NODE` while the question only waits to be sent again.
 priv struct Ask { op: u64, slot: u64, q: base.MetaReq, first: u64, again: u64, stale: bool, to: u32 }
 
-/// The slot of the question how new the documents are. Smaller ones are `SPACES`, and 0 opens a session.
 priv const NEWEST: u64 = 99
 
 priv struct Loading { docs: Vec<base.Doc>, ver: u64, left: u64 }
 
 pub struct S3 {
     pub me: base.Addr
-    /// Set it if buckets may be named in `Host`, as in `bucket.s3.example.com`.
     pub domain: str
     dir: auth.Directory
     ring: crypt.Ring
-    /// Unguessable numbers come from here. See `mix`.
     pool: [u8; 32]
     drawn: u64
     leader: u32
@@ -115,18 +72,13 @@ pub struct S3 {
     opening: bool
     opened_at: u64
     loading: Option<Loading>
-    /// The documents must be at least this new.
     want_docs: u64
     last_id: u64
     ops: Map<u64, Op>
-    /// Uploads that parts came for lately, by bucket, key and ID. They never change once started.
     uploads: Map<str, base.Object>
     asks: Map<u64, Ask>
-    /// Blob work, and the request it belongs to.
     blobs: Map<u64, u64>
-    /// Questions to other actors, and the request they belong to.
     calls: Map<u64, u64>
-    /// The bodies on their way in. Hashing several at once is much cheaper than one after the other.
     md5: coding.Md5Many
     checked_at: u64
     stats_at: u64
@@ -136,7 +88,6 @@ pub struct S3 {
     bytes_out: u64
 }
 
-/// `dir` is `Directory.empty()` in a server: the actor loads the documents itself.
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, ring: move ring, pool: std.crypto.sha256(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
         leader: me.node, voters: [], session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.with_limit(coding.MD5_MANY_LIMIT), checked_at: 0,
@@ -151,7 +102,6 @@ pub fn S3.mix(mut a: S3, random: [u8]) {
     a.pool = std.crypto.sha256(b)
 }
 
-/// 32 bytes nobody can guess.
 priv fn draw(mut a: S3) -> [u8; 32] {
     a.drawn += 1
     std.crypto.hmac_sha256(a.pool, std.bytes.of_str("${a.drawn}"))
@@ -162,15 +112,12 @@ priv fn next_id(mut a: S3) -> u64 {
     a.last_id
 }
 
-// ---- Talking to the leader
-
 priv fn send_ask(mut a: S3, op: u64, slot: u64, move q: base.MetaReq, now: base.Now, mut out: base.Out) {
     let id = next_id(mut a)
     out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: q.clone() })
-    a.asks.insert(id, Ask { op, slot, q: move q, first: now.mono, again: now.mono + RESEND, stale: false, to: a.leader })
+    a.asks.insert(id, Ask { op, slot, q: move q, first: now.mono, again: now.mono + RESEND_US, stale: false, to: a.leader })
 }
 
-/// Starts a round. `resume` goes on once every answer is there.
 priv fn ask(mut a: S3, mut o: Op, stage: Stage, move qs: Vec<base.MetaReq>, now: base.Now, mut out: base.Out) {
     o.stage = stage
     o.open = qs.len()
@@ -185,11 +132,10 @@ priv fn ask(mut a: S3, mut o: Op, stage: Stage, move qs: Vec<base.MetaReq>, now:
 
 priv fn docs_ver(a: S3) -> u64 { if a.dir.fixed() { 0 } else { a.dir.ver } }
 
-/// Ready to serve: there is a session, and the documents are there and new enough.
 priv fn ready(a: S3) -> bool { a.session != 0 && (a.dir.fixed() || a.dir.ver >= a.want_docs) }
 
 priv fn prepare(mut a: S3, now: base.Now, mut out: base.Out) {
-    if (a.session == 0 || now.mono - a.opened_at > SESSION_AGE) && !a.opening {
+    if (a.session == 0 || now.mono - a.opened_at > SESSION_AGE_US) && !a.opening {
         a.opening = true
         send_ask(mut a, 0, 0, .OpenSession { node: a.me.node, lane: a.me.lane }, now, mut out)
     }
@@ -199,12 +145,10 @@ priv fn prepare(mut a: S3, now: base.Now, mut out: base.Out) {
     }
 }
 
-/// An answer to one of the actor's own questions.
 priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: base.Out) {
     if slot == 0 {
         a.opening = false
         if rsp is .Session { n } {
-            // Running requests keep the one they started with.
             a.session = n
             a.opened_at = now.mono
         }
@@ -213,7 +157,6 @@ priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: bas
     } else if std.mem.replace(mut a.loading, .None) is .Some(l0) {
         let l = l0.clone()
         if rsp is .Docs { docs, ver } {
-            // A key that can't be read lets nobody in. The others still work.
             let (all, _) = open_docs(a, docs)
             for d in all { l.docs.push(d.clone()) }
             if ver < l.ver { l.ver = ver }
@@ -225,7 +168,6 @@ priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: bas
     if ready(a) { wake(mut a, now, mut out) }
 }
 
-/// Goes on with everything that waited for a session or for newer documents.
 priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
     let start: Vec<u64> = []
     for id in a.ops.keys_view() { if a.ops.get_view(id) is .Some(o) && o.stage == Stage.Start { start.push(id) } }
@@ -239,7 +181,6 @@ priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
     for id in stale {
         let .Some(k) = a.asks.remove(id) else { continue }
         let .Some(o) = a.ops.remove(k.op) else { continue }
-        // Users or policies changed since this request was allowed, so it is judged again.
         let again: Result<(), base.Fault> = try {
             authenticate(a, mut o)?
             if o.judged { judge(a, o)? }
@@ -252,7 +193,6 @@ priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
     }
 }
 
-/// The version of the documents the caller was judged by goes along, so that the leader can object.
 priv fn with_docs(q: base.MetaReq, ver: u64) -> base.MetaReq {
     match q {
         .Commit { req, change, .. } => .Commit { req, docs: ver, change: change.clone() },
@@ -268,8 +208,6 @@ priv fn word(d: [u8], at: u64) -> u64 {
     n
 }
 
-/// The same client request gives the same number again, so that a retry takes effect once.
-/// `n` tells the changes of one request apart.
 priv fn client_of(o: Op, n: u64) -> (u64, u64) {
     let .Some(id) = o.raw.header("amz-sdk-invocation-id") else { return (0, 0) }
     if o.r.who.access.is_empty() || id.is_empty() { return (0, 0) }
@@ -283,14 +221,12 @@ priv fn client_of(o: Op, n: u64) -> (u64, u64) {
     (word(h, 0), word(h, 8))
 }
 
-/// Documents of these spaces hold secrets, so they are stored encrypted if the server has a key.
 priv fn seal_doc(mut a: S3, c: base.Change) -> base.Change {
     let .PutDoc { space, name, body, if_ver } = c else { return c.clone() }
     if !listed(" key session setting ", space) { return c.clone() }
     .PutDoc { space: space.clone(), name: name.clone(), body: crypt.seal_doc(a.ring, space, name, body, draw(mut a)), if_ver }
 }
 
-/// The documents as they were before `seal_doc`, and why some can't be read.
 priv fn open_docs(a: S3, docs: Vec<base.Doc>) -> (Vec<base.Doc>, Option<base.Fault>) {
     let out: Vec<base.Doc> = []
     let bad: Option<base.Fault> = .None
@@ -307,7 +243,6 @@ priv fn open_docs(a: S3, docs: Vec<base.Doc>) -> (Vec<base.Doc>, Option<base.Fau
     (out, bad)
 }
 
-/// Wraps a change so that it takes effect at most once.
 priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     o.changes += 1
     let seq = next_id(mut a)
@@ -317,7 +252,6 @@ priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     .Commit { req: base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }, docs: o.docs, change: move change }
 }
 
-/// `true` if the question was asked again or waits, so there is nothing to hand on.
 priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut out: base.Out) -> bool {
     let .Some(k) = a.asks.remove(id) else { return true }
     let wait: u64 = 50_000
@@ -326,12 +260,11 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
             if from == a.leader {
                 // Hints may be old. Those of two former leaders can point at each other for ever, so a question
                 // that has been round for a while asks every voter in turn.
-                if hint != base.NO_NODE && hint != from && now.mono - k.first < RESEND {
+                if hint != base.NO_NODE && hint != from && now.mono - k.first < RESEND_US {
                     a.leader = hint
                     wait = 0
                 } else { a.leader = next_voter(a) }
             } else { wait = 0 }
-            // Two machines may point at each other for a moment.
             if now.mono - k.first > 100_000 { wait = 50_000 }
         }
         .Unknown | .Busy => {}
@@ -358,7 +291,7 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
     }
     if wait == 0 { out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: k.q.clone() }) }
     k.to = if wait == 0 { a.leader } else { base.NO_NODE }
-    k.again = now.mono + (if wait == 0 { RESEND } else { wait })
+    k.again = now.mono + (if wait == 0 { RESEND_US } else { wait })
     a.asks.insert(id, move k)
     prepare(mut a, now, mut out)
     true
@@ -396,9 +329,6 @@ priv fn on_answer(mut a: S3, id: u64, from: u32, rsp: base.MetaRsp, now: base.No
     keep(mut a, move o, mut out)
 }
 
-// ---- The life of a request
-
-/// Puts a request back, or cleans up after it.
 priv fn keep(mut a: S3, move o: Op, mut out: base.Out) {
     if !o.done {
         a.ops.insert(o.id, move o)
@@ -409,7 +339,6 @@ priv fn keep(mut a: S3, move o: Op, mut out: base.Out) {
     drop_blobs(mut a, mut o, mut out)
 }
 
-/// Gives up all blob work of a request.
 priv fn drop_blobs(mut a: S3, mut o: Op, mut out: base.Out) {
     for b in std.mem.take(mut o.blobs) {
         if a.blobs.remove(b).is_some() { out.send(blob_actor(a), b, .Upload, .BlobReq { r: .Cancel }) }
@@ -423,7 +352,6 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, h: base.Head, now: base.Now,
     let o = Op { id, http, raw: h.clone(), r: move blank, at: now, stage: .Start, session: 0, moved: now.mono, ended: h.length == .Some(0) }
     match route(h, a.domain) {
         .Err(f) => {
-            // Strangers don't learn what is supported. Users that this machine hasn't heard of yet get the wrong reason once.
             o.sure = true
             let known: Result<base.Identity, base.Fault> = if ready(a) { auth.authenticate(a.dir, h, now) } else { .Ok(base.Identity.nobody()) }
             let why = f.clone()
@@ -448,7 +376,6 @@ priv fn begin(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
 
 priv fn authenticate(a: S3, mut o: Op) fails { base.Fault } {
     o.docs = docs_ver(a)
-    // As of its arrival: an upload may take longer than its signature is good for.
     let who = if is_api(o.r.op) { auth.authenticate_body(a.dir, o.raw, o.body, o.at) }
         else if o.form is .Some(f) {
             let again = f.clone()
@@ -457,9 +384,7 @@ priv fn authenticate(a: S3, mut o: Op) fails { base.Fault } {
     match who { .Ok(w) => { o.r.who = w.clone() }, .Err(f) => fail f.clone() }
 }
 
-/// The one place that decides whether a request may go on. It looks at all that is known so far.
 priv fn judge(a: S3, o: Op) fails { base.Fault } {
-    // As of its arrival, like the signature.
     if !auth.permit(a.dir, o.r, o.settings, o.extra, o.at) { fail refuse("AccessDenied", "Access Denied") }
     owned_by(o, o.settings, "x-amz-expected-bucket-owner")?
     if o.src is .Some(s) && s.settings.is_some() {
@@ -472,7 +397,6 @@ priv fn owned_by(o: Op, settings: Option<base.Bucket>, name: str) fails { base.F
     if settings is .Some(b) && o.r.head.header(name) is .Some(owner) && owner != b.owner { fail refuse("AccessDenied", "The bucket has another owner") }
 }
 
-/// Only who may list a key is told that it is missing. Others can't tell it from a secret.
 priv fn may_list(a: S3, o: Op, name: str, key: Vec<u8>, settings: Option<base.Bucket>) -> bool {
     let q = base.S3Req { op: .ListObjects, bucket: name.clone(), key: [], vid: .None, args: [("prefix", std.text.from_utf8_lossy(key))], head: o.r.head.clone(), who: o.r.who.clone(), token: "" }
     auth.permit(a.dir, q, settings, [], o.at)
@@ -517,7 +441,6 @@ priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { ba
     }
 }
 
-/// Asks for all that `judge` needs to know, and for what the operation works on.
 priv fn find(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
     let qs: Vec<base.MetaReq> = []
     if about_object(o.r.op) { qs.push(look(o)) } else { qs.push(.GetBucket { name: o.r.bucket.clone() }) }
@@ -532,14 +455,12 @@ priv fn find(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
     ask(mut a, mut o, .Find, move qs, now, mut out)
 }
 
-/// Operations that permission may depend on the tags of the object for.
 priv fn about_object(op: base.S3Op) -> bool {
     op is .GetObject | .HeadObject | .GetObjectAttributes | .GetObjectTagging | .PutObjectTagging | .DeleteObjectTagging
 }
 
 priv fn upload_name(o: Op) -> str { "${o.r.bucket}/${std.enc.hex_str(o.r.key)}/${o.r.arg("uploadId") ?? ""}" }
 
-/// Remembers the upload that answer `at` tells of, unless it was known before.
 priv fn take_upload(mut a: S3, mut o: Op, all: Vec<base.MetaRsp>, at: u64) fails { base.Fault } {
     if o.upload.is_some() { return }
     let .Upload { obj, .. } = all[at] else { fail fault_of(all[at]) }
@@ -559,7 +480,6 @@ priv fn is_true(h: base.Head, name: str) -> bool { std.text.ascii_lower_str(h.he
 
 priv fn look(o: Op) -> base.MetaReq { .Lookup { bucket: o.r.bucket.clone(), key: o.r.key.clone(), vid: o.r.vid.clone(), docs: o.docs } }
 
-/// The request passed `judge`. Reads go on in `send_object`.
 priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
     match o.r.op {
         .PutObject | .UploadPart => start_upload(mut a, mut o, mut out)?,
@@ -586,19 +506,16 @@ priv fn too_big(op: base.S3Op) -> base.Fault {
     if op is .DeleteObjects | .CompleteMultipartUpload { refuse("MalformedXML", "The document is too long") } else { refuse("EntityTooLarge", "The document is too long") }
 }
 
-/// Lets the client send more, as long as no more than `WINDOW` is on its way or waiting here.
 priv fn take_more(mut o: Op, waiting: u64, mut out: base.Out) {
     if o.ended { return }
     let busy = o.granted - o.got + waiting
     if busy >= WINDOW { return }
-    // Whole pieces, so that they go through to the disks without being cut and joined.
     let n = (WINDOW - busy) / GRANT * GRANT
     if n == 0 { return }
     o.granted += n
     out.reply(o.http, o.id, .HttpAct { a: .Take { bytes: n } })
 }
 
-/// The MD5 the client claims for the body.
 priv fn claimed_md5(h: base.Head) -> Option<Vec<u8>> fails { base.Fault } {
     let .Some(t) = h.header("content-md5") else { return .None }
     let v = std.enc.base64_decode_vec(std.bytes.of_str(t), .Standard) ?? []
@@ -629,7 +546,6 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
     }
 }
 
-/// Adds the clean bytes to `o.body`.
 priv fn feed(mut o: Op, move data: Vec<u8>) fails { base.Fault } {
     if o.form.is_some() {
         let .Some(f0) = std.mem.replace(mut o.form, .None) else { return }
@@ -673,9 +589,7 @@ priv fn finish_check(mut o: Op) -> Vec<base.Sum> fails { base.Fault } {
     c.finish()?
 }
 
-/// Runs a small operation until it needs the leader or has its answer.
 priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    // A command waits until the leader says that the operator's permissions are the newest.
     if o.r.op is .Admin { return ask(mut a, mut o, .Confirm, [base.MetaReq.GetDoc { space: "key", name: "" }], now, mut out) }
     if blocked_by_default(a, o) is .Some(d) { return reply(mut a, mut o, base.Answer { status: 200, headers: [("content-type", "application/xml")], body: d.clone() }, mut out) }
     let s = match o.r.op {
@@ -710,8 +624,6 @@ priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
     }
 }
 
-/// Completing an upload with a customer's key needs the key only if the upload has checksums, as in S3.
-/// Nothing is read or written with it, but a wrong one is refused.
 priv fn check_key(mut a: S3, o: Op, upload: base.Object) fails { base.Fault } {
     customer_key_allowed(a, o, upload.crypt)?
     let given = o.r.head.header("x-amz-server-side-encryption-customer-key").is_some()
@@ -722,14 +634,12 @@ priv fn check_key(mut a: S3, o: Op, upload: base.Object) fails { base.Fault } {
     let _ = crypt.begin_part(a.ring, upload.crypt, o.r.head, 1, draw(mut a))?
 }
 
-/// Blocking customers' keys on a bucket also stops the uploads that were started with one before.
 priv fn customer_key_allowed(a: S3, o: Op, envelope: Vec<u8>) fails { base.Fault } {
     if !uses_customer_key(envelope) { return }
     let .Some(b) = o.settings else { fail base.s3("InternalError") }
     if !crypt.customer_allowed(a.ring, b)? { fail refuse("AccessDenied", "This bucket doesn't allow encryption with customer keys.") }
 }
 
-/// What a bucket without an encryption setting says about it, if the operator blocks customers' keys. `None` if that is nothing.
 priv fn blocked_by_default(a: S3, o: Op) -> Option<Vec<u8>> {
     if !(o.r.op is .GetBucketSetting) || !a.ring.customer_opt_in || bucket.setting_of(o.r) != .Some("encryption") { return .None }
     let .Some(b) = o.settings else { return .None }
@@ -755,7 +665,6 @@ priv fn uses_customer_key(envelope: Vec<u8>) -> bool {
     false
 }
 
-/// A round of answers from the leader is complete.
 priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now, mut out: base.Out) fails { base.Fault } {
     match o.stage {
         .Find => {
@@ -766,7 +675,6 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
                 judge(a, o)?
                 o.judged = true
                 if obj.deleted && o.r.vid.is_none() && !may_list(a, o, o.r.bucket, o.r.key, o.settings) { fail refuse("AccessDenied", "Access Denied") }
-                // The attributes tell the checksum and the sizes, so they need the customer's key too.
                 if (o.r.op is .GetObjectAttributes) && !obj.deleted { let _ = crypt.open(a.ring, obj.crypt, o.r.head, obj.size, 0, 0)? }
                 return if o.r.op is .GetObject | .HeadObject { send_object(mut a, mut o, obj, latest, now, mut out)? } else { allowed(mut a, mut o, now, mut out)? }
             }
@@ -784,7 +692,6 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
                 return allowed(mut a, mut o, now, mut out)?
             }
             let fault = fault_of(all[0])
-            // Whoever may not read the key isn't told that it is missing.
             if fault.code() == "NoSuchKey" || fault.code() == "NoSuchVersion" {
                 o.refusal = .Some(fault)
                 return ask(mut a, mut o, .Missing, [base.MetaReq.GetBucket { name: o.r.bucket.clone() }], now, mut out)
@@ -796,7 +703,6 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
             let list = may_list(a, o, o.r.bucket, o.r.key, o.settings)
             let read: Result<(), base.Fault> = try { judge(a, o)? }
             if read is .Err(f) {
-                // Whoever may list the key could see there that it is missing.
                 if !list || f.code() != "AccessDenied" { fail f.clone() }
                 fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey")
             }
@@ -853,15 +759,11 @@ priv fn deleted(mut a: S3, mut o: Op, vid: str, obj: Option<base.Object>, mut ou
     reply(mut a, mut o, base.Answer { status: 204, headers: move h, body: [] }, mut out)
 }
 
-// ---- Answers
-
-/// Reports a refusal, or anything that has to do with users and operators.
 priv fn audit(a: S3, o: Op, status: u32, mut out: base.Out) {
     let action = if is_api(o.r.op) { o.r.arg("Action") ?? "Iam" } else { op_name(o.r.op) }
     out.send(base.at(a.me.node, .Observe), 0, .Background, .Audit { at_ms: o.at.wall, who: o.r.who.user.clone(), action, resource: o.raw.path.clone(), status, peer: o.raw.peer.clone() })
 }
 
-/// Sends a whole small answer. The request is over.
 priv fn reply(mut a: S3, mut o: Op, x: base.Answer, mut out: base.Out) {
     if is_api(o.r.op) || (o.r.op is .Admin) { audit(a, o, x.status, mut out) }
     let body: Vec<u8> = if o.raw.method == "HEAD" { [] } else { x.body.clone() }
@@ -871,7 +773,6 @@ priv fn reply(mut a: S3, mut o: Op, x: base.Answer, mut out: base.Out) {
     o.done = true
 }
 
-/// Adds what every answer carries.
 priv fn all_headers(o: Op, h: Vec<(str, str)>) -> Vec<(str, str)> {
     let all = h.clone()
     all.push(("x-amz-request-id", o.r.token.clone()))
@@ -881,12 +782,10 @@ priv fn all_headers(o: Op, h: Vec<(str, str)>) -> Vec<(str, str)> {
     all
 }
 
-/// Refusals that newer users or policies could change.
 priv fn about_access(code: str) -> bool {
     listed(" AccessDenied InvalidAccessKeyId SignatureDoesNotMatch ExpiredToken InvalidToken ", code)
 }
 
-/// Ends a request that failed. After the answer began, only cutting the connection tells the client.
 priv fn refuse_op(mut a: S3, mut o: Op, f: base.Fault, now: base.Now, mut out: base.Out) {
     if o.done { return }
     a.errors += 1
@@ -941,7 +840,6 @@ priv fn on_blob(mut a: S3, id: u64, move r: base.BlobRsp, now: base.Now, mut out
             .Data { data, last } => on_data(mut a, mut o, id, move data, last, now, mut out)?,
             .Freed => {}
             .Failed { fault } => {
-                // The blob was replaced or moved after the lookup. The key knows where the data is now.
                 if (fault is .Gone) && !o.started && (o.stage == Stage.Send || o.stage == Stage.Copy) && o.tries < 3 {
                     o.tries += 1
                     drop_blobs(mut a, mut o, mut out)
@@ -957,14 +855,13 @@ priv fn on_blob(mut a: S3, id: u64, move r: base.BlobRsp, now: base.Now, mut out
     keep(mut a, move o, mut out)
 }
 
-/// Asks again, gives up what waited too long, and reports.
 priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
     let late: Vec<u64> = []
-    for id in a.asks.keys_view() { if a.asks.get_view(id) is .Some(k) && (now.mono >= k.again || now.mono - k.first > PATIENCE) { late.push(id) } }
+    for id in a.asks.keys_view() { if a.asks.get_view(id) is .Some(k) && (now.mono >= k.again || now.mono - k.first > PATIENCE_US) { late.push(id) } }
     for id in late {
         let .Some(k) = a.asks.remove(id) else { continue }
         if k.op != 0 && !a.ops.contains(k.op) { continue }
-        if k.op != 0 && now.mono - k.first > PATIENCE {
+        if k.op != 0 && now.mono - k.first > PATIENCE_US {
             let .Some(o) = a.ops.remove(k.op) else { continue }
             o.sure = true
             refuse_op(mut a, mut o, .Unknown, now, mut out)
@@ -972,22 +869,22 @@ priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
             continue
         }
         if k.stale {
-            k.again = now.mono + RESEND
+            k.again = now.mono + RESEND_US
         } else {
             // Silence may mean that the leader is gone. Who only waited here has asked nobody, and moving on
             // for that too would skip voters, always the same ones.
             if k.to == a.leader { a.leader = next_voter(a) }
             k.to = a.leader
             out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: k.q.clone() })
-            k.again = now.mono + RESEND
+            k.again = now.mono + RESEND_US
         }
         a.asks.insert(id, move k)
     }
     let stuck: Vec<u64> = []
     for id in a.ops.keys_view() {
         if a.ops.get_view(id) is .Some(o) {
-            if o.stage == Stage.Start && now.mono - o.at.mono > PATIENCE { stuck.push(id) }
-            if now.mono - o.moved > STALLED && waits_for_blob(o) { stuck.push(id) }
+            if o.stage == Stage.Start && now.mono - o.at.mono > PATIENCE_US { stuck.push(id) }
+            if now.mono - o.moved > STALLED_US && waits_for_blob(o) { stuck.push(id) }
         }
     }
     for id in stuck {
@@ -1027,7 +924,7 @@ impl base.Actor for S3 {
         sweep(mut a, now, mut out)
         // The leader itself refuses reads and writes of objects by old users. Bucket settings it hands out
         // without asking, so nobody may stay old for long.
-        if !a.dir.fixed() && a.loading.is_none() && now.mono - a.checked_at >= RESEND {
+        if !a.dir.fixed() && a.loading.is_none() && now.mono - a.checked_at >= RESEND_US {
             a.checked_at = now.mono
             send_ask(mut a, 0, NEWEST, .GetDoc { space: "key", name: "" }, now, mut out)
         }

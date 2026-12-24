@@ -1,11 +1,7 @@
-/// Pure rules: how far a blob is from being lost, and how to get the right bytes out of what the disks gave.
 namespace repair
 
-/// Bytes of every shard that are worked on at a time. A multiple of `blob.WIDE`.
 pub const STRETCH: u64 = 262144
 
-/// How many more machines can go before a blob can't be read, if the machines in `nodes` hold one shard
-/// each time they are listed. `None` if too few shards are left already.
 pub fn margin(need: u64, nodes: [u32]) -> Option<u32>
     requires need > 0
     ensures { r => r.is_some() == (nodes.len() >= need) }
@@ -28,22 +24,18 @@ pub fn margin(need: u64, nodes: [u32]) -> Option<u32>
     .Some(m)
 }
 
-/// Whether a reference makes sense. It came from a disk or from another machine.
 pub fn sane(b: base.BlobRef) -> bool {
     let copies = if b.code is .Copies { n } { n >= 1 && n <= 64 } else { true }
     copies && b.len <= base.BLOB_MAX && b.unit % 16384 == 0
 }
 
-/// How many shards a blob should have. A group of copies can have grown since the blob was written, and
-/// then the blob gets more copies too. `None` if the blob doesn't fit the group at all.
+/// A group of copies can have grown since the blob was written, and then the blob gets more copies too.
 pub fn shards_of(b: base.BlobRef, g: base.Group) -> Option<u64> {
     let same = if b.code is .Copies { .. } { g.code is .Copies { .. } } else { b.code == g.code }
     if same && g.disks.len() == g.code.total() && g.from.len() == g.disks.len() { .Some(g.disks.len()) } else { .None }
 }
 
-/// All data shards of one stretch, from what the disks gave for it, checked against `all`. `have` holds
-/// shard numbers and bytes `off` and on, all of the same length. A shard that is wrong is worked around if
-/// the others are enough, even if its own checksums fit.
+/// A wrong shard is worked around if the others are enough, even if its own checksums fit.
 pub fn solve(b: base.BlobRef, off: u64, have: Vec<(u8, Vec<u8>)>, all: [u32]) -> Option<Vec<Vec<u8>>>
     requires off % blob.WIDE == 0
 {
@@ -69,7 +61,6 @@ pub fn solve(b: base.BlobRef, off: u64, have: Vec<(u8, Vec<u8>)>, all: [u32]) ->
     }
     if !gone.is_empty() {
         if parity.len() < gone.len() || parity.len() > 8 { return .None }
-        // Every choice of parity shards, until one gives data that fits.
         let found = false
         for pick in 0u64..(1 << parity.len()) {
             if bits(pick) != gone.len() { continue }
@@ -92,7 +83,6 @@ pub fn solve(b: base.BlobRef, off: u64, have: Vec<(u8, Vec<u8>)>, all: [u32]) ->
 }
 priv fn bits(x: u64) -> u64 { let n: u64 = 0; let v = x; while v != 0 { n += v & 1; v >>= 1 }; n }
 
-/// Shard `want` of a stretch, from all of its data shards.
 pub fn derive(code: base.Code, data: Vec<Vec<u8>>, want: u8) -> Vec<u8>
     requires data.len() == code.data() && (want.to_u64() < code.total() || code.data() == 1)
 {

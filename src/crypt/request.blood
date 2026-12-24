@@ -1,4 +1,4 @@
-/// What a request says about encryption. Anything unclear is refused, never stored plainly.
+/// Anything unclear is refused, never stored plainly.
 namespace crypt
 
 const SSE: str = "x-amz-server-side-encryption"
@@ -10,7 +10,7 @@ const CUSTOMER_MD5: str = "x-amz-server-side-encryption-customer-key-md5"
 
 priv fn refuse(code: str, detail: str) -> base.Fault { base.Fault.S3 { code: code.clone(), detail: detail.clone() } }
 
-/// A header that may appear once. Two could be read differently by whoever checked the request before.
+/// Two could be read differently by whoever checked the request before.
 priv fn one(h: base.Head, name: str) -> Option<str> fails { base.Fault } {
     let found: Option<str> = .None
     for x in h.headers {
@@ -39,13 +39,11 @@ priv fn customer(ring: Ring, h: base.Head) -> Option<Customer> fails { base.Faul
     if !std.crypto.ct_eq(sum, decode(m)) { fail refuse("InvalidArgument", "The calculated MD5 hash of the key did not match the hash that was provided.") }
     .Some(Customer { secret: first32(raw), md5: sum })
 }
-/// Empty if it isn't base64. Longer text than any key or MD5 isn't looked at.
 priv fn decode(t: str) -> Vec<u8> {
     if t.len() > 64 { return [] }
     try { std.enc.base64_decode_vec(std.bytes.of_str(t), .Standard)? } catch { std.Malformed { .. } => [] }
 }
 
-/// What the bucket's `encryption` setting says.
 priv struct Default { kind: Kind, name: Option<str>, customer: Option<bool> }
 
 priv fn default_of(b: base.Bucket) -> Default fails { base.Fault } {
@@ -69,11 +67,9 @@ priv fn default_of(b: base.Bucket) -> Default fails { base.Fault } {
 
 priv fn customer_ok(ring: Ring, d: Default) -> bool { d.customer ?? !ring.customer_opt_in }
 
-/// Whether the bucket takes customer keys now. `begin` asks this itself. A block also stops uploads that
-/// began before it, so ask again for each part and before completing. Reads are never blocked.
+/// A block also stops uploads that began before it, so ask again for each part and before completing.
 pub fn customer_allowed(ring: Ring, b: base.Bucket) -> bool fails { base.Fault } { customer_ok(ring, default_of(b)?) }
 
-/// How to store a new object.
 priv fn wanted(ring: Ring, b: base.Bucket, h: base.Head) -> Want fails { base.Fault } {
     for x in h.headers {
         if x.0.starts_with(SSE) && !(x.0 == SSE || x.0 == KEY_ID || x.0 == BUCKET_KEY || x.0 == CUSTOMER_ALGORITHM || x.0 == CUSTOMER_KEY || x.0 == CUSTOMER_MD5) {
@@ -118,7 +114,6 @@ priv fn wanted(ring: Ring, b: base.Bucket, h: base.Head) -> Want fails { base.Fa
     Want { kind, name, version: k.version, md5: [0; 16], secret: k.secret }
 }
 
-/// The data key of an envelope. `None` if it isn't encrypted.
 priv fn unlock(ring: Ring, envelope: [u8], h: base.Head) -> Option<[u8; 32]> fails { base.Fault } {
     let e = read(envelope)?
     let c = customer(ring, h)?
@@ -132,8 +127,7 @@ priv fn unlock(ring: Ring, envelope: [u8], h: base.Head) -> Option<[u8; 32]> fai
     .Some(unwrap(e, server_secret(ring, e)?)? ?? (fail wrong_key(e)))
 }
 
-// A missing or wrong server key is the operator's mistake, not damage: the data is fine once the right
-// key is back.
+// The operator's mistake, not damage: the data is fine once the right key is back.
 priv fn server_secret(ring: Ring, e: Envelope) -> [u8; 32] fails { base.Fault } {
     let .Some(k) = find_key(ring, e.name, e.version) else { fail refuse("ServiceUnavailable", "Version ${e.version} of the encryption key ${e.name} isn't loaded.") }
     k.secret

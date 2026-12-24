@@ -1,6 +1,5 @@
 namespace place
 
-/// A machine with `disks` disks of `size` each. Disk IDs are `id * 100 + n`.
 priv fn add(mut c: base.Cluster, id: u32, zone: str, disks: u32, size: u64) {
     apply(mut c, .SetNode { node: base.Node { id, name: "m$id", addr: "", key: [], zone: zone.clone(), release: "", state: .Up } })
     for d in 0..disks { apply(mut c, .SetDisk { disk: base.Disk { id: id * 100 + d, node: id, path: "/d$d", serial: "", size, ssd: true, state: .Up } }) }
@@ -10,7 +9,6 @@ priv fn mark(mut c: base.Cluster, id: u32, state: base.NodeState) {
 }
 priv fn few(gone: Vec<u32>, flaw: Flaw) -> Options { Options { gone: gone.clone(), per_disk: 24, even: true, flaw } }
 
-/// Publishes a plan as `control` does. `None` if it breaks a rule on the way.
 priv fn publish(mut c: base.Cluster, p: Plan, gone: Vec<u32>) -> Option<str> {
     let before = c.clone()
     let put: Vec<base.Group> = []
@@ -23,7 +21,6 @@ priv fn publish(mut c: base.Cluster, p: Plan, gone: Vec<u32>) -> Option<str> {
         let .Some(k) = before.group_at(g.id) else { continue }
         let old = before.groups[k].clone()
         for i in 0..old.disks.len() {
-            // Every place that may hold a good shard is still named.
             if g.from[i] != old.from[i] { return .Some("group ${g.id} forgot where shard $i is") }
             if g.disks[i] != old.disks[i] && old.disks[i] != old.from[i] && alive.contains(old.disks[i]) { return .Some("group ${g.id} moved shard $i on its way") }
         }
@@ -32,11 +29,9 @@ priv fn publish(mut c: base.Cluster, p: Plan, gone: Vec<u32>) -> Option<str> {
 }
 priv fn arrive(mut c: base.Cluster) { apply(mut c, .Settled { groups: c.groups.clone() }) }
 
-/// Loses every set of `m` machines and counts what is left: the definition of the promise.
 priv fn survives(c: base.Cluster, m: u32) -> bool {
     let nodes: Vec<u32> = []
     for n in c.nodes { nodes.push(n.id) }
-    // The same machine twice stands for losing fewer.
     let n = nodes.len()
     let homes = homes(c)
     for g in c.groups {
@@ -57,7 +52,6 @@ priv fn survives(c: base.Cluster, m: u32) -> bool {
     true
 }
 
-/// With any `m` machines down, is there a group that takes writes? With `apart`, also pieces of the log.
 priv fn open(c: base.Cluster, m: u32, apart: bool) -> bool {
     let on: Vec<u32> = []
     for n in c.nodes { if (n.state is .Up) && c.disks.any({ d => d.node == n.id && (d.state is .Up) }) { on.push(n.id) } }
@@ -82,14 +76,12 @@ priv fn open(c: base.Cluster, m: u32, apart: bool) -> bool {
     true
 }
 
-/// Grows or shrinks by one step, checking the promise in force before, during and after.
 priv fn step(mut c: base.Cluster) {
     let p = plan_with(c, few([], .None))
     assert !p.short && p.stuck == 0
     assert publish(mut c, p, []) == .None
     assert survives(c, c.promise)
     arrive(mut c)
-    // Limits may allow more only once the first moves have arrived.
     let q = plan_with(c, few([], .None))
     assert publish(mut c, q, []) == .None
     assert survives(c, c.promise)
@@ -109,7 +101,6 @@ priv fn grow_and_shrink(per: u32) {
         assert c.promise == promise_of(n.to_u64())
     }
     for n in [6u32, 4, 3, 1] {
-        // Lower the promise first, or leaving is refused.
         for id in n..last { mark(mut c, id, .Leaving) }
         assert plan_with(c, few([], .None)).short == (promise_of(n.to_u64()) < c.promise)
         apply(mut c, .Setting { name: "promise", value: "${promise_of(n.to_u64())}" })
@@ -124,7 +115,6 @@ priv fn grow_and_shrink(per: u32) {
 test "growing 1, 3, 4, 6, 12 and back keeps the promise: 12 disks each" { grow_and_shrink(12) }
 test "growing with 1 disk each: copies get wider" {
     let c = base.Cluster.empty()
-    // From 5 to 6 machines this costs space, so the operator has to ask for it.
     apply(mut c, .Setting { name: "promise", value: "3" })
     for n in 0..12u32 {
         add(mut c, n, "", 1, 1 << 40)
@@ -143,7 +133,6 @@ test "a dead machine: healed at 5 machines, waits for a new one at 3" {
         assert p.short == (n == 3) && (p.stuck > 0) == (n == 3)
         assert publish(mut c, p, [0]) == .None
         if n == 5 { arrive(mut c); mark(mut c, 0, .Down); assert survives(c, 1); continue }
-        // Its replacement takes over.
         add(mut c, 7, "", 3, 1 << 40)
         let q = plan_with(c, few([0], .None))
         assert !q.short && q.stuck == 0
@@ -193,8 +182,8 @@ test "a higher promise that costs space waits for the operator" {
     assert c.promise == 2
 }
 
-test "usable space matches docs/operations.md" {
-    // Two decimals of the table under "Grow", in units of one machine.
+test "usable space grows with the machines as planned" {
+    // Two decimals, in units of one machine.
     let table: Vec<(u32, u64, u64)> = [(3, 0, 150), (4, 0, 200), (8, 0, 533), (12, 0, 800), (8, 25, 550), (8, 400, 640), (12, 400, 873)]
     for row in table {
         let c = base.Cluster.empty()
@@ -214,11 +203,9 @@ test "disks fill evenly, by size" {
     for d in c.disks { let k: u64 = 0; for g in p.groups { if g.code == p.code && g.disks.contains(d.id) { k += 1 } }; if d.node % 2 == 0 { small.push(k) } else { big.push(k) } }
     small.sort()
     big.sort()
-    // 96 on average: 64 on the small ones, 128 on the large.
     assert small[0] >= 60 && small[23] <= 68 && big[0] >= 122 && big[23] <= 134
 }
 
-/// Random clusters that gain and lose machines and disks while shards are still on their way.
 priv fn rules(flaw: Flaw, trials: u64) -> verify.Proof<()> {
     verify.check(.{ name: "plan", seed: 11, trials }) { mut t =>
         let c = base.Cluster.empty()
@@ -230,7 +217,6 @@ priv fn rules(flaw: Flaw, trials: u64) -> verify.Proof<()> {
             let p = plan_with(c, few(gone, flaw))
             let again = plan_with(c, few(gone, flaw))
             if publish(mut c, p, gone) != .None || again.groups != p.groups { good = false; break }
-            // New places never hold more on one machine than the promise in force allows, unless nothing else did before.
             if gone.is_empty() && !p.short && p.stuck == 0 && !survives(c, c.promise) { good = false; break }
             if gone.is_empty() && !p.short && !open(c, p.promise, false) { good = false; break }
             if t.pick(2) == 0 {
@@ -264,13 +250,10 @@ test "blobs and the log can be written while machines are down" {
         assert (n, per, open(c, m, true)) == (n, per, true)
         assert (n, per, plan_with(c, few([], .None)).changed.len()) == (n, per, 0)
         assert c.groups[c.groups.len() - 1].code == if n < 6 && per > 2 { base.Code.C44 } else { base.Code.C84 }
-        // Nor may the first few that go make a hole.
         if m > 1 { assert open(c, m - 1, true) }
     } }
 }
 
-/// What the best group that takes writes without some machines can promise for the log: 2 it outlives all voters'
-/// disks, 1 all logs, 0 neither. Beside it, what the disks allow at all: one copy off those disks.
 priv fn log_without(c: base.Cluster, down: Vec<u32>, m: u32) -> (u64, u64) {
     let votes: Vec<u32> = []
     let logs: Vec<u32> = []
@@ -293,7 +276,6 @@ priv fn log_without(c: base.Cluster, down: Vec<u32>, m: u32) -> (u64, u64) {
     }
     (best, can)
 }
-/// Every set of up to `m` machines, each once.
 priv fn sets(n: u32, m: u32) -> Vec<Vec<u32>> {
     let out: Vec<Vec<u32>> = [[]]
     let last: Vec<Vec<u32>> = [[]]
@@ -307,7 +289,6 @@ priv fn sets(n: u32, m: u32) -> Vec<Vec<u32>> {
 }
 priv fn with_voters(per: Vec<u32>) -> base.Cluster {
     let c = base.Cluster.empty()
-    // From 5 to 6 machines a higher promise can cost space.
     apply(mut c, .Setting { name: "promise", value: "3" })
     for n in 0..per.len() { add(mut c, n.to_u32(), "", per[n], 1 << 40) }
     let p = plan_with(c, few([], .None))
@@ -318,7 +299,6 @@ priv fn with_voters(per: Vec<u32>) -> base.Cluster {
     c
 }
 test "the log outlives all its disks on small clusters, whichever machines are down" {
-    // Machines with one disk each, and how many of the sets of silent machines leave only disks that hold a log.
     let bare: Vec<(u32, u64)> = []
     for n in 3u32..13u32 { for d in 1u32..5u32 {
         let c = with_voters(Vec.filled(n.to_u64(), d))
@@ -326,14 +306,12 @@ test "the log outlives all its disks on small clusters, whichever machines are d
         let none: u64 = 0
         for down in sets(n, c.promise) {
             let (got, can) = log_without(c, down, c.promise)
-            // As good as the disks allow. With two disks or more on each machine, that is never nothing.
             assert (n, d, down.clone(), got) == (n, d, down.clone(), can) && (d == 1 || got > 0)
             if got == 0 { none += 1 }
         }
         if none > 0 { bare.push((n, none)) }
         assert log_outlives(c) == .Some(n > 3 || d > 1)
     } }
-    // Only these can't have both. 3 machines never, 4 without the one that doesn't vote, 6 and 7 likewise.
     assert bare == [(3, 4), (4, 1), (6, 6), (7, 1)]
 }
 test "the log outlives all its disks on machines with different numbers of disks" {
@@ -346,7 +324,6 @@ test "the log outlives all its disks on machines with different numbers of disks
     }
 }
 
-/// `logs_apart`, by trying every set.
 priv fn apart_slowly(c: base.Cluster) -> bool {
     for down in sets(c.nodes.len().to_u32(), c.promise) { if log_without(c, down, c.promise).0 == 0 { return false } }
     true
@@ -355,7 +332,6 @@ test "logs_apart agrees with trying every set of silent machines" {
     for n in 3u32..13u32 { for d in 1u32..5u32 {
         let c = with_voters(Vec.filled(n.to_u64(), d))
         assert (n, d, logs_apart(c)) == (n, d, d > 1 || (n != 3 && n != 4 && n != 6 && n != 7))
-        // It stays when machines go down.
         let was = logs_apart(c)
         for h in 0..c.promise { mark(mut c, h, .Down) }
         assert logs_apart(c) == was
@@ -364,7 +340,6 @@ test "logs_apart agrees with trying every set of silent machines" {
         let per: Vec<u32> = []
         for _ in 0..t.uint_span(3, 9) { per.push(t.uint_span(1, 4).to_u32()) }
         let c = with_voters(per)
-        // Some groups are missing, so that both answers come up.
         let keep = t.uint_span(1, 11)
         let some: Vec<base.Group> = []
         for g in c.groups { if t.pick(10) < keep { some.push(g.clone()) } }
@@ -394,7 +369,6 @@ test "with 5 machines of one disk each, two silent ones leave only disks with a 
     let c = with_voters([1, 1, 1, 1, 1])
     assert logs_apart(c)
     for n in 0u32..5u32 { if !c.voters.any({ v => v.node == n }) { mark(mut c, n, .Down) } }
-    // Writes go on today, though this is more than the promise.
     assert log_outlives(c) == .Some(false)
 }
 test "64 machines with 12 disks each" {

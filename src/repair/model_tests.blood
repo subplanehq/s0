@@ -1,21 +1,10 @@
-/// When may the old place of a shard be forgotten, and when may the copy there be freed? A small model of
-/// `lead.blood`, searched to the end. How a map change meets an upload is modelled in `src/blob/moving_tests.blood`.
-///
-/// One blob with one copy, on disk 0. Its group grew: the copies now belong on disks 1 and 2. The machine of
-/// disk 0 may be away for a while. Once the group has settled, two copies are promised, so one disk of
-/// 1 and 2 may then be lost.
 namespace repair
 
 @derive(Copy, Eq, Show)
 priv enum Rule {
-    /// As built.
     Built
-    /// Settles although a disk that wasn't listed may still come back.
     IgnoresAway
-    /// Frees an old copy that it sees, whether or not the new ones are there. (As built, both the settled group
-    /// and the whole blob are asked for. In this model either would do.)
     FreesEarly
-    /// Settles once the lists are through, with orders still open.
     Hasty
 }
 @derive(Copy)
@@ -23,14 +12,11 @@ priv struct Leader { rule: Rule }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Scene {
-    /// Bit `d`: disk `d` holds a copy.
     has: u8 = 1
     away: bool = false
-    /// The pass in hand: disks listed, disks that couldn't be, and where copies were seen.
     listed: u8 = 0
     missed: bool = false
     seen: u8 = 0
-    /// Orders open for disks 1 and 2.
     orders: u8 = 0
     planned: bool = false
     settled: bool = false
@@ -50,7 +36,6 @@ impl verify.Model<Scene, Move> for Leader {
     }
     fn step(m: Leader, s: Scene, a: Move) -> Option<Scene> {
         match a {
-            // A change of what works starts the pass again.
             .Away => if s.away { .None } else { .Some(Scene { has: s.has, away: true, settled: s.settled, lost: s.lost }) },
             .Back => if !s.away { .None } else { .Some(Scene { has: s.has, settled: s.settled, lost: s.lost }) },
             .List { d } => {
@@ -63,7 +48,6 @@ impl verify.Model<Scene, Move> for Leader {
                 .Some(Scene { planned: true, orders: if s.seen == 0 { 0 } else { 6 & ~s.seen }, ..s })
             }
             .Build { d } => {
-                // Any copy that can be read will do.
                 if !on(s.orders, d) || (s.has & if s.away { 6 } else { 7 }) == 0 { return .None }
                 .Some(Scene { orders: s.orders & ~(1 << d), has: s.has | (1 << d), ..s })
             }
@@ -84,7 +68,6 @@ impl verify.Model<Scene, Move> for Leader {
     fn check(m: Leader, s: Scene, mut broken: Vec<verify.FailureId>) {
         let _ = m.rule
         if s.has == 0 { broken.push(verify.FailureId.invariant("kept", verify.FailureKind.Custom("lost"))) }
-        // A settled group keeps its promise on the new disks alone: the old machine may go for good.
         if s.settled && (s.has & 6) == 0 { broken.push(verify.FailureId.invariant("promise", verify.FailureKind.Custom("only_on_the_old_disk"))) }
     }
 }

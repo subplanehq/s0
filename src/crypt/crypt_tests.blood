@@ -1,7 +1,4 @@
-/// Bodies: ranges, parts, changed bytes, and published test vectors.
 namespace crypt
-
-// ---- Helpers, also for the other tests of this folder
 
 const KEYS: str = "s0-keys 1\ns0 1 raw AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\npayroll 1 raw ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\n"
 priv fn ring_of(text: str) -> Ring {
@@ -31,7 +28,6 @@ priv fn noise(seed: u64, len: u64) -> Vec<u8> {
 }
 priv fn seed32(n: u64) -> Vec<u8> { noise(n, 32) }
 
-/// Seals `data`, fed in pieces of `piece` bytes.
 priv fn seal_all(mut s: Sealer, data: [u8], piece: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let at: u64 = 0
@@ -43,7 +39,6 @@ priv fn seal_all(mut s: Sealer, data: [u8], piece: u64) -> Vec<u8> {
     s.finish(mut out)
     out
 }
-/// Reads through an opener, from everything that is stored. `None` if it reports damage.
 priv fn read_all(mut o: Opener, stored: [u8], piece: u64) -> Option<Vec<u8>> {
     let (from, len) = o.span()
     if from + len > stored.len() { return .None }
@@ -66,11 +61,8 @@ priv fn begun(r: Ring, b: base.Bucket, h: base.Head, seed: u64) -> Sealer {
     sealer([], [0; 32])
 }
 
-// ---- Ranges
-
 @derive(Copy, Show) priv struct Trip { size: u64, off: u64, len: u64, put: u64, get: u64, seed: u64, parted: bool }
 
-/// Sizes near the edges of chunks are the interesting ones.
 priv fn draw_size(mut t: std.Tape) -> u64 {
     match t.pick(4) {
         0 => t.uint_span(0, 40),
@@ -87,7 +79,6 @@ priv fn draw_trip(mut t: std.Tape) -> Trip {
     Trip { size, off, len, put: piece[t.pick(6)], get: piece[t.pick(6)], seed: t.uint_span(0, 99), parted: t.bool() }
 }
 
-/// `mistake`: the reader asks for one byte further on.
 priv fn trips(mistake: bool) -> verify.Proof<()> {
     let r = ring_of(KEYS)
     verify.check(.{ name: "ranges", seed: 31, trials: 250 }) { mut t =>
@@ -124,7 +115,6 @@ test "a range fetches only the chunks it touches" {
     let .Ok(p) = open(r, s.envelope, head([]), 10 * CHUNK, 0, 0) else { assert false; return }
     assert p.span() == (0, 0)
     assert open(r, s.envelope, head([]), 10, 5, 6) is .Err(_)
-    // Damaged sizes are refused, not computed with.
     assert open(r, s.envelope, head([]), std.u64.MAX, 0, 1) is .Err(_)
     assert open(r, s.envelope, head([]), 10, std.u64.MAX, 2) is .Err(_)
     assert stored_size(s.envelope, std.u64.MAX) > 0
@@ -153,14 +143,12 @@ test "taking data that nobody else needs gives the same as feeding it, encrypted
         let .Ok(o0) = open(r, envelope, head([]), size, off, t.pick(size - off) + 1) else { return false }
         let (x, y) = (o0.clone(), o0.clone())
         let (at, len) = o0.span()
-        // Sometimes a byte too many or too few comes, which both must notice.
         let end = std.num.min(at + len + 1 - t.pick(3), stored.len())
         let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
         while at < end {
             let n = std.num.min(t.pick(CHUNK) + 1, end - at)
             let piece = stored[at..at + n].to_vec()
             let p = x.feed(piece, at + n == end, mut a)
-            // As `s3` does it: what came out goes on at once, so `out` is empty again.
             let fresh: Vec<u8> = []
             let q = if t.pick(4) == 0 { y.take(move piece, at + n == end, mut b) } else { let q = y.take(move piece, at + n == end, mut fresh); b.push_bytes(fresh); q }
             if p.is_some() != q.is_some() || a != b { return false }
@@ -170,10 +158,6 @@ test "taking data that nobody else needs gives the same as feeding it, encrypted
     }
 }
 
-// ---- Changed bytes
-
-/// Changes what is stored and reads all of it. True if that was noticed, and nothing wrong came out.
-/// `mistake`: the change is made but lies outside of what is read.
 priv fn changes(mistake: bool) -> verify.Proof<()> {
     let r = ring_of(KEYS)
     verify.check(.{ name: "changes", seed: 32, trials: 250 }) { mut t =>
@@ -186,13 +170,11 @@ priv fn changes(mistake: bool) -> verify.Proof<()> {
         let whole = CHUNK + TAG
         match t.pick(4) {
             1 if bad.len() >= 2 * whole => {
-                // Two full chunks trade places.
                 bad = stored.slice(whole, 2 * whole)
                 bad.push_bytes(stored[0..whole])
                 bad.push_bytes(stored[2 * whole..])
             }
             2 => {
-                // Another object's bytes, with the same server key.
                 let other = begun(r, box(""), head([(SSE, "AES256")]), 6)
                 bad = seal_all(mut other, plain, 1000000)
             }
@@ -206,7 +188,6 @@ priv fn changes(mistake: bool) -> verify.Proof<()> {
         let o = o0.clone()
         let out: Vec<u8> = []
         let noticed = o.feed(bad, true, mut out) is .Some(.Damaged)
-        // What came out before the damage is right, and nothing comes out after it.
         let before = out.len()
         noticed && out == plain.slice(0, before) && o.feed([], false, mut out) is .Some(.Damaged) && out.len() == before
     }
@@ -224,7 +205,6 @@ test "a body cut at the end of a chunk is noticed, even if the size agrees" {
     let .Ok(o0) = open(r, envelope, head([]), 2 * CHUNK, 0, 2 * CHUNK) else { assert false; return }
     let o = o0.clone()
     assert read_all(mut o, stored, 1000000).is_none()
-    // And a stream that just ends early.
     let .Ok(q0) = open(r, envelope, head([]), 3 * CHUNK, 0, 3 * CHUNK) else { assert false; return }
     let q = q0.clone()
     let out: Vec<u8> = []
@@ -248,16 +228,12 @@ test "parts can't trade places, and a part doesn't open as an object" {
     assert read_all(mut w, one, 5000).is_none()
     assert open_part(r, up, [], head([]), 1000, 0, 1000) is .Err(.Damaged)
     assert open_part(r, [], q.envelope, head([]), 1000, 0, 1000) is .Err(.Damaged)
-    // The same number uploaded again gets another key.
     let .Ok(c) = begin_part(r, up, head([]), 1, seed32(3)) else { assert false; return }
     let .Some(again) = c else { assert false; return }
     let p2 = again.clone()
     assert p2.envelope != p1.envelope && seal_all(mut p2, noise(1, 1000), 1000) != one
 }
 
-// ---- Envelopes
-
-/// With its CRC repaired, only the check of the key is left to notice the change.
 test "a changed envelope never opens, even with its CRC repaired" {
     let r = ring_of(KEYS)
     for h in [head([(SSE, "AES256")]), head([(SSE, "aws:kms"), (KEY_ID, "payroll")])] {
@@ -286,8 +262,6 @@ test "random bytes are never an envelope, and never trap" {
         (open(r, b, head([]), 10, 0, 10) is .Err(_)) && !plain_etag(b) && (open_part(r, good, b, head([]), 10, 0, 10) is .Err(_))
     }
 }
-
-// ---- Published vectors, and s0's own format
 
 priv fn hex(t: str) -> Vec<u8> {
     let v: Vec<u8> = []
@@ -326,8 +300,6 @@ test "HKDF-SHA256: test cases 1 and 3 of RFC 5869" {
     assert std.enc.hex_str(derive([], ikm, [], 42)) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
 }
 
-/// A stored object from a fixed key and seed, so that the format can't change by accident.
-/// docs/encryption/read_object.py reads it with another AES-GCM and HKDF.
 test "the stored format stays what it is" {
     let r = ring_of(KEYS)
     let s = begun(r, box(""), head([(SSE, "aws:kms"), (KEY_ID, "payroll")]), 77)

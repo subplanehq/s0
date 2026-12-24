@@ -1,27 +1,20 @@
-/// What the log holds and what each request does to it. Pure: `wal.blood` does the reading and writing.
 namespace wal
 
 const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
 
-/// A file on the log disk, and the log's end when it began.
 @derive(Copy, Eq, Show)
 pub struct Seg { pub no: u64, pub prev: u64 }
 
-/// The state after everything written so far. Entries themselves are only on disk.
 pub struct Log {
     pub hard: base.Hard
     pub start: Start
     pub end: base.LogPos
-    /// The first position of each stretch of entries with one term, in order.
     pub terms: Vec<base.LogPos>
     pub at: Place
-    /// Oldest first. The last one is being written.
     pub segs: Vec<Seg>
-    /// The note on disk.
     pub slip: Slip
 }
 
-/// The term of the entry at `index`, if the log still knows it.
 pub fn Log.term_at(l: Log, index: u64) -> Option<u64> {
     if index == l.start.at.index { return .Some(l.start.at.term) }
     if index < l.start.at.index || index > l.end.index { return .None }
@@ -32,28 +25,23 @@ pub fn Log.term_at(l: Log, index: u64) -> Option<u64> {
     .None
 }
 
-/// Whether a log that begins at `now` has to begin at `at` from now on. At the same place, the checkpoint that
-/// was sent last counts: the older one is freed some day.
+/// At the same place, the checkpoint that was sent last counts: the older one is freed some day.
 priv fn Start.gives_way(now: Start, at: base.LogPos, checkpoint: base.BlobRef) -> bool {
     if at.index != now.at.index { return at.index > now.at.index }
     if now.checkpoint is .Some(c) { at == now.at && c != checkpoint } else { false }
 }
 
-/// The caller asked for something that no log can do, such as a gap.
 pub struct Misuse { pub why: str }
 
-/// The writes for one batch, in this order: `lower`, `bytes`, `slip`, then `drop`.
+/// In this order: `lower`, `bytes`, `slip`, then `drop`.
 pub struct Plan {
     /// The note must stop claiming what is about to be thrown away, before it is.
     pub lower: Option<Slip>
-    /// Goes to `file` at `from`.
     pub file: u64
     pub from: u64
     pub bytes: buf<u8>
-    /// `file` is new.
     pub fresh: bool
     pub slip: Option<Slip>
-    /// Segments no longer needed, oldest first.
     pub drop: Vec<u64>
     pub answers: Vec<base.WalRsp>
 }
@@ -63,8 +51,6 @@ priv fn Log.cut(mut l: Log, to: base.LogPos) {
     l.end = to
 }
 
-/// Applies `reqs` and says what to write. A batch that changes nothing writes nothing.
-/// `limit` is the size from which on a new segment begins.
 pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { Misuse } {
     let out: buf<u8> = std.buf.new<u8>()
     let fresh = l.at.bytes >= limit
@@ -136,7 +122,6 @@ pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { 
     }
     l.slip = Slip { seq, note: base.Note { hard: l.hard, last: if doubt { claim } else { l.end }, doubt }, synced: l.at, start: l.start }
     plan.slip = .Some(l.slip)
-    // A segment can go once the next one begins at or before the start.
     while l.segs.len() > 1 && l.segs[1].prev <= l.start.at.index {
         plan.drop.push(l.segs[0].no)
         l.segs = l.segs.slice(1, l.segs.len())
@@ -144,19 +129,15 @@ pub fn Log.plan(mut l: Log, reqs: Vec<base.WalReq>, limit: u64) -> Plan fails { 
     plan
 }
 
-/// Reads segments back, oldest first.
 pub struct Replay {
     pub hard: base.Hard
     pub start: Start
-    /// The position just before the first of `entries`. Term 0 above index 0 means unknown.
     pub base: base.LogPos
     pub entries: Vec<base.Entry>
     pub at: Place
     pub segs: Vec<Seg>
-    /// What the note says was synced, and whether it turned up.
     want: Place
     pub reached: bool
-    /// Synced bytes can't be read.
     pub damaged: bool
 }
 
@@ -176,7 +157,6 @@ priv fn Replay.wipe(mut r: Replay, at: base.LogPos) {
     r.base = at
 }
 
-/// False if the record can't follow what came before.
 priv fn Replay.apply(mut r: Replay, rec: Rec) -> bool {
     if rec.cut is .Some(c) {
         if c > r.end().index { return false }
@@ -196,7 +176,6 @@ priv fn Replay.apply(mut r: Replay, rec: Rec) -> bool {
     true
 }
 
-/// One segment. `next` is the head of the one after it. False if the replay can't go on after it.
 pub fn Replay.segment(mut r: Replay, bytes: [u8], h: Head, body: u64, mark: u32, next: Option<Head>) -> bool {
     if r.segs.is_empty() {
         r.hard = h.hard
@@ -223,19 +202,16 @@ pub fn Replay.segment(mut r: Replay, bytes: [u8], h: Head, body: u64, mark: u32,
     true
 }
 
-/// What the start of a voter needs: what to report, and what to write first.
 pub struct Opening {
     pub found: base.Found
-    /// False if both disks already agree and the last segment can go on.
     pub rewrite: bool
-    /// Entries after this index go into the new segment. The note doesn't cover them, so after a failed
-    /// sync they may sit in memory only. In doubt, that can be anything.
+    /// Entries after this index go into the new segment. The note doesn't cover them, so after a failed sync they may
+    /// sit in memory only.
     pub from: u64
     /// Where the new segment follows on. After a failed sync, a later place may be gone after a power cut.
     pub before: Place
 }
 
-/// Compares the log with the note. `slip` is `None` if there is no readable note.
 pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
     let doubt = r.damaged
     let moved = false
@@ -255,7 +231,6 @@ pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
         }
     }
     if r.base.index > r.start.at.index {
-        // The entries in between are lost.
         doubt = true
         r.wipe(r.start.at)
     }
@@ -278,7 +253,6 @@ pub fn Replay.judge(move r: Replay, slip: Option<Slip>) -> Opening {
         if !agrees || r.damaged || doubt != s.note.doubt { rewrite = true }
     } else {
         rewrite = true
-        // A first start that was cut short has nothing in its log either.
         if hard.term != 0 || end.index != 0 { doubt = true }
     }
     let from = if doubt || noted.index < r.start.at.index { r.start.at.index } else { std.num.min(noted.index, end.index) }

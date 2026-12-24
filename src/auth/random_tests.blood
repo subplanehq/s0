@@ -1,12 +1,9 @@
-/// Random and changed input for everything here that reads what strangers send.
-/// Each check also runs against a planted mistake, which it must notice.
 namespace auth
 
 priv enum Mistake { None, SkipsQuery, SkipsHeaders, SkipsBody, LastRuleWins, StarStopsAtSlash, IgnoresUnreadable, NoCrc }
 
 priv const ODD: [str; 24] = ["", "a", "=", "&", "%", "%2", "%zz", "%00", "%2F", "..", "/", "\"", "\\", "{", "}", "[", ",", ":", "ü", " ", "\r\n", "0", "18446744073709551616", "-1"]
 
-/// Changes a text: drops, doubles or replaces a stretch, or puts something odd in.
 priv fn spoil(mut t: std.Tape, d: [u8]) -> Vec<u8> {
     let out = d.to_vec()
     for _ in 0..t.uint_span(1, 3) {
@@ -36,7 +33,6 @@ priv fn escaped(s: str, slash: bool) -> str {
     b.to_str() ?? ""
 }
 
-/// What a wrong server would look at.
 priv fn blind(h: base.Head, m: Mistake) -> base.Head {
     match m {
         .SkipsQuery => base.Head { query: "", ..h.clone() },
@@ -49,7 +45,6 @@ priv fn blind(h: base.Head, m: Mistake) -> base.Head {
     }
 }
 
-/// Signed requests get in. The same with one thing changed doesn't, whatever that thing is.
 priv fn signatures_bind(m: Mistake) -> verify.Proof<()> {
     let d = example_directory()
     verify.check(.{ name: "signatures bind", seed: 71, trials: 400 }) { mut t =>
@@ -74,7 +69,6 @@ priv fn signatures_bind(m: Mistake) -> verify.Proof<()> {
             3 => { bad.method = "DELETE" }
             4 => { bad.headers.push(("x-amz-acl", "public-read")) }
             _ => {
-                // One digit of the signature.
                 let at = auth_line.len() - 1 - t.pick(64)
                 let digit = if auth_line.byte(at) == '0' { "1" } else { "0" }
                 for i in 0..bad.headers.len() { if bad.headers[i].0 == "authorization" { bad.headers[i].1 = "${auth_line[..at]}$digit${auth_line[at + 1..]}" } }
@@ -105,15 +99,12 @@ test "spoiled requests get an answer, and never another name" {
                 h.headers[i].1 = spoil_text(mut t, h.headers[i].1)
             }
         }
-        // A change of spelling may be harmless. It must never give anyone else's rights.
         if authenticate(d, h, at_time(THEN)) is .Ok(who) { (who.user == "ann" || who.user.is_empty()) && !who.root } else { true }
     }
 }
 
-/// A chunked upload that was spoiled either fails, or gives the very bytes that were signed.
 priv fn chunks_bind(m: Mistake) -> verify.Proof<()> {
     let d = example_directory()
-    // Smaller than the published example, and signed with the same code that it proves right.
     let h = request("PUT", "/b/k", "", [("host", "h"), ("x-amz-decoded-content-length", "20")], 0)
     sign(mut h, Keys { access: "ANNKEY", secret: "annsecret", token: "", aws_region: "r" }, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD", at_time(THEN))
     let line = h.header("authorization") ?? ""
@@ -133,11 +124,9 @@ priv fn chunks_bind(m: Mistake) -> verify.Proof<()> {
         if m is .SkipsBody {
             let free = h.clone()
             for i in 0..free.headers.len() { if free.headers[i].0 == "authorization" { free.headers[i].1 = "Credential=root/" } }
-            // The stand-in directory leaves the chunk signatures alone.
             return if run_body(Directory.for_tests(), free, sent, step) is .Ok(x) { x.0 == b"hello world of bytes".to_vec() } else { true }
         }
         let got = run_body(d, h, sent, step)
-        // How the pieces fall makes no difference.
         if (got is .Ok(_)) != (run_body(d, h, sent, 10000) is .Ok(_)) { return false }
         if got is .Ok(x) { x.0 == b"hello world of bytes".to_vec() } else { true }
     }
@@ -149,7 +138,6 @@ test "spoiled chunks are refused or harmless" {
 
 priv fn forms_bind(m: Mistake) -> verify.Proof<()> {
     let whole = form_body(boto_fields(), "hello")
-    // The stand-in directory leaves the signature alone.
     let d = if m is .SkipsBody { Directory.for_tests() } else { form_directory() }
     verify.check(.{ name: "forms bind", seed: 74, trials: 2000 }) { mut t =>
         let sent = if t.pick(20) == 0 { whole.clone() } else { spoil(mut t, whole) }
@@ -157,7 +145,6 @@ priv fn forms_bind(m: Mistake) -> verify.Proof<()> {
         let a = try { post_bytes(d, sent, step, DAY)? }
         let b = try { post_bytes(d, sent, 10000, DAY)? }
         if sent == whole && !(a is .Ok(x) && x == "root|up/a.txt|hello") { return false }
-        // The file itself isn't signed, but its place, its size and its policy are.
         let text = std.text.from_utf8_lossy(sent)
         if a is .Ok(x) { b is .Ok(y) && x == y && x.starts_with("root|up/") && x.len() <= 200 && text.contains(BOTO_POLICY) && text.contains(BOTO_SIG) } else { b is .Err(_) }
     }
@@ -167,9 +154,6 @@ test "spoiled forms are refused or harmless" {
     verify.breaks("form signature not checked", forms_bind(.SkipsBody), .{}).assert_caught()
 }
 
-// ---- Policies
-
-/// The definition of a pattern match, without any shortcuts.
 priv fn fits(p: str, s: str) -> bool {
     if p.is_empty() { return s.is_empty() }
     if p.byte(0) == '*' { return fits(p[1..], s) || (!s.is_empty() && fits(p, s[1..])) }
@@ -183,7 +167,6 @@ priv fn small_text(mut t: std.Tape, from: str, max: u64) -> str {
 
 priv struct Rule { deny: bool, action: str, resource: str }
 
-/// Policies of a user and of a bucket, against the plain definition: some permission, and no denial.
 priv fn decisions_agree(m: Mistake) -> verify.Proof<()> {
     verify.check(.{ name: "decisions", seed: 75, trials: 3000 }) { mut t =>
         let mine: Vec<str> = []
@@ -226,9 +209,7 @@ priv fn denials_hold(m: Mistake) -> verify.Proof<()> {
         let reads = (try { read_rules(doc, true)?.statements.len() }) is .Ok(_)
         let b = base.Bucket { settings: [("policy", doc.clone())], ..bucket_with("", "") }
         let ctx: Vec<(str, str)> = [("aws:SourceIp", spoil_text(mut t, "10.1.2.3")), ("s3:max-keys", spoil_text(mut t, "12")), ("aws:CurrentTime", spoil_text(mut t, "2027-01-01T00:00:00Z"))]
-        // A stranger has no permission anywhere, so no damage to a denial may give one.
         let stranger = may_with(base.Identity.nobody(), "s3:GetObject", "b", "k", .Some(b.clone()), ctx)
-        // One that can't be read shuts everyone out.
         let settings: Option<base.Bucket> = if m is .IgnoresUnreadable && !reads { .None } else { .Some(b) }
         let ann = may_with(person("ann", [one("Allow", "s3:*", "*", "")]), "s3:GetObject", "b", "k", settings, ctx)
         let _ = is_public(doc)
@@ -239,7 +220,6 @@ test "a spoiled denial never opens anything" {
     denials_hold(.None).assert_ok()
     verify.breaks("an unreadable policy is ignored", denials_hold(.IgnoresUnreadable), .{}).assert_caught()
 }
-/// The spoiling can turn nothing into an `Allow`, unless it spells the word.
 priv fn doc_allows(doc: Vec<u8>) -> bool { std.text.from_utf8_lossy(doc).contains("Allow") }
 
 test "addresses, dates and numbers survive anything" {
@@ -250,19 +230,15 @@ test "addresses, dates and numbers survive anything" {
         let n = net_of(s)
         let _ = (moment(s), any_date_ms(s), number(s), decimal(s))
         let args = try { query_args(s)? }
-        // What was read has a sound shape.
         (a is .Some(x) && x.len() != 4 && x.len() != 16) == false && (n is .Some(y) && y.1 > y.0.len() * 8) == false && (args is .Err(_) || args is .Ok(_))
     }
 }
-
-// ---- Stored documents
 
 priv fn documents_bind(m: Mistake) -> verify.Proof<()> {
     let k = Key { access: "ANNKEY", secret: "annsecret", user: "ann", user_id: "U1", active: false, created_ms: 7 }
     let good = k.encode()
     verify.check(.{ name: "documents", seed: 78, trials: 3000 }) { mut t =>
         let sent = spoil(mut t, good)
-        // What a reader without a checksum takes: here, one that finds the right checksum every time.
         if m is .NoCrc && sent.len() == good.len() && sent.len() > 8 {
             let body = sent.slice(0, sent.len() - 4)
             let end = coding.crc32c(0, body)
@@ -287,7 +263,6 @@ test "F-SIG-UNSIGNED-TRAILER: unsigned chunks still need a signed request" {
         let sum = std.enc.base64_str(sum_of(.Crc32c, b"hello"), .Standard)
         assert code_of(run_body(d, h, std.bytes.of_str("5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:$sum\r\n\r\n"), 7)) == want
     }
-    // Without any signature the request is a stranger's, and stays one.
     let bare = request("PUT", "/b/k", "", [("x-amz-content-sha256", how)], 0)
     assert authenticate(d, bare, at_time(THEN)) is .Ok(w) && w.user.is_empty()
 }

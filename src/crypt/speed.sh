@@ -1,6 +1,5 @@
 #!/bin/sh
-# Speed of each encryption step on one core. Usage: src/crypt/speed.sh [-k NAME]
-# Runs on core 2. Set BLOOD_CPU=native to build for this CPU.
+# Usage: [BLOOD_CPU=native] src/crypt/speed.sh [-k NAME]
 set -eu
 cd "$(dirname "$0")/../.."
 PATH="$HOME/.blood/bin:$PATH"
