@@ -74,3 +74,7 @@ for r in 1 2 3; do
 done
 bench/report.py out
 ```
+
+## License
+
+[Apache 2.0](LICENSE)
