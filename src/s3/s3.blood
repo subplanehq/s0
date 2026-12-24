@@ -5,10 +5,9 @@ priv const GRANT: u64 = 262144
 /// What all requests of one gateway may have waiting together. Each gets an equal part, but at most `WINDOW`.
 priv const HOLD: u64 = 33554432
 priv const WINDOW_MIN: u64 = 65536
-/// The same for what is read ahead of the clients.
+/// What is read ahead of all clients together. Each download gets an equal part.
 priv const AHEAD: u64 = 8388608
 priv const AHEAD_MIN: u64 = 131072
-priv const AHEAD_MAX: u64 = 4194304
 priv const PATIENCE_US: u64 = 20_000_000
 priv const RESEND_US: u64 = 1_000_000
 priv const SESSION_AGE_US: u64 = 43_200_000_000
@@ -95,6 +94,10 @@ pub struct S3 {
     blobs: Map<u64, u64>
     calls: Map<u64, u64>
     md5: coding.Md5Many
+    /// The request each stream of `md5` belongs to.
+    hashers: Vec<u64>
+    /// Whether somebody calls `hash`. If not, each piece is hashed as it comes.
+    pub patient: bool
     checked_at: u64
     stats_at: u64
     requests: u64
@@ -105,7 +108,7 @@ pub struct S3 {
 
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
-        leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.with_limit(coding.MD5_MANY_LIMIT), checked_at: 0,
+        leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.new(), hashers: [], patient: false, checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
 
@@ -564,9 +567,9 @@ priv fn window(a: S3) -> u64
 }
 
 priv fn ahead(a: S3) -> u64
-    ensures { r => r >= AHEAD_MIN && r <= AHEAD_MAX && r % AHEAD_MIN == 0 }
+    ensures { r => r >= AHEAD_MIN && r <= AHEAD && r % AHEAD_MIN == 0 }
 {
-    std.num.clamp(AHEAD / std.num.max(a.blobs.len(), 1) / AHEAD_MIN * AHEAD_MIN, AHEAD_MIN, AHEAD_MAX)
+    std.num.max(AHEAD / std.num.max(a.blobs.len(), 1) / AHEAD_MIN * AHEAD_MIN, AHEAD_MIN)
 }
 
 priv fn take_more(a: S3, mut o: Op, waiting: u64, mut out: base.Out) {
@@ -611,8 +614,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
             feed(mut o, move data)?
             let clean = std.mem.take(mut o.body)
             write(mut a, mut o, move clean)?
-            pump(mut a, mut o, now, mut out)?
-            take_more(a, mut o, o.up.buf.len(), mut out)
+            go_on(mut a, mut o, now, mut out)?
         }
         _ => {}
     }
@@ -934,12 +936,7 @@ priv fn blob_said(mut a: S3, mut o: Op, id: u64, move r: base.BlobRsp, now: base
     match move r {
         .Room { bytes } => {
             if o.up.cur == id { o.up.room += bytes }
-            pump(mut a, mut o, now, mut out)?
-            if o.stage == Stage.Upload { take_more(a, mut o, o.up.buf.len(), mut out) }
-            if o.stage == Stage.Copy {
-                fetch_next(mut a, mut o, now, mut out)?
-                allow_more(a, mut o, now, mut out)
-            }
+            go_on(mut a, mut o, now, mut out)?
         }
         .Stored { blob, crc } => { stored(mut o, id, blob, crc)?; pump(mut a, mut o, now, mut out)? }
         .Data { data, last } => on_data(mut a, mut o, id, move data, last, now, mut out)?,

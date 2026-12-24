@@ -1,0 +1,387 @@
+/// MD5 of many streams at once, straight from the pieces they came in. One stream can't be made faster, because each
+/// step waits for the one before it, but eight cost hardly more than one, and sixteen little more than eight.
+namespace coding
+
+priv struct Lane {
+    h: [u32; 4]
+    rest: [u8; 64]
+    fill: u64
+    total: u64
+    /// The piece that is being hashed, up to `at`. Then come those in `next`.
+    now: Vec<u8>
+    at: u64
+    next: std.VecDeque<Vec<u8>>
+    done: Vec<Vec<u8>>
+    /// Bytes to hash, and bytes that nobody has taken back.
+    left: u64
+    here: u64
+    open: bool
+    /// In `ready`.
+    listed: bool
+}
+priv fn Lane.new(open: bool) -> Lane {
+    Lane { h: MD5_INIT, rest: [0; 64], fill: 0, total: 0, now: [], at: 0, next: std.VecDeque.new(), done: [], left: 0, here: 0, open, listed: false }
+}
+
+/// How many whole blocks lie at `at`. What doesn't fill a block is dealt with here.
+priv fn Lane.ready(mut l: Lane) -> u64 {
+    while l.left > 0 {
+        let n = l.now.len() - l.at
+        if l.fill == 0 && n >= 64 { return n / 64 }
+        let m = std.num.min(n, 64 - l.fill)
+        for i in 0..m { l.rest[l.fill + i] = l.now[l.at + i] }
+        l.fill += m
+        l.went(m)
+        if l.fill == 64 { md5_compress_blocks(mut l.h, l.rest); l.fill = 0 }
+    }
+    0
+}
+priv fn Lane.went(mut l: Lane, n: u64) {
+    l.at += n
+    l.left -= n
+    while l.at == l.now.len() {
+        let next = l.next.pop_front() ?? []
+        let old = std.mem.replace(mut l.now, move next)
+        l.at = 0
+        if !old.is_empty() { l.done.push(move old) }
+        if l.now.is_empty() { return }
+    }
+}
+
+/// `ready` are those with pieces to take back, to be told at the next `hash`. The end of one stream also hashes others.
+pub struct Md5Many { lanes: Vec<Lane>, free: Vec<u64>, busy: Vec<u64>, ready: Vec<u64> }
+pub fn Md5Many.new() -> Md5Many { Md5Many { lanes: [], free: [], busy: [], ready: [] } }
+
+pub fn Md5Many.start(mut h: Md5Many) -> u64
+    ensures { r => r < h.lanes.len() && h.lanes[r].open }
+{
+    let lane = if (try h.free.pop()).ok() is .Some(i) && i < h.lanes.len() { i } else { h.lanes.push(Lane.new(true)); h.lanes.len() - 1 }
+    h.lanes[lane] = Lane.new(true)
+    lane
+}
+
+/// The piece comes back from `back` once it is hashed.
+pub fn Md5Many.give(mut h: Md5Many, lane: u64, move piece: Vec<u8>)
+    requires lane < h.lanes.len() && h.lanes[lane].open
+{
+    let n = piece.len()
+    if n == 0 { return }
+    if h.lanes[lane].left == 0 { h.busy.push(lane) }
+    h.lanes[lane].total += n
+    h.lanes[lane].here += n
+    if h.lanes[lane].left == 0 { h.lanes[lane].now = move piece; h.lanes[lane].at = 0 } else { h.lanes[lane].next.push_back(move piece) }
+    h.lanes[lane].left += n
+}
+
+pub fn Md5Many.back(mut h: Md5Many, lane: u64) -> Vec<Vec<u8>>
+    requires lane < h.lanes.len() && h.lanes[lane].open
+{
+    let done = std.mem.take(mut h.lanes[lane].done)
+    for p in done { h.lanes[lane].here -= p.len() }
+    done
+}
+
+/// Bytes given and not taken back.
+pub fn Md5Many.held(h: Md5Many, lane: u64) -> u64
+    requires lane < h.lanes.len()
+{
+    h.lanes[lane].here
+}
+pub fn Md5Many.open(h: Md5Many) -> u64 { h.lanes.len() - std.num.min(h.free.len(), h.lanes.len()) }
+pub fn Md5Many.is_idle(h: Md5Many) -> bool { h.busy.is_empty() && h.ready.is_empty() }
+/// Bytes of all streams that aren't hashed yet.
+pub fn Md5Many.left(h: Md5Many) -> u64 {
+    let n: u64 = 0
+    for i in h.busy { if i < h.lanes.len() { n += h.lanes[i].left } }
+    n
+}
+
+/// Does about `most` bytes of every stream, and tells which ones have pieces to take back.
+pub fn Md5Many.hash(mut h: Md5Many, most: u64) -> Vec<u64> {
+    many_run(mut h, most, .None)
+    let ready = std.mem.take(mut h.ready)
+    for i in ready { h.lanes[i].listed = false }
+    ready.retain { i => !h.lanes[i].done.is_empty() }
+    ready
+}
+
+/// All of the stream must have been given. `back` still has its last pieces, until `drop`.
+pub fn Md5Many.end(mut h: Md5Many, lane: u64) -> [u8; 16]
+    requires lane < h.lanes.len() && h.lanes[lane].open
+{
+    if h.lanes[lane].left > 0 { many_run(mut h, std.u64.MAX, .Some(lane)) }
+    md5_digest(h.lanes[lane].h, h.lanes[lane].rest[0..h.lanes[lane].fill], h.lanes[lane].total)
+}
+
+pub fn Md5Many.drop(mut h: Md5Many, lane: u64)
+    requires lane < h.lanes.len() && h.lanes[lane].open
+{
+    if h.lanes[lane].left > 0 { h.busy.retain { i => i != lane } }
+    h.lanes[lane] = Lane.new(false)
+    h.free.push(lane)
+}
+
+priv const WIDEST: u64 = 16
+
+priv fn rank(h: Md5Many, only: Option<u64>, lane: u64) -> u64 { if only == .Some(lane) { std.u64.MAX } else { h.lanes[lane].left } }
+
+/// Until all are done, or `only` is.
+priv fn many_run(mut h: Md5Many, most: u64, only: Option<u64>) {
+    let wait = std.mem.take(mut h.busy)
+    let all = wait.clone()
+    // Taken from the end: `only` first, then the longest.
+    wait.sort_by { x, y => rank(h, only, x).cmp(rank(h, only, y)) }
+    let team: Vec<(u64, u64)> = []
+    let put_off: Vec<u64> = []
+    while true {
+        while team.len() < WIDEST {
+            let .Some(i) = (try wait.pop()).ok() else { break }
+            if h.lanes[i].ready() > 0 { team.push((i, h.lanes[i].left)) }
+        }
+        if team.is_empty() { break }
+        let blocks = std.u64.MAX
+        for t in team { blocks = std.num.min(blocks, h.lanes[t.0].ready()) }
+        many_step(mut h, team, blocks)
+        for t in team { h.lanes[t.0].went(blocks * 64) }
+        let last = false
+        let stay: Vec<(u64, u64)> = []
+        for t in team {
+            let more = h.lanes[t.0].ready() > 0
+            if !more { if only == .Some(t.0) { last = true } }
+            else if t.1 - h.lanes[t.0].left >= most && h.lanes[t.0].at == 0 { put_off.push(t.0) }
+            else { stay.push(t) }
+        }
+        team = move stay
+        if last { break }
+    }
+    for t in team { put_off.push(t.0) }
+    for i in wait { if h.lanes[i].left > 0 { put_off.push(i) } }
+    h.busy = move put_off
+    for i in all { if !h.lanes[i].done.is_empty() && !h.lanes[i].listed { h.lanes[i].listed = true; h.ready.push(i) } }
+}
+
+/// Eight lanes cost as much as three, but more than two that go together in plain code.
+priv fn many_step(mut h: Md5Many, team: Vec<(u64, u64)>, blocks: u64)
+    requires team.len() > 0 && team.len() <= WIDEST
+{
+    let n = team.len()
+    let i = team[0].0
+    let at = h.lanes[i].at
+    if n == 1 {
+        let st = h.lanes[i].h
+        md5_compress_blocks(mut st, h.lanes[i].now[at..at + blocks * 64])
+        h.lanes[i].h = st
+        return
+    }
+    if n == 2 {
+        let j = team[1].0
+        let (x, y) = (h.lanes[i].h, h.lanes[j].h)
+        md5_compress2(mut x, h.lanes[i].now[at..], mut y, h.lanes[j].now[h.lanes[j].at..], blocks)
+        h.lanes[i].h = x
+        h.lanes[j].h = y
+        return
+    }
+    let idx: [u64; 16] = [i; 16]
+    for k in 0..n { idx[k] = team[k].0 }
+    let a = state_of(h.lanes, idx, 0)
+    if n <= 8 {
+        wide8(mut a, h.lanes, idx, blocks)
+        keep_state(mut h.lanes, idx, 0, n, a)
+        return
+    }
+    let b = state_of(h.lanes, idx, 8)
+    wide16(mut a, mut b, h.lanes, idx, blocks)
+    keep_state(mut h.lanes, idx, 0, 8, a)
+    keep_state(mut h.lanes, idx, 8, n - 8, b)
+}
+
+priv fn state_of(lanes: [Lane], idx: [u64; 16], from: u64) -> [simd<u32, 8>; 4]
+    requires from <= 8
+{
+    let s: [simd<u32, 8>; 4] = [sp(0); 4]
+    for w in 0..4 {
+        let x: [u32; 8] = [0; 8]
+        for k in 0..8 { x[k] = lanes[idx[from + k]].h[w] }
+        s[w] = std.simd.u32x8.from_array(x)
+    }
+    s
+}
+priv fn keep_state(mut lanes: Vec<Lane>, idx: [u64; 16], from: u64, n: u64, s: [simd<u32, 8>; 4])
+    requires from <= 8 && n <= 8
+{
+    for w in 0..4 {
+        let x: [u32; 8] = std.simd.u32x8.to_array(s[w])
+        for k in 0..n { lanes[idx[from + k]].h[w] = x[k] }
+    }
+}
+
+priv fn wide8(mut h: [simd<u32, 8>; 4], lanes: [Lane], idx: [u64; 16], blocks: u64) {
+    let g = h
+    let b0: [u8] = lanes[idx[0]].now[lanes[idx[0]].at..]
+    let b1: [u8] = lanes[idx[1]].now[lanes[idx[1]].at..]
+    let b2: [u8] = lanes[idx[2]].now[lanes[idx[2]].at..]
+    let b3: [u8] = lanes[idx[3]].now[lanes[idx[3]].at..]
+    let b4: [u8] = lanes[idx[4]].now[lanes[idx[4]].at..]
+    let b5: [u8] = lanes[idx[5]].now[lanes[idx[5]].at..]
+    let b6: [u8] = lanes[idx[6]].now[lanes[idx[6]].at..]
+    let b7: [u8] = lanes[idx[7]].now[lanes[idx[7]].at..]
+    for blk in 0..blocks {
+        let o = blk * 64
+        let m = words(b0, b1, b2, b3, b4, b5, b6, b7, o)
+        wide_block(mut h, mut g, m, m, false)
+    }
+}
+priv fn wide16(mut h: [simd<u32, 8>; 4], mut g: [simd<u32, 8>; 4], lanes: [Lane], idx: [u64; 16], blocks: u64) {
+    let b0: [u8] = lanes[idx[0]].now[lanes[idx[0]].at..]
+    let b1: [u8] = lanes[idx[1]].now[lanes[idx[1]].at..]
+    let b2: [u8] = lanes[idx[2]].now[lanes[idx[2]].at..]
+    let b3: [u8] = lanes[idx[3]].now[lanes[idx[3]].at..]
+    let b4: [u8] = lanes[idx[4]].now[lanes[idx[4]].at..]
+    let b5: [u8] = lanes[idx[5]].now[lanes[idx[5]].at..]
+    let b6: [u8] = lanes[idx[6]].now[lanes[idx[6]].at..]
+    let b7: [u8] = lanes[idx[7]].now[lanes[idx[7]].at..]
+    let b8: [u8] = lanes[idx[8]].now[lanes[idx[8]].at..]
+    let b9: [u8] = lanes[idx[9]].now[lanes[idx[9]].at..]
+    let b10: [u8] = lanes[idx[10]].now[lanes[idx[10]].at..]
+    let b11: [u8] = lanes[idx[11]].now[lanes[idx[11]].at..]
+    let b12: [u8] = lanes[idx[12]].now[lanes[idx[12]].at..]
+    let b13: [u8] = lanes[idx[13]].now[lanes[idx[13]].at..]
+    let b14: [u8] = lanes[idx[14]].now[lanes[idx[14]].at..]
+    let b15: [u8] = lanes[idx[15]].now[lanes[idx[15]].at..]
+    for blk in 0..blocks {
+        let o = blk * 64
+        let m = words(b0, b1, b2, b3, b4, b5, b6, b7, o)
+        let n = words(b8, b9, b10, b11, b12, b13, b14, b15, o)
+        wide_block(mut h, mut g, m, n, true)
+    }
+}
+
+/// `a` goes in first and the round's function last, because that one waits for the step before.
+@inline(always) @overflow(wrap)
+priv fn turn(b: simd<u32, 8>, early: simd<u32, 8>, f: simd<u32, 8>, s: u32) -> simd<u32, 8> { b + std.simd.u32x8.rotate_left(early + f, s) }
+
+@inline(always) @overflow(wrap)
+priv fn four_f(mut h: [simd<u32, 8>; 4], x0: simd<u32, 8>, x1: simd<u32, 8>, x2: simd<u32, 8>, x3: simd<u32, 8>, k0: u32, k1: u32, k2: u32, k3: u32) {
+    let (a, b, c, d) = (h[0], h[1], h[2], h[3])
+    a = turn(b, a + (x0 + sp(k0)), d ^ (b & (c ^ d)), 7)
+    d = turn(a, d + (x1 + sp(k1)), c ^ (a & (b ^ c)), 12)
+    c = turn(d, c + (x2 + sp(k2)), b ^ (d & (a ^ b)), 17)
+    b = turn(c, b + (x3 + sp(k3)), a ^ (c & (d ^ a)), 22)
+    h = [a, b, c, d]
+}
+@inline(always) @overflow(wrap)
+priv fn four_g(mut h: [simd<u32, 8>; 4], x0: simd<u32, 8>, x1: simd<u32, 8>, x2: simd<u32, 8>, x3: simd<u32, 8>, k0: u32, k1: u32, k2: u32, k3: u32) {
+    let (a, b, c, d) = (h[0], h[1], h[2], h[3])
+    let ones = sp(0xffffffff)
+    a = turn(b, a + (x0 + sp(k0)) + (c & (d ^ ones)), b & d, 5)
+    d = turn(a, d + (x1 + sp(k1)) + (b & (c ^ ones)), a & c, 9)
+    c = turn(d, c + (x2 + sp(k2)) + (a & (b ^ ones)), d & b, 14)
+    b = turn(c, b + (x3 + sp(k3)) + (d & (a ^ ones)), c & a, 20)
+    h = [a, b, c, d]
+}
+@inline(always) @overflow(wrap)
+priv fn four_h(mut h: [simd<u32, 8>; 4], x0: simd<u32, 8>, x1: simd<u32, 8>, x2: simd<u32, 8>, x3: simd<u32, 8>, k0: u32, k1: u32, k2: u32, k3: u32) {
+    let (a, b, c, d) = (h[0], h[1], h[2], h[3])
+    a = turn(b, a + (x0 + sp(k0)), b ^ (c ^ d), 4)
+    d = turn(a, d + (x1 + sp(k1)), a ^ (b ^ c), 11)
+    c = turn(d, c + (x2 + sp(k2)), d ^ (a ^ b), 16)
+    b = turn(c, b + (x3 + sp(k3)), c ^ (d ^ a), 23)
+    h = [a, b, c, d]
+}
+@inline(always) @overflow(wrap)
+priv fn four_i(mut h: [simd<u32, 8>; 4], x0: simd<u32, 8>, x1: simd<u32, 8>, x2: simd<u32, 8>, x3: simd<u32, 8>, k0: u32, k1: u32, k2: u32, k3: u32) {
+    let (a, b, c, d) = (h[0], h[1], h[2], h[3])
+    let ones = sp(0xffffffff)
+    a = turn(b, a + (x0 + sp(k0)), c ^ (b | (d ^ ones)), 6)
+    d = turn(a, d + (x1 + sp(k1)), b ^ (a | (c ^ ones)), 10)
+    c = turn(d, c + (x2 + sp(k2)), a ^ (d | (b ^ ones)), 15)
+    b = turn(c, b + (x3 + sp(k3)), d ^ (c | (a ^ ones)), 21)
+    h = [a, b, c, d]
+}
+
+/// Eight streams, or sixteen: each step waits for the one before it, so a second set fills the processor's idle units.
+@inline(always) @overflow(wrap)
+priv fn wide_block(mut h: [simd<u32, 8>; 4], mut g: [simd<u32, 8>; 4], m: [simd<u32, 8>; 16], n: [simd<u32, 8>; 16], two: bool) {
+    let a = h
+    let e = g
+    four_f(mut h, m[0], m[1], m[2], m[3], 0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee)
+    if two { four_f(mut g, n[0], n[1], n[2], n[3], 0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee) }
+    four_f(mut h, m[4], m[5], m[6], m[7], 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501)
+    if two { four_f(mut g, n[4], n[5], n[6], n[7], 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501) }
+    four_f(mut h, m[8], m[9], m[10], m[11], 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be)
+    if two { four_f(mut g, n[8], n[9], n[10], n[11], 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be) }
+    four_f(mut h, m[12], m[13], m[14], m[15], 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821)
+    if two { four_f(mut g, n[12], n[13], n[14], n[15], 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821) }
+    four_g(mut h, m[1], m[6], m[11], m[0], 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa)
+    if two { four_g(mut g, n[1], n[6], n[11], n[0], 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa) }
+    four_g(mut h, m[5], m[10], m[15], m[4], 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8)
+    if two { four_g(mut g, n[5], n[10], n[15], n[4], 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8) }
+    four_g(mut h, m[9], m[14], m[3], m[8], 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed)
+    if two { four_g(mut g, n[9], n[14], n[3], n[8], 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed) }
+    four_g(mut h, m[13], m[2], m[7], m[12], 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a)
+    if two { four_g(mut g, n[13], n[2], n[7], n[12], 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a) }
+    four_h(mut h, m[5], m[8], m[11], m[14], 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c)
+    if two { four_h(mut g, n[5], n[8], n[11], n[14], 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c) }
+    four_h(mut h, m[1], m[4], m[7], m[10], 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70)
+    if two { four_h(mut g, n[1], n[4], n[7], n[10], 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70) }
+    four_h(mut h, m[13], m[0], m[3], m[6], 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05)
+    if two { four_h(mut g, n[13], n[0], n[3], n[6], 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05) }
+    four_h(mut h, m[9], m[12], m[15], m[2], 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665)
+    if two { four_h(mut g, n[9], n[12], n[15], n[2], 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665) }
+    four_i(mut h, m[0], m[7], m[14], m[5], 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039)
+    if two { four_i(mut g, n[0], n[7], n[14], n[5], 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039) }
+    four_i(mut h, m[12], m[3], m[10], m[1], 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1)
+    if two { four_i(mut g, n[12], n[3], n[10], n[1], 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1) }
+    four_i(mut h, m[8], m[15], m[6], m[13], 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1)
+    if two { four_i(mut g, n[8], n[15], n[6], n[13], 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1) }
+    four_i(mut h, m[4], m[11], m[2], m[9], 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391)
+    if two { four_i(mut g, n[4], n[11], n[2], n[9], 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391) }
+    h = [h[0] + a[0], h[1] + a[1], h[2] + a[2], h[3] + a[3]]
+    if two { g = [g[0] + e[0], g[1] + e[1], g[2] + e[2], g[3] + e[3]] }
+}
+
+@inline(always) @overflow(wrap)
+priv fn words(b0: [u8], b1: [u8], b2: [u8], b3: [u8], b4: [u8], b5: [u8], b6: [u8], b7: [u8], o: u64) -> [simd<u32, 8>; 16] {
+    let x = gather8(b0, o, b1, o, b2, o, b3, o, b4, o, b5, o, b6, o, b7, o)
+    let p = o + 32
+    let y = gather8(b0, p, b1, p, b2, p, b3, p, b4, p, b5, p, b6, p, b7, p);
+    [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]
+}
+
+@inline(always) priv fn sp(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always) priv fn zip32(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]),
+     std.simd.u32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]])]
+}
+@inline(always) priv fn zip64(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]),
+     std.simd.u32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]])]
+}
+@inline(always) priv fn perm128(a: simd<u32, 8>, b: simd<u32, 8>) -> [simd<u32, 8>; 2] {
+    let x: [u32; 8] = std.simd.u32x8.to_array(a)
+    let y: [u32; 8] = std.simd.u32x8.to_array(b);
+    [std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]),
+     std.simd.u32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])]
+}
+
+@inline(always) priv fn gather8(b0: [u8], o0: u64, b1: [u8], o1: u64, b2: [u8], o2: u64, b3: [u8], o3: u64,
+    b4: [u8], o4: u64, b5: [u8], o5: u64, b6: [u8], o6: u64, b7: [u8], o7: u64) -> [simd<u32, 8>; 8] {
+    let a = zip32(std.simd.u32x8.load(b0, o0), std.simd.u32x8.load(b1, o1))
+    let b = zip32(std.simd.u32x8.load(b2, o2), std.simd.u32x8.load(b3, o3))
+    let c = zip32(std.simd.u32x8.load(b4, o4), std.simd.u32x8.load(b5, o5))
+    let e = zip32(std.simd.u32x8.load(b6, o6), std.simd.u32x8.load(b7, o7))
+    let u0 = zip64(a[0], b[0])
+    let u1 = zip64(a[1], b[1])
+    let u2 = zip64(c[0], e[0])
+    let u3 = zip64(c[1], e[1])
+    let p0 = perm128(u0[0], u2[0])
+    let p1 = perm128(u0[1], u2[1])
+    let p2 = perm128(u1[0], u3[0])
+    let p3 = perm128(u1[1], u3[1]);
+    [p0[0], p1[0], p2[0], p3[0], p0[1], p1[1], p2[1], p3[1]]
+}
