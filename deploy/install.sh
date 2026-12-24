@@ -4,6 +4,7 @@ set -euo pipefail
 
 usage() { cat <<'U'
 usage: sudo ./install.sh --data DIR [--data DIR ...] [--address NAME] [--tls HOW] [--port N]
+                         [--internal IP] [--join TOKEN] [--name NAME] [--zone ZONE]
        sudo ./install.sh              upgrade: new programs, same settings
        sudo ./install.sh --remove     take the programs away. Data, keys and settings stay
 
@@ -12,6 +13,11 @@ usage: sudo ./install.sh --data DIR [--data DIR ...] [--address NAME] [--tls HOW
   --tls        internal       a certificate authority of this machine's own (default). Clients need /etc/s0/ca.crt
                me@example.com a certificate from Let's Encrypt. Needs a public --address, and port 443
                CERT,KEY       your own certificate and key files. The user s0-proxy must be able to read both
+  --internal   this machine's address on a private network, where the other machines of the cluster reach it, on port 9001.
+               Without it, this machine stays alone for good
+  --join       a token from `s0 token create` on a machine of the cluster. Without it, this machine starts a new cluster
+  --name       what to call this machine (default: its host name)
+  --zone       machines in one zone may fail together, such as those in one rack
   --port       the HTTPS port (default 9443, or 443 with Let's Encrypt)
   --allow-system-disk    for trying s0 out: accept folders on the system disk, or several on one disk
 
@@ -24,12 +30,13 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 etc=/etc/s0
 units=/etc/systemd/system
 data=() address='' tls=internal port='' lax='' remove=''
+internal='' join='' name='' zone=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --allow-system-disk) lax=1; shift; continue ;;
         --remove) remove=1; shift; continue ;;
         -h | --help) usage; exit 0 ;;
-        --data | --address | --tls | --port) [ $# -ge 2 ] || die "$1 needs a value" ;;
+        --data | --address | --tls | --port | --internal | --join | --name | --zone) [ $# -ge 2 ] || die "$1 needs a value" ;;
         *) usage >&2; die "unknown option $1" ;;
     esac
     case "$1" in
@@ -37,6 +44,10 @@ while [ $# -gt 0 ]; do
         --address) address="$2" ;;
         --tls) tls="$2" ;;
         --port) port="$2" ;;
+        --internal) internal="$2" ;;
+        --join) join="$2" ;;
+        --name) name="$2" ;;
+        --zone) zone="$2" ;;
     esac
     shift 2
 done
@@ -64,7 +75,9 @@ done
 fresh=1
 if [ -f "$etc/s0.env" ]; then
     fresh=
-    [ ${#data[@]} -eq 0 ] && [ -z "$address$port" ] && [ "$tls" = internal ] ||
+    # A machine that isn't in its cluster yet may get another token.
+    [ -z "$join" ] || [ -f "$etc/join.env" ] || die "this machine is in a cluster already"
+    [ ${#data[@]} -eq 0 ] && [ -z "$address$port$internal$name$zone" ] && [ "$tls" = internal ] ||
         die "s0 is installed already. Run this without options to upgrade it, or change $etc/s0.env and restart s0"
 else
     [ ${#data[@]} -gt 0 ] || { usage >&2; die "name at least one --data folder"; }
@@ -87,6 +100,16 @@ if [ -n "$fresh" ]; then
     port="${port:-9443}"
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] && [ "$port" != 9000 ] || die "--port needs a number from 1 to 65535, but not 9000, which s0 uses"
 
+    [ -z "$join" ] || [ -n "$internal" ] || die "--join needs --internal, the address where the other machines reach this one"
+    if [ -n "$internal" ]; then
+        [[ "$internal" =~ ^([0-9.]+)(:([0-9]{1,5}))?$ ]] || die "--internal needs an IPv4 address of this machine, such as 10.0.0.1"
+        ip="${BASH_REMATCH[1]}" internal="${BASH_REMATCH[1]}:${BASH_REMATCH[3]:-9001}"
+        [[ "$ip" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]] || die "--internal: $ip isn't a private address. Machines only talk over a private network"
+        [[ " $(hostname -I) " == *" $ip "* ]] || die "--internal: $ip isn't an address of this machine. It has: $(hostname -I)"
+    fi
+    name="${name:-$(hostname -s)}"
+    [[ "$name$zone" =~ ^[A-Za-z0-9._-]+$ ]] || die "--name and --zone take letters, digits and . _ -"
+
     declare -A seen=()
     for i in "${!data[@]}"; do
         d="${data[$i]}"
@@ -108,6 +131,8 @@ else
     # shellcheck disable=SC1091
     port="$(. "$etc/s0.env" && echo "$S0_HTTPS_PORT")"
 fi
+
+[[ "$join" =~ ^[A-Za-z0-9/+=_.:,-]*$ ]] || die "the join token is damaged. Copy all of it"
 
 # ---- programs
 
@@ -139,18 +164,23 @@ if [ -n "$fresh" ]; then
     for d in "${data[@]}"; do chown s0:s0 "$d"; chmod 700 "$d"; done
 
     made=
-    if [ -n "${MINIO_ROOT_USER:-}" ]; then user="$MINIO_ROOT_USER" secret="$MINIO_ROOT_PASSWORD"
+    if [ -n "$join" ]; then user='' # The cluster has its root key already.
+    elif [ -n "${MINIO_ROOT_USER:-}" ]; then user="$MINIO_ROOT_USER" secret="$MINIO_ROOT_PASSWORD"
     else
         made=1
         user="S0$(od -An -N9 -tx1 /dev/urandom | tr -d ' \n' | tr a-f A-F)"
         secret="$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')"
     fi
-    (umask 077; printf 'MINIO_ROOT_USER=%s\nMINIO_ROOT_PASSWORD=%s\n' "$user" "$secret" > "$etc/root.env")
+    [ -z "$user" ] || (umask 077; printf 'MINIO_ROOT_USER=%s\nMINIO_ROOT_PASSWORD=%s\n' "$user" "$secret" > "$etc/root.env")
+    cluster="--name $name${internal:+ --internal $internal}${zone:+ --zone $zone}"
     # Last, because this file says that s0 is installed.
     cat > "$etc/s0.env.new" <<S
 # Settings of s0 and its proxy. After a change: systemctl restart s0-proxy s0
 # The data folders are also named in $units/s0.service.d.
 S0_DATA="$(printf -- '--data %s ' "${data[@]}" | sed 's/ $//')"
+# This machine in its cluster. Its address can't change yet.
+S0_CLUSTER="$cluster"
+S0_JOIN=
 # More options, see: s0 server --help
 S0_ARGS=
 # The name in the certificate, the address and port to listen on, and where the certificate comes from.
@@ -161,6 +191,8 @@ S0_TLS="${tls/,/ }"
 S
     mv "$etc/s0.env.new" "$etc/s0.env"
 fi
+
+[ -z "$join" ] || (umask 077; printf 'S0_JOIN="--join %s"\n' "$join" > "$etc/join.env")
 
 # ---- start
 
@@ -177,16 +209,19 @@ for _ in $(seq 600); do
 done
 if [ -z "$up" ]; then
     journalctl -u s0 -u s0-proxy -n 20 --no-pager -o cat >&2 || true
+    [ ! -f "$etc/join.env" ] || die "this machine isn't in the cluster yet, and goes on trying. For another token: ./install.sh --join TOKEN"
     [ -n "$fresh" ] || echo "The program from before is /usr/local/lib/s0/s0.previous" >&2
     die "s0 didn't come up within a minute. Its last lines are above"
 fi
 
-if [ -n "$fresh" ]; then
+if [ -n "$fresh" ] || [ ! -f "$units/s0.service.d/mounted.conf" ]; then
     # From now on the folders are never blank. If a disk isn't mounted, s0 must not start: it would take the
     # empty folder below for a new disk, and begin an empty store on the system disk.
-    { echo "[Unit]"; for d in "${data[@]}"; do echo "AssertPathExists=$d/s0.label"; done; } > "$units/s0.service.d/mounted.conf"
+    { echo "[Unit]"; sed -n 's,^ReadWritePaths=\(.*\),AssertPathExists=\1/s0.label,p' "$units/s0.service.d/data.conf"; } > "$units/s0.service.d/mounted.conf"
     systemctl daemon-reload
 fi
+# The token has done its work.
+rm -f "$etc/join.env"
 
 ca=/var/lib/s0-proxy/caddy/pki/authorities/local/root.crt
 for _ in $(seq 50); do [ -f "$ca" ] && break; [ "$tls" = internal ] || break; sleep 0.1; done
@@ -201,4 +236,7 @@ if [ -n "$made" ]; then
 fi
 [ "$tls" != internal ] || echo "  Clients have to trust $etc/ca.crt, for example with AWS_CA_BUNDLE=$etc/ca.crt"
 [ -n "$address" ] || echo "  Only this machine can connect."
-[ ${#data[@]} -gt 1 ] || echo "  With one disk, losing that disk loses everything on it."
+if [ -n "$join" ]; then echo "  This machine is in the cluster. See: s0 status"
+elif [ -n "$internal" ]; then echo "  To add machines, run here: sudo sh -c 'set -a; . $etc/root.env; s0 token create --count 2'"
+else echo "  This machine stays alone. A cluster needs --internal from the start."; fi
+[ ${#data[@]} -gt 1 ] || echo "  With one disk, this machine can't protect the metadata log well. Two or more are better."
