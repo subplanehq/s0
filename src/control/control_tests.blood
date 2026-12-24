@@ -376,6 +376,27 @@ test "the answer to a restore waits until the promise is on disk" {
     assert out.mail.any({ m => m.to.node == 9 && m.id == 256 && (m.msg is .Control { m: .Sealed { generation: 0, .. } }) }) && a.take_seal().is_none()
 }
 
+test "news of a restored cluster stops the old one before anyone else hears it" {
+    let c = place.example(3, 2)
+    let a = Control.new(base.at(0, .Control), c.clone(), 1)
+    let now = base.Now { mono: 5_000_000, wall: 1 }
+    let out = base.Out.new(base.at(0, .Control))
+    base.Actor.on_mail(mut a, now, local(0, .Log, .LogEv { e: .Led { term: 3 } }), mut out)
+    place.apply(mut c, .Restored { generation: 1 })
+    let out = base.Out.new(base.at(0, .Control))
+    base.Actor.on_mail(mut a, now, base.Mail { from: base.at(1, .Control), to: base.at(0, .Control), id: 0, class: .Read, msg: .Control { m: .Newer { s: c.clone() } } }, mut out)
+    base.Actor.on_mail(mut a, now, local(0, .Log, .LogEv { e: .Led { term: 4 } }), mut out)
+    base.Actor.on_time(mut a, now, mut out)
+    // No new map for a disk, no state for `Blob`, and no report that this machine has joined the new cluster.
+    assert out.mail.is_empty() && a.term.is_none()
+    assert a.sealed() && !a.restored()
+    assert a.take_seal() is .Some(s) && !s.allows(0) && s.allows(1)
+    assert !a.restored()
+    a.seal_saved()
+    assert a.restored() && a.take_seal().is_none()
+    assert a.take_saved() is .Some(x) && x.0.generation == 1 && x.1.index == 0
+}
+
 test "a member that starts with another address tells the cluster" {
     let t = Town.new(15, 3, [], .None)
     t.wait(3000)
