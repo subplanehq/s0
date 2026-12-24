@@ -35,7 +35,14 @@ MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data /tmp/s0
 
 ## Benchmarks
 
+![s0 against RustFS on small objects: 5.5 times the 4 KB writes and 8.8 times the 4 KB reads per second, with 3.8 to 16 times lower p99 latency](bench/chart.svg)
+
 Measured on 2026-12-24 on one shared cloud machine: 2 cores for the server, one virtual disk, one copy of the data, no TLS. **Only gaps of 2 times or more count.** Every system synced each write before confirming it.
+
+Large transfers are about level with RustFS, which restarts faster after a crash and uses less memory.
+
+<details>
+<summary>All 13 results, with SeaweedFS</summary>
 
 | | s0 | RustFS 1.1.0 | SeaweedFS 4.59 |
 |---|---|---|---|
@@ -54,6 +61,8 @@ Measured on 2026-12-24 on one shared cloud machine: 2 cores for the server, one 
 | Peak memory, 4 KB load | 1,238 MB | **439 MB** | 682 MB |
 
 Bold marks a lead of 2 times or more over both others, or over s0. Not measured: several machines, TLS, encryption, real drives, long runs.
+
+</details>
 
 To run it again you need root, 4 cores, 25 GB of free disk, Docker, Go, gcc, `libisal-dev` and `libssl-dev`:
 
