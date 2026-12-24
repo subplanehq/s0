@@ -6,12 +6,18 @@
 namespace server
 
 /// The roles that call other servers.
-pub const CALLERS: [base.Role; 1] = [.Migrate]
+pub const CALLERS: [base.Role; 3] = [.Migrate, .Notify, .Replicate]
 /// Calls that one role has under way at most. The others wait in order.
 pub const AT_ONCE: u64 = 16
 
+/// What to do on a thread that may wait.
+pub enum Ask {
+    Call { call: base.HttpCall }
+    /// Signs up to 64 MiB first, which would hold up the store.
+    Copy { job: replicate.Job }
+}
 /// One call. `n` is the actor's own number for it.
-pub struct Errand { pub role: base.Role, pub n: u64, pub call: base.HttpCall }
+pub struct Errand { pub role: base.Role, pub n: u64, pub ask: Ask }
 /// What came of it. After an error the other side may still have done what it was asked.
 pub struct Return { pub role: base.Role, pub n: u64, pub got: Result<base.HttpReply, base.Unreachable> }
 
@@ -69,7 +75,10 @@ priv fn make_calls(queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<V
 priv fn serve(queue: std.sync.Channel<Errand>, back: std.sync.Mutex<Vec<Return>>, bell: std.sys.Waker) needs { base.Outbound } {
     while !std.sync.Channel.is_closed(queue) {
         let e = try { std.sync.Channel.recv(queue)? } catch { _ => return }
-        let got: Result<base.HttpReply, base.Unreachable> = try { base.Outbound.call(e.call)? }
+        let got: Result<base.HttpReply, base.Unreachable> = match e.ask {
+            .Call { call } => try { base.Outbound.call(call)? },
+            .Copy { job } => { let d = replicate.work(job); if d.reply is .Some(r) { .Ok(r.clone()) } else { .Err(base.Unreachable { why: d.why.clone() }) } }
+        }
         keep(back, Return { role: e.role, n: e.n, got: move got })
         bell.wake()
     }
