@@ -36,7 +36,7 @@
 
 ## Tested
 
-- **14 scripted lives** of a cluster of real `Control` actors, with a stand-in for the log, disks, repair and blobs: growing 1, 3, 4, 6, 12 and back with a check every half second, a dead machine at 3, failed disks, voters, upgrades, scrubs, and most refusals.
+- **11 scripted lives** of a cluster of real `Control` actors, with a stand-in for the log, disks, repair and blobs: growing 1, 3, 4, 6, 12 and back with a check every half second, a dead machine at 3, failed disks, voters, upgrades, scrubs, and most refusals.
 - **Random lives** (`random_tests.blood`, 40 in each run): machines join, die, return and leave, disks fail, leaders change, and mail is lost and repeated. After each second, every loss that the promise allows is tried on every blob, and some group must still take writes. Three planted mistakes are caught.
 - **A model** of joining and of two commands at once, searched to the end, with three planted mistakes.
 
