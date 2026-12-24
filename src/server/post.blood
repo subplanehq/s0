@@ -2,41 +2,50 @@ namespace server
 
 /// `full` is set after mail went in, and `asleep` before the owner looks at `full` for the last time. So either the
 /// owner sees the mail, or the sender sees that it has to wake the owner.
-@align(128) priv linear struct Letterbox { mail: std.sync.Mutex<Vec<base.Mail>>, full: std.sync.Atomic<bool>, asleep: std.sync.Atomic<bool> }
+@align(128) priv linear struct Letterbox { mail: std.sync.Mutex<Vec<base.Mail>>, callers: std.sync.Mutex<Vec<i32>>, full: std.sync.Atomic<bool>, asleep: std.sync.Atomic<bool> }
 
-pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
+pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, crowd: std.sync.Mutex<Vec<u64>>, pub seats: Seats }
 
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<Letterbox>()
     for _ in 0..wakers.len() { boxes.push_linear(Letterbox.new()) }
     let gates = seats.gates
-    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), seats: move seats }
+    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), crowd: std.sync.Mutex.new<Vec<u64>>(Vec.filled(gates, 0)), seats: move seats }
 }
 
-priv fn Letterbox.new() -> Letterbox { Letterbox { mail: std.sync.Mutex.new<Vec<base.Mail>>([]), full: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(false) } }
+priv fn Letterbox.new() -> Letterbox { Letterbox { mail: std.sync.Mutex.new<Vec<base.Mail>>([]), callers: std.sync.Mutex.new<Vec<i32>>([]), full: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(false) } }
 
 /// Whether the owner has to be woken.
 priv fn Letterbox.add(b: Letterbox, mut bag: Vec<base.Mail>) -> bool {
     b.mail.with { mut m => m.append_move(std.mem.take(mut bag)) }
+    b.rings()
+}
+priv fn Letterbox.add_caller(b: Letterbox, fd: i32) -> bool {
+    b.callers.with { mut c => c.push(fd) }
+    b.rings()
+}
+priv fn Letterbox.rings(b: Letterbox) -> bool {
     b.full.store(true, .SeqCst)
     b.asleep.load(.SeqCst)
 }
 
-priv fn Letterbox.empty(b: Letterbox, mut todo: Vec<base.Mail>) {
+priv fn Letterbox.empty(b: Letterbox, mut todo: Vec<base.Mail>, mut callers: Vec<i32>) {
     if !b.full.load(.Acquire) { return }
     b.full.store(false, .SeqCst)
     let got: Vec<base.Mail> = []
     b.mail.with { mut m => std.mem.swap(mut m, mut got) }
     todo.append_move(move got)
+    b.callers.with { mut c => callers.append_move(std.mem.take(mut c)) }
 }
 
 priv fn Letterbox.is_full(b: Letterbox) -> bool { b.full.load(.SeqCst) }
 priv fn Letterbox.is_free(b: Letterbox) -> bool { b.asleep.load(.Relaxed) && !b.full.load(.Relaxed) }
 priv fn Letterbox.sleeps(b: Letterbox, yes: bool) { b.asleep.store(yes, .SeqCst) }
 
-priv fn Letterbox.close(move b: Letterbox) {
-    let Letterbox { mail, full, asleep } = move b
+priv fn Letterbox.close(move b: Letterbox) needs { std.sys.Net } {
+    let Letterbox { mail, callers, full, asleep } = move b
     let _ = std.sync.Mutex.into_inner(move mail)
+    for fd in std.sync.Mutex.into_inner(move callers) { std.sys.Net.close_quiet(move std.os.from_raw(fd)) }
     let _ = std.sync.Atomic.into_inner(move full)
     let _ = std.sync.Atomic.into_inner(move asleep)
 }
@@ -64,7 +73,22 @@ pub fn Post.deliver(p: Post, mut away: Vec<base.Mail>) {
 }
 
 pub fn Post.has_mail(p: Post, seat: u64) -> bool { p.boxes[seat].is_full() }
-pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) { p.boxes[seat].empty(mut todo) }
+pub fn Post.collect(p: Post, seat: u64, mut todo: Vec<base.Mail>) { let none: Vec<i32> = []; p.collect_all(seat, mut todo, mut none) }
+pub fn Post.collect_all(p: Post, seat: u64, mut todo: Vec<base.Mail>, mut callers: Vec<i32>) { p.boxes[seat].empty(mut todo, mut callers) }
+
+/// The kernel spreads connections by a hash, so a few big downloads often shared one core. Here a new one goes to the
+/// gateway that has the fewest. False if that is not this one.
+pub fn Post.enter(p: Post, seat: u64, fd: i32) -> bool {
+    let to = p.crowd.with { mut c =>
+        let to = seat
+        for i in 0..c.len() { if c[i] < c[to] { to = i } }
+        c[to] += 1
+        to
+    }
+    if to != seat && p.boxes[to].add_caller(fd) { p.wakers[to].wake() }
+    to == seat
+}
+pub fn Post.leave(p: Post, seat: u64, n: u64) { if n > 0 { p.crowd.with { mut c => c[seat] -= n } } }
 
 /// Returns at once if there is mail.
 pub fn Post.wait(p: Post, seat: u64, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, for_ns: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
@@ -145,8 +169,8 @@ pub fn Post.refuse(p: Post) {
 }
 pub fn Post.has_refused(p: Post) -> bool { p.refused.load(.Acquire) }
 
-pub fn Post.close(move p: Post) {
-    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, names, ips, .. } = move p
+pub fn Post.close(move p: Post) needs { std.sys.Net } {
+    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, names, ips, crowd, .. } = move p
     Calls.close(move calls)
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move open)
@@ -157,6 +181,7 @@ pub fn Post.close(move p: Post) {
     let _ = std.sync.Atomic.into_inner(move ready)
     let _ = std.sync.Mutex.into_inner(move names)
     let _ = std.sync.Mutex.into_inner(move ips)
+    let _ = std.sync.Mutex.into_inner(move crowd)
     for b in move boxes { Letterbox.close(move b) }
     for w in move wakers { std.sys.Waker.release(move w) }
 }
