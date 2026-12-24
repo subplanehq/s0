@@ -50,7 +50,7 @@ pub struct Disk {
 priv linear struct Files { log: std.os.Fd, big: std.os.Fd }
 linear struct Pool { paths: Paths, idle: Vec<Files> }
 
-pub linear struct Cell { site: Site, w: Shared<Mutex<Writer>>, v: Shared<Mutex<View>>, l: Shared<Mutex<Listing>>, h: Shared<Mutex<Heads>>, files: Shared<Mutex<Pool>> }
+pub linear struct Cell { site: Site, w: Shared<Mutex<Writer>>, coming: Shared<Mutex<Vec<Coming>>>, v: Shared<Mutex<View>>, l: Shared<Mutex<Listing>>, h: Shared<Mutex<Heads>>, files: Shared<Mutex<Pool>> }
 
 const NO_BLOB: base.BlobId = base.BlobId { session: 0, seq: 0 }
 const LAST_BLOB: base.BlobId = base.BlobId { session: 0xffffffffffffffff, seq: 0xffffffffffffffff }
@@ -59,11 +59,12 @@ pub fn Cell.of(move d: Disk) -> Cell {
     let Disk { writer, view, fast: _ } = move d
     let l = Listing { ids: [], from: NO_BLOB, upto: NO_BLOB, whole: false, valid: false }
     let pool = Pool { paths: writer.paths.clone(), idle: Vec.new_linear<Files>() }
-    Cell { site: writer.site, w: Shared.new_mutex<Writer>(move writer), v: Shared.new_mutex<View>(move view), l: Shared.new_mutex<Listing>(move l), h: Shared.new_mutex<Heads>(Heads.new()), files: Shared.new_mutex<Pool>(move pool) }
+    Cell { site: writer.site, w: Shared.new_mutex<Writer>(move writer), coming: Shared.new_mutex<Vec<Coming>>([]), v: Shared.new_mutex<View>(move view), l: Shared.new_mutex<Listing>(move l), h: Shared.new_mutex<Heads>(Heads.new()), files: Shared.new_mutex<Pool>(move pool) }
 }
 pub fn Cell.done(move c: Cell) needs { std.sys.Fs } {
-    let Cell { site: _, w, v, l, h, files } = move c
+    let Cell { site: _, w, coming, v, l, h, files } = move c
     Shared.release_mutex(move w)
+    Shared.release_mutex(move coming)
     Shared.release_mutex(move v)
     Shared.release_mutex(move l)
     Shared.release_mutex(move h)
@@ -78,7 +79,7 @@ fn Files.close(move f: Files) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move log)
     std.sys.Fs.close_quiet(move big)
 }
-fn Cell.again(c: Cell) -> Cell { Cell { site: c.site, w: c.w.share(), v: c.v.share(), l: c.l.share(), h: c.h.share(), files: c.files.share() } }
+fn Cell.again(c: Cell) -> Cell { Cell { site: c.site, w: c.w.share(), coming: c.coming.share(), v: c.v.share(), l: c.l.share(), h: c.h.share(), files: c.files.share() } }
 
 fn Cell.take(c: Cell) -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
     let had: Option<Files> = Shared.with_mutex(c.files) { mut p => (try p.idle.pop_linear()).ok() }
@@ -92,10 +93,24 @@ fn Cell.take(c: Cell) -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
 fn Cell.give(c: Cell, move f: Files) { Shared.with_mutex(c.files) { mut p => p.idle.push_linear(move f) } }
 
 pub fn Cell.write(c: Cell, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs } {
-    Shared.with_mutex(c.w) { mut w => serve(mut w, c, reqs) }
+    let out: Vec<base.DiskRsp> = []
+    let i: u64 = 0
+    while i < reqs.len() {
+        if reqs[i] is .Append { id, shard, off, data } { out.push(c.piece(id, shard, off, data)); i += 1; continue }
+        let j = i
+        while j < reqs.len() && !(reqs[j] is .Append { .. }) { j += 1 }
+        Shared.with_mutex(c.w) { mut w => serve(mut w, c, reqs, i, j, mut out) }
+        i = j
+    }
+    out
+}
+fn Cell.fail(c: Cell, why: str) {
+    Shared.with_mutex(c.w) { mut w => if w.broken.is_none() { w.broken = .Some(why.clone()) } }
+    Shared.with_mutex(c.v) { mut x => if x.broken.is_none() { x.broken = .Some(why.clone()) } }
 }
 pub fn Cell.look(c: Cell, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs } { read(c, req) }
 pub fn Cell.trim(c: Cell, punch: |str, u64, u64| -> bool) { Shared.with_mutex(c.w) { mut w => share_out(mut w, punch) } }
+pub fn Cell.stretch(c: Cell, more: |str, u64, u64| -> ()) { Shared.with_mutex(c.w) { mut w => lay_out(mut w, more) } }
 pub fn Cell.idle(c: Cell) -> bool needs { std.sys.Fs } { Shared.with_mutex(c.w) { mut w => rest(mut w, c.v) } }
 
 fn Cell.took(c: Cell, which: u64, from: u64, bytes: u64) needs { std.sys.Clock } {
@@ -122,9 +137,9 @@ priv fn unknown(disk: u32) -> base.DiskRsp { .Broken { why: "no disk $disk here"
 priv fn write_on(s: Shared<Mutex<Vec<Place>>>, disk: u32, reqs: Vec<base.DiskReq>) -> Vec<base.DiskRsp> needs { std.sys.Fs, Volume, std.sys.Clock } {
     if pick(s, disk) is .Some(p) {
         let from = std.sys.Clock.now()
-        let r = provide { std.sys.Fs.Direct(p.aligned.share()) } { p.write(reqs) }
+        let r = provide { std.sys.Fs.Direct(p.spare.share()) } { p.write(reqs) }
         p.took(1, from, reqs.fold(0) { n, q => n + size_of_req(q) })
-        p.trim(give_back)
+        if !reqs.all({ q => q is .Append { .. } }) { p.stretch(lengthen); p.trim(give_back) }
         Place.done(move p)
         return r
     }
@@ -135,7 +150,7 @@ priv fn write_on(s: Shared<Mutex<Vec<Place>>>, disk: u32, reqs: Vec<base.DiskReq
 priv fn read_on(s: Shared<Mutex<Vec<Place>>>, disk: u32, req: base.DiskReq) -> base.DiskRsp needs { std.sys.Fs, Volume, std.os.Libc, std.sys.Clock } {
     if pick(s, disk) is .Some(p) {
         let from = std.sys.Clock.now()
-        let r = provide { std.sys.Fs.Straight(p.asked_again(req)) } { p.look(req) }
+        let r = provide { std.sys.Fs.Straight(p.past.share(), p.asked_again(req)) } { p.look(req) }
         if req is .Read { .. } { p.took(0, from, 0) }
         Place.done(move p)
         return r

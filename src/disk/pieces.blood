@@ -1,0 +1,111 @@
+/// Large shards on their way in. The pieces of one shard come one after another, those of different shards are written
+/// side by side: nobody holds a lock while a piece is written. Whoever needs both locks takes the writer's first.
+namespace disk
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Waits
+    Writes
+    /// Dropped while a piece was being written. Its space is free only once that is over.
+    Dropped
+}
+
+pub struct Coming {
+    pub id: base.BlobId
+    pub shard: u8
+    pub size: u64
+    pub got: u64
+    pub ext: Option<(u64, u64)>
+    pub tail: std.bytes.Bytes
+    pub sums: Vec<u32>
+    pub stage: Stage
+}
+
+priv fn find(l: Vec<Coming>, id: base.BlobId, shard: u8) -> Option<u64> { l.find_index({ x => x.id == id && x.shard == shard }) }
+
+fn Cell.begin(c: Cell, move x: Coming) { Shared.with_mutex(c.coming) { mut l => l.push(move x) } }
+
+/// How far the shard is. `Missing` means that an earlier try is not quite over.
+fn Cell.begun(c: Cell, id: base.BlobId, shard: u8) -> Option<base.DiskRsp> {
+    Shared.with_mutex(c.coming) { mut l =>
+        let .Some(n) = find(l, id, shard) else { return .None }
+        .Some(if l[n].stage is .Dropped { .Missing } else { .Got { upto: l[n].got } })
+    }
+}
+
+fn Cell.pull(c: Cell, id: base.BlobId, shard: u8) -> Option<Coming> {
+    Shared.with_mutex(c.coming) { mut l =>
+        let .Some(n) = find(l, id, shard) else { return .None }
+        if l[n].stage is .Waits { (try l.swap_remove(n)).ok() } else { .None }
+    }
+}
+fn Cell.drop(c: Cell, id: base.BlobId, shard: u8) -> Option<Coming> {
+    Shared.with_mutex(c.coming) { mut l => if find(l, id, shard) is .Some(n) && l[n].stage is .Writes { l[n].stage = .Dropped } }
+    c.pull(id, shard)
+}
+
+priv enum Claim { Answer { r: base.DiskRsp }, Write { at: u64, tail: std.bytes.Bytes } }
+
+priv fn claim(mut l: Vec<Coming>, id: base.BlobId, shard: u8, off: u64, data: [u8]) -> Claim {
+    let .Some(n) = find(l, id, shard) else { return .Answer { r: .Missing } }
+    if l[n].stage is .Dropped { return .Answer { r: .Missing } }
+    if l[n].stage is .Writes || off != l[n].got || data.len() > l[n].size - off { return .Answer { r: .Got { upto: l[n].got } } }
+    let .Some((at, _)) = l[n].ext else {
+        l[n].tail.push_bytes(data)
+        l[n].got += data.len()
+        return .Answer { r: .Got { upto: l[n].got } }
+    }
+    l[n].stage = .Writes
+    .Write { at: at * base.BLOCK + off - l[n].tail.len(), tail: std.mem.replace(mut l[n].tail, std.bytes.Bytes.new()) }
+}
+
+fn Cell.piece(c: Cell, id: base.BlobId, shard: u8, off: u64, data: [u8]) -> base.DiskRsp needs { std.sys.Fs } {
+    if Shared.with_mutex(c.v, { mut x => x.broken.clone() }) is .Some(why) { return .Broken { why } }
+    let (at, tail) = match move Shared.with_mutex(c.coming, { mut l => claim(mut l, id, shard, off, data) }) {
+        .Answer { r } => return r,
+        .Write { at, tail } => (at, move tail),
+    }
+    let done: Result<Vec<u32>, std.sys.IoError> = try { write_piece(c, at, mut tail, data)? }
+    let sums = match move done {
+        .Ok(x) => x,
+        .Err(e) => { let why = "can't write ${e.path}"; c.fail(why); return .Broken { why } }
+    }
+    let dropped: Option<Coming> = Shared.with_mutex(c.coming) { mut l =>
+        let .Some(n) = find(l, id, shard) else { return .None }
+        if l[n].stage is .Dropped { return (try l.swap_remove(n)).ok() }
+        l[n].got += data.len()
+        l[n].sums.append_move(move sums)
+        l[n].tail = move tail
+        l[n].stage = .Waits
+        .None
+    }
+    if dropped is .Some(x) { Shared.with_mutex(c.w) { mut w => give_up(mut w, x) }; return .Missing }
+    .Got { upto: off + data.len() }
+}
+
+/// Leaves in `tail` what doesn't fill a block yet.
+priv fn write_piece(c: Cell, at: u64, mut tail: std.bytes.Bytes, data: [u8]) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let big = std.sys.Fs.open(Shared.with_mutex(c.files) { mut p => p.paths.big.clone() }, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move big)
+    if tail.is_empty() {
+        let whole = data.len() / base.BLOCK * base.BLOCK
+        put_at(big, at, data[0..whole])?
+        tail.push_bytes(data[whole..])
+        return coding.block_sums(data[0..whole], base.BLOCK)
+    }
+    tail.push_bytes(data)
+    let whole = tail.len() / base.BLOCK * base.BLOCK
+    put_at(big, at, tail.view_of()[0..whole])?
+    let sums = coding.block_sums(tail.view_of()[0..whole], base.BLOCK)
+    tail.consume(whole)
+    sums
+}
+
+priv fn last_piece(mut x: Coming, big: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A second `Seal` after "full" must not count the tail twice.
+    if x.sums.len() == blocks(x.got) { return }
+    x.sums.append_move(coding.block_sums(x.tail.view_of(), base.BLOCK))
+    if x.ext is .Some((at, _)) { put_big(big, at * base.BLOCK + x.got - x.tail.len(), x.tail.view_of())? }
+}
+
+priv fn give_up(mut w: Writer, x: Coming) { if x.ext is .Some((at, size)) { w.space.give(at, size) } }

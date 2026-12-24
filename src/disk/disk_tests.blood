@@ -58,7 +58,7 @@ priv fn audit_files(c: Cell) -> Option<str> needs { std.sys.Fs } fails { std.sys
             if here != w.segs[g].live { return .Some("segment $g has $here live units, not ${w.segs[g].live}") }
             live += here
         }
-        for x in w.coming { if x.ext is .Some((_, k)) { used += k } }
+        Shared.with_mutex(c.coming) { mut l => for x in l { if x.ext is .Some((_, k)) { used += k } } }
         if live != w.live || n != v.index.len() { return .Some("$n shards and $live units, not ${v.index.len()} and ${w.live}") }
         if used + held(w) != w.space.used() { return .Some("$used blocks in use, not ${w.space.used()}") }
         .None
@@ -406,4 +406,45 @@ test "long reads bring the right bytes past the page cache, and what is read twi
             }
         }
     }
+}
+
+/// Every look at this clock moves it on by the first number.
+layer std.sys.Clock.Stepping(move t: Shared<Mutex<(u64, u64)>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { Shared.with_mutex(t) { mut x => x.1 += x.0; x.1 } }
+    ..
+}
+
+test "what a slow disk reads once stays in the page cache, apart from a few pieces" {
+    provide { std.sys.Host, std.os.Libc, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-slow")?
+        defer std.test.TempDir.close_quiet(move t)
+        let clock = Shared.new_mutex<(u64, u64)>((1_000_000, 0))
+        defer Shared.release_mutex(move clock)
+        let size: u64 = 524288
+        provide { std.sys.Clock.Stepping(clock.share()) } { provide { Drives.Live([open_with(t.join("d")?, 1, Config { capacity: 134217728, segment: 1048576, large: 65536 })?]) } {
+            for n in 0..150 { assert all_ok(base.Drives.write(1, [put(n, size)])) }
+            let stayed: u64 = 0
+            for n in 0..150 {
+                if n == 50 { Shared.with_mutex(clock) { mut x => x.0 = 50_000_000 } }
+                assert base.Drives.read(1, .Read { id: bid(n), shard: 0, off: 0, len: size }) is .Data { data, .. } && data == bytes_of(n, size)
+                if cached(n) { stayed += 1 }
+                if n == 49 { assert stayed == 0 || stayed == 50 }
+            }
+            assert (stayed > 80 && stayed < 97) || stayed == 150
+        } }
+    }
+}
+
+priv fn straight(mut x: Past, ns: u64, times: u64) -> u64 {
+    let n: u64 = 0
+    for _ in 0..times { if x.is_fast() { n += 1; x.took(ns) } }
+    n
+}
+
+test "a disk counts as slow only after many slow reads, and as fast again after many fast ones" {
+    let x = Past { asked: [], pace: 0, turn: 0 }
+    assert straight(mut x, FAST_NS / 4, 1000) == 1000
+    assert straight(mut x, 1_000_000_000, 1) == 1 && straight(mut x, FAST_NS / 4, 1000) == 1000
+    assert straight(mut x, 3 * FAST_NS, 200) < 60 && straight(mut x, 3 * FAST_NS, 3200) == 100
+    assert straight(mut x, FAST_NS / 4, 32 * 200) > 200 && straight(mut x, FAST_NS / 4, 1000) == 1000
 }

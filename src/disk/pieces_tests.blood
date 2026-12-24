@@ -1,0 +1,115 @@
+namespace disk
+
+priv const LOTS: Config = Config { capacity: 268435456, segment: 1048576, large: 65536 }
+
+priv const FREE: u64 = 0
+priv const ARMED: u64 = 1
+priv const HELD: u64 = 2
+
+/// Holds up the first write to large shards after `ARMED`, until `gate` is `FREE` again.
+priv layer std.sys.Fs.Gated(move gate: Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() == 131072 && Shared.with(gate, { g => g.compare_exchange(ARMED, HELD, .SeqCst, .SeqCst).1 }) { wait_for(gate, FREE) }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+priv fn wait_for(gate: Shared<std.sync.Atomic<u64>>, want: u64) { while Shared.with(gate, { g => g.load(.SeqCst) }) != want { } }
+priv fn set(gate: Shared<std.sync.Atomic<u64>>, to: u64) { Shared.with(gate) { g => g.store(to, .SeqCst) } }
+
+priv fn place_of(c: Cell, n: u64) -> Option<(u64, u64)> { Shared.with_mutex(c.coming) { mut l => if find(l, bid(n), 0) is .Some(i) { l[i].ext } else { .None } } }
+priv fn taken(c: Cell, at: (u64, u64)) -> bool { Shared.with_mutex(c.w) { mut w => w.space.all(at.0, at.1) } }
+priv fn open_one(n: u64, size: u64) -> base.DiskReq { .Open { id: bid(n), shard: 0, size, map_ver: 0 } }
+priv fn piece_of(n: u64, len: u64, from: u64, to: u64) -> base.DiskReq { .Append { id: bid(n), shard: 0, off: from, data: std.bytes.Bytes.into_vec(cut(bytes_of(n, len), from, to)) } }
+priv fn cut(d: Vec<u8>, from: u64, to: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_bytes(d[from..to]); b }
+
+priv fn note_down(late: std.sync.Mutex<Vec<base.DiskRsp>>, r: Vec<base.DiskRsp>) { late.with { mut l => l.append_move(r.clone()) } }
+priv fn meddle(c: Cell, gate: Shared<std.sync.Atomic<u64>>, place: (u64, u64), size: u64, late: std.sync.Mutex<Vec<base.DiskRsp>>) needs { std.sys.Fs } {
+    wait_for(gate, HELD)
+    // The same piece again, the end of a shard that isn't whole, another shard, and the drop.
+    let a = c.write([piece_of(1, size, 0, 131072), .Seal { head: head_of(1, 0, bytes_of(1, size)) }, piece_of(2, size, 0, 100000), .Drop { id: bid(1), shard: 0 }, piece_of(1, size, 0, 131072), open_one(1, size), open_one(3, size)])
+    let fine = (a[0] is .Got { upto: 0 }) && (a[1] is .Missing) && (a[2] is .Got { upto: 100000 }) && (a[3] is .Ok) && (a[4] is .Missing) && (a[5] is .Missing) && (a[6] is .Got { upto: 0 })
+    if fine && taken(c, place) && place_of(c, 3) != .Some(place) { note_down(late, [.Ok]) }
+    set(gate, FREE)
+}
+
+test "while a piece is written, others go on, and a dropped shard keeps its space until the write is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("s0-pieces")?
+        defer std.test.TempDir.close_quiet(move t)
+        let c = Cell.of(provide { Volume } { open_with(t.join("d")?, 1, LOTS)? })
+        let gate = Shared.new_atomic<u64>(FREE)
+        let size: u64 = 262144
+        provide { std.sys.Fs.Gated(gate.share()) } {
+            assert all_ok(c.write([open_one(1, size), open_one(2, size)]))
+            let .Some(place) = place_of(c, 1) else { assert false; return }
+            set(gate, ARMED)
+            let late = std.sync.Mutex.new<Vec<base.DiskRsp>>([])
+            std.tasks.parallel_for(2) { i => if i == 0 { note_down(late, c.write([piece_of(1, size, 0, 131072)])) } else { meddle(c, gate, place, size, late) } }
+            let all = std.sync.Mutex.into_inner(move late)
+            assert all.len() == 2 && (all[0] is .Ok) && (all[1] is .Missing)
+            assert !taken(c, place) && place_of(c, 1).is_none()
+            assert all_ok(c.write([piece_of(2, size, 100000, size), .Seal { head: head_of(2, 0, bytes_of(2, size)) }, .Drop { id: bid(3), shard: 0 }]))
+            assert whole(c, 2, size) && audit(c) == .None
+        }
+        Shared.release_atomic(move gate)
+        Cell.done(move c)
+    }
+}
+
+priv fn load_some(who: u64, rounds: u64) -> bool needs { base.Drives } {
+    for k in 0..rounds {
+        let n = 1 + who + 4 * k
+        let dice = mix(n)
+        let size = 66000 + dice % 900000
+        let data = bytes_of(n, size)
+        if !all_ok(base.Drives.write(1, [open_one(n, size)])) { return false }
+        let at: u64 = 0
+        let stop = if dice % 5 == 0 { size / 2 } else { size }
+        while at < stop {
+            let to = std.num.min(at + if dice % 3 == 0 { 262144 } else { 1 + mix(dice + at) % 300000 }, size)
+            if !(base.Drives.write(1, [piece_of(n, size, at, to)])[0] is .Got { upto } && upto == to) { return false }
+            at = to
+        }
+        if stop < size { if !all_ok(base.Drives.write(1, [.Drop { id: bid(n), shard: 0 }])) { return false }; continue }
+        if !(base.Drives.write(1, [.Seal { head: head_of(n, 0, data) }])[0] is .Stored) { return false }
+        if dice % 4 == 1 { if !all_ok(base.Drives.write(1, [.Free { ids: [bid(n)] }])) { return false }; continue }
+        if !(base.Drives.read(1, .Read { id: bid(n), shard: 0, off: 0, len: size }) is .Data { off, data: d } && off == 0 && d == data) { return false }
+    }
+    true
+}
+
+test "four threads load, drop and free shards side by side, and every one that is whole stays whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-pieces")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("d")?
+        let good = std.sync.Atomic.new(0u64)
+        provide { Drives.Live([open_with(dir, 1, LOTS)?]) } {
+            std.tasks.parallel_for(4) { i => if load_some(i, 40) { let _ = good.fetch_add(1, .SeqCst) } }
+        }
+        assert std.sync.Atomic.into_inner(move good) == 4
+        let c = Cell.of(open_with(dir, 1, LOTS)?)
+        assert audit(c) == .None
+        for n in 1..161 {
+            let size = 66000 + mix(n) % 900000
+            assert whole(c, n, size) == (mix(n) % 5 != 0 && mix(n) % 4 != 1)
+        }
+        Cell.done(move c)
+    }
+}
+
+test "the room laid out ahead stays the same over many restarts" {
+    provide { std.sys.Host, std.os.Libc, Volume } {
+        let t = std.test.TempDir.with_prefix("s0-pieces")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("d")?
+        let first: u64 = 0
+        for n in 1..6 {
+            provide { Drives.Live([open_with(dir, 1, LOTS)?]) } { assert all_ok(base.Drives.write(1, [put(n, 100000)])) && all_ok(base.Drives.write(1, [.Free { ids: [bid(n)] }])) }
+            let there = taken_by(std.path.join(dir, "large"))?
+            if n == 1 { first = there }
+            assert there == first
+        }
+    }
+}

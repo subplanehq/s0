@@ -44,14 +44,18 @@ pub struct Seats {
 pub fn Seats.store(s: Seats) -> u64 { s.gates }
 pub fn Seats.log(s: Seats) -> u64 { s.gates + 1 }
 pub const READERS: u64 = 8
-pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + (1 + READERS) * i }
-pub fn Seats.reader(s: Seats, i: u64, j: u64) -> u64 requires j < READERS { s.gates + 3 + (1 + READERS) * i + j }
+/// These write the pieces of large shards.
+pub const LOADERS: u64 = 4
+priv const A_DISK: u64 = 1 + READERS + LOADERS
+pub fn Seats.writer(s: Seats, i: u64) -> u64 { s.gates + 2 + A_DISK * i }
+pub fn Seats.reader(s: Seats, i: u64, j: u64) -> u64 requires j < READERS { s.writer(i) + 1 + j }
+pub fn Seats.loader(s: Seats, i: u64, j: u64) -> u64 requires j < LOADERS { s.writer(i) + 1 + READERS + j }
 /// The first reader of the disk, if this seat is a reader.
 pub fn Seats.readers_of(s: Seats, seat: u64) -> Option<u64> {
     let front = s.gates + 2
-    if seat < front || seat >= front + (1 + READERS) * s.disks.len() { return .None }
-    let i = (seat - front) % (1 + READERS)
-    if i == 0 { .None } else { .Some(seat - i + 1) }
+    if seat < front || seat >= front + A_DISK * s.disks.len() { return .None }
+    let i = (seat - front) % A_DISK
+    if i == 0 || i > READERS { .None } else { .Some(seat - i + 1) }
 }
 priv fn reader_of(r: base.DiskReq) -> u64 {
     match r {
@@ -60,10 +64,10 @@ priv fn reader_of(r: base.DiskReq) -> u64 {
         _ => 0,
     }
 }
-pub fn Seats.count(s: Seats) -> u64 { if s.disks.is_empty() { s.gates + 2 } else { s.gates + 3 + (1 + READERS) * s.disks.len() + if s.linked { 1 } else { 0 } } }
+pub fn Seats.count(s: Seats) -> u64 { if s.disks.is_empty() { s.gates + 2 } else { s.gates + 3 + A_DISK * s.disks.len() + if s.linked { 1 } else { 0 } } }
 pub fn Seats.watch(s: Seats) -> u64 { s.count() - 1 }
 
-pub fn Seats.links(s: Seats) -> Option<u64> { if s.disks.is_empty() || !s.linked { .None } else { .Some(s.gates + 2 + (1 + READERS) * s.disks.len()) } }
+pub fn Seats.links(s: Seats) -> Option<u64> { if s.disks.is_empty() || !s.linked { .None } else { .Some(s.gates + 2 + A_DISK * s.disks.len()) } }
 
 pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
     if m.to.node != s.node { return s.links() }
@@ -75,7 +79,11 @@ pub fn Seats.of(s: Seats, m: base.Mail) -> Option<u64> {
         .Disk => {
             if s.disks.is_empty() { return .Some(s.store()) }
             for i in 0..s.disks.len() {
-                if s.disks[i] == m.to.lane { return .Some(if (m.msg is .DiskReq { r }) && only_reads(r) { s.reader(i, reader_of(r)) } else { s.writer(i) }) }
+                if s.disks[i] != m.to.lane { continue }
+                let .DiskReq { r } = m.msg else { return .Some(s.writer(i)) }
+                // The pieces of one shard stay in order, because one thread gets them all.
+                if r is .Append { id, .. } { return .Some(s.loader(i, id.seq % LOADERS)) }
+                return .Some(if only_reads(r) { s.reader(i, reader_of(r)) } else { s.writer(i) })
             }
             .None
         }
