@@ -98,6 +98,8 @@ s0 rebalance pause | resume | --limit 30%
 
 `s0 machine remove m4` moves its data away, then its vote, then its key. It is refused if the rest would not have room or could not keep the promise. A dead machine is removed with `--dead`, which rebuilds from the others instead. Its key is dropped at once, so it can't come back with old data.
 
+**An object that is damaged beyond repair stops the removal,** because the machine may hold the last readable bytes of it. The same goes for emptying a disk. `s0 status` then says "trouble" and names the object. Save what can still be read, then write the object again from a copy or delete it. In a versioned bucket, delete the damaged version. The move goes on by itself about a day later, when no saved metadata names the old data any more. `s0 job cancel ID` keeps the machine instead.
+
 ## Replace a disk
 
 1. A failed sync, bad reads or a very slow disk takes the disk out. `status` names the machine, the folder, the serial number and what is at risk.
