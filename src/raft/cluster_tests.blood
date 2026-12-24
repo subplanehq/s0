@@ -36,7 +36,8 @@ priv fn disk_do(mut d: Disk, q: base.WalReq) -> str {
             d.note = base.Note { hard, last: if doubt { d.note.last } else { disk_last(d) }, doubt }
         }
         .Trim { at, checkpoint } => {
-            if at.index <= d.start.index { return "" }
+            if at.index < d.start.index || at.index == 0 { return "" }
+            if at == d.start { d.checkpoint = .Some(checkpoint); return "" }
             if disk_term(d, at.index) == .Some(at.term) { d.entries.retain { e => e.pos.index > at.index } }
             else { d.entries.clear(); if !d.note.doubt { d.note.last = at } }
             d.start = at
@@ -87,6 +88,8 @@ priv struct Sim {
     truth: Vec<base.Entry>
     /// The newest checkpoint.
     at: base.LogPos
+    /// Its number. `Meta` can save itself again at the same place.
+    saves: u64
     leaders: Map<u64, u32>
     pieces: Vec<base.Piece>
     flying: Vec<Flying>
@@ -132,7 +135,7 @@ priv fn sim(plan: Plan) -> Sim {
         if i <= plan.voters { d.hard = f.hard; d.entries = f.entries.clone(); d.note = base.Note { hard: f.hard, last: f.noted, doubt: false } }
         machines.push(machine(voter(i, i), move d, k * 77, plan))
     }
-    Sim { plan, net: proof.Chaos.new(if plan.faults { 20 } else { 0 }, if plan.faults { 20 } else { 0 }), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, truth: [], at: NIL,
+    Sim { plan, net: proof.Chaos.new(if plan.faults { 20 } else { 0 }, if plan.faults { 20 } else { 0 }), now: base.Now { mono: 1_000_000, wall: 1_000_000 }, machines: move machines, truth: [], at: NIL, saves: 0,
         leaders: Map.new(), pieces: [], flying: [], writes: [], reading: [], stamp: 0, voter: 5, lied: false, bad: "", reads: 0, doubts: 0, installs: 0, changes: 0, aheads: 0 }
 }
 
@@ -428,13 +431,11 @@ priv fn step(mut s: Sim, mut t: std.Tape) {
                 6 => if s.plan.trims {
                     if leading(s) is .Some(i) && t.pick(3) == 0 && s.machines[i].told > s.at.index + 2 {
                         s.at = s.truth[s.machines[i].told - 1 - t.pick(2)].pos
+                        s.saves += 1
                         let at = s.at
                         s.pieces.retain { p => Span.of(p).last.index > at.index }
-                    }
-                    let blob = base.BlobRef { id: base.BlobId { session: 2, seq: s.at.index }, group: 0, code: .C44, unit: 0, len: 0 }
-                    for i in 0..s.machines.len() {
-                        if s.at.index > 0 && s.machines[i].told >= s.at.index { ask_log(mut s, i, 0, .Trim { at: s.at, checkpoint: blob }) }
-                    }
+                    } else if t.pick(4) == 0 { s.saves += 1 }
+                    tell_saved(mut s)
                 },
                 7 => if s.plan.moves { change(mut s, mut t) },
                 8 | 9 => for _ in 0..s.plan.rage { if s.plan.faults { fault(mut s, mut t) } },
@@ -443,6 +444,16 @@ priv fn step(mut s: Sim, mut t: std.Tape) {
             }
         }
         _ => if s.net.next(mut t) is .Some(m) { deliver(mut s, move m) },
+    }
+}
+
+priv fn saved(s: Sim) -> base.BlobRef { base.BlobRef { id: base.BlobId { session: 2, seq: s.saves }, group: 0, code: .C44, unit: 0, len: 0 } }
+
+/// Every `Meta` that has come this far tells its log of the newest checkpoint.
+priv fn tell_saved(mut s: Sim) {
+    let blob = saved(s)
+    for i in 0..s.machines.len() {
+        if s.at.index > 0 && s.machines[i].told >= s.at.index { ask_log(mut s, i, 0, .Trim { at: s.at, checkpoint: blob }) }
     }
 }
 
@@ -463,11 +474,13 @@ priv fn settle(mut s: Sim, mut t: std.Tape) {
             while !s.flying.is_empty() { land(mut s, mut t) }
         }
         if !s.bad.is_empty() { return }
-        if goal == 0 && round > 300 && leading(s) is .Some(i) { goal = s.truth.len() + 1; write(mut s, i, 1) }
+        if goal == 0 && round > 300 && leading(s) is .Some(i) { goal = s.truth.len() + 1; write(mut s, i, 1); tell_saved(mut s) }
     }
     if goal == 0 || s.truth.len() < goal { fail_with(mut s, "stuck: ${s.truth.len()} of $goal ${picture(s)}"); return }
     for m in s.machines {
         if has(members(s), m.me.id) && (m.told != s.truth.len() || m.actor.doubt) { fail_with(mut s, "voter ${m.me.id} was left behind at ${m.told} of ${s.truth.len()}") }
+        // Older checkpoints may be gone by now.
+        if has(members(s), m.me.id) && m.disk.start == s.at && s.at.index > 0 && m.disk.checkpoint != .Some(saved(s)) { fail_with(mut s, "voter ${m.me.id} would start from an old checkpoint") }
     }
 }
 
@@ -558,4 +571,5 @@ test "mistake: a missing piece is overlooked" { caught("PieceGaps", Plan { flaw:
 test "mistake: voters change before the leader's own entry" { caught("ChangeEarly", Plan { flaw: .ChangeEarly, voters: 4, ..PLAN }) }
 test "mistake: voters are swapped at once" { caught("SwapVoters", Plan { flaw: .SwapVoters, ..PLAN }) }
 test "mistake: a new leader keeps its log to itself" { caught("NoAhead", Plan { flaw: .NoAhead, ..PLAN }) }
+test "mistake: a newer checkpoint for the same place is ignored" { caught("OldCheckpoint", Plan { flaw: .OldCheckpoint, ..PLAN }) }
 test "mistake: a late message cuts the log" { caught("CutOnLate", Plan { flaw: .CutOnLate, ..PLAN }) }

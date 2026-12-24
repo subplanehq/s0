@@ -101,10 +101,11 @@ priv fn step_voters(mut r: Raft, mut out: base.Out) {
 /// and a confirmed one, because nothing can cut that. The leader writes one if there is none.
 priv fn try_trim(mut r: Raft, mut out: base.Out) {
     let .Some((at, checkpoint)) = r.trim else { return }
-    if at.index <= r.log.start.index { r.trim = .None; return }
+    if !moves_start(r, at, checkpoint) { r.trim = .None; return }
     if at.index > r.commit { return }
     if r.log.term_at(at.index) != .Some(at.term) { r.trim = .None; return }
-    let known = if r.log.voters(r.commit) is .Some((i, _)) { i > at.index } else { false }
+    // At the same place as before, nothing is dropped.
+    let known = at.index == r.log.start.index || if r.log.voters(r.commit) is .Some((i, _)) { i > at.index } else { false }
     if !known {
         if may_change(r) && voters(r) is .Some(v) && !named_after(r, at.index) { write_voters(mut r, v.clone(), mut out) }
         return
@@ -113,6 +114,13 @@ priv fn try_trim(mut r: Raft, mut out: base.Out) {
     trim_to(mut r, at, checkpoint, mut out)
     // That may have dropped pieces, which makes room for the next ones.
     ship(mut r, mut out)
+}
+
+/// Whether the log would begin elsewhere, or at the same place with another checkpoint. `Meta` saves itself again
+/// without new entries when it merges tables, and frees the older checkpoint some day.
+priv fn moves_start(r: Raft, at: base.LogPos, checkpoint: base.BlobRef) -> bool {
+    if r.flaw == .OldCheckpoint || at.index != r.log.start.index { return at.index > r.log.start.index }
+    at == r.log.start && at.index > 0 && r.checkpoint != .Some(checkpoint)
 }
 
 priv fn named_after(r: Raft, index: u64) -> bool {
