@@ -1,0 +1,79 @@
+/// Which events go where, from a bucket's `notification` setting, and what a webhook is sent.
+namespace notify
+
+@derive(Eq, Show)
+pub struct Rule { pub id: str, pub target: str, pub names: Vec<str>, pub prefix: str, pub suffix: str }
+
+/// The rules whose target is an ARN that `read_arn` knows.
+pub fn rules(b: base.Bucket) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    let .Some(n) = bucket.stored(b, "notification") else { return out }
+    for c in n.kids {
+        let place = match c.name { "TopicConfiguration" => "Topic", "QueueConfiguration" => "Queue", _ => "CloudFunction" }
+        let .Some((target, kind)) = read_arn(c.get_text(place) ?? "") else { continue }
+        if kind != "webhook" { continue }
+        let r = Rule { id: c.get_text("Id") ?? "", target, names: [], prefix: "", suffix: "" }
+        for e in c.all("Event") { r.names.push(e.text.clone()) }
+        if c.kid("Filter") is .Some(f) && f.kid("S3Key") is .Some(k) {
+            for x in k.kids {
+                let v = x.get_text("Value") ?? ""
+                if bucket.lower(x.get_text("Name") ?? "") == "prefix" { r.prefix = move v } else { r.suffix = move v }
+            }
+        }
+        out.push(move r)
+    }
+    out
+}
+
+/// `s3:ObjectCreated:*` covers all events that begin so.
+pub fn covers(pattern: str, name: str) -> bool {
+    if pattern.ends_with("*") { name.starts_with(pattern[0..pattern.len() - 1]) } else { pattern == name }
+}
+pub fn Rule.wants(r: Rule, e: base.Event) -> bool {
+    let named = false
+    for p in r.names { if covers(p, e.name) { named = true } }
+    named && std.bytes.starts_with(e.key, std.bytes.of_str(r.prefix)) && std.bytes.ends_with(e.key, std.bytes.of_str(r.suffix))
+}
+
+@derive(std.Json)
+priv struct Who { principalId: str }
+@derive(std.Json)
+priv struct Holder { name: str, ownerIdentity: Who, arn: str }
+@derive(std.Json)
+priv struct Thing {
+    key: str
+    @std.Json(omit_empty: true)
+    size: Option<u64>
+    @std.Json(omit_empty: true)
+    eTag: Option<str>
+    @std.Json(omit_empty: true)
+    versionId: Option<str>
+    sequencer: str
+}
+@derive(std.Json)
+priv struct Part { s3SchemaVersion: str, configurationId: str, bucket: Holder, object: Thing }
+@derive(std.Json)
+priv struct Record { eventVersion: str, eventSource: str, awsRegion: str, eventTime: str, eventName: str, userIdentity: Who, s3: Part }
+@derive(std.Json)
+priv struct Message { EventName: str, Key: str, Records: Vec<Record> }
+
+/// The document that S3 sends, with MinIO's `EventName` and `Key` in front. One event may arrive more than once, and
+/// events of different keys in any order. `sequencer` tells repeats apart, and for one key the larger is the newer.
+pub fn message(e: base.Event, owner: str, rule: str) -> Vec<u8> {
+    let key = ""
+    std.enc.push_percent_bytes(mut key, e.key, .Component)
+    let gone = e.name.starts_with("s3:ObjectRemoved:")
+    let object = Thing { key: move key, size: if gone { .None } else { .Some(e.size) }, eTag: if gone { .None } else { .Some(e.etag.clone()) },
+        versionId: if e.vid == "null" || e.vid.is_empty() { .None } else { .Some(e.vid.clone()) }, sequencer: sequencer(e.seq) }
+    let part = Part { s3SchemaVersion: "1.0", configurationId: rule.clone(), object: move object,
+        bucket: Holder { name: e.bucket.clone(), ownerIdentity: Who { principalId: owner.clone() }, arn: "arn:aws:s3:::${e.bucket}" } }
+    let name = if e.name.starts_with("s3:") { e.name[3..].clone() } else { e.name.clone() }
+    let record = Record { eventVersion: "2.1", eventSource: "aws:s3", awsRegion: "us-east-1", eventTime: bucket.iso(e.at_ms), eventName: name, userIdentity: Who { principalId: owner.clone() }, s3: move part }
+    std.bytes.of_str(std.json.encode(Message { EventName: e.name.clone(), Key: "${e.bucket}/${std.text.from_utf8_lossy(e.key)}", Records: [move record] }))
+}
+/// Sixteen hex digits, so that it sorts as text.
+priv fn sequencer(n: u64) -> str {
+    let b: Vec<u8> = []
+    b.push_u64_be(n)
+    std.enc.hex_str(b)
+}

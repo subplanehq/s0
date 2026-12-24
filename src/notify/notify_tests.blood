@@ -1,0 +1,201 @@
+/// The actor against the stand-in metadata, with a web server that fails, answers late and loses answers.
+namespace notify
+
+const ME: base.Addr = base.Addr { node: 0, role: base.Role.Notify, lane: 0 }
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn config(id: str, arn: str, names: Vec<str>, inner: str) -> str {
+    let e = ""
+    for n in names { e.push("<Event>$n</Event>") }
+    "<QueueConfiguration><Id>$id</Id><Queue>$arn</Queue>$e$inner</QueueConfiguration>"
+}
+priv fn document(inner: str) -> str { "<NotificationConfiguration>$inner</NotificationConfiguration>" }
+const HOOK: str = "arn:minio:sqs::hook:webhook"
+priv fn all_to(target: str) -> str { config("all-$target", "arn:s0:sqs::$target:webhook", ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"], "") }
+
+priv struct Box { b: fake.Bench, a: Notify }
+priv fn fresh() -> Notify { Notify.new(ME, crypt.Ring.none(), b"01234567890123456789012345678901") }
+priv fn box(inner: str) -> Box {
+    let x = Box { b: fake.Bench.new(), a: fresh() }
+    make(mut x.b, "box", inner)
+    x
+}
+priv fn make(mut b: fake.Bench, name: str, inner: str) {
+    let _ = b.change(.CreateBucket { name: name.clone(), owner: "root", locks: false })
+    let .Some(k) = (if b.ask(.GetBucket { name: name.clone() }) is .Bucket { bucket: x } { .Some(x.clone()) } else { .None }) else { assert false; return }
+    // Through the same check as a client's document.
+    let .Ok(doc) = bucket.check("notification", bytes(document(inner)), k, "t") else { assert false; return }
+    assert b.change(.SetBucket { name: name.clone(), setting: "notification", doc: move doc }) is .Done { .. }
+}
+priv fn command_to(mut x: Box, name: str, args: Vec<(str, str)>) -> base.AdminRsp {
+    x.b.send(mut x.a, ME, base.at(0, .Client), 7, .AdminReq { r: base.AdminReq { name: name.clone(), args: args.clone(), who: "root" } })
+    for m in x.b.taken(.Client) { if m is .AdminRsp { r } { return base.AdminRsp { status: r.status, json: r.json.clone() } } }
+    base.AdminRsp { status: 0, json: "" }
+}
+priv fn add_hook(mut x: Box, name: str) { assert command_to(mut x, "target.set", [("name", name.clone()), ("url", "https://$name.example.com/in"), ("token", "word")]).status == 200 }
+priv fn put(mut b: fake.Bench, bucket_name: str, key: str) {
+    assert b.change(.Put { bucket: bucket_name.clone(), key: bytes(key), obj: base.Object.new(3, "etag", []), cond: base.Cond.none(), import: false }) is .Done { .. }
+}
+priv fn reply(n: u64, status: u32) -> Done { Done { n, reply: .Some(base.HttpReply { status, headers: [], body: [] }), why: "" } }
+priv fn finish(mut x: Box, d: Done) {
+    let out = base.Out.new(ME)
+    finished(mut x.a, x.b.now, d, mut out)
+    for m in move out.mail {
+        let id = m.id
+        if m.msg is .MetaReq { r } { let answer = x.b.ask(r); x.b.send(mut x.a, ME, base.at(0, .Meta), id, .MetaRsp { r: move answer }) }
+    }
+}
+priv fn text(j: Job) -> str { std.text.from_utf8_lossy(j.call.body) }
+/// Events that `Meta` still holds.
+priv fn held(mut b: fake.Bench) -> u64 { if b.ask(.Events { queue: .Notify, after: 0, max: 100_000 }) is .Events { events } { events.len() } else { 0 } }
+
+test "an event reaches the webhook, and is forgotten after that" {
+    let x = box(config("one", HOOK, ["s3:ObjectCreated:*"], "<Filter><S3Key><FilterRule><Name>prefix</Name><Value>in/</Value></FilterRule><FilterRule><Name>suffix</Name><Value>.jpg</Value></FilterRule></S3Key></Filter>"))
+    add_hook(mut x, "hook")
+    for k in ["in/a b.jpg", "in/c.png", "out/d.jpg"] { put(mut x.b, "box", k) }
+    x.b.wait(mut x.a, ME, 1000)
+    let all = jobs(mut x.a)
+    assert all.len() == 1
+    assert all[0].call.url == "https://hook.example.com/in" && all[0].call.head.header("authorization") == .Some("Bearer word") && all[0].call.head.peer == ""
+    let v = std.json.decode<Message>(text(all[0]))?
+    assert v.EventName == "s3:ObjectCreated:Put" && v.Key == "box/in/a b.jpg" && v.Records.len() == 1
+    let r = v.Records[0].clone()
+    assert r.eventName == "ObjectCreated:Put" && r.s3.configurationId == "one" && r.s3.object.key == "in%2Fa%20b.jpg" && r.s3.object.size == .Some(3) && r.s3.object.versionId.is_none()
+        assert !text(all[0]).contains("null")
+    assert held(mut x.b) == 3
+    x.b.wait(mut x.a, ME, 1000)
+    assert held(mut x.b) == 3 && jobs(mut x.a).is_empty()
+    finish(mut x, reply(all[0].n, 204))
+    x.b.wait(mut x.a, ME, 1000)
+    assert held(mut x.b) == 0 && x.a.delivered == 1
+}
+
+test "a target that fails is asked again, more and more slowly, and holds up nobody else" {
+    let x = box("${all_to("bad")}${all_to("good")}")
+    add_hook(mut x, "bad")
+    add_hook(mut x, "good")
+    for i in 0..5 { put(mut x.b, "box", "k$i") }
+    let good: u64 = 0
+    let bad: u64 = 0
+    for _ in 0..600 {
+        x.b.wait(mut x.a, ME, 100)
+        for j in jobs(mut x.a) {
+            if j.call.url.contains("good") { good += 1; finish(mut x, reply(j.n, 200)) } else { bad += 1; finish(mut x, Done { n: j.n, reply: .None, why: "no route" }) }
+        }
+    }
+    assert good == 5
+    // Five at once, then after 1, 2, 4, 8 and so on seconds.
+    assert bad >= 7 && bad <= 12
+    assert held(mut x.b) == 5 && x.a.trouble.contains("bad: no route")
+    assert command_to(mut x, "target.drop", [("name", "bad")]).status == 200
+    x.b.wait(mut x.a, ME, 8000)
+    assert held(mut x.b) == 0 && x.a.dropped == 5
+}
+
+test "one event that the target refuses doesn't stop the others" {
+    let x = box(all_to("hook"))
+    add_hook(mut x, "hook")
+    for i in 0..40 { put(mut x.b, "box", "k$i") }
+    let got: Set<str> = Set.new()
+    for _ in 0..1000 {
+        x.b.wait(mut x.a, ME, 100)
+        for j in jobs(mut x.a) {
+            let v = std.json.decode<Message>(text(j))?
+            if v.Key == "box/k3" { finish(mut x, reply(j.n, 400)) } else { let _ = got.insert(v.Key.clone()); finish(mut x, reply(j.n, 200)) }
+        }
+    }
+    assert got.len() == 39 && held(mut x.b) == 37
+}
+
+test "targets: checked, sealed, and shown without secrets" {
+    let x = box("")
+    for bad in [("name", "a b"), ("url", "http://plain.example.com"), ("url", "ftp://x"), ("url", "https://user@host/"), ("url", "https://"), ("url", "https://a/\n"), ("kind", "queue"), ("kind", "s3")] {
+        let args: Vec<(str, str)> = [("name", "n"), ("url", "https://a.example.com/x")]
+        args.retain { v => v.0 != bad.0 }
+        args.push(bad.clone())
+        assert command_to(mut x, "target.set", args).status == 400
+    }
+    assert command_to(mut x, "target.set", [("name", "n"), ("url", "https://a.example.com/x"), ("dry-run", "true")]).status == 200
+    assert command_to(mut x, "target.list", []).json.contains("\"targets\":[]")
+    assert command_to(mut x, "target.set", [("name", "near"), ("url", "http://10.0.0.1/x?key=hidden1"), ("token", "hidden2"), ("inside", "true")]).status == 200
+    assert command_to(mut x, "target.set", [("name", "far"), ("kind", "s3"), ("url", "https://b.example.com:9000"), ("access", "AK"), ("secret", "hidden3")]).status == 200
+    let s = command_to(mut x, "target.list", []).json
+    assert s.contains("near") && s.contains("b.example.com") && s.contains("AK") && !s.contains("hidden")
+    assert command_to(mut x, "target.nonsense", []).status == 404
+}
+
+test "random damage to a target's document never traps" {
+    let whole = bytes(std.json.encode(Target { kind: "webhook", url: "https://a/b", token: "", access: "", secret: "", aws_region: "", inside: false }))
+    assert open(crypt.Ring.none(), "n", whole).is_some()
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let b = whole.clone()
+        for _ in 0..1 + t.pick(4) { let i = t.pick(b.len()); if t.pick(3) == 0 { b.truncate(i + 1) } else { b[i] = t.draw<u8>() } }
+        let _ = open(crypt.Ring.none(), "n", b)
+        let _ = read_arn(std.text.from_utf8_lossy(b))
+        let _ = host_in(std.text.from_utf8_lossy(b))
+        true
+    }
+}
+
+test "who may be called" {
+    assert host_in("https://a.example.com:9000/x") == "a.example.com" && host_in("http://[::1]:80/") == "::1" && host_in("https://h?x") == "h" && host_in("nothing") == ""
+    for a in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "169.254.169.254", "::1", "fd00::1", "junk"] { assert any_private(["93.184.216.34", a.clone()]) }
+    assert !any_private(["93.184.216.34"])
+}
+
+// ---- Everything at once
+
+/// A run with a leader that is lost now and then, late and lost results, and a web server that fails.
+/// True if every event that a rule wants arrived, and nothing is left.
+priv fn arrives(mut t: std.Tape, flaw: Flaw) -> bool {
+    let x = box("${config("a", "arn:s0:sqs::one:webhook", ["s3:ObjectCreated:*"], "")}${config("b", "arn:s0:sqs::two:webhook", ["s3:ObjectRemoved:Delete"], "")}")
+    make(mut x.b, "other", all_to("two"))
+    add_hook(mut x, "one")
+    add_hook(mut x, "two")
+    x.a.flaw = flaw
+    let want: Set<str> = Set.new()
+    let got: Set<str> = Set.new()
+    let open_jobs: Vec<Job> = []
+    for round in 0..150 {
+        let calm = round >= 60
+        if !calm {
+            for _ in 0..t.pick(3) {
+                let i = t.pick(4)
+                let name = if t.pick(3) == 0 { "other" } else { "box" }
+                let gone = t.pick(3) == 0
+                let change: base.Change = if gone { .Delete { bucket: name.clone(), key: bytes("k$i"), vid: .None, cond: base.Cond.none(), bypass: false } }
+                    else { .Put { bucket: name.clone(), key: bytes("k$i"), obj: base.Object.new(1, "e", []), cond: base.Cond.none(), import: false } }
+                if x.b.change(move change) is .Done { pos, obj, .. } {
+                    if gone && obj.is_none() { continue }
+                    let to = if name == "other" || gone { "two" } else { "one" }
+                    let _ = want.insert("$to ${sequencer(pos)}")
+                }
+            }
+            // Another machine leads, or this one starts anew. Results of old calls still come in.
+            if t.pick(12) == 0 { let last = x.a.last_id; x.a = fresh(); x.a.last_id = last; x.a.flaw = flaw }
+        }
+        x.b.wait(mut x.a, ME, if calm { 5000 } else { 10 * t.pick(60) })
+        open_jobs.append_move(jobs(mut x.a))
+        while !open_jobs.is_empty() && (calm || t.pick(3) > 0) {
+            let i = t.pick(open_jobs.len())
+            let j = open_jobs.remove(i) ?? (return false)
+            let ok = calm || t.pick(3) > 0
+            let to = if j.call.url.contains("one") { "one" } else { "two" }
+            let v = std.json.decode<Message>(text(j)) ?? (return false)
+            if ok { let _ = got.insert("$to ${v.Records[0].s3.object.sequencer}") }
+            // It arrived, but the answer didn't.
+            if !calm && t.pick(5) == 0 { finish(mut x, Done { n: j.n, reply: .None, why: "cut" }) }
+            else if calm || t.pick(8) > 0 { finish(mut x, reply(j.n, if ok { 200 } else { 500 })) }
+        }
+    }
+    for w in want.items_view() { if !got.contains(w) { return false } }
+    for g in got.items_view() { if !want.contains(g) { return false } }
+    held(mut x.b) == 0
+}
+
+priv fn runs(flaw: Flaw) -> verify.Proof<()> { verify.check(.{ name: "events", seed: 11, trials: 60 }) { mut t => arrives(mut t, flaw) } }
+
+test "random runs: every event arrives at least once, across failures and new leaders" { runs(.None).assert_ok() }
+test "random runs notice each planted mistake" {
+    verify.assert_all_break([verify.breaks("AckRead", runs(.AckRead), .{}), verify.breaks("AckNewest", runs(.AckNewest), .{}), verify.breaks("AnyAnswer", runs(.AnyAnswer), .{})])
+}
