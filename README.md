@@ -2,7 +2,7 @@
 
 Fast S3-compatible object store in one binary, written in [Blood](https://github.com/anomalyco/blood). It runs on one machine, or on three or more as a cluster, and needs no other services.
 
-![s0, RustFS and SeaweedFS compared on speed, waiting time, memory and size. s0 is best on small reads and writes, tail latency, idle memory, memory under AI loads and slow uploads, and size. RustFS is best on large files, restart, and memory under small files](bench/chart.svg)
+![s0, RustFS and SeaweedFS compared on speed, waiting time, memory and size. s0 is best in all of them](bench/chart.svg)
 
 **s0 is a preview.** It hasn't been tested on separate machines: every cluster test ran as several processes on one computer. Encryption at rest is a preview too, because nobody outside has audited Blood's cryptography or s0.
 
@@ -39,28 +39,28 @@ MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data /tmp/s0
 
 Measured on 2026-12-24 on one shared cloud machine: 2 cores for the server, one virtual disk, one copy of the data, no TLS. **Only gaps of 2 times or more count.** Every system synced each write before confirming it.
 
-RustFS was 13 to 47% faster on large transfers. It also restarts faster after a crash and uses less memory under 4 KB requests.
+s0 led in all 13 results, by 2 times or more in 12 of them. The other one is reading whole 128 MiB objects, at 1.8 times the speed of RustFS.
 
 <details>
 <summary>All 13 results, with SeaweedFS</summary>
 
 | | s0 | RustFS 1.1.0 | SeaweedFS 4.59 |
 |---|---|---|---|
-| 4 KB PUT/s, 64 connections | **13,797** | 1,865 | 1,383 |
-| 4 KB PUT p99 | **13.7 ms** | 63.7 ms | 84.0 ms |
-| 4 KB GET/s, 64 connections | **57,680** | 4,629 | 4,916 |
-| 4 KB GET p99 | **2.8 ms** | 28.2 ms | 30.4 ms |
-| Random ranges of 6 to 49 KB, per second | **16,556** | 2,093 | 3,332 |
-| List 20,000 keys | **0.20 s** | 2.08 s | 0.56 s |
-| Read whole 128 MiB objects | 1,050 MB/s | 1,541 MB/s | 1,116 MB/s |
-| Save a checkpoint, 8 writers | 442 MB/s | 501 MB/s | 217 MB/s |
-| Load a 2 GiB model | 967 MB/s | 1,096 MB/s | 745 MB/s |
-| Small read p99 during a checkpoint | **25 ms** | 352 ms | 5,398 ms |
-| Small read p99 with 2,000 slow uploads open | **9.8 ms** | 4,965 ms | 11,061 ms |
-| First read after a crash | 0.72 s | **0.34 s** | 14.9 s |
-| Peak memory, 4 KB load | 609 MB | 393 MB | 622 MB |
+| 4 KB PUT/s, 64 connections | **17,472** | 2,395 | 2,320 |
+| 4 KB PUT p99 | **7.1 ms** | 49.8 ms | 54.1 ms |
+| 4 KB GET/s, 64 connections | **71,182** | 6,120 | 6,189 |
+| 4 KB GET p99 | **2.0 ms** | 21.9 ms | 23.0 ms |
+| Random ranges of 6 to 49 KB, per second | **22,485** | 2,613 | 3,282 |
+| List 20,000 keys | **0.14 s** | 1.45 s | 0.50 s |
+| Read whole 128 MiB objects | 2,964 MB/s | 1,634 MB/s | 1,149 MB/s |
+| Save a checkpoint, 8 writers | **1,298 MB/s** | 591 MB/s | 240 MB/s |
+| Load a 2 GiB model | **2,719 MB/s** | 1,196 MB/s | 830 MB/s |
+| Small read p99 during a checkpoint | **26 ms** | 383 ms | 3,065 ms |
+| Small read p99 with 2,000 slow uploads open | **2.5 ms** | 3,775 ms | 8,585 ms |
+| First read after a crash | **0.17 s** | 0.59 s | 18.5 s |
+| Peak memory, 4 KB load | **155 MB** | 408 MB | 671 MB |
 
-Bold marks a lead of 2 times or more over both others, or over s0. Not measured: several machines, TLS, encryption, real drives, long runs.
+Medians of three rounds in turns. Bold marks a lead of 2 times or more over both others. Not measured: several machines, TLS, encryption, real drives, long runs.
 
 </details>
 
