@@ -30,6 +30,19 @@ pub enum Bug {
     OneMore
 }
 
+/// What the operator does while faults go on, one after the other.
+@derive(Copy, Eq, Show)
+pub enum Chore {
+    /// A new machine joins with a token.
+    Join
+    /// A machine gives its data away and leaves.
+    Leave
+    /// A machine burns down, and the others rebuild what it held.
+    Die
+}
+/// The machines that chores may add.
+const SPARE: u32 = 3
+
 @derive(Copy)
 pub struct Plan {
     pub machines: u32 = 3
@@ -45,6 +58,7 @@ pub struct Plan {
     pub big: bool = false
     pub flaw: raft.Flaw = raft.Flaw.None
     pub bug: Bug = Bug.None
+    pub chores: [Option<Chore>; 3] = [Option<Chore>.None, Option<Chore>.None, Option<Chore>.None]
     pub talk: bool = false
     /// Only this kind of fault, mostly to the leader. See `fault`.
     pub only: Option<u64> = .None
@@ -59,6 +73,7 @@ priv enum Event {
     Client { i: u64 }
     Start { node: u32 }
     Fault
+    Operator
     /// Passers-by read every key at one machine.
     Visit { node: u32 }
     /// A connection broke.
@@ -75,12 +90,12 @@ priv struct Net { lose: u64, repeat: u64, late: u64, slow: u64, cut: Vec<(u32, u
 @derive(Copy, Show)
 pub struct Counts {
     pub leaders: u64 = 0, pub crashes: u64 = 0, pub midway: u64 = 0, pub ok: u64 = 0, pub unknown: u64 = 0, pub reads: u64 = 0, 
-    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0,
+    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0,
 }
 
 pub fn Counts.plus(a: Counts, b: Counts) -> Counts {
     Counts {
-        leaders: a.leaders + b.leaders, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead,
+        leaders: a.leaders + b.leaders, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths,
     }
 }
 
@@ -107,6 +122,11 @@ pub struct World {
     expect: Vec<str>
     docs: Vec<base.Change>
     owned: u64
+    /// The chore at hand, and the machine it is about.
+    chore: u64
+    about: Option<u32>
+    /// The answer to the operator's last command: status and text.
+    said: Option<(u32, str)>
     pub count: Counts
     /// The first thing that was wrong.
     pub bad: str
@@ -137,7 +157,7 @@ pub fn World.new(plan: Plan, mut t: std.Tape) -> World {
     for n in 0..plan.machines { machines.push(Machine.new(n, plan.disks, 0 - t.pick(2000).to_i64())) }
     World {
         plan, now: 0, seq: 0, queue: std.BinaryHeap.new(), events: Map.new(), machines: move machines, net: Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }, calm: true, idle: false, ill: [], early: .None,
-        judge: Judge.new(plan.machines.to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, count: Counts {}, bad: "",
+        judge: Judge.new((plan.machines + SPARE).to_u64()), desk: Desk.new(plan), expect: ["m$n" for n in 1..plan.machines], docs: move docs, owned: 0, chore: 0, about: .None, said: .None, count: Counts {}, bad: "",
     }
 }
 
@@ -180,12 +200,13 @@ priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Ve
         std.os.Errno { .. } => { why = "no random numbers"; .None }
     }
     match move got {
-        .Some(.Member { p, disks, state: has }) => {
+        .Some(.Member { p, dirs, disks, state: has }) => {
             if p.doubt { w.count.doubts += 1 }
             talk(w, "start $n doubt ${p.doubt} last ${p.last}")
             w.judge.started(i)
             w.machines[i].asker = .None
             w.machines[i].parts = .Some(move p)
+            w.machines[i].dirs = move dirs
             w.machines[i].disks = move disks
             w.machines[i].state = move has
             at(mut w, t.pick(10000), .Tick { node: n, life: w.machines[i].life })
@@ -253,10 +274,13 @@ priv fn tend(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) n
     let p = move p0
     let news = server.Crew.news(mut p.store)
     let over = server.Crew.over(p.store)
-    w.machines[i].parts = .Some(move p)
     if news is .Some(s) {
         w.machines[i].state = s.state.clone()
-        for d in 0..w.plan.disks { let _ = try server.put_state("/d$d", s) }
+        for d in w.machines[i].dirs { let _ = try server.put_state(d, s) }
+        if !Rack.is_cut() { server.Crew.kept(mut p.store) }
+    }
+    w.machines[i].parts = .Some(move p)
+    if news.is_some() {
         if Rack.is_cut() { w.count.midway += 1; stop(mut w, n, mut cells, mut t); at(mut w, 1000 + t.pick(3_000_000), .Start { node: n }); return }
     }
     if over is .Some(end) {
@@ -281,6 +305,7 @@ priv fn settle(mut w: World, n: u32, move todo: Vec<base.Mail>, mut t: std.Tape)
             if m.to.node != n { send(mut w, n, move m, mut t); continue }
             match m.to.role {
                 .Http => { if m.msg is .HttpAct { a } { if w.plan.talk { talk(w, told(m.id, a)) }; for x in w.desk.on_act(n, m.id, a, w.now, mut t) { list.push(x.clone()) } }; continue }
+                .Client => { if m.msg is .AdminRsp { r } { talk(w, "operator hears ${r.status} ${r.json}"); w.said = .Some((r.status, r.json.clone())) }; continue }
                 .Wal => { w.machines[i].log_mail.push(move m); wake_disk(mut w, i, 0, mut t); continue }
                 .Disk => { for d in 0..w.machines[i].disks.len() { if w.machines[i].disks[d] == m.to.lane { w.machines[i].disk_mail[d].push(m.clone()); wake_disk(mut w, i, d + 1, mut t) } }; continue }
                 // It says yes for the log, without asking anyone.
@@ -472,6 +497,7 @@ pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> b
             let mail = w.desk.visit(node, w.now, mut t)
             settle(mut w, node, move mail, mut t)
         }
+        .Operator => { operate(mut w, mut cells, mut t); at(mut w, 500_000, .Operator) }
         .Cutoff { id } => w.desk.broke(id, w.now),
         .Fault => {
             if w.calm { return true }
@@ -498,6 +524,81 @@ priv fn ask(mut w: World, n: u32, m: Option<base.Mail>, mut t: std.Tape) {
 priv fn client(mut w: World, i: u64, gate: u32, mut t: std.Tape) needs { std.sys.Fs, Rack } {
     let mail = w.desk.next(i, gate, w.now, mut t)
     settle(mut w, gate, move mail, mut t)
+}
+
+// ---- the operator
+
+priv fn chore_of(w: World) -> Option<Chore> { if w.chore < 3 { w.plan.chores[w.chore] } else { .None } }
+/// Machines that are on and belong to the cluster.
+priv fn members(w: World) -> Vec<u32> {
+    let c = w.state()
+    [n.id for n in c.nodes if n.id.to_u64() < w.machines.len() && !w.machines[n.id.to_u64()].lost]
+}
+
+/// Goes on with the chore at hand. Whatever fails or gets no answer is tried again, as an operator would.
+priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+    let .Some(what) = chore_of(w) else { return }
+    let c = w.state()
+    let said = std.mem.replace(mut w.said, .None)
+    let .Some(n) = w.about else {
+        match what {
+            .Join => {
+                if said is .Some((200, text)) {
+                    let k = (try control.read_ticket(between(text, "\"token\":\"", "\""))).ok()
+                    let .Some(ticket) = k else { w.wrong("a token that can't be read: $text"); return }
+                    let n = w.machines.len().to_u32()
+                    let m = Machine.new(n, w.plan.disks, 0 - t.pick(2000).to_i64())
+                    m.secret = ticket.secret.clone()
+                    w.machines.push(move m)
+                    w.about = .Some(n)
+                    talk(w, "machine $n is bought")
+                    at(mut w, 1000, .Start { node: n })
+                } else { command(mut w, "token.create", [("count", "1")], mut t) }
+            }
+            _ => {
+                // Only a cluster that keeps its promise can do without a machine.
+                if !grown(w) || c.promise == 0 { return }
+                let all = members(w)
+                let n = all[t.pick(all.len())]
+                if what is .Die {
+                    // Those with bad disks count as lost already, so it is one of them.
+                    if w.ill.is_empty() { w.ill.push(n) } else { n = w.ill[0] }
+                    talk(w, "machine $n burns down")
+                    w.machines[n.to_u64()].lost = true
+                    stop(mut w, n, mut cells, mut t)
+                }
+                w.about = .Some(n)
+            }
+        }
+        return
+    }
+    let here: Option<base.Node> = .None
+    for x in c.nodes { if x.id == n { here = .Some(x.clone()) } }
+    if what is .Join {
+        if here is .Some(x) && (x.state is .Up) { w.count.joins += 1; w.about = .None; w.chore += 1 }
+        return
+    }
+    let .Some(x) = here else {
+        talk(w, "machine $n is out")
+        if what is .Die { w.count.deaths += 1 } else { w.count.leaves += 1; w.machines[n.to_u64()].lost = true; stop(mut w, n, mut cells, mut t) }
+        w.ill.retain { i => i != n }
+        w.about = .None
+        w.chore += 1
+        return
+    }
+    if x.state is .Leaving { return }
+    let args: Vec<(str, str)> = [("machine", "m$n")]
+    if what is .Die { args.push(("dead", "1")) }
+    command(mut w, "machine.remove", args, mut t)
+}
+
+/// Like `s0 ...` on the machine that leads.
+priv fn command(mut w: World, name: str, move args: Vec<(str, str)>, mut t: std.Tape) needs { std.sys.Fs, Rack } {
+    let .Some(l) = w.judge.leader() else { return }
+    let n = l.to_u32()
+    if w.machines[l].parts.is_none() || w.machines[l].frozen > w.now { return }
+    talk(w, "operator says $name $args")
+    settle(mut w, n, [base.Mail { from: base.at(n, .Client), to: base.at(n, .Control), id: 1, class: .Read, msg: .AdminReq { r: base.AdminReq { name: name.clone(), args: move args, who: "root" } } }], mut t)
 }
 
 // ---- faults
@@ -555,9 +656,9 @@ priv fn illness(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape
     // Never the note: a log and a note that lie together can't be noticed.
     let d = t.pick(w.plan.disks)
     let c = w.machines[n.to_u64()].state.clone()
-    let log: u64 = 0
-    if control.voter_on(c, n) is .Some(v) { for k in 0..w.machines[n.to_u64()].disks.len() { if w.machines[n.to_u64()].disks[k] == v.log_disk { log = k } } }
-    let under: str = if t.pick(2) == 0 { "/d$log/log/" } else { "/d$d/shards/" }
+    let log: str = "/d0"
+    if control.voter_on(c, n) is .Some(v) { for k in 0..w.machines[n.to_u64()].disks.len() { if w.machines[n.to_u64()].disks[k] == v.log_disk { log = w.machines[n.to_u64()].dirs[k].clone() } } }
+    let under: str = if t.pick(2) == 0 { "$log/log/" } else { "/d$d/shards/" }
     match t.pick(4) {
         0 => Rack.arm(.LostWrite, under, t.pick(20)),
         1 => Rack.arm(.Torn, under, t.pick(20)),
@@ -598,12 +699,12 @@ priv fn go(mut w: World, ms: u64, mut cells: Vec<disk.Cell>, mut t: std.Tape, do
 pub fn run(plan: Plan, seed: u64) -> World needs { Rack, std.sys.Fs, std.sys.Random } {
     let t = std.tape.fresh(seed)
     let w = World.new(plan, mut t)
-    Rack.reset(plan.machines.to_u64(), seed)
+    Rack.reset((plan.machines + SPARE).to_u64(), seed)
     Rack.sloppy(plan.bug == .Sloppy)
     let cells: Vec<disk.Cell> = Vec.new_linear()
     story(mut w, mut cells, mut t)
     if !w.bad.is_empty() && plan.talk {
-        for m in w.machines { let c = m.state; talk(w, "end ${m.node}: up ${m.up()} skew ${m.skew} state ${c.ver} promise ${c.promise} voters ${[v.node for v in c.voters]} jobs ${[j.kind.clone() for j in c.jobs]} groups ${c.groups.len()}, nodes ${[(if n.state is .Up { "up" } else if n.state is .Down { "down" } else if n.state is .Waiting { "waiting" } else { "leaving" }) for n in c.nodes]}") }
+        for m in w.machines { let c = m.state; talk(w, "end ${m.node}: up ${m.up()} skew ${m.skew} state ${c.ver} promise ${c.promise} voters ${[v.node for v in c.voters]} jobs ${[j.kind.clone() for j in c.jobs]} groups ${c.groups.len()}, chore ${w.chore} about ${w.about}, nodes ${[(if n.state is .Up { "up" } else if n.state is .Down { "down" } else if n.state is .Waiting { "waiting" } else { "leaving" }) for n in c.nodes]}") }
     }
     cells.drain_with { move c => disk.Cell.done(move c) }
     w.count.leaders = w.judge.elections
@@ -625,11 +726,11 @@ priv fn writable(w: World, gone: Vec<u32>) -> bool {
 }
 
 /// Waits until the cluster has done everything that it wants to.
-priv fn settle_down(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn settle_down(mut w: World, chores: bool, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
     w.idle = true
     defer w.idle = false
     for _ in 0..600 {
-        if grown(w) { return true }
+        if grown(w) && (!chores || chore_of(w).is_none()) { return true }
         let _ = go(mut w, 200, mut cells, mut t, { w => w.now == 0 })
         if !w.bad.is_empty() { return true }
     }
@@ -641,18 +742,20 @@ priv fn story(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { 
     for i in 0..w.plan.clients { at(mut w, 100_000, .Client { i }) }
     if !go(mut w, 60_000, mut cells, mut t, { w => w.desk.ready() }) { w.wrong("the cluster doesn't get going"); return }
     // Half of the time, faults begin while machines and voters are still being added.
-    if (w.plan.only.is_some() || t.pick(2) == 0) && !settle_down(mut w, mut cells, mut t) { w.wrong("the cluster never gets to its full size"); return }
+    if (w.plan.only.is_some() || t.pick(2) == 0) && !settle_down(mut w, false, mut cells, mut t) { w.wrong("the cluster never gets to its full size"); return }
+    at(mut w, t.pick(5_000_000), .Operator)
     if w.plan.faults { w.calm = false; at(mut w, 1000, .Fault) }
     let _ = go(mut w, w.plan.ms, mut cells, mut t, { w => w.now == 0 })
     heal(mut w)
     w.desk.stop = true
     if !go(mut w, 120_000, mut cells, mut t, { w => w.desk.idle() }) { w.wrong("somebody never got an answer"); return }
-    if !settle_down(mut w, mut cells, mut t) { w.wrong("the cluster never gets to its full size again"); return }
+    if !settle_down(mut w, true, mut cells, mut t) { w.wrong("the cluster never gets to its full size again"); return }
     if !w.bad.is_empty() { return }
     // Now as many machines go for good as was promised, first those with bad disks.
     let gone = w.ill.clone()
     let many = w.state().promise.to_u64() + if w.plan.bug == .OneMore { 1 } else { 0 }
-    while gone.len() < many { let n = t.pick(w.machines.len()).to_u32(); if !gone.contains(n) { gone.push(n) } }
+    let left = members(w)
+    while gone.len() < many { let n = left[t.pick(left.len())]; if !gone.contains(n) { gone.push(n) } }
     // If the others can't write without them, no leader can confirm anything, so nothing can be read either.
     // Then only their data goes. See "What it found" in README.md.
     let dead = w.plan.bug == .OneMore || writable(w, gone)
