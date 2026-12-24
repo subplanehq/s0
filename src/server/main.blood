@@ -186,6 +186,8 @@ priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, 
     if lost is .Some(v) { c.log_lost(v) }
     let own = own_address(s.internal)?
     let seats = Seats { node, gates: s.gates, blobs_at_gates: true, disks: disks.clone(), linked: !s.internal.is_empty() }
+    let threads = std.tasks.Tasks.carrier_limit()
+    if !seats.fit(threads) { fail BadSetting { why: "${disks.len()} disks need more than the $threads threads that s0 gets here. Raise the limit on processes or threads, or use fewer disks" } }
     let m = meta.Meta.new(base.at(node, .Meta), seed_of_life()?)
     let cluster: Option<(base.Cluster, Links)> = .Some((saved.state.clone(), Links { seed: seed.clone(), secret: if s.bootstrap.is_empty() { [] } else { list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? }, root: if shut { .Some(root.docs.clone()) } else { .None } }))
     // Both read all they have, so side by side.
@@ -341,8 +343,8 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
             let _ = jobs.try_send(.Worker { seat: seats.log(), poll: open_poll(mut wakers)?, work: .Log })
             for i in 0..seats.disks.len() {
                 let _ = jobs.try_send(.Worker { seat: seats.writer(i), poll: open_poll(mut wakers)?, work: .Write { disk: seats.disks[i] } })
-                for j in 0..READERS { let _ = jobs.try_send(.Worker { seat: seats.reader(i, j), poll: open_poll(mut wakers)?, work: .Read { disk: seats.disks[i] } }) }
-                for j in 0..LOADERS { let _ = jobs.try_send(.Worker { seat: seats.loader(i, j), poll: open_poll(mut wakers)?, work: .Load { disk: seats.disks[i] } }) }
+                for j in 0..seats.readers() { let _ = jobs.try_send(.Worker { seat: seats.reader(i, j), poll: open_poll(mut wakers)?, work: .Read { disk: seats.disks[i] } }) }
+                for j in 0..seats.lanes { let _ = jobs.try_send(.Worker { seat: seats.loader(i, j), poll: open_poll(mut wakers)?, work: .Load { disk: seats.disks[i] } }) }
             }
         }
         if cluster is .Some(x) && seats.links() is .Some(seat) {
@@ -361,7 +363,8 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
     defer Post.close(move post)
     if made is .Err(e) { fail e }
 
-    std.tasks.parallel_for(count + 1) { _i => take_seat(jobs, post, s.listen) }
+    // One `parallel_for` runs at most 64 at the same time, and the seats after that would stay empty.
+    std.tasks.parallel_for((count + 32) / 32) { _i => take_seats(jobs, post, s.listen) }
     if post.has_failed() { .Some(1) } else if post.has_refused() { .Some(2) } else if post.wants_restart() { .None } else { .Some(0) }
 }
 
@@ -369,6 +372,10 @@ priv fn open_poll(mut wakers: Vec<std.sys.Waker>) -> std.sys.Poller needs { std.
     let poll = std.sys.Poll.open()?
     wakers.push_linear(poll.waker(std.sys.WAKE_TOKEN)?)
     poll
+}
+
+priv fn take_seats(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound } {
+    std.tasks.parallel_for(32) { _i => take_seat(jobs, p, addr) }
 }
 
 priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Dns, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore, base.Outbound } {
