@@ -1,7 +1,7 @@
 # Running s0: install, grow, repair, upgrade, move in
 
 **Date:** 2026-12-23
-**Status:** design proposal, waiting for the owner. s0 has no server, so nothing here was measured on s0. No command below exists yet.
+**Status:** design proposal, waiting for the owner. Nothing here was measured on s0. The commands exist, and `s0 help` shows them as they are. `migrate` and `target` wait for the server to include those parts.
 
 Labels: **measured**, **modelled** (a TLA+ model within small bounds), **derived** (arithmetic in [growth.py](operations/growth.py)), **proposed** (judgment). Steps and commands are proposed unless marked otherwise.
 
@@ -37,7 +37,8 @@ First start creates the cluster, makes a random admin key and prints it once. It
 
 ```sh
 # machine 1                                    # machines 2 and 3
-s0 server --data /mnt/disk1 ...                s0 server --data /mnt/disk1 ... --join <token>
+s0 server --data /mnt/disk1 ... \              s0 server --data /mnt/disk1 ... \
+  --internal <its address>:9001                  --internal <its address>:9001 --join <token>
 s0 token create --count 2
 ```
 
@@ -70,7 +71,7 @@ The proxy means "one binary" is not quite true until the audit. The image hides 
 ## Grow
 
 ```sh
-s0 token create        # then start the new machine with --join
+s0 token create        # then start the new machine with --internal and --join
 s0 rebalance pause | resume | --limit 30%
 ```
 
@@ -173,7 +174,7 @@ s0 restore                # needs a majority of the old voter machines to answer
 
 ### Steps
 
-Built in [src/migrate](../src/migrate/), not connected to the server yet.
+Built in [src/migrate](../src/migrate/) and part of `s0 server --data`. Tried with a real MinIO and s0 on one machine. Not tried yet: a cluster of several s0 machines, an old server behind HTTPS, and objects with customer keys.
 
 1. **Check:** `s0 migrate check --from http://minio:9000` lists the settings that can't move. Its key comes from `S0_FROM_ACCESS_KEY` and `S0_FROM_SECRET_KEY`. What can't move among the objects shows up in `s0 migrate status` during the first copy.
 2. **Copy early:** `s0 migrate start --from http://minio:9000`, while clients still use MinIO. s0 keeps comparing and copying.

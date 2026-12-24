@@ -2,14 +2,14 @@
 namespace server
 
 /// One box per seat. A sender appends under a short lock and wakes the owner's poller.
-pub linear struct Post { boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, pub seats: Seats }
+pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, pub seats: Seats }
 
 /// `wakers` has one for each seat, in order.
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
     for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
     let gates = seats.gates
-    Post { boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), seats: move seats }
+    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), seats: move seats }
 }
 
 /// Brings `away` to the other seats, and leaves it empty. One seat's mail to another stays in order.
@@ -42,6 +42,9 @@ pub fn Post.put(p: Post, seat: u64, m: base.Mail) {
     p.wakers[seat].wake()
 }
 
+/// Makes calls to other servers until the store is done, and wakes the store for each result.
+pub fn Post.run_calls(p: Post) needs { std.tasks.Tasks, base.Outbound } { p.calls.run(p.wakers[p.seats.store()]) }
+
 /// Asks every seat to finish.
 pub fn Post.ask_to_stop(p: Post) {
     p.stop.store(true, .Release)
@@ -53,9 +56,10 @@ pub fn Post.stopping(p: Post) -> bool { p.stop.load(.Acquire) }
 pub fn Post.gate_closed(p: Post) { if p.open.fetch_sub(1, .AcqRel) == 1 { p.wakers[p.seats.store()].wake() } }
 pub fn Post.gates_open(p: Post) -> u64 { p.open.load(.Acquire) }
 
-/// The store is done. Only then may the disks stop.
+/// The store is done. Only then may the disks stop. Calls to other servers are given up.
 pub fn Post.store_closed(p: Post) {
     p.store_open.store(false, .Release)
+    p.calls.end()
     for i in 0..p.wakers.len() { p.wakers[i].wake() }
 }
 pub fn Post.is_store_open(p: Post) -> bool { p.store_open.load(.Acquire) }
@@ -88,7 +92,8 @@ pub fn Post.fail_all(p: Post) {
 pub fn Post.has_failed(p: Post) -> bool { p.failed.load(.Acquire) }
 
 pub fn Post.close(move p: Post) {
-    let Post { boxes, wakers, stop, open, store_open, failed, again, ready, .. } = move p
+    let Post { calls, boxes, wakers, stop, open, store_open, failed, again, ready, .. } = move p
+    Calls.close(move calls)
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move open)
     let _ = std.sync.Atomic.into_inner(move store_open)

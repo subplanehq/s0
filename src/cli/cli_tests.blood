@@ -107,12 +107,23 @@ test "every command reaches the server under its name, signed, with its argument
 
 test "what can't be undone is only tried out until --yes is there" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
-        for line in ["disk wipe 3", "machine remove m4 --dead", "migrate cutover", "target drop hook"] {
+        for line in ["disk wipe 3", "machine remove m4 --dead", "target drop hook", "migrate cutover"] {
             let (e, out, _) = try_out(line, 0, "")?
             assert e == DONE && out.contains("\"dry-run\":\"true\"") && out.contains("--yes")
         }
         let (_, out, _) = try_out("restore", 0, "")?
         assert out.contains("restore.check") && !out.contains("restore.start")
+    }
+}
+
+test "a restore that runs or is stuck shows its report" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        let report = "{\"phase\":\"scan\",\"doubts\":[\"m3 has not answered\"],\"seconds\":70}"
+        let (e, out, err) = try_out("restore --yes", 202, report)?
+        assert e == TROUBLE && err.is_empty() && out.contains("phase: scan") && out.contains("m3 has not answered") && out.contains("still runs")
+        let (f, no, _) = try_out("restore --yes", 409, report)?
+        assert f == FAILED && no.contains("m3 has not answered") && no.contains("can't go on")
+        assert try_out("restore --yes", 409, "{\"error\":\"there is no machine m9\"}")?.2 == "s0: there is no machine m9\n"
     }
 }
 
@@ -170,6 +181,17 @@ test "a target's secrets come from the environment, and the list shows what wait
         let said = std.sys.Stdio.Capture.stdout_text()?
         assert said.contains("{\"name\":\"hook\",\"url\":\"https://h.example/hidden\"}") && said.contains("has no token")
         assert run_command(["target", "set", "far", "--kind", "s3"]) == MISUSED
+    }
+}
+
+priv layer Outbound.Refused: base.Outbound { fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { let _ = c; fail base.Unreachable { why: "connect: Connection refused" } } }
+
+test "without a connection nothing was sent, so nothing may have happened" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Refused } {
+        std.sys.Env.Test.set("S0_ACCESS_KEY", ACCESS)
+        std.sys.Env.Test.set("S0_SECRET_KEY", SECRET)
+        assert run_command(["machine", "remove", "m4"]) == FAILED
+        assert std.sys.Stdio.Capture.stderr_text()? == "s0: no answer from http://127.0.0.1:9000: connect: Connection refused\n"
     }
 }
 
