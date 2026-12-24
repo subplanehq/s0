@@ -61,6 +61,7 @@ pub struct Writer {
     pub next_no: u64
     pub order: u64
     pub space: Space
+    pub share: Share
     pub coming: Vec<Coming>
     pub victim: Option<Victim>
     /// Older copies of shards that are still in a segment nobody emptied to the end: the cleaner moved them,
@@ -83,7 +84,7 @@ pub struct NoRoom {}
 
 priv fn blocks(len: u64) -> u64 { up(len, base.BLOCK) / base.BLOCK }
 /// Bytes in use.
-pub fn Writer.used(w: Writer) -> u64 { w.live * UNIT + w.space.used() * base.BLOCK }
+pub fn Writer.used(w: Writer) -> u64 { w.live * UNIT + (w.space.used() - held(w)) * base.BLOCK }
 
 // ---- the log ----
 
@@ -341,7 +342,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 if !fits_index(w, packed.len(), data.len()) { out.push(.Damaged); continue }
                 let r = Rec { kind: .Small, shard: head.shard, order: w.order, head: packed.len().to_u32(), len: data.len().to_u32(), ext: 0, batch: 0 }
                 if data.len() >= w.cfg.large {
-                    let .Some(at) = w.space.find(blocks(data.len()), big_limit(w)) else { out.push(.Full); continue }
+                    let .Some(at) = find_large(mut w, blocks(data.len())) else { out.push(.Full); continue }
                     put_big(big, at * base.BLOCK, data)?
                     w.counts.shards += data.len()
                     dirty = true
@@ -357,7 +358,7 @@ priv fn group(mut w: Writer, c: Cell, reqs: Vec<base.DiskReq>, i: u64, j: u64, m
                 if !has_space(w, size) { out.push(.Full); continue }
                 let ext: Option<(u64, u64)> = .None
                 if size >= w.cfg.large {
-                    let .Some(at) = w.space.find(blocks(size), big_limit(w)) else { out.push(.Full); continue }
+                    let .Some(at) = find_large(mut w, blocks(size)) else { out.push(.Full); continue }
                     ext = .Some((at, blocks(size)))
                 }
                 w.coming.push(Coming { id, shard, size, got: 0, ext, tail: std.bytes.Bytes.new(), sums: [] })
@@ -475,12 +476,6 @@ priv fn already(mut w: Writer, c: Cell, log: std.os.Fd, id: base.BlobId, shard: 
 }
 
 // ---- shards in pieces ----
-
-/// Blocks that `large` may grow to.
-priv fn big_limit(w: Writer) -> u64 {
-    let log = std.num.max(w.segs.len(), LOG_MIN) * w.site.segment
-    if log >= w.cfg.capacity { 0 } else { (w.cfg.capacity - log) / base.BLOCK }
-}
 
 priv fn put_big(big: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let whole = data.len() / base.BLOCK * base.BLOCK
