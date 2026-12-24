@@ -17,6 +17,8 @@ pub enum Flaw {
     MoveTwice
     /// `from` is forgotten when a shard moves.
     ForgetFrom
+    /// Nothing is prepared for writing while machines are down.
+    NoSpare
 }
 
 pub struct Options {
@@ -67,6 +69,8 @@ priv struct Work {
     touched: Set<u32>
     /// Disks whose data is lost, or counts as lost.
     alive: Set<u32>
+    /// Groups that writes depend on while machines are down. Only lost shards move.
+    keep: Set<u32>
     stuck: u64
     flaw: Flaw
 }
@@ -228,7 +232,7 @@ pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
             if now > space + space / 1000 { could = .Some(m); m = floor; pick = .Some((old, ol)); space = now }
         }
     }
-    let w = Work { groups: c.groups.clone(), touched: Set.new(), alive: alive(c, o.gone), stuck: 0, flaw: o.flaw }
+    let w = Work { groups: c.groups.clone(), touched: Set.new(), alive: alive(c, o.gone), keep: Set.new(), stuck: 0, flaw: o.flaw }
     widen(mut w, m)
     let next: u32 = 0
     let codes: Vec<base.Code> = []
@@ -238,6 +242,9 @@ pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
     }
     let code = if pick is .Some(p) && !short { p.0 } else if codes.is_empty() { base.Code.Copies { n: 1 } } else { w.groups[w.groups.len() - 1].code }
     if !codes.contains(code) { codes.push(code) }
+    let spare = spare(c, s, o, if short { 0 } else { m })
+    w.keep = spare.pinned(s, w)
+    spare.fill(mut w, s, mut next)
     let keeps = m
     for k in codes {
         let mine: Vec<u64> = []
@@ -255,14 +262,9 @@ pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
         let load = weigh(s, w, mine, wants(s, lim, k.total(), count))
         leave(mut w, s, lim, mine, mut load)
         while mine.len() < count {
-            let g = base.Group { id: next, code: k, disks: [], from: [] }
-            for _ in 0..k.total() {
-                let .Some(j) = best(s, lim, g.disks, [], .None, load, next, o.flaw) else { break }
-                g.disks.push(s.spots[j].id)
-                load.add(s, j, 1.0)
-            }
+            let g = build(s, lim, k, next, [], load, o.flaw)
             if g.disks.len() != k.total() { break }
-            g.from = g.disks.clone()
+            for d in g.disks { if s.at.lookup(d) is .Some(j) { load.add(s, j, 1.0) } }
             let _ = w.touched.insert(next)
             mine.push(w.groups.len())
             w.groups.push(move g)
@@ -270,9 +272,173 @@ pub fn plan_with(c: base.Cluster, o: Options) -> Plan {
         }
         if o.even && l.is_some() && !short { even(mut w, s, lim, mine, mut load) }
     }
+    // New blobs go by the code of the last group.
+    if !short && !w.groups.is_empty() && w.groups[w.groups.len() - 1].code != code && limits(s, code, m) is .Some(l) {
+        let mine: Vec<u64> = []
+        for i in 0..w.groups.len() { if w.groups[i].code == code { mine.push(i) } }
+        let g = build(s, l, code, next, [], weigh(s, w, mine, wants(s, l, code.total(), mine.len() + 1)), o.flaw)
+        if g.disks.len() == code.total() { let _ = w.touched.insert(next); w.groups.push(move g) }
+    }
     let changed: Vec<u32> = []
     for g in w.groups { if w.touched.contains(g.id) { changed.push(g.id) } }
     Plan { promise: keeps, voters: voters_of(m), code, groups: w.groups.clone(), changed: move changed, short, stuck: w.stuck, usable: space, could }
+}
+
+/// A new group, off the disks in `bar`. It has too few disks if they don't suffice.
+priv fn build(s: Site, l: Limits, code: base.Code, id: u32, bar: Vec<u32>, load: Load, flaw: Flaw) -> base.Group {
+    let g = base.Group { id, code, disks: [], from: [] }
+    let load = load.clone()
+    for _ in 0..code.total() {
+        let .Some(j) = best(s, l, g.disks, bar, .None, load, id, flaw) else { break }
+        g.disks.push(s.spots[j].id)
+        load.add(s, j, 1.0)
+    }
+    g.from = g.disks.clone()
+    g
+}
+
+// ---- writing while machines are down ----
+
+/// A blob is confirmed only if the shards that were synced survive `m` losses, also while `m` machines are down
+/// already. A group that uses every machine can't do that on small clusters: 3+3+2 shards on three machines are
+/// 5 without the first. So for every set of `m` machines there are some groups that work without them.
+/// The log needs them too, so without them nobody could even publish new groups.
+priv struct Spare {
+    m: u32
+    /// Every set of `m` machines, by index in `Site.hosts`.
+    sets: Vec<Vec<u64>>
+    /// Pieces of the log have to be readable without these.
+    voters: Set<u32>
+    /// Groups wanted for each set.
+    each: u64
+}
+/// From here on enough groups miss any three machines by chance.
+priv const MANY: u64 = 17
+
+priv fn spare(c: base.Cluster, s: Site, o: Options, m: u32) -> Spare {
+    let x = Spare { m, sets: [], voters: Set.new(), each: 0 }
+    let n = s.hosts.len()
+    if m == 0 || n >= MANY || o.flaw == .NoSpare { return x }
+    x.sets.push([])
+    for _ in 0..m {
+        let more: Vec<Vec<u64>> = []
+        for set in x.sets { for h in (if set.is_empty() { 0 } else { set[set.len() - 1] + 1 })..n { let y = set.clone(); y.push(h); more.push(move y) } }
+        x.sets = move more
+    }
+    for v in c.voters { let _ = x.voters.insert(v.log_disk); let _ = x.voters.insert(v.note_disk) }
+    for v in choose_voters(c, o.gone, voters_of(m)) { let _ = x.voters.insert(v.log_disk); let _ = x.voters.insert(v.note_disk) }
+    // Enough to keep all the disks busy that are left.
+    x.each = std.num.max(4, std.num.min(s.spots.len() / 12, 12))
+    x
+}
+
+/// Can this group be written to without these machines? `Some(true)` if it can take pieces of the log as well.
+priv fn Spare.takes(x: Spare, s: Site, g: base.Group, down: Vec<u64>) -> Option<bool> {
+    let on: [u64; 17] = [0; 17]
+    let have: u64 = 0
+    let apart: u64 = 0
+    for d in g.disks {
+        let .Some(j) = s.at.lookup(d) else { return .None }
+        let h = s.spots[j].host
+        if down.contains(h) { continue }
+        on[h] += 1
+        have += 1
+        if !x.voters.contains(d) { apart += 1 }
+    }
+    for _ in 0..x.m {
+        let top: u64 = 0
+        for h in 0..s.hosts.len() { if on[h] > on[top] { top = h } }
+        have -= on[top]
+        on[top] = 0
+    }
+    if have < g.code.data() { .None } else { .Some(apart >= g.code.data()) }
+}
+
+/// The groups that stay as they are for this. Those that would be spread wider otherwise come first, so the next
+/// plan chooses the same ones.
+priv fn Spare.pinned(x: Spare, s: Site, w: Work) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let order: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..w.groups.len() {
+        let g = w.groups[i]
+        if limits(s, g.code, x.m) is .Some(l) && over(s, l, g) { order.push(i) } else { rest.push(i) }
+    }
+    order.append_move(move rest)
+    for down in x.sets {
+        for good in [true, false] {
+            let n: u64 = 0
+            for i in order {
+                if n >= x.each { break }
+                if x.takes(s, w.groups[i], down) is .Some(t) && (t || !good) { let _ = out.insert(w.groups[i].id); n += 1 }
+            }
+            if n >= x.each { break }
+        }
+    }
+    out
+}
+/// More on one machine or in one zone than we'd like.
+priv fn over(s: Site, l: Limits, g: base.Group) -> bool {
+    for a in g.disks {
+        let .Some(i) = s.at.lookup(a) else { continue }
+        let node: u64 = 0
+        let zone: u64 = 0
+        for b in g.disks {
+            let .Some(j) = s.at.lookup(b) else { continue }
+            if s.spots[i].host == s.spots[j].host { node += 1 }
+            if s.hosts[s.spots[i].host].zone == s.hosts[s.spots[j].host].zone { zone += 1 }
+        }
+        if node > l.node || zone > l.zone { return true }
+    }
+    false
+}
+
+/// Adds the groups that are missing.
+priv fn Spare.fill(x: Spare, mut w: Work, s: Site, mut next: u32) {
+    if x.sets.is_empty() { return }
+    let k = base.Code.C44
+    let load = weigh(s, w, [], wants(s, Limits { node: strict(k, x.m), zone: k.total() }, k.total(), x.sets.len() * x.each))
+    for i in 0..s.spots.len() { if x.voters.contains(s.spots[i].id) { load.have[i] += 1000.0 } }
+    for down in x.sets {
+        let good: u64 = 0
+        let any: u64 = 0
+        for g in w.groups {
+            if good >= x.each { break }
+            if !w.keep.contains(g.id) { continue }
+            if x.takes(s, g, down) is .Some(t) { any += 1; if t { good += 1 } }
+        }
+        let bar: Vec<u32> = []
+        for h in down { for j in s.hosts[h].first..s.hosts[h].first + s.hosts[h].count { bar.push(s.spots[j].id) } }
+        while good < x.each {
+            let .Some(g) = x.one(s, next, bar, load, down) else { break }
+            let t = x.takes(s, g, down) == .Some(true)
+            if !t && any >= x.each { break }
+            if t { good += 1 }
+            any += 1
+            for d in g.disks { if s.at.lookup(d) is .Some(j) { load.add(s, j, 1.0) } }
+            let _ = w.touched.insert(next)
+            let _ = w.keep.insert(next)
+            w.groups.push(move g)
+            next += 1
+        }
+    }
+}
+/// A group that fits without the disks in `bar`, for the log too if there is one. Zones are spread over if that is
+/// possible. Never 8+4: beside 8+4 groups these take no blobs in good times, so they don't fill disks unevenly.
+priv fn Spare.one(x: Spare, s: Site, id: u32, bar: Vec<u32>, load: Load, down: Vec<u64>) -> Option<base.Group> {
+    let some: Option<base.Group> = .None
+    for k in [base.Code.C44, base.Code.Copies { n: x.m + 1 }] {
+        let node = strict(k, x.m)
+        if node == 0 { continue }
+        for zone in [k.total() - k.data(), k.total()] {
+            let g = build(s, Limits { node, zone }, k, id, bar, load, .None)
+            if g.disks.len() != k.total() { continue }
+            let t = x.takes(s, g, down)
+            if t == .Some(true) { return .Some(move g) }
+            if t.is_some() && some.is_none() { some = .Some(move g) }
+        }
+    }
+    some
 }
 
 /// Disks that can still be read, also if they are leaving.
@@ -365,7 +531,7 @@ priv fn leave(mut w: Work, s: Site, l: Limits, mine: Vec<u64>, mut load: Load) {
                     if s.spots[k].host == s.spots[j].host { used += 1 }
                     if s.hosts[s.spots[k].host].zone == s.hosts[s.spots[j].host].zone { zone += 1 }
                 }
-                if used <= l.node && zone <= l.zone { continue }
+                if (used <= l.node && zone <= l.zone) || w.keep.contains(w.groups[g].id) { continue }
             }
             // A shard on its way arrives first, unless its new disk is lost. Otherwise blobs written meanwhile
             // would have it in a third place, which the map doesn't name.
@@ -381,7 +547,7 @@ priv fn even(mut w: Work, s: Site, l: Limits, mine: Vec<u64>, mut load: Load) {
     let holders: Vec<Vec<(u64, u64)>> = []
     for _ in s.spots { holders.push([]) }
     for g in mine {
-        if !settled(w.groups[g]) && w.flaw != .MoveTwice { continue }
+        if (!settled(w.groups[g]) && w.flaw != .MoveTwice) || w.keep.contains(w.groups[g].id) { continue }
         for i in 0..w.groups[g].disks.len() { if s.at.lookup(w.groups[g].disks[i]) is .Some(j) { holders[j].push((g, i)) } }
     }
     for a in 0..s.spots.len() {

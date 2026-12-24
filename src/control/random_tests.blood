@@ -2,6 +2,18 @@ namespace control
 
 priv fn quiet(c: base.Cluster) -> bool { c.jobs.is_empty() && !c.groups.any({ g => !place.settled(g) }) && !c.nodes.any({ n => n.state is .Down }) }
 
+/// Who is there, for the story of a failure.
+priv fn brief(c: base.Cluster) -> str {
+    let out = ""
+    for n in c.nodes { out.push("n${n.id}:${n.name}:${match n.state { .Up => "up", .Down => "down", .Leaving => "leaving", .Waiting => "waiting" }} ") }
+    for j in c.jobs { out.push("${j.kind}(${j.target}) ") }
+    let moving: u64 = 0
+    for g in c.groups { if !place.settled(g) { moving += 1 } }
+    for d in c.disks { if d.state is .Out { out.push("d${d.id}:out ") } }
+    out.push("$moving moving")
+    out
+}
+
 /// One random life of a cluster: machines join, die, return and leave, disks fail, leaders change, and mail between
 /// machines is lost and repeated. Returns the first broken promise.
 priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
@@ -10,6 +22,7 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
     t.wait(3000)
     // A machine or disk that is out for good leaves a gap until its shards are rebuilt.
     let gap = false
+    let story = ""
     for n in 0..steps {
         let c = t.state()
         let down: Vec<u64> = []
@@ -23,7 +36,9 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
         let calm = down.is_empty() && !gap && c.jobs.is_empty()
         t.pace = [0u64, 3, 50, 1000][t.roll(4)]
         let i = members[t.roll(all)]
-        match t.roll(12) {
+        let turn = t.roll(12)
+        story.push("| $n: turn $turn m${i + 1} pace ${t.pace} promise ${c.promise} ${c.groups.len()} groups, ${brief(c)}")
+        match turn {
             0 | 1 | 2 => if all < 9 {
                 let secret = t.token(1)
                 let more: u64 = if all == 1 { 2 } else { 1 }
@@ -54,8 +69,7 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
         for _ in 0..t.roll(12) {
             t.wait(1000)
             let m = t.state().promise
-            if gap && m > 0 { m -= 1 }
-            if t.broken(m) is .Some(why) { return .Some("step $n: $why") }
+            if t.broken(m, gap) is .Some(why) { return .Some("step $n: $why, with gap $gap. $story | now ${brief(t.state())}") }
             if gap && quiet(t.state()) { gap = false }
         }
         if t.voters_reused { return .Some("a voter number was used twice") }
@@ -63,8 +77,9 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
     // Once everyone is back and mail arrives, everything ends well.
     t.lose = 0
     t.pace = 1000
-    for i in 0..t.boxes.len() { if !t.boxes[i].up { t.restart(i) } }
     for _ in 0..100 {
+        // Also a machine that is only now stopping for an upgrade.
+        for i in 0..t.boxes.len() { if !t.boxes[i].up { t.restart(i) } }
         t.wait(5000)
         let c = t.state()
         // A failed disk whose shards have nowhere to go waits for its replacement.
@@ -75,7 +90,7 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
             if !quiet(x) { continue }
             if x.nodes.len() >= 3 && x.voters.len() != place.voters_of(x.promise).to_u64() { return .Some("${x.voters.len()} voters for a promise of ${x.promise}") }
             if x.nodes.len() >= 3 && x.promise == 0 { return .Some("the promise never rose") }
-            return t.broken(x.promise)
+            return t.broken(x.promise, false)
         }
     }
     let c = t.state()
@@ -83,16 +98,20 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
     for g in c.groups { if !place.settled(g) { left += 1 } }
     let jobs = ""
     for j in c.jobs { jobs.push("${title(c, j)} ${j.note}; ") }
-    .Some("it never came to rest: $left groups, ${c.nodes.len()} machines, promise ${c.promise}, leader ${t.leader.is_some()}, jobs: $jobs")
+    .Some("it never came to rest: $left groups, ${c.nodes.len()} machines, promise ${c.promise}, leader ${t.leader.is_some()}, jobs: $jobs. $story | now ${brief(c)}")
 }
 
-priv fn lives(first: u64, count: u64, flaw: Flaw) -> Option<str> {
+pub fn lives(first: u64, count: u64, flaw: Flaw) -> Option<str> {
     for s in first..first + count { if life(s, 25, flaw) is .Some(why) { return .Some("seed $s: $why") } }
     .None
 }
 test "random lives keep the promise and come to rest" {
-    let why = lives(100, 40, .None)
-    assert why == .None, "${why ?? ""}"
+    provide { std.sys.Host } {
+        let why = lives(100, 40, .None) ?? ""
+        // `assert` cuts long texts.
+        if why != "" { std.sys.Stdio.eprintln(why) }
+        assert why == ""
+    }
 }
 test "mistake: the promise rises early" { assert lives(100, 40, .RaiseEarly).is_some() }
 test "mistake: a machine is dropped while its data is leaving" { assert lives(100, 40, .DropEarly).is_some() }
