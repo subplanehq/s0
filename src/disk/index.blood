@@ -8,7 +8,8 @@ pub const PLACE_MAX: u64 = 0xffffffffe
 /// `lo`: 28 bits of the hash, then place + 1, or 0 for empty. `hi`: 23 bits of the hash, "large", then units.
 priv struct Part { lo: Vec<u64>, hi: Vec<u32>, n: u64 }
 
-pub struct Index { parts: Vec<Part>, n: u64 }
+/// `room`: how many slots a part will need, as far as a start can tell yet.
+pub struct Index { parts: Vec<Part>, n: u64, room: u64 }
 
 @derive(Copy, Eq, Show)
 pub struct Spot { pub place: u64, pub units: u32, pub large: bool }
@@ -17,7 +18,7 @@ priv fn low(s: Spot) -> u32 { s.units | (if s.large { 256 } else { 0 }) }
 pub fn Index.new() -> Index {
     let parts: Vec<Part> = Vec.with_capacity<Part>(PARTS)
     for _ in 0..PARTS { parts.push(Part { lo: [], hi: [], n: 0 }) }
-    Index { parts: move parts, n: 0 }
+    Index { parts: move parts, n: 0, room: 0 }
 }
 pub fn Index.len(x: Index) -> u64 { x.n }
 pub fn Index.bytes(x: Index) -> u64 { let t: u64 = 0; for p in x.parts { t += p.lo.len() * 12 }; t }
@@ -45,16 +46,55 @@ pub fn Index.add(mut x: Index, h: u64, s: Spot)
     requires s.place <= PLACE_MAX && s.units <= UNITS_MAX
 {
     let i = h >> 52
-    let cap = x.parts[i].lo.len()
-    if (x.parts[i].n + 1) * 8 > cap * 7 {
-        let to = cap + cap / 8 + 4
-        let q = Part { lo: Vec.filled(to, 0u64), hi: Vec.filled(to, 0u32), n: 0 }
-        for k in 0..cap { if x.parts[i].lo[k] != 0 { put_in(mut q, x.parts[i].lo[k], x.parts[i].hi[k]) } }
-        x.parts[i] = move q
-    }
     let (a, b) = tag(h)
+    widen(mut x, i)
     put_in(mut x.parts[i], a | (s.place + 1), b | low(s))
     x.n += 1
+}
+
+/// Unless an entry with an equal hash is there already.
+pub fn Index.add_first(mut x: Index, h: u64, s: Spot) -> bool
+    requires s.place <= PLACE_MAX && s.units < 256
+{
+    let i = h >> 52
+    let (a, b) = tag(h)
+    widen(mut x, i)
+    let cap = x.parts[i].lo.len()
+    let at = home(a, b, cap)
+    while x.parts[i].lo[at] != 0 {
+        if (x.parts[i].lo[at] & ~PLACE_MASK) == a && (x.parts[i].hi[at] & 0xfffffe00) == b { return false }
+        at = next(at, cap)
+    }
+    x.parts[i].lo[at] = a | (s.place + 1)
+    x.parts[i].hi[at] = b | low(s)
+    x.parts[i].n += 1
+    x.n += 1
+    true
+}
+
+priv fn widen(mut x: Index, i: u64) {
+    let cap = x.parts[i].lo.len()
+    if (x.parts[i].n + 1) * 8 <= cap * 7 { return }
+    resize(mut x.parts[i], std.num.max(cap + cap / 8 + 4, std.num.min(x.room, std.num.max(cap * 2, 512))))
+}
+priv fn resize(mut p: Part, to: u64) {
+    let q = Part { lo: Vec.filled(to, 0u64), hi: Vec.filled(to, 0u32), n: 0 }
+    for k in 0..p.lo.len() { if p.lo[k] != 0 { put_in(mut q, p.lo[k], p.hi[k]) } }
+    p = move q
+}
+
+/// About `n` entries will be there, so parts that grow take their final size sooner. A wrong guess takes twice the
+/// memory at most, or 25 MB.
+pub fn Index.expect(mut x: Index, n: u64) { x.room = slots(n / PARTS) }
+priv fn slots(n: u64) -> u64 { (n + n / 16 + 8) * 8 / 7 }
+
+/// Gives back what a wrong guess took.
+pub fn Index.trim(mut x: Index) {
+    x.room = 0
+    for i in 0..PARTS {
+        let to = slots(x.parts[i].n)
+        if x.parts[i].lo.len() > to + to / 4 { resize(mut x.parts[i], to) }
+    }
 }
 
 /// Equal hashes both keep their entry. The caller tells them apart by the record, which holds the full ID.
