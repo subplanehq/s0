@@ -21,6 +21,8 @@ pub const WINDOW: u64 = 1048576
 priv const PATIENCE: u64 = 20_000_000
 /// After this long without an answer, ask again.
 priv const RESEND: u64 = 1_000_000
+/// The leader ends sessions after about a day, so that forgotten blobs can go. New work moves to a new one well before.
+priv const SESSION_AGE: u64 = 43_200_000_000
 /// How long the blob store may be silent.
 priv const STALLED: u64 = 60_000_000
 /// Spaces of the documents that `auth` reads.
@@ -87,8 +89,9 @@ priv struct Op {
     done: bool = false
 }
 
-/// A question to the leader. `op` 0 means the actor's own.
-priv struct Ask { op: u64, slot: u64, q: base.MetaReq, first: u64, again: u64, stale: bool }
+/// A question to the leader. `op` 0 means the actor's own. `to` is the machine that owes an answer, or
+/// `NO_NODE` while the question only waits to be sent again.
+priv struct Ask { op: u64, slot: u64, q: base.MetaReq, first: u64, again: u64, stale: bool, to: u32 }
 
 /// The slot of the question how new the documents are. Smaller ones are `SPACES`, and 0 opens a session.
 priv const NEWEST: u64 = 99
@@ -108,6 +111,7 @@ pub struct S3 {
     voters: Vec<u32>
     session: u64
     opening: bool
+    opened_at: u64
     loading: Option<Loading>
     /// The documents must be at least this new.
     want_docs: u64
@@ -131,7 +135,7 @@ pub struct S3 {
 /// `dir` is `Directory.empty()` in a server: the actor loads the documents itself.
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, ring: move ring, pool: std.crypto.sha256(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
-        leader: me.node, voters: [], session: 0, opening: false, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), checked_at: 0,
+        leader: me.node, voters: [], session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
 
@@ -159,7 +163,7 @@ priv fn next_id(mut a: S3) -> u64 {
 priv fn send_ask(mut a: S3, op: u64, slot: u64, move q: base.MetaReq, now: base.Now, mut out: base.Out) {
     let id = next_id(mut a)
     out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: q.clone() })
-    a.asks.insert(id, Ask { op, slot, q: move q, first: now.mono, again: now.mono + RESEND, stale: false })
+    a.asks.insert(id, Ask { op, slot, q: move q, first: now.mono, again: now.mono + RESEND, stale: false, to: a.leader })
 }
 
 /// Starts a round. `resume` goes on once every answer is there.
@@ -181,7 +185,7 @@ priv fn docs_ver(a: S3) -> u64 { if a.dir.fixed() { 0 } else { a.dir.ver } }
 priv fn ready(a: S3) -> bool { a.session != 0 && (a.dir.fixed() || a.dir.ver >= a.want_docs) }
 
 priv fn prepare(mut a: S3, now: base.Now, mut out: base.Out) {
-    if a.session == 0 && !a.opening {
+    if (a.session == 0 || now.mono - a.opened_at > SESSION_AGE) && !a.opening {
         a.opening = true
         send_ask(mut a, 0, 0, .OpenSession { node: a.me.node, lane: a.me.lane }, now, mut out)
     }
@@ -195,13 +199,19 @@ priv fn prepare(mut a: S3, now: base.Now, mut out: base.Out) {
 priv fn own(mut a: S3, slot: u64, rsp: base.MetaRsp, now: base.Now, mut out: base.Out) {
     if slot == 0 {
         a.opening = false
-        if rsp is .Session { n } { a.session = n }
+        if rsp is .Session { n } {
+            // Running requests keep the one they started with.
+            a.session = n
+            a.opened_at = now.mono
+        }
     } else if slot == NEWEST {
         if rsp is .Docs { ver, .. } && ver > a.want_docs { a.want_docs = ver }
     } else if std.mem.replace(mut a.loading, .None) is .Some(l0) {
         let l = l0.clone()
         if rsp is .Docs { docs, ver } {
-            for d in docs { l.docs.push(d.clone()) }
+            // A key that can't be read lets nobody in. The others still work.
+            let (all, _) = open_docs(a, docs)
+            for d in all { l.docs.push(d.clone()) }
             if ver < l.ver { l.ver = ver }
             l.left -= 1
             if l.left > 0 { a.loading = .Some(move l) } else { a.dir = auth.Directory.load(move l.docs, l.ver) }
@@ -269,11 +279,38 @@ priv fn client_of(o: Op, n: u64) -> (u64, u64) {
     (word(h, 0), word(h, 8))
 }
 
+/// Documents of these spaces hold secrets, so they are stored encrypted if the server has a key.
+priv fn seal_doc(mut a: S3, c: base.Change) -> base.Change {
+    let .PutDoc { space, name, body, if_ver } = c else { return c.clone() }
+    if !listed(" key session setting ", space) { return c.clone() }
+    .PutDoc { space: space.clone(), name: name.clone(), body: crypt.seal_doc(a.ring, space, name, body, draw(mut a)), if_ver }
+}
+
+/// The documents as they were before `seal_doc`, and why some can't be read.
+priv fn open_docs(a: S3, docs: Vec<base.Doc>) -> (Vec<base.Doc>, Option<base.Fault>) {
+    let out: Vec<base.Doc> = []
+    let bad: Option<base.Fault> = .None
+    for d in docs {
+        match crypt.open_doc(a.ring, d.space, d.name, d.body) {
+            .Ok(body) => {
+                let plain = d.clone()
+                plain.body = body.clone()
+                out.push(move plain)
+            }
+            .Err(f) => { bad = .Some(f.clone()) }
+        }
+    }
+    (out, bad)
+}
+
 /// Wraps a change so that it takes effect at most once.
 priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     o.changes += 1
     let seq = next_id(mut a)
-    .Commit { req: base.ReqId { session: o.session, seq, client: client_of(o, o.changes) }, docs: o.docs, change: move c }
+    // An answer that holds something random can't be given again, so a client that asks again gets a new upload.
+    let once = (c is .StartUpload { .. }) || !o.up.cover.is_empty()
+    let change = seal_doc(mut a, c)
+    .Commit { req: base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }, docs: o.docs, change: move change }
 }
 
 /// `true` if the question was asked again or waits, so there is nothing to hand on.
@@ -297,6 +334,7 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
             if ver > a.want_docs { a.want_docs = ver }
             // Even if newer documents are already here, the request was judged by the old ones.
             k.stale = true
+            k.to = base.NO_NODE
             a.asks.insert(id, move k)
             prepare(mut a, now, mut out)
             if ready(a) { wake(mut a, now, mut out) }
@@ -313,6 +351,7 @@ priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut o
         }
     }
     if wait == 0 { out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: k.q.clone() }) }
+    k.to = if wait == 0 { a.leader } else { base.NO_NODE }
     k.again = now.mono + (if wait == 0 { RESEND } else { wait })
     a.asks.insert(id, move k)
     prepare(mut a, now, mut out)
@@ -334,7 +373,12 @@ priv fn on_answer(mut a: S3, id: u64, from: u32, rsp: base.MetaRsp, now: base.No
     if k.op == 0 { return own(mut a, k.slot, rsp, now, mut out) }
     let .Some(o) = a.ops.remove(k.op) else { return }
     if k.slot < o.answers.len() && o.answers[k.slot].is_none() {
-        o.answers[k.slot] = .Some(rsp.clone())
+        let plain = rsp.clone()
+        if rsp is .Docs { docs, ver } {
+            let (all, bad) = open_docs(a, docs)
+            plain = if bad is .Some(f) { .Failed { fault: f.clone() } } else { .Docs { docs: all.clone(), ver } }
+        }
+        o.answers[k.slot] = .Some(move plain)
         o.open -= 1
         if o.open == 0 {
             let all: Vec<base.MetaRsp> = []
@@ -371,7 +415,12 @@ priv fn accept(mut a: S3, id: u64, http: base.Addr, h: base.Head, now: base.Now,
     let blank = base.S3Req { op: .Options, bucket: "", key: [], vid: .None, args: [], head: h.clone(), who: base.Identity.nobody(), token: token.clone() }
     let o = Op { id, http, raw: h.clone(), r: move blank, at: now, stage: .Start, session: 0, moved: now.mono, ended: h.length == .Some(0) }
     match route(h, a.domain) {
-        .Err(f) => refuse_op(mut a, mut o, f, now, mut out),
+        .Err(f) => {
+            // Strangers don't learn what is supported. Users that this machine hasn't heard of yet get the wrong reason once.
+            o.sure = true
+            let known: Result<base.Identity, base.Fault> = if ready(a) { auth.authenticate(a.dir, h, now) } else { .Ok(base.Identity.nobody()) }
+            refuse_op(mut a, mut o, if known is .Err(g) { g.clone() } else { f.clone() }, now, mut out)
+        }
         .Ok(r) => {
             o.r = r.clone()
             o.r.token = move token
@@ -513,8 +562,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
             ask(mut a, mut o, .Commit, [move q], now, mut out)
         }
         _ => {
-            // Parts can't be encrypted yet, and nobody may believe that they are.
-            if (o.r.op is .CreateMultipartUpload) && o.settings is .Some(b) && crypt.begin(a.ring, b, o.r.head, draw(mut a))?.is_some() { fail refuse("NotImplemented", "Encrypted multipart uploads aren't supported here.") }
+            if (o.r.op is .CreateMultipartUpload) && o.settings is .Some(b) && crypt.begin(a.ring, b, o.r.head, draw(mut a))? is .Some(s) { o.up.envelope = s.envelope.clone() }
             if o.whole || o.ended || !has_body(o.r.op) { return step(mut a, mut o, now, mut out)? }
             o.check = .Some(auth.Body.new(a.dir, o.raw, o.r.who)?)
             if o.r.head.length is .Some(n) && n > 2 * body_max(o.r.op) { fail too_big(o.r.op) }
@@ -626,10 +674,23 @@ priv fn step(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { bas
         _ => listing.answer(now, o.r, o.body, o.seen),
     }
     match s {
-        .Reply { answer } => reply(mut a, mut o, answer, mut out),
+        .Reply { answer } => {
+            let x = answer.clone()
+            if x.status == 200 && (o.r.op is .CreateMultipartUpload) { x.headers.append_move(crypt.headers(o.up.envelope)) }
+            if x.status == 200 && (o.r.op is .CompleteMultipartUpload) && o.seen[o.seen.len() - 1] is .Done { obj, .. } && obj is .Some(made) {
+                expiry(o, made, mut x.headers)
+            }
+            reply(mut a, mut o, x, mut out)
+        }
         .Ask { asks } => {
             let qs: Vec<base.MetaReq> = []
             for q in asks {
+                if q is .Commit { change, .. } && change is .StartUpload { bucket: b, key, upload, obj } {
+                    let x = obj.clone()
+                    x.crypt = o.up.envelope.clone()
+                    qs.push(commit(mut a, mut o, .StartUpload { bucket: b.clone(), key: key.clone(), upload: upload.clone(), obj: move x }))
+                    continue
+                }
                 if q is .Commit { change, .. } { qs.push(commit(mut a, mut o, change.clone())) } else { qs.push(with_docs(q, o.docs)) }
             }
             if qs.is_empty() || o.seen.len() > 100_000 { fail base.s3("InternalError") }
@@ -643,13 +704,15 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
     match o.stage {
         .Find => {
             if o.r.op is .CopyObject | .UploadPartCopy { return start_copy(mut a, mut o, all, now, mut out)? }
-            if all[0] is .Found { obj, bucket: b, .. } {
+            if all[0] is .Found { obj, bucket: b, latest } {
                 o.settings = .Some(b.clone())
                 o.extra = tag_keys(obj)
                 judge(a, o)?
                 o.judged = true
                 if obj.deleted && o.r.vid.is_none() && !may_list(a, o, o.r.bucket, o.r.key, o.settings) { fail refuse("AccessDenied", "Access Denied") }
-                return if o.r.op is .GetObject | .HeadObject { send_object(mut a, mut o, obj, now, mut out)? } else { allowed(mut a, mut o, now, mut out)? }
+                // The attributes tell the checksum and the sizes, so they need the customer's key too.
+                if (o.r.op is .GetObjectAttributes) && !obj.deleted { let _ = crypt.open(a.ring, obj.crypt, o.r.head, obj.size, 0, 0)? }
+                return if o.r.op is .GetObject | .HeadObject { send_object(mut a, mut o, obj, latest, now, mut out)? } else { allowed(mut a, mut o, now, mut out)? }
             }
             if all[0] is .Bucket { bucket: b } {
                 o.settings = .Some(b.clone())
@@ -687,6 +750,10 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
             fail std.mem.replace(mut o.refusal, .None) ?? base.s3("NoSuchKey")
         }
         .Step => {
+            if (o.r.op is .CompleteMultipartUpload) && all[0] is .Upload { obj, .. } {
+                // Whoever completes an upload with a customer's key must have that key.
+                let _ = crypt.begin_part(a.ring, obj.crypt, o.r.head, 1, draw(mut a))?
+            }
             o.seen.append_move(move all)
             step(mut a, mut o, now, mut out)?
         }
@@ -838,7 +905,6 @@ priv fn on_blob(mut a: S3, id: u64, r: base.BlobRsp, now: base.Now, mut out: bas
 priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
     let late: Vec<u64> = []
     for id in a.asks.keys_view() { if a.asks.get_view(id) is .Some(k) && (now.mono >= k.again || now.mono - k.first > PATIENCE) { late.push(id) } }
-    let lost = false
     for id in late {
         let .Some(k) = a.asks.remove(id) else { continue }
         if k.op != 0 && !a.ops.contains(k.op) { continue }
@@ -852,8 +918,10 @@ priv fn sweep(mut a: S3, now: base.Now, mut out: base.Out) {
         if k.stale {
             k.again = now.mono + RESEND
         } else {
-            // Silence may mean that the leader is gone.
-            if !lost && now.mono - k.first >= RESEND { lost = true; a.leader = next_voter(a) }
+            // Silence may mean that the leader is gone. Who only waited here has asked nobody, and moving on
+            // for that too would skip voters, always the same ones.
+            if k.to == a.leader { a.leader = next_voter(a) }
+            k.to = a.leader
             out.send(base.at(a.leader, .Meta), id, .Read, .MetaReq { r: k.q.clone() })
             k.again = now.mono + RESEND
         }

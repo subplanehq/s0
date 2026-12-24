@@ -1,0 +1,252 @@
+/// Encryption, seen from outside: what clients get back, and what the disks and the log hold.
+namespace s3
+
+const KEY_FILE: str = "s0-keys 1\ns0 1 raw AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\npay 1 raw ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\n"
+priv fn ring_of(text: str) -> crypt.Ring {
+    provide { fake.Outbound.Down } { try { crypt.load(text, .None)? } catch { _ => { assert false; crypt.Ring.none() } } }
+}
+
+priv fn sealed_rig(ring_always: bool) -> Rig {
+    let ring = ring_of(KEY_FILE)
+    ring.plain_http = true
+    ring.always = ring_always
+    let r = Rig { b: fake.Bench.new(), a: S3.new(ME, auth.Directory.for_tests(), move ring, 7), id: 0 }
+    assert call(mut r, "PUT", "/box", [], []).status == 200
+    r
+}
+
+/// The headers of a customer key, for the object or for the source of a copy.
+priv fn own_key(seed: u8, source: bool) -> Vec<(str, str)> {
+    let k: Vec<u8> = Vec.filled(32, seed)
+    let p = if source { "x-amz-copy-source-server-side-encryption-customer-" } else { "x-amz-server-side-encryption-customer-" }
+    [("${p}algorithm", "AES256"), ("${p}key", std.enc.base64_str(k, .Standard)), ("${p}key-md5", std.enc.base64_str(std.crypto.md5(k), .Standard))]
+}
+const SERVER: (str, str) = ("x-amz-server-side-encryption", "AES256")
+
+/// Uploads the parts and completes them. Gives the ETag.
+priv fn in_parts(mut r: Rig, key: str, start: Vec<(str, str)>, each: Vec<(str, str)>, parts: Vec<Vec<u8>>) -> str {
+    let s = call(mut r, "POST", "/box/$key?uploads", start, [])
+    assert s.status == 200
+    for h in start { if h.0 != "x-amz-server-side-encryption-customer-key" { assert s.header(h.0) == h.1 } }
+    let id = between(s.text(), "<UploadId>", "</UploadId>")
+    let list = ""
+    for i in 0..parts.len() {
+        let p = call(mut r, "PUT", "/box/$key?partNumber=${i + 1}&uploadId=$id", each, parts[i])
+        assert p.status == 200
+        list.push("<Part><PartNumber>${i + 1}</PartNumber><ETag>${p.header("etag")}</ETag></Part>")
+    }
+    let done = call(mut r, "POST", "/box/$key?uploadId=$id", each, bytes("<CompleteMultipartUpload>$list</CompleteMultipartUpload>"))
+    assert done.status == 200
+    between(done.text(), "<ETag>&quot;", "&quot;")
+}
+
+/// The newest version of `key` as the leader holds it.
+priv fn held(mut r: Rig, key: str) -> base.Object {
+    let .Found { obj, .. } = r.b.ask(.Lookup { bucket: "box", key: bytes(key), vid: .None, docs: 0 }) else { return base.Object.new(0, "missing", []) }
+    obj
+}
+
+/// Puts a changed object in its place, as damage or a mistake elsewhere might.
+priv fn hold(mut r: Rig, key: str, x: base.Object) {
+    let y = x.clone()
+    y.vid = "null"
+    assert r.b.change(.Put { bucket: "box", key: bytes(key), obj: move y, cond: base.Cond.none(), import: true }) is .Done { .. }
+}
+
+priv fn with(a: Vec<(str, str)>, b: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+test "small and large objects under each kind of key" {
+    let r = sealed_rig(false)
+    let named: Vec<(str, str)> = [("x-amz-server-side-encryption", "aws:kms"), ("x-amz-server-side-encryption-aws-kms-key-id", "pay")]
+    for n in [0u64, 1, 65536, 65537, 3_000_000] {
+        let data = noise(n, n)
+        let kinds: Vec<(Vec<(str, str)>, bool)> = [([SERVER], true), (named.clone(), false), (own_key(1, false), false)]
+        for t in kinds {
+            let p = call(mut r, "PUT", "/box/k", t.0, data)
+            assert p.status == 200 && p.header(t.0[0].0) == t.0[0].1
+            // Only with the server's key may the ETag be the MD5 of the data.
+            assert (p.header("etag") == "\"${std.enc.hex_str(std.crypto.md5(data))}\"") == t.1 && p.header("etag").len() == 34
+            let x = held(mut r, "k")
+            assert !x.crypt.is_empty() && x.size == n
+            if n > 0 && x.body[0] is .Inline { data: stored } { assert stored.len() == n + 16 && (n < 16 || stored.slice(0, 16) != data.slice(0, 16)) }
+            let read: Vec<(str, str)> = if t.0[0].0 == SERVER.0 { [] } else { own_key(1, false) }
+            let g = call(mut r, "GET", "/box/k", read, [])
+            assert g.status == 200 && g.body == data && g.header("etag") == p.header("etag") && g.header(t.0[0].0) == t.0[0].1
+            assert call(mut r, "HEAD", "/box/k", read, []).length == n
+        }
+        // The last one has a customer's key. Without the right one there is nothing to see, not even with HEAD.
+        for m in ["GET", "HEAD"] {
+            assert call(mut r, m, "/box/k", [], []).status == 400
+            assert call(mut r, m, "/box/k", own_key(2, false), []).status == 400
+        }
+        assert call(mut r, "GET", "/box/k?attributes", [("x-amz-object-attributes", "ObjectSize")], []).status == 400
+        assert call(mut r, "GET", "/box/k?attributes", with(own_key(1, false), [("x-amz-object-attributes", "ObjectSize")]), []).status == 200
+    }
+}
+
+test "copies change the key, and need both" {
+    let r = sealed_rig(false)
+    let data = noise(700_000, 3)
+    assert call(mut r, "PUT", "/box/a", own_key(1, false), data).status == 200
+    let from: Vec<(str, str)> = [("x-amz-copy-source", "box/a")]
+    assert call(mut r, "PUT", "/box/b", with(from, own_key(2, false)), []).status == 400
+    assert call(mut r, "PUT", "/box/b", with(from, own_key(2, true)), []).status == 400
+    assert call(mut r, "PUT", "/box/b", with(with(from, own_key(1, true)), own_key(2, false)), []).status == 200
+    assert call(mut r, "GET", "/box/b", own_key(1, false), []).status == 400
+    assert call(mut r, "GET", "/box/b", own_key(2, false), []).body == data
+    assert call(mut r, "PUT", "/box/c", with(with(from, [SERVER]), own_key(1, true)), []).header(SERVER.0) == "AES256"
+    assert call(mut r, "GET", "/box/c", [], []).body == data
+}
+
+/// Any range of an object in parts is what was uploaded. `mistake` swaps the envelopes of two parts on the way.
+priv fn ranges_of_parts(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "ranges of encrypted parts", seed: 41, trials: 60, shrink_replays: 0 }) { mut t =>
+        let r = sealed_rig(false)
+        let own = t.bool()
+        let key: Vec<(str, str)> = if own { own_key(7, false) } else { [] }
+        let parts: Vec<Vec<u8>> = [noise(5_242_880 + t.uint_span(0, 70_000), 1), noise(5_242_880 + t.uint_span(0, 70_000), 2), noise(t.uint_span(1, 200_000), 3)]
+        let whole: Vec<u8> = []
+        for p in parts { whole.push_bytes(p) }
+        let etag = in_parts(mut r, "big", if own { key.clone() } else { [SERVER] }, key, parts)
+        if mistake {
+            let x = held(mut r, "big")
+            let first = x.parts[0].crypt.clone()
+            x.parts[0].crypt = x.parts[1].crypt.clone()
+            x.parts[1].crypt = first
+            hold(mut r, "big", x)
+        }
+        let edges: Vec<u64> = [0, parts[0].len(), parts[0].len() + parts[1].len(), whole.len()]
+        for _ in 0..6 {
+            // Mostly near the edges of parts and chunks, where mistakes are.
+            let near = if t.bool() { edges[t.pick(4)] } else { t.pick(whole.len()) }
+            let at = std.num.min(near + t.uint_span(0, 3), whole.len() - 1)
+            if at > 1 { at -= t.uint_span(0, 1) }
+            let len = std.num.min(if t.bool() { t.uint_span(1, 5) } else { t.uint_span(1, 6_000_000) }, whole.len() - at)
+            let g = call(mut r, "GET", "/box/big", with(key, [("range", "bytes=$at-${at + len - 1}")]), [])
+            if g.status != 206 || g.body != whole.slice(at, at + len) || g.header("etag") != "\"$etag\"" { return false }
+        }
+        true
+    }
+}
+
+test "any range of an encrypted upload in parts" {
+    ranges_of_parts(false).assert_ok()
+    verify.breaks("envelopes swapped", ranges_of_parts(true), .{}).assert_caught()
+}
+
+test "parts are encrypted as the upload was started" {
+    let r = sealed_rig(false)
+    let data = noise(5_300_000, 4)
+    let tail = noise(100, 5)
+    let etag = in_parts(mut r, "p", own_key(1, false), own_key(1, false), [data.clone(), tail.clone()])
+    let x = held(mut r, "p")
+    assert x.etag == etag && x.size == 5_300_100 && x.parts.len() == 2 && x.parts[0].etag != std.enc.hex_str(std.crypto.md5(data))
+    let whole = data.clone()
+    whole.push_bytes(tail)
+    assert call(mut r, "GET", "/box/p", own_key(1, false), []).body == whole
+    assert call(mut r, "GET", "/box/p?partNumber=2", own_key(1, false), []).body == tail
+    let wrong: Vec<Vec<(str, str)>> = [[], own_key(2, false)]
+    for m in ["GET", "HEAD"] { for k in wrong { assert call(mut r, m, "/box/p", k, []).status == 400 } }
+    // A copy of it, whole and into a part of another upload.
+    assert call(mut r, "PUT", "/box/q", with([("x-amz-copy-source", "box/p")], own_key(1, true)), []).status == 200
+    assert call(mut r, "GET", "/box/q", [], []).body == whole
+    let s = call(mut r, "POST", "/box/z?uploads", own_key(3, false), [])
+    let id = between(s.text(), "<UploadId>", "</UploadId>")
+    let part = "/box/z?partNumber=1&uploadId=$id"
+    assert call(mut r, "PUT", part, [], tail).status == 400
+    assert call(mut r, "PUT", part, own_key(1, false), tail).status == 400
+    let c = call(mut r, "PUT", part, with(with([("x-amz-copy-source", "box/p"), ("x-amz-copy-source-range", "bytes=5299990-5300009")], own_key(1, true)), own_key(3, false)), [])
+    assert c.status == 200
+    let finish_z = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${between(c.text(), "<ETag>&quot;", "&quot;")}</ETag></Part></CompleteMultipartUpload>"
+    assert call(mut r, "POST", "/box/z?uploadId=$id", own_key(1, false), bytes(finish_z)).status == 400
+    assert call(mut r, "POST", "/box/z?uploadId=$id", [], bytes(finish_z)).status == 400
+    let done = call(mut r, "POST", "/box/z?uploadId=$id", own_key(3, false), bytes(finish_z))
+    let named: u64 = 0
+    for h in done.headers { if h.0 == "x-amz-server-side-encryption-customer-algorithm" { named += 1 } }
+    assert named == 1
+    assert done.status == 200
+    assert call(mut r, "GET", "/box/z", own_key(3, false), []).body == whole.slice(5_299_990, 5_300_010)
+}
+
+test "an operator can have everything encrypted" {
+    let r = sealed_rig(true)
+    let data = noise(6_000_000, 6)
+    let _ = in_parts(mut r, "k", [], [], [data.clone(), [1]])
+    let g = call(mut r, "GET", "/box/k", [], [])
+    assert g.header(SERVER.0) == "AES256" && g.body.slice(0, 6_000_000) == data && !held(mut r, "k").crypt.is_empty()
+}
+
+test "stored bytes that were changed never reach the client" {
+    let r = sealed_rig(false)
+    let data = noise(10_000, 8)
+    assert call(mut r, "PUT", "/box/k", [SERVER], data).status == 200
+    let x = held(mut r, "k")
+    if x.body[0] is .Inline { data: d } {
+        let bad = d.clone()
+        bad[777] ^= 1
+        x.body = [base.Extent.Inline { data: move bad }]
+    } else { assert false }
+    hold(mut r, "k", x)
+    let g = call(mut r, "GET", "/box/k", [], [])
+    assert (g.status >= 500 || g.cut) && g.body != data
+}
+
+test "secret keys are stored encrypted, and one that can't be read shuts out only its user" {
+    let r = real_rig()
+    let old = new_user(mut r, "old")
+    // From here on there is a key file. What was stored before still works.
+    r.a = S3.new(ME, auth.Directory.empty(), ring_of(KEY_FILE), 11)
+    let ann = new_user(mut r, "ann")
+    for u in ["old", "ann"] { allow_user(mut r, u, "\"s3:CreateBucket\"", "*") }
+    assert signed(mut r, old, "PUT", "/old", [], []).status == 200
+    assert signed(mut r, ann, "PUT", "/ann", [], []).status == 200
+    let .Docs { docs, .. } = r.b.ask(.ListDocs { space: "key" }) else { assert false; return }
+    assert docs.len() == 3
+    for d in docs {
+        let text = std.text.from_utf8_lossy(d.body)
+        assert (text.contains(ann.1) || text.contains(old.1)) == (d.name == old.0)
+    }
+    // Another gateway without the key file, as after a mistake. Ann can't sign in there, the others can.
+    r.a = S3.new(ME, auth.Directory.empty(), crypt.Ring.none(), 12)
+    assert signed(mut r, ann, "PUT", "/ann2", [], []).status == 403
+    assert signed(mut r, old, "PUT", "/old2", [], []).status == 200
+    // Nobody may change users on half the truth.
+    assert api(mut r, ROOT_KEYS, "Action=ListUsers").status >= 500
+    r.a = S3.new(ME, auth.Directory.empty(), ring_of(KEY_FILE), 13)
+    assert signed(mut r, ann, "PUT", "/ann2", [], []).status == 200
+}
+
+test "a client that asks again gets an upload that exists, and the ETag that counts" {
+    let r = sealed_rig(false)
+    let again: Vec<(str, str)> = [("amz-sdk-invocation-id", "one")]
+    let ids: Vec<str> = []
+    for _ in 0..2 { ids.push(between(call(mut r, "POST", "/box/k?uploads", again, []).text(), "<UploadId>", "</UploadId>")) }
+    assert ids[0] != ids[1]
+    for id in ids { assert call(mut r, "PUT", "/box/k?partNumber=1&uploadId=$id", [], [1]).status == 200 }
+    for _ in 0..2 {
+        let p = call(mut r, "PUT", "/box/j", with(again, own_key(1, false)), [1, 2, 3])
+        assert p.header("etag") == "\"${held(mut r, "j").etag}\""
+    }
+}
+
+test "the answer says when a rule will delete the object" {
+    let r = rig_with_bucket(true)
+    let doc = "<LifecycleConfiguration><Rule><ID>r 1</ID><Status>Enabled</Status><Filter><Prefix>a/</Prefix></Filter><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>"
+    let first = call(mut r, "PUT", "/box/a/k", [], [1])
+    assert first.header("x-amz-expiration") == ""
+    assert call(mut r, "PUT", "/box?lifecycle", [], bytes(doc)).status == 200
+    let p = call(mut r, "PUT", "/box/a/k", [], [2])
+    let when = p.header("x-amz-expiration")
+    assert when.starts_with("expiry-date=\"") && when.ends_with("rule-id=\"r%201\"")
+    for m in ["GET", "HEAD"] {
+        assert call(mut r, m, "/box/a/k", [], []).header("x-amz-expiration") == when
+        // An older version stays, and so does a key that no rule is about.
+        assert call(mut r, m, "/box/a/k?versionId=${first.header("x-amz-version-id")}", [], []).header("x-amz-expiration") == ""
+    }
+    assert call(mut r, "PUT", "/box/b", [], [1]).header("x-amz-expiration") == ""
+    assert call(mut r, "PUT", "/box/a/c", [("x-amz-copy-source", "box/b")], []).header("x-amz-expiration") != ""
+}
