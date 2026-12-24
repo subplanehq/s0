@@ -18,7 +18,7 @@ priv fn look(v: Shared<Mutex<View>>, id: base.BlobId, units: u64) -> Vec<Found1>
 }
 
 /// A record in memory. `b` starts at the record.
-priv struct Got { rec: Rec, head: base.ShardHead, b: std.bytes.Bytes }
+priv struct Got { found: Found1, rec: Rec, head: base.ShardHead, b: std.bytes.Bytes }
 
 priv fn fetch(site: Site, log: std.os.Fd, f: Found1) -> Option<Got> needs { std.sys.Fs } {
     let at = f.spot.place * UNIT
@@ -28,7 +28,7 @@ priv fn fetch(site: Site, log: std.os.Fd, f: Found1) -> Option<Got> needs { std.
     let .Some(r) = get_rec(b.view_of(), f.no, (f.spot.place % site.units()).to_u32(), site.mark(f.spot.place / site.units())) else { return .None }
     if r.kind is .Lost | .Freed { return .None }
     let .Some(h) = unpack_head(rec_head(b.view_of(), r)) else { return .None }
-    .Some(Got { rec: r, head: move h, b: move b })
+    .Some(Got { found: f, rec: r, head: move h, b: move b })
 }
 
 /// What a read ends with, other than data.
@@ -72,14 +72,61 @@ priv fn piece(g: Got, big: std.os.Fd, from: u64, to: u64) -> Option<Vec<u8>> nee
 }
 
 priv fn get(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> (u64, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Miss } {
+    let fast = quick(c, id, shard, off, len)?
+    if move fast is .Some(r) { return move r }
     with_shard(c, id, shard) { g, big =>
         let size = g.rec.len.to_u64()
         // Nobody asks for bytes past the end of a shard, unless one of us has a wrong size.
         if off > size || len > size - off { return .None }
         let from = off / base.BLOCK * base.BLOCK
         let to = std.num.min(up(off + len, base.BLOCK), size)
-        if piece(g, big, from, to) is .Some(d) { .Some((from, d.clone())) } else { .None }
+        if g.rec.kind is .Large { remember(c, id, shard, g) }
+        let d = piece(g, big, from, to)
+        if move d is .Some(d) { .Some((from, move d)) } else { .None }
     }?
+}
+
+// ---- heads of large shards ----
+
+/// What a read of a large shard needs from its record. Big objects are read piece after piece, and unpacking the
+/// whole head for each piece took a third of the reader's time.
+priv struct Known { id: base.BlobId, shard: u8, at: Found1, len: u64, ext: u64, own: Vec<u32> }
+/// The last large shards that were read, one for each slot. A few MB at most.
+pub struct Heads { slots: Vec<Option<Known>> }
+priv const SLOTS: u64 = 1024
+fn Heads.new() -> Heads { Heads { slots: [] } }
+priv fn slot_of(id: base.BlobId, shard: u8) -> u64 { (hash_of(id) ^ shard.to_u64()) % SLOTS }
+priv fn Heads.keep(mut h: Heads, move k: Known) {
+    while h.slots.len() < SLOTS { h.slots.push(.None) }
+    let i = slot_of(k.id, k.shard)
+    h.slots[i] = .Some(move k)
+}
+
+priv fn remember(c: Cell, id: base.BlobId, shard: u8, g: Got) {
+    let k = Known { id, shard, at: g.found, len: g.rec.len.to_u64(), ext: g.rec.ext, own: g.head.own.clone() }
+    Shared.with_mutex(c.h) { mut h => h.keep(move k) }
+}
+
+/// A read that finds the head in memory. `None`: ask the disk. That is also the answer if anything is wrong,
+/// so only `with_shard` decides what is damaged.
+priv fn quick(c: Cell, id: base.BlobId, shard: u8, off: u64, len: u64) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = off / base.BLOCK * base.BLOCK
+    let found: Option<(Found1, u64, u64, Vec<u32>)> = Shared.with_mutex(c.h) { mut h =>
+        if !h.slots.is_empty() && h.slots[slot_of(id, shard)] is .Some(k) && k.id == id && k.shard == shard && off <= k.len && len <= k.len - off {
+            let to = std.num.min(up(off + len, base.BLOCK), k.len)
+            .Some((k.at, k.ext, to, k.own.view_of()[from / base.BLOCK..up(to, base.BLOCK) / base.BLOCK].to_vec()))
+        } else { .None }
+    }
+    let .Some((at, ext, to, own)) = found else { return .None }
+    // Still the record that counts? A segment number never repeats, so the same place is the same record.
+    let now = look(c.v, id, c.site.units())
+    if !now.contains(at) { return .None }
+    let big = std.sys.Fs.open(c.site.big, .Read)?
+    defer std.sys.Fs.close_quiet(move big)
+    let b = read_some(big, ext * base.BLOCK + from, up(to - from, base.BLOCK))
+    b.truncate(to - from)
+    if !sums_match(own, 0, b.view_of()) { return .None }
+    .Some((from, std.bytes.Bytes.into_vec(move b)))
 }
 
 /// Reads everything and compares, 256 KiB at a time.
