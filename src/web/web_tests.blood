@@ -205,6 +205,47 @@ test "S3 hears when a client is reset, and its slot serves the next one" {
     }
 }
 
+test "when all places are taken, a new connection gets that of an idle one, then of an unfinished head, never of a request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
+        let poll = std.sys.Poll.open()?
+        let w = Web.new(Config { addr: std.sys.SocketAddr.localhost(0), max_conns: 4 })?
+        w.start(mut poll)?
+        let says: [str; 8] = ["PUT /k HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n", "GET /k HT", "", "GET /k HT", "PUT /a HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
+            "PUT /b HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n", "PUT /c HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n", "PUT /d HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n"]
+        let clients: Vec<i32> = []
+        let heads: u64 = 0
+        let gone: Vec<u64> = []
+        for n in 0..says.len() {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(w.port()), .None)?
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let b = std.bytes.Bytes.new()
+            b.push_str(says[n])
+            if !b.is_empty() { let _ = try std.sys.Net.send(fd, b.view_of()) }
+            clients.push(std.os.into_raw(move fd))
+            let out = base.Out.new(base.at_lane(0, .Http, 0))
+            for _ in 0..4u64 {
+                let events: Vec<std.sys.PollEvent> = []
+                std.sim.Env.advance_ns(1_000_000)
+                let _ = std.sys.Poll.wait(mut poll, mut events, .Some(0))?
+                for e in events { w.ready(mut poll, e, base.Now { mono: 0, wall: 0 }, mut out, { _ => true }) }
+            }
+            for m in out.mail { if m.msg is .HttpEv { e: .Head { .. } } { heads += 1 } else { assert false } }
+            for i in 0..clients.len() {
+                let f = std.os.from_raw(clients[i])
+                let got = std.bytes.Bytes.new()
+                let ended = (try std.sys.Net.recv_upto(f, mut got, 10)) is .Ok(0)
+                let _ = std.os.into_raw(move f)
+                if ended && !gone.contains(i) { gone.push(i) }
+            }
+            assert w.busy() == std.num.min(n + 1, 4)
+        }
+        assert gone == [2u64, 3, 1, 7] && heads == 4
+        for fd in clients { std.sys.Net.close_quiet(move std.os.from_raw(fd)) }
+        w.stop(mut poll)
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
 test "a connection that one gateway hands over is served by the other, and each counts only its own" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet, std.sim.SimPoll, Peers.Local } {
         let polls: [std.sys.Poller; 2] = [std.sys.Poll.open()?, std.sys.Poll.open()?]
