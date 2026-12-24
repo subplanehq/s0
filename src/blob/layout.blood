@@ -27,6 +27,8 @@ pub fn covered(b: base.BlobRef, shard: u8, off: u64) -> Covered
 
 priv fn some_of(end: u64, off: u64, most: u64) -> u64 { if off >= end { 0 } else { std.num.min(end - off, most) } }
 
+priv const ZEROS: [u8; 16384] = [0; 16384]
+
 pub fn check_rebuilt(b: base.BlobRef, shard: u8, off: u64, data: [u8], all: [u32]) -> bool
     requires shard.to_u64() < b.code.data() && off % WIDE == 0
 {
@@ -36,7 +38,7 @@ pub fn check_rebuilt(b: base.BlobRef, shard: u8, off: u64, data: [u8], all: [u32
         let c = covered(b, shard, off + at)
         if c.real > end - at { return false }
         if c.real > 0 && (c.entry >= all.len() || all[c.entry] != coding.crc32(0, data[at..at + c.real])) { return false }
-        for i in at + c.real..end { if data[i] != 0 { return false } }
+        if data[at + c.real..end] != ZEROS[0..end - at - c.real] { return false }
         at = end
     }
     true
@@ -112,22 +114,16 @@ pub fn Stripe.make(code: base.Code, equal: bool, off: u64, move flat: Vec<u8>, l
         return .Some(Stripe { off, size, real: len, flat: move flat, parity: [] })
     }
     let parity = coding.parity(code, flat, size)
-    if !parity_right(code, flat, parity, size, sums.own[0]) { return .None }
+    if !parity_right(code, flat, parity, size) { return .None }
     for p in 0..4 { sums.own[k + p].append_copy(coding.block_sums(parity.view_of()[p * size..(p + 1) * size], base.BLOCK)) }
     .Some(Stripe { off, size, real: len, flat: move flat, parity: move parity })
 }
 
 /// Every parity shard has a factor other than 0 in the first data shard, so one that is wrong always shows.
-pub fn parity_right(code: base.Code, flat: Vec<u8>, parity: Vec<u8>, size: u64, first: [u32]) -> bool
-    requires code.data() >= 4 && flat.len() == code.data() * size && parity.len() == 4 * size && first.len() >= size / base.BLOCK
+pub fn parity_right(code: base.Code, flat: Vec<u8>, parity: Vec<u8>, size: u64) -> bool
+    requires code.data() >= 4 && flat.len() == code.data() * size && parity.len() == 4 * size
 {
-    let k = code.data()
-    let have: Vec<(u8, Vec<u8>)> = []
-    for p in 0..4 { have.push(((k + p).to_u8(), part_of(parity, p * size, (p + 1) * size))) }
-    for d in 4..k { have.push((d.to_u8(), part_of(flat, d * size, (d + 1) * size))) }
-    let got = coding.rebuild(code, have, 0) ?? []
-    let sums = coding.block_sums(got, base.BLOCK)
-    got.len() == size && first[first.len() - sums.len()..] == sums.view_of()
+    coding.first_comes_back(code, flat, parity, size)
 }
 
 pub fn Stripe.shard(s: Stripe, code: base.Code, i: u64) -> Vec<u8>

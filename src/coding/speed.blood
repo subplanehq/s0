@@ -99,3 +99,59 @@ pub fn bench_rebuild_84(mut b: std.perf.Bencher) -> u64 {
     }
     x
 }
+
+pub fn bench_rebuild_84_4k(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    let sh: u64 = 4096
+    b.set_bytes_per_iter(8 * sh)
+    let o: u64 = 0
+    let x: u64 = 0
+    while b.step() {
+        let have: Vec<(u8, Vec<u8>)> = []
+        for s in 1..9 { have.push((s.to_u8(), d[o + (s - 1) * sh..o + s * sh].to_vec())) }
+        let r = rebuild(.C84, have, 0) ?? []
+        x = x ^ r[100].to_u64()
+        o = speed_next(o)
+    }
+    x
+}
+
+priv fn pool_speed(mut b: std.perf.Bencher, streams: u64, piece: u64) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(streams * piece)
+    let h = Md5Many.with_limit(MD5_MANY_LIMIT)
+    let lanes: Vec<u64> = []
+    for _ in 0..streams { lanes.push(h.start()) }
+    let o: u64 = 0
+    let x: u64 = 0
+    let n: u64 = 0
+    while b.step() {
+        for l in 0..streams {
+            h.update(lanes[l], d[o..o + piece])
+            o = (o + piece) % (SPEED_TOTAL - piece)
+        }
+        n += 1
+        if n % 128 == 0 {
+            for l in 0..streams { x = x ^ h.end(lanes[l])[0].to_u64(); lanes[l] = h.start() }
+        }
+    }
+    x
+}
+
+pub fn bench_md5_pool_2(mut b: std.perf.Bencher) -> u64 { pool_speed(mut b, 2, 1048576) }
+pub fn bench_md5_pool_3(mut b: std.perf.Bencher) -> u64 { pool_speed(mut b, 3, 1048576) }
+pub fn bench_md5_pool_4(mut b: std.perf.Bencher) -> u64 { pool_speed(mut b, 4, 1048576) }
+pub fn bench_md5_pool_8(mut b: std.perf.Bencher) -> u64 { pool_speed(mut b, 8, 1048576) }
+
+pub fn bench_md5_two(mut b: std.perf.Bencher) -> u64 {
+    let d = speed_input()
+    b.set_bytes_per_iter(SPEED_MB)
+    let o: u64 = 0
+    let h = MD5_INIT
+    let g = MD5_INIT
+    while b.step() {
+        md5_compress2(mut h, d[o..o + SPEED_MB / 2], mut g, d[o + SPEED_MB / 2..o + SPEED_MB], SPEED_MB / 128)
+        o = speed_next(o)
+    }
+    (h[0] ^ g[1]).to_u64()
+}
