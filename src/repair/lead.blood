@@ -47,6 +47,8 @@ priv struct Sweep {
     sealing: u64
     /// Disks that should work and didn't answer.
     silent: Vec<u32>
+    /// A disk that is out didn't say what it holds. Nothing waits for that, but not everything is known to be there.
+    deaf: bool
     lists: Vec<List>
     walked: bool
     /// Blobs that survive more losses than this wait for a later pass. `next` is the least of those.
@@ -173,7 +175,7 @@ priv fn place_in(note: str) -> base.BlobId {
 // ---- a sweep ----
 
 priv fn sweep_new(mut a: Repair, aim: Aim, after: base.BlobId, now: base.Now, mut out: base.Out) -> Sweep {
-    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], lists: [], walked: false, level: 0, next: .None, left: Set.new(), todo: [], open: Map.new(), load: Map.new(),
+    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], walked: false, level: 0, next: .None, left: Set.new(), todo: [], open: Map.new(), load: Map.new(),
         stray: Map.new(), tossing: 0 }
     let disks: Vec<u32> = []
     for d in a.state.disks { if readable(a, d.id) { disks.push(d.id) } }
@@ -207,7 +209,7 @@ priv fn lead_heard(mut a: Repair, k: Ask, r: Option<base.DiskRsp>, now: base.Now
                     }
                 }
                 // An older release may keep the order of IDs within a page to itself.
-                if !good { if usable(a, k.disk) { give_up_on(mut s, k.disk) } else { s.lists.retain { c => c.disk != k.disk } } }
+                if !good { if usable(a, k.disk) { give_up_on(mut s, k.disk) } else { s.deaf = true; s.lists.retain { c => c.disk != k.disk } } }
             }
             _ => {}
         }
@@ -310,7 +312,8 @@ priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
     for g in a.state.groups { if !place.settled(g) && complete(a, s, g) { l.done.push(g.id) } }
     l.said_at = 0
     // A machine that is away may hold a blob that no list shows.
-    if !undone && !a.state.disks.any({ d => may_return(a, d.id) }) { l.whole = .Some(s.ver) }
+    l.whole = if undone || s.deaf || a.state.disks.any({ d => may_return(a, d.id) }) { .None } else { .Some(s.ver) }
+    if s.deaf && a.state.jobs.any({ j => j.kind == place.RAISE }) { undone = true }
     if undone { l.due = std.num.min(l.due, now.mono + l.rest); l.rest = std.num.min(l.rest * 2, REST_MAX) } else { l.rest = REST_MIN }
 }
 
@@ -399,7 +402,7 @@ priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     let b = held[0].1.blob
     let votes: u64 = 0
     for h in held { let same: u64 = 0; for x in held { if x.1.blob == h.1.blob { same += 1 } }; if same > votes { votes = same; b = h.1.blob } }
-    let .Some(at) = a.groups.lookup(b.group) else { return }
+    let .Some(at) = a.groups.lookup(b.group) else { s.left.insert(b.group); return }
     let g = a.state.groups[at]
     let n = if sane(b) { shards_of(b, g) ?? 0 } else { 0 }
     if n == 0 { s.left.insert(b.group); return }

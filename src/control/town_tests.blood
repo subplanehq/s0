@@ -53,6 +53,8 @@ pub struct Town {
     target: Vec<base.Voter>
     /// A new voter takes about this many looks to catch up. 0 is at once.
     pub slow: u64
+    /// `Repair` is still looking through what was written before.
+    pub looking: bool
     /// The jobs as the whole log has them, also what nobody has heard yet.
     book: base.Cluster
     /// A voter was let in that the log no longer wanted. Its machine may have stopped being one.
@@ -81,7 +83,7 @@ pub fn Town.new(seed: u64, disks: u32, expect: Vec<str>, flaw: Flaw) -> Town {
     let key: Vec<u8> = Vec.filled(32, 1u8)
     let (ops, v) = found([7u8; 16], person("m1", key, "1.0.0"), blanks("m1", disks, 1 << 40))
     let c = Control.new(base.at(0, .Control), base.Cluster.empty(), seed)
-    let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, used_voters: [1], voters_reused: false, target: [], slow: 0, book: base.Cluster.empty(), voter_late: false }
+    let t = Town { boxes: [], now: base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }, log: [], voters: [v], term: 0, leader: .None, queue: [], dice: seed, lose: 0, blobs: [], dead: [], flaw, answer: .None, pace: 1000, asked: 0, used: 1 << 30, used_voters: [1], voters_reused: false, target: [], slow: 0, looking: false, book: base.Cluster.empty(), voter_late: false }
     dress(mut c, t, "1.0.0", 1)
     c.create(move ops, expect.clone())
     t.boxes.push(Box { name: "m1", key: move key, node: 0, up: true, ctl: move c, saved: (base.Cluster.empty(), NIL), fed: 0, release: "1.0.0", level: 1, says: [], seal: restore.Seal.new(), addr: "" })
@@ -380,6 +382,11 @@ pub fn Town.closed(t: Town) -> bool {
     let out: u32 = 0
     for n in c.nodes { if !t.boxes.any({ b => b.node == n.id && b.up }) { out += 1 } }
     if out > c.promise || c.groups.is_empty() { return false }
+    t.shut()
+}
+/// Whether nothing can be written now.
+pub fn Town.shut(t: Town) -> bool {
+    let c = t.state()
     !c.groups.any({ g => {
         let ok: Vec<bool> = []
         for d in g.disks { ok.push(t.works(c, d) && active(c, d)) }
@@ -415,7 +422,7 @@ priv fn Town.repair(mut t: Town) {
         else if full { done.push(g.id) }
     }
     let node = t.boxes[l].node
-    for j in c.jobs { if j.kind == place.RAISE && whole { t.hand(l, local(node, .Repair, .Control { m: .JobAt { id: j.id, done: c.map_ver, total: c.map_ver, note: "", over: true } })) } }
+    for j in c.jobs { if j.kind == place.RAISE && whole && !t.looking { t.hand(l, local(node, .Repair, .Control { m: .JobAt { id: j.id, done: c.map_ver, total: c.map_ver, note: "", over: true } })) } }
     if done.is_empty() { return }
     t.hand(l, local(node, .Repair, .Control { m: .Settled { map_ver: c.map_ver, groups: move done } }))
 }
