@@ -1,0 +1,529 @@
+/// One order: build a shard, or scrub a blob. Both ask every shard's disk for its checksums, agree on the
+/// blob's own, and then go through the shards stretch by stretch. A build has at most one shard in memory.
+namespace repair
+
+priv const SCRUB: u8 = 255
+/// Orders worked on at once, and bytes of shards in memory for them.
+priv const JOBS: u64 = 16
+priv const MEMORY: u64 = 67108864
+/// Orders that wait. More are dropped: the leader repeats its own, and finds what a `Blob` missed.
+priv const WAITING: u64 = 4096
+/// Bytes per second read for unhurried work, if there is no setting. A quarter of a 25 GbE link.
+priv const PACE: u64 = 780_000_000
+
+priv struct Order { who: base.Addr, id: u64, class: base.Class, blob: base.BlobRef, shard: u8, disk: u32, from: Option<u32> }
+
+@derive(Copy, Eq)
+priv enum What { Head { src: u64 }, Read { src: u64, off: u64 }, Check, Clear, Reset, Write { upto: u64 }, Seal }
+
+/// A question to a disk. It is repeated under the same number.
+priv struct Ask { job: u64, disk: u32, what: What, class: base.Class, req: base.DiskReq, first: u64, sent: u64 }
+
+@derive(Copy, Eq)
+priv enum Health {
+    /// Hasn't given its checksums yet.
+    New
+    Good
+    Missing
+    /// Its checksums don't belong to this blob.
+    Wrong
+    /// Doesn't answer, or its disk is broken.
+    Silent
+}
+/// A place where a shard may be.
+priv struct Source { shard: u8, disk: u32, health: Health, head: Option<base.ShardHead>, mine: bool }
+
+/// One stretch of one source, which fits the shard's own checksums.
+priv struct Got { src: u64, data: Vec<u8> }
+@derive(Copy)
+priv struct Wait { src: u64, ask: u64, since: u64 }
+
+@derive(Copy, Eq)
+priv enum Phase { Heads, Read, Clear, Write, Over }
+/// What is in the place where the shard goes.
+@derive(Copy, Eq)
+priv enum Here { Unknown, Nothing, Whole, Damaged }
+
+priv struct Job {
+    who: Vec<(base.Addr, u64)>
+    class: base.Class
+    blob: base.BlobRef
+    /// `SCRUB`, or the shard to build.
+    shard: u8
+    disk: u32
+    copied: bool
+    phase: Phase
+    since: u64
+    srcs: Vec<Source>
+    here: Here
+    /// What most shards say about the blob.
+    truth: Option<base.ShardHead>
+    size: u64
+    /// The stretch in hand.
+    off: u64
+    paid: bool
+    got: Vec<Got>
+    waits: Vec<Wait>
+    /// Sources that couldn't give this stretch.
+    failed: Vec<u64>
+    /// How many more shards than usual are needed, because what came didn't fit together.
+    extra: u64
+    made: Vec<u8>
+    /// Shards found wrong by a scrub.
+    bad: Vec<u8>
+}
+
+// ---- orders ----
+
+priv fn order(mut a: Repair, who: base.Addr, id: u64, class: base.Class, m: base.RepairMsg, now: base.Now, mut out: base.Out) {
+    for t in a.told { if t.0 == who && t.1 == id { out.reply(who, id, .Repair { m: t.2.clone() }); return } }
+    let o = match m {
+        .Build { blob, shard, disk, from } => Order { who, id, class, blob, shard, disk, from },
+        .Scrub { blob } => Order { who, id, class, blob, shard: SCRUB, disk: base.NO_NODE, from: .None },
+        _ => return,
+    }
+    if a.keys.lookup((o.blob.id, o.shard)) is .Some(t) {
+        // The same work for somebody else, or the same mail again.
+        let hurry = false
+        if a.jobs.remove(t) is .Some(j) {
+            if !j.who.contains((who, id)) && j.who.len() < 16 { j.who.push((who, id)) }
+            if class is .Upload && !(j.class is .Upload) { j.class = class; hurry = true }
+            a.jobs.insert(t, move j)
+        }
+        if hurry { go(mut a, t, now, mut out) }
+        return
+    }
+    for q in a.queue { if q.who == who && q.id == id { return } }
+    if a.queue.len() >= WAITING { return }
+    a.queue.push(move o)
+    begin(mut a, now, mut out)
+}
+
+/// Starts waiting orders while there is room, the urgent ones first.
+priv fn begin(mut a: Repair, now: base.Now, mut out: base.Out) {
+    while !a.queue.is_empty() && a.jobs.len() < JOBS {
+        let i: u64 = 0
+        for j in 0..a.queue.len() { if a.queue[j].class is .Upload { i = j; break } }
+        let used: u64 = 0
+        for j in a.jobs.values_view() { if j.shard != SCRUB { used += j.size } }
+        if used > 0 && used + (if sane(a.queue[i].blob) { coding.shard_size(a.queue[i].blob) } else { 0 }) > MEMORY { return }
+        let o = a.queue.remove(i) catch { NotFound { .. } => return }
+        start(mut a, move o, now, mut out)
+    }
+}
+
+priv fn refuse(mut a: Repair, o: Order, why: str, mut out: base.Out) {
+    if o.shard != SCRUB { a.count.failed += 1 }
+    let m: base.RepairMsg = if o.shard == SCRUB { .Scrubbed { blob: o.blob.id, bad: [] } } else { .Built { blob: o.blob.id, shard: o.shard, ok: false, why: why.clone() } }
+    out.reply(o.who, o.id, .Repair { m: move m })
+}
+
+priv fn start(mut a: Repair, move o: Order, now: base.Now, mut out: base.Out) {
+    let scrub = o.shard == SCRUB
+    if !sane(o.blob) { refuse(mut a, o, "not a blob", mut out); return }
+    let .Some(g) = group_of(a, o.blob.group) else { refuse(mut a, o, "no such group here", mut out); return }
+    let .Some(n) = shards_of(o.blob, g) else { refuse(mut a, o, "wrong group", mut out); return }
+    if !scrub && (o.shard.to_u64() >= n || g.disks[o.shard.to_u64()] != o.disk || node_of(a, o.disk) != a.me.node || !usable(a, o.disk)) {
+        refuse(mut a, o, "the shard doesn't belong here", mut out)
+        return
+    }
+    // In the order in which they are tried: the shard itself elsewhere, the data shards, parity, old places.
+    let srcs: Vec<Source> = []
+    if !scrub {
+        if o.from is .Some(d) { add(a, mut srcs, o.shard, d, o.disk) }
+        add(a, mut srcs, o.shard, g.from[o.shard.to_u64()], o.disk)
+    }
+    for i in 0..n { if scrub || i != o.shard.to_u64() { add(a, mut srcs, i.to_u8(), g.disks[i], o.disk) } }
+    if !scrub {
+        for i in 0..n { add(a, mut srcs, i.to_u8(), g.from[i], o.disk) }
+        srcs.push(Source { shard: o.shard, disk: o.disk, health: .New, head: .None, mine: true })
+    }
+    let t = next(mut a)
+    let j = Job { who: [(o.who, o.id)], class: o.class, blob: o.blob, shard: o.shard, disk: o.disk, copied: false, phase: .Heads, since: now.mono, srcs: move srcs,
+        here: if scrub { .Nothing } else { .Unknown }, truth: .None, size: coding.shard_size(o.blob), off: 0, paid: false, got: [], waits: [], failed: [], extra: 0, made: [], bad: [] }
+    for i in 0..j.srcs.len() {
+        let (disk, shard) = (j.srcs[i].disk, j.srcs[i].shard)
+        let _ = ask(mut a, t, disk, .Head { src: i }, j.class, .Head { id: o.blob.id, shard }, now, mut out)
+    }
+    if !scrub { let _ = ask(mut a, t, o.disk, .Check, j.class, .Check { id: o.blob.id, shard: o.shard }, now, mut out) }
+    a.keys.insert((o.blob.id, o.shard), t)
+    a.jobs.insert(t, move j)
+}
+
+/// Adds a place, unless it is known, out of reach, or the place where the shard goes.
+priv fn add(a: Repair, mut srcs: Vec<Source>, shard: u8, disk: u32, target: u32) {
+    if disk == target || !usable(a, disk) { return }
+    for s in srcs { if s.shard == shard && s.disk == disk { return } }
+    srcs.push(Source { shard, disk, health: .New, head: .None, mine: false })
+}
+
+priv fn ask(mut a: Repair, job: u64, disk: u32, what: What, class: base.Class, move req: base.DiskReq, now: base.Now, mut out: base.Out) -> u64 {
+    let id = next(mut a)
+    out.send(base.at_lane(node_of(a, disk), .Disk, disk), id, class, .DiskReq { r: req.clone() })
+    a.asks.insert(id, Ask { job, disk, what, class, req: move req, first: now.mono, sent: now.mono })
+    id
+}
+
+// ---- time ----
+
+priv fn work_time(mut a: Repair, now: base.Now, mut out: base.Out) {
+    fill_purse(mut a, now)
+    if now.mono - a.told_at > 60_000_000 { a.told_at = now.mono; a.told = [] }
+    let old: Vec<u64> = []
+    let again: Vec<u64> = []
+    for id in a.asks.keys_view() {
+        let .Some(k) = a.asks.get_view(id) else { continue }
+        if now.mono - k.first > GIVE_UP { old.push(id) } else if now.mono - k.sent > AGAIN { again.push(id) }
+    }
+    for id in again {
+        let .Some(k) = a.asks.remove(id) else { continue }
+        k.sent = now.mono
+        out.send(base.at_lane(node_of(a, k.disk), .Disk, k.disk), id, k.class, .DiskReq { r: k.req.clone() })
+        a.asks.insert(id, move k)
+    }
+    for id in old {
+        if a.asks.remove(id) is .Some(k) { tell(mut a, id, move k, .None, now, mut out) }
+    }
+    for t in a.jobs.keys() { go(mut a, t, now, mut out) }
+    begin(mut a, now, mut out)
+}
+
+/// Unhurried work may read this many bytes a second on this machine.
+priv fn pace(a: Repair, copied: bool) -> u64 {
+    let n = std.num.parse_u64(setting(a, "repair-limit") ?? "") ?? PACE
+    if !copied { return n }
+    std.num.min(n, std.num.parse_u64(setting(a, "rebalance-limit") ?? "") ?? n)
+}
+priv fn fill_purse(mut a: Repair, now: base.Now) {
+    let moving = false
+    for j in a.jobs.values_view() { if j.copied { moving = true } }
+    let most = std.num.min(pace(a, moving), 1 << 40)
+    let gone = std.num.min(now.mono - a.purse_at, 1_000_000)
+    a.purse_at = now.mono
+    a.purse = std.num.min(a.purse + (most * gone / 1_000_000).to_i64(), std.num.max(most / 10, STRETCH).to_i64())
+}
+
+// ---- answers ----
+
+priv fn on_disk(mut a: Repair, id: u64, disk: u32, move r: base.DiskRsp, now: base.Now, mut out: base.Out) {
+    let .Some(k) = a.asks.remove(id) else { return }
+    if k.disk != disk { a.asks.insert(id, move k); return }
+    tell(mut a, id, move k, .Some(move r), now, mut out)
+}
+
+/// Gives a job an answer, or the news that none will come.
+priv fn tell(mut a: Repair, id: u64, move k: Ask, r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
+    let t = k.job
+    let .Some(j) = a.jobs.remove(t) else { return }
+    let why = heard(mut j, id, k, r)
+    if why != "" { finish(mut a, t, move j, why, mut out); begin(mut a, now, mut out); return }
+    a.jobs.insert(t, move j)
+    go(mut a, t, now, mut out)
+}
+
+/// Notes an answer. Says why the job can't go on, or nothing.
+priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
+    match k.what {
+        .Head { src } => {
+            j.srcs[src].health = match r {
+                .Some(.Head { head }) => {
+                    let blocks = (j.size + base.BLOCK - 1) / base.BLOCK
+                    let fits = head.blob == j.blob && head.shard == j.srcs[src].shard && head.own.len() == blocks
+                    j.srcs[src].head = .Some(head.clone())
+                    if fits { .Good } else { .Wrong }
+                }
+                .Some(.Missing) => .Missing,
+                .Some(.Damaged) => .Wrong,
+                _ => .Silent,
+            }
+            ""
+        }
+        .Check => {
+            match r {
+                .Some(.Ok) => { j.here = .Whole }
+                .Some(.Damaged) => { j.here = .Damaged }
+                .Some(.Missing) => { j.here = .Nothing }
+                _ => return "the disk doesn't work",
+            }
+            ""
+        }
+        .Read { src, off } => {
+            j.waits.retain { w => w.ask != id }
+            if off != j.off { return "" }
+            let len = std.num.min(STRETCH, j.size - off)
+            let right = false
+            match r {
+                .Some(.Data { off: at, data }) => {
+                    if at == off && data.len() == len && j.srcs[src].head is .Some(h) {
+                        let sums = coding.block_sums(data, base.BLOCK)
+                        let first = off / base.BLOCK
+                        right = h.own.view_of()[first..first + sums.len()] == sums.view_of()
+                    }
+                    if right { j.got.push(Got { src, data: data.clone() }) }
+                }
+                .Some(.Damaged) => {}
+                .Some(.Missing) => { j.srcs[src].health = .Missing }
+                _ => { j.srcs[src].health = .Silent }
+            }
+            if !right { j.failed.push(src) }
+            ""
+        }
+        .Clear => if r is .Some(.Ok) { j.here = .Nothing; j.waits = []; "" } else { "the disk doesn't work" },
+        .Reset => "",
+        .Write { upto } => match r {
+            .Some(.Got { upto: n }) => if n >= upto { j.off = upto; j.waits = []; "" } else { "the disk lost its place" },
+            _ => refused(r),
+        },
+        .Seal => if r is .Some(.Stored) { j.phase = .Over; "" } else { refused(r) },
+    }
+}
+priv fn refused(r: Option<base.DiskRsp>) -> str {
+    match r {
+        .Some(.Full) => "the disk is full",
+        .Some(.OldMap { .. }) => "the map has changed",
+        .None => "the disk doesn't answer",
+        _ => "the disk doesn't work",
+    }
+}
+
+priv fn finish(mut a: Repair, t: u64, move j: Job, why: str, mut out: base.Out) {
+    let _ = a.keys.remove((j.blob.id, j.shard))
+    let open: Vec<u64> = []
+    for id in a.asks.keys_view() { if a.asks.get_view(id) is .Some(k) && k.job == t { open.push(id) } }
+    for id in open { let _ = a.asks.remove(id) }
+    let ok = why == ""
+    let m: base.RepairMsg = if j.shard == SCRUB { .Scrubbed { blob: j.blob.id, bad: if ok { j.bad.clone() } else { [] } } }
+        else { .Built { blob: j.blob.id, shard: j.shard, ok, why: why.clone() } }
+    if j.shard == SCRUB { if ok { a.count.scrubbed += 1; a.count.bad += j.bad.len() } }
+    else if !ok { a.count.failed += 1 }
+    else if j.copied { a.count.moved += 1 } else { a.count.built += 1 }
+    for w in j.who {
+        out.reply(w.0, w.1, .Repair { m: m.clone() })
+        if a.told.len() >= 1024 { a.told = [] }
+        a.told.push((w.0, w.1, m.clone()))
+    }
+}
+
+// ---- the work ----
+
+/// Does what can be done now.
+priv fn go(mut a: Repair, t: u64, now: base.Now, mut out: base.Out) {
+    let .Some(j) = a.jobs.remove(t) else { return }
+    let why = step(mut a, mut j, t, now, mut out)
+    if why == "" && !(j.phase is .Over) { a.jobs.insert(t, move j); return }
+    finish(mut a, t, move j, why, mut out)
+}
+
+/// Whether the map still wants the shard here.
+priv fn wanted(a: Repair, j: Job) -> bool {
+    let .Some(i) = a.groups.lookup(j.blob.group) else { return false }
+    j.shard == SCRUB || a.state.groups[i].disks.get_cloned(j.shard.to_u64()) == .Some(j.disk)
+}
+
+priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out) -> str {
+    if j.phase is .Heads {
+        let (open, good): (u64, u64) = (0, 0)
+        for s in j.srcs { if s.health is .New { open += 1 }; if s.health is .Good { good += 1 } }
+        if j.here is .Unknown { return "" }
+        // A disk that says nothing holds up a scrub, but a build only for a moment.
+        if open > 0 && (j.shard == SCRUB || good < j.blob.code.data() || now.mono - j.since < LATE) { return "" }
+        let why = agree(mut j)
+        if why != "" { return why }
+        j.phase = .Read
+    }
+    while j.phase is .Read {
+        if j.off >= j.size {
+            if j.shard == SCRUB { j.phase = .Over; return "" }
+            let why = made(mut j)
+            if why != "" { return why }
+            if j.phase is .Over { return "" }
+            break
+        }
+        if j.shard == SCRUB { if !compare(mut j) { return read_more(mut a, mut j, t, now, mut out) } }
+        else {
+            let .Some(data) = result(mut j) else { return read_more(mut a, mut j, t, now, mut out) }
+            j.made.append_copy(data)
+        }
+        for w in j.waits { let _ = a.asks.remove(w.ask) }
+        j.off += STRETCH
+        j.paid = false
+        j.got = []
+        j.waits = []
+        j.failed = []
+        j.extra = 0
+    }
+    if !wanted(a, j) { return "the map has changed" }
+    if !j.waits.is_empty() { return "" }
+    let id = j.blob.id
+    if j.phase is .Clear {
+        if !(j.here is .Nothing) {
+            let k = ask(mut a, t, j.disk, .Clear, j.class, .Free { ids: [id] }, now, mut out)
+            j.waits.push(Wait { src: 0, ask: k, since: now.mono })
+            // The answer sets `here`.
+            j.phase = .Write
+            return ""
+        }
+        j.phase = .Write
+    }
+    if j.phase is .Write { write(mut a, mut j, t, now, mut out) }
+    ""
+}
+
+/// Takes what most shards say about the blob, and drops the sources that say something else.
+priv fn agree(mut j: Job) -> str {
+    let seen: Vec<(u64, u64)> = []
+    let missing: u64 = 0
+    for i in 0..j.srcs.len() {
+        if j.srcs[i].health is .Missing { missing += 1 }
+        if !(j.srcs[i].health is .Good) { continue }
+        let new = true
+        for s in mut seen { if same_blob(j.srcs[s.0], j.srcs[i]) { s.1 += 1; new = false } }
+        if new { seen.push((i, 1)) }
+    }
+    if seen.is_empty() { return if missing > 0 { "the blob is gone" } else { "no shard can be read" } }
+    seen.sort_by { x, y => y.1.cmp(x.1) }
+    let best = seen[0].0
+    for i in 0..j.srcs.len() { if (j.srcs[i].health is .Good) && !same_blob(j.srcs[best], j.srcs[i]) { j.srcs[i].health = .Wrong } }
+    j.truth = j.srcs[best].head.clone()
+    if j.shard == SCRUB {
+        // Most of them gone means freed.
+        if missing > j.srcs.len() - j.blob.code.data() || missing == j.srcs.len() { j.phase = .Over; j.off = j.size; return "the blob is gone" }
+        for s in j.srcs { if s.health is .Missing | .Wrong { j.bad.push(s.shard) } }
+    }
+    ""
+}
+priv fn same_blob(x: Source, y: Source) -> bool {
+    if x.head is .Some(p) && y.head is .Some(q) { p.kind == q.kind && p.owner == q.owner && p.all == q.all } else { false }
+}
+
+priv fn all_of(j: Job) -> Vec<u32> { if j.truth is .Some(h) { h.all.clone() } else { [] } }
+
+priv fn solved(j: Job) -> Option<Vec<Vec<u8>>> {
+    let have: Vec<(u8, Vec<u8>)> = []
+    for g in j.got { have.push((j.srcs[g.src].shard, g.data.clone())) }
+    if have.is_empty() { return .None }
+    solve(j.blob, j.off, have, all_of(j))
+}
+
+/// The wanted shard's bytes for this stretch, if what came is enough.
+priv fn result(mut j: Job) -> Option<Vec<u8>> {
+    let k = j.blob.code.data()
+    for g in j.got {
+        let s = j.srcs[g.src]
+        if s.shard != j.shard || s.mine { continue }
+        // Data is checked against the blob. A copied parity shard only has its own checksums.
+        let place: u8 = if k == 1 { 0 } else { s.shard }
+        if place.to_u64() >= k || blob.check_rebuilt(j.blob, place, j.off, g.data, all_of(j)) { j.copied = true; return .Some(g.data.clone()) }
+    }
+    if j.got.len() < k + j.extra { return .None }
+    if solved(j) is .Some(data) { return .Some(derive(j.blob.code, data, j.shard)) }
+    j.extra = j.got.len() + 1 - k
+    .None
+}
+
+/// Compares every shard of this stretch with what it should be. False if more has to come first.
+priv fn compare(mut j: Job) -> bool {
+    for i in 0..j.srcs.len() {
+        if !(j.srcs[i].health is .Good) || j.failed.contains(i) { continue }
+        let there = false
+        for g in j.got { if g.src == i { there = true } }
+        if !there { return false }
+    }
+    let wrong: Vec<u8> = []
+    // One that was there a moment ago and is missing now is being freed.
+    for i in j.failed { if j.srcs[i].health is .Good { wrong.push(j.srcs[i].shard) } }
+    match solved(j) {
+        .Some(data) => {
+            for g in j.got {
+                let s = j.srcs[g.src].shard
+                if derive(j.blob.code, data, s) != g.data { wrong.push(s) }
+            }
+        }
+        // Too much is wrong to say which. Building them will tell.
+        .None => { if j.got.len() >= j.blob.code.data() { for g in j.got { wrong.push(j.srcs[g.src].shard) } } }
+    }
+    for s in wrong { if !j.bad.contains(s) { j.bad.push(s) } }
+    true
+}
+
+/// Asks for what this stretch still needs.
+priv fn read_more(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out) -> str {
+    let k = j.blob.code.data()
+    let len = std.num.min(STRETCH, j.size - j.off)
+    if !j.paid {
+        if !(j.class is .Upload) {
+            if a.purse <= 0 { return "" }
+            a.purse -= (len * if j.shard == SCRUB { j.srcs.len() } else { k }).to_i64()
+        }
+        j.paid = true
+    }
+    // The shard itself from another place is enough on its own.
+    let alone = false
+    let coming: Vec<u8> = []
+    for g in j.got { if !coming.contains(j.srcs[g.src].shard) { coming.push(j.srcs[g.src].shard) } }
+    for w in j.waits {
+        if now.mono - w.since > LATE { continue }
+        let s = j.srcs[w.src]
+        if s.shard == j.shard && !s.mine { alone = true }
+        if !coming.contains(s.shard) { coming.push(s.shard) }
+    }
+    if alone && j.extra == 0 && j.got.is_empty() { return "" }
+    for i in 0..j.srcs.len() {
+        if j.shard != SCRUB && coming.len() >= k + j.extra { break }
+        let s = j.srcs[i].shard
+        if !(j.srcs[i].health is .Good) || j.failed.contains(i) || coming.contains(s) || busy_with(j, i) { continue }
+        let id = ask(mut a, t, j.srcs[i].disk, .Read { src: i, off: j.off }, j.class, .Read { id: j.blob.id, shard: s, off: j.off, len }, now, mut out)
+        a.count.bytes += len
+        j.waits.push(Wait { src: i, ask: id, since: now.mono })
+        coming.push(s)
+        if s == j.shard && !j.srcs[i].mine && j.got.is_empty() { return "" }
+    }
+    if j.waits.is_empty() { return if j.shard == SCRUB { "" } else { "too few good shards" } }
+    ""
+}
+priv fn busy_with(j: Job, src: u64) -> bool {
+    for w in j.waits { if w.src == src { return true } }
+    for g in j.got { if g.src == src { return true } }
+    false
+}
+
+priv fn head_of(j: Job, ver: u64) -> base.ShardHead {
+    let (kind, owner): (base.BlobKind, Vec<u8>) = if j.truth is .Some(h) { (h.kind, h.owner.clone()) } else { (.Data, []) }
+    base.ShardHead { blob: j.blob, shard: j.shard, kind, owner: move owner, map_ver: ver, own: coding.block_sums(j.made, base.BLOCK), all: all_of(j) }
+}
+
+/// The whole shard is in memory. Is the one on the disk the same?
+priv fn made(mut j: Job) -> str {
+    if j.made.len() != j.size { return "a stretch came out wrong" }
+    let new = head_of(j, 0)
+    j.phase = .Clear
+    j.off = 0
+    for s in j.srcs {
+        if s.mine && (j.here is .Whole) && s.head is .Some(h) {
+            if h.blob == new.blob && h.shard == new.shard && h.kind == new.kind && h.owner == new.owner && h.own == new.own && h.all == new.all { j.phase = .Over }
+        }
+    }
+    ""
+}
+
+priv fn write(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out) {
+    if !(j.here is .Nothing) { return }
+    let (id, shard, disk, ver) = (j.blob.id, j.shard, j.disk, a.state.map_ver)
+    let (what, req): (What, base.DiskReq) =
+        if j.size <= STRETCH { (.Seal, .Put { head: head_of(j, ver), data: j.made.clone() }) }
+        else if !j.paid {
+            // An upload may have left an unfinished one.
+            let _ = ask(mut a, t, disk, .Reset, j.class, .Drop { id, shard }, now, mut out)
+            j.paid = true
+            (.Write { upto: 0 }, .Open { id, shard, size: j.size, map_ver: ver })
+        }
+        else if j.off < j.size {
+            let end = std.num.min(j.off + STRETCH, j.size)
+            let data = Vec.with_capacity<u8>(end - j.off)
+            data.push_bytes(j.made.view_of()[j.off..end])
+            (.Write { upto: end }, .Append { id, shard, off: j.off, data: move data })
+        }
+        else { (.Seal, .Seal { head: head_of(j, ver) }) }
+    let k = ask(mut a, t, disk, what, j.class, move req, now, mut out)
+    j.waits.push(Wait { src: 0, ask: k, since: now.mono })
+}
