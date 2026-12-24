@@ -239,6 +239,12 @@ priv fn on_saved(mut r: Raft, id: u64, mut out: base.Out) {
     }
 }
 
+/// The disk store may still answer, so only this tells the cluster that the voter is lost.
+priv fn on_bad_log(mut r: Raft, disk: Option<u32>, why: str, mut out: base.Out) {
+    if r.broken { return }
+    out.send(base.at(r.me.node, .Control), 0, .Read, .LogEv { e: .Broken { voter: r.me.id, disk, why: why.clone() } })
+    on_broken(mut r, mut out)
+}
 priv fn on_broken(mut r: Raft, mut out: base.Out) {
     if r.broken { return }
     if r.part == .Leader { hand_over(mut r, mut out) }
@@ -349,7 +355,9 @@ impl base.Actor for Raft {
             .LogReq { r } => on_log_req(mut a, m.from, m.id, r, mut out),
             .WalRsp { r } => match r {
                 .Saved { .. } => on_saved(mut a, m.id, mut out),
-                .Broken { .. } => on_broken(mut a, mut out),
+                .Broken { why } => { let d = a.me.log_disk; on_bad_log(mut a, .Some(d), why, mut out) }
+                .NoteBroken { why } => { let d = a.me.note_disk; on_bad_log(mut a, .Some(d), why, mut out) }
+                .Stopped { why } => on_bad_log(mut a, .None, why, mut out),
             },
             .BlobRsp { r } => on_blob(mut a, m.id, r, mut out),
             .State { s } => {

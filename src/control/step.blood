@@ -372,11 +372,19 @@ priv fn wanted_voters(c: base.Cluster) -> Option<Vec<base.Voter>> {
     }
     .None
 }
+/// The voters, and those that are to come in.
+priv fn named(c: base.Cluster) -> Vec<base.Voter> {
+    let out = c.voters.clone()
+    for v in wanted_voters(c) ?? [] { if !out.contains(v) { out.push(v) } }
+    out
+}
 priv fn same(x: Vec<base.Voter>, y: Vec<base.Voter>) -> bool { x.len() == y.len() && !x.any({ v => !y.contains(v) }) }
 
 /// Which voters there should be. The present ones if no better set exists. One that lost its log isn't present.
 priv fn choose(a: Control) -> Vec<base.Voter> {
     let c = a.state.clone()
+    // What stopped its log may stop the next one there as well, so other machines come first.
+    for v in named(c) { if a.lost.contains(v.id) { for n in mut c.nodes { if n.id == v.node && (n.state is .Up) { n.state = .Down } } } }
     c.voters.retain { v => !a.lost.contains(v.id) }
     let count = place.voters_of(std.num.max(a.last.promise, c.promise))
     let got = place.choose_voters(c, a.gone, count)
@@ -396,7 +404,7 @@ priv fn choose(a: Control) -> Vec<base.Voter> {
 priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
     // Raft names the first voter by itself, right after the start.
     if a.state.voters.is_empty() || a.planned.is_none() || a.state.jobs.any({ j => j.kind == restore.JOB }) { return [] }
-    let there = a.state.voters.clone()
+    let there = named(a.state)
     a.lost.retain { i => there.any({ v => v.id == i }) }
     let want = choose(a)
     if want.is_empty() { return [] }

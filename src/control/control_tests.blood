@@ -271,6 +271,70 @@ test "the promise waits until everything older keeps it, and new writes keep it 
     calm(mut t)
     assert t.state().promise == 1 && t.state().jobs.is_empty()
 }
+test "a disk whose log fails is out and its voter is replaced, although the disk still answers" {
+    for note in [false, true] {
+        let t = Town.new(31, 3, [], .None)
+        t.wait(3000)
+        grow(mut t, 3, 3)
+        calm(mut t)
+        let i = ((t.leader ?? 0) + 1) % 3
+        let node = t.boxes[i].node
+        let old = t.state().voters.filter { v => v.node == node }
+        assert old.len() == 1
+        let d = if note { old[0].note_disk } else { old[0].log_disk }
+        t.hand(i, local(node, .Log, .LogEv { e: .Broken { voter: old[0].id, disk: .Some(d), why: "can't write" } }))
+        t.wait(5000)
+        assert t.run("status", []).json.contains("Disk $d on ${t.boxes[i].name} failed")
+        calm(mut t)
+        let c = t.state()
+        assert c.voters.len() == 3 && !c.voters.any({ v => v.id == old[0].id || v.log_disk == d || v.note_disk == d })
+        assert c.disks.any({ x => x.id == d && (x.state is .Out) })
+    }
+}
+test "a voter whose log stopped is replaced, and its disk stays in" {
+    for n in [3u64, 4] {
+        let t = Town.new(32, 3, [], .None)
+        t.wait(3000)
+        grow(mut t, n, 3)
+        calm(mut t)
+        t.wait(60_000)
+        let v = t.state().voters.filter { x => x.node != t.boxes[t.leader ?? 0].node }[0]
+        for i in 0..n { if t.boxes[i].node == v.node { t.hand(i, local(v.node, .Log, .LogEv { e: .Broken { voter: v.id, disk: .None, why: "full" } })) } }
+        t.slow = 1000000
+        t.wait(5000)
+        // On the same machine, the old voter goes first. Then only the change itself is left to be seen.
+        assert t.run("status", []).json.contains(if n == 3 { "changing who holds the metadata log" } else { "The metadata log on" })
+        t.slow = 0
+        calm(mut t)
+        let c = t.state()
+        assert c.voters.len() == 3 && !c.voters.any({ x => x.id == v.id }) && !c.disks.any({ x => x.state is .Out })
+        // Another machine takes over, if there is one.
+        assert c.voters.any({ x => x.node == v.node }) == (n == 3)
+    }
+}
+test "a voter that breaks before it has come in is replaced as well" {
+    for blame in [false, true] {
+        let t = Town.new(33, 3, [], .None)
+        t.wait(3000)
+        grow(mut t, 4, 3)
+        calm(mut t)
+        t.wait(60_000)
+        t.slow = 1000000
+        let v = t.state().voters.filter { x => x.node != t.boxes[t.leader ?? 0].node }[0]
+        for i in 0..4u64 { if t.boxes[i].node == v.node { t.hand(i, local(v.node, .Log, .LogEv { e: .Broken { voter: v.id, disk: .None, why: "full" } })) } }
+        t.wait(5000)
+        let next = (wanted_voters(t.state()) ?? []).filter { x => !t.state().voters.contains(x) }
+        assert next.len() == 1
+        let w = next[0]
+        for i in 0..4u64 { if t.boxes[i].node == w.node { t.hand(i, local(w.node, .Log, .LogEv { e: .Broken { voter: w.id, disk: if blame { .Some(w.log_disk) } else { .None }, why: "x" } })) } }
+        t.wait(5000)
+        t.slow = 0
+        calm(mut t)
+        let c = t.state()
+        assert c.voters.len() == 3 && !c.voters.any({ x => x.id == v.id || x.id == w.id }) && c.jobs.is_empty()
+        assert c.disks.any({ x => x.id == w.log_disk && (x.state is .Out) }) == blame
+    }
+}
 test "a dead machine that should become a voter again doesn't stand in the way" {
     let t = Town.new(29, 3, [], .None)
     t.wait(3000)
