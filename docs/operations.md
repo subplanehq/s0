@@ -158,6 +158,7 @@ s0 restore                # needs a majority of the old voter machines to answer
 
 - **Every confirmed write, delete and lock comes back,** because none was confirmed before its copy was in the blob store (modelled).
 - Restoring needs a majority of the old voter **machines**, not their log disks. Otherwise an old cluster that is only cut off could go on beside the restored one. If a machine is gone for good, the operator must say so by name.
+- Check the clock of the machine on which you restore. Until other voters join, it alone decides when a retention lock ends, so a clock that is ahead could end one early.
 - s0 tests a restore by itself every week, without changing anything.
 
 **Which clusters get this.** The extra copy must not sit on the voters' own log disks. Machines with a single disk each have nowhere else to put it. They keep only the normal promise, and install and `status` must say so plainly.
