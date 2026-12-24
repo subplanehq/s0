@@ -70,7 +70,10 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
             t.wait(1000)
             let m = t.state().promise
             if t.broken(m, gap) is .Some(why) { return .Some("step $n: $why, with gap $gap. $story | now ${brief(t.state())}") }
-            if gap && quiet(t.state()) { gap = false }
+            // It takes a moment until a dead disk is noticed.
+            let now = t.state()
+            if gap && quiet(now) && !now.groups.any({ g => g.disks.any({ d => t.dead.contains(d) }) }) { gap = false }
+            if !gap && t.closed() { return .Some("step $n: no group takes writes. $story | now ${brief(now)}") }
         }
         if t.voters_reused { return .Some("a voter number was used twice") }
     }
@@ -87,9 +90,10 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
         if quiet(c) && t.leader.is_some() && !c.disks.any({ d => d.state is .Out }) {
             t.wait(20_000)
             let x = t.state()
-            if !quiet(x) { continue }
+            // Somebody may have joined just now.
+            if !quiet(x) || (x.nodes.len() >= 3 && x.nodes.any({ n => n.state is .Waiting })) { continue }
             if x.nodes.len() >= 3 && x.voters.len() != place.voters_of(x.promise).to_u64() { return .Some("${x.voters.len()} voters for a promise of ${x.promise}") }
-            if x.nodes.len() >= 3 && x.promise == 0 { return .Some("the promise never rose") }
+            if x.nodes.len() >= 3 && x.promise == 0 { return .Some("the promise never rose. $story | now ${brief(x)} short ${t.boxes[t.leader ?? 0].ctl.last.short} stuck ${t.boxes[t.leader ?? 0].ctl.last.stuck} want ${t.boxes[t.leader ?? 0].ctl.last.promise} settings ${x.settings.len()}") }
             return t.broken(x.promise, false)
         }
     }
