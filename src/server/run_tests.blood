@@ -123,3 +123,24 @@ test "a gateway that is done goes on until the others are, because Raft stores i
         Post.close(move post)
     }
 }
+
+test "a server without all of its threads says so and stops" {
+    provide { std.sys.Host } {
+        for lacks in [false, true] {
+            let jobs = std.sync.Channel.new<Seat>(4)
+            let wakers = Vec.new_linear<std.sys.Waker>()
+            let made: Result<(), std.sys.IoError> = try {
+                for seat in 0..4 {
+                    let poll = open_poll(mut wakers)?
+                    if lacks { let _ = jobs.try_send(.Worker { seat, poll: move poll, work: .Log }) }
+                }
+            }
+            let post = Post.new(Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [], linked: false }, move wakers)
+            let _ = post.calls.here.fetch_add(CALLERS.len() * AT_ONCE, .AcqRel)
+            call_roll(jobs, post, std.sys.Clock.now() + 20_000_000)
+            assert made is .Ok(_) && post.has_failed() == lacks && post.stopping() == lacks && jobs.len() == 0
+            std.sync.Channel.release(move jobs)
+            Post.close(move post)
+        }
+    }
+}
