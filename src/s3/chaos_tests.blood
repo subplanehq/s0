@@ -250,3 +250,27 @@ test "answers fit one correct store on a bad network" {
 test "the bad network catches planted mistakes" {
     for bug in [Bug.NewIds, Bug.Early, Bug.OldUsers] { verify.breaks("$bug", story(bug), .{}).assert_caught() }
 }
+
+test "every voter is asked, whichever is silent and whoever leads" {
+    for silent in 0u32..5 { for leader in 0u32..5 {
+        if silent == leader { continue }
+        let r = rig()
+        r.a.voters = [0, 1, 2, 3, 4]
+        // Nothing is sent by a bench of its own: this test plays all five machines.
+        let now = r.b.now
+        let out = base.Out.new(ME)
+        r.a.on_mail(now, base.Mail { from: WEB, to: ME, id: 1, class: .Read, msg: .HttpEv { e: .Head { head: head_of("PUT", "/box", [], .Some(0), true) } } }, mut out)
+        let found = false
+        for _ in 0..1500 {
+            for m in std.mem.take(mut out.mail) {
+                if m.to.role != base.Role.Meta || m.to.node == silent { continue }
+                if m.to.node == leader { found = true; break }
+                r.a.on_mail(now, base.Mail { from: m.to, to: ME, id: m.id, class: .Read, msg: .MetaRsp { r: .Failed { fault: .NotLeader { hint: base.NO_NODE } } } }, mut out)
+            }
+            if found { break }
+            now.mono += 10_000
+            r.a.on_time(now, mut out)
+        }
+        assert found
+    } }
+}
