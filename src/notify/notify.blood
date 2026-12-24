@@ -6,29 +6,15 @@
 /// meta ─events─► rules of the bucket ─► a queue for each target ─jobs─► work (threads) ─finished─► ack to meta
 /// ```
 ///
-/// ## What keeps an event from getting lost
-///
-/// 1. The event is written by the same log entry as the change, and stays there until it is acknowledged.
-/// 2. An event is acknowledged only when it and all events before it are done. After a failure or on a new leader,
-///    everything that isn't acknowledged is sent again, so an event may arrive twice but never not at all.
-/// 3. A target that is down keeps its events. They go out in order of age once it is back.
-///
-/// Three things end an event without delivery: no rule of the bucket wants it, its bucket is gone, or the operator
-/// has dropped the target. The rules are those at the time of sending.
+/// `feed.blood` reads the events and acknowledges them. A target that is down keeps its events, and they go out once
+/// it is back. Three things end an event without delivery: no rule of the bucket wants it, its bucket is gone, or the
+/// operator has dropped the target. The rules are those at the time of sending.
 namespace notify
 
-/// Events asked for at once, and events kept in memory. With more waiting, all targets wait for the slowest.
-priv const PAGE: u32 = 1000
-pub const WINDOW: u64 = 50_000
 /// Calls to one target at the same time.
 priv const LIMIT: u64 = 16
-/// Microseconds: between two looks for events, after a refusal, until an answer or a call counts as lost.
-priv const POLL: u64 = 250_000
-priv const PAUSE: u64 = 1_000_000
-priv const SILENT: u64 = 60_000_000
+/// Microseconds until a call counts as lost, and the longest wait between two calls to a target that fails.
 priv const LOST: u64 = 120_000_000
-/// How often targets are read again while events wait for them.
-priv const REFRESH: u64 = 5_000_000
 priv const SLOWEST: u64 = 60_000_000
 priv const TIMEOUT_MS: u64 = 30_000
 
@@ -42,18 +28,6 @@ pub fn work(j: Job) -> Done needs { base.Outbound } {
     try { Done { n: j.n, reply: .Some(base.Outbound.call(j.call)?), why: "" } } catch { base.Unreachable { why } => Done { n: j.n, reply: .None, why } }
 }
 
-/// Planted mistakes, for tests only.
-@derive(Copy, Eq, Show)
-pub enum Flaw {
-    None
-    /// Acknowledges what was read, not what was delivered.
-    AckRead
-    /// Acknowledges up to the newest delivered event, although older ones still wait.
-    AckNewest
-    /// Takes any answer for a success.
-    AnyAnswer
-}
-
 /// How long to wait after `fails` failures in a row, in microseconds.
 pub fn backoff(fails: u32) -> u64
     ensures { r => r <= 60_000_000 }
@@ -61,51 +35,21 @@ pub fn backoff(fails: u32) -> u64
     if fails == 0 { 0 } else { std.num.min(1_000_000u64 << std.num.min(fails - 1, 10).to_u64(), SLOWEST) }
 }
 
-/// First in, first out.
-priv struct Line { items: Vec<u64>, head: u64 }
-priv fn Line.len(l: Line) -> u64 { l.items.len() - l.head }
-priv fn Line.take(mut l: Line) -> Option<u64> {
-    if l.head == l.items.len() { return .None }
-    let x = l.items[l.head]
-    l.head += 1
-    if l.head > 64 && l.head * 2 > l.items.len() { l.items.drop_front(l.head); l.head = 0 }
-    .Some(x)
-}
-
 /// The events for one target.
 priv struct Lane { name: str, target: Option<Target>, wait: Line, busy: u64, fails: u32, due: u64 }
-priv struct Item { event: base.Event, owner: str, rule: str, left: u32 }
+priv struct Item { event: base.Event, owner: str, rule: str }
 priv struct Call { lane: str, seq: u64, since: u64 }
 priv struct Asked { to: base.Addr, id: u64, name: str, since: u64 }
 
-priv enum Stage { Rest, Targets, Events, Buckets }
-
 pub struct Notify {
     pub me: base.Addr
-    pub flaw: Flaw
+    pub feed: Feed
     ring: crypt.Ring
     pool: [u8; 32]
     drawn: u64
     now: base.Now
-    stage: Stage
-    due: u64
-    asked: u64
-    since: u64
-    last_id: u64
-    /// The newest event that was read, the newest that is done with all before it, and what `Meta` confirmed of that.
-    read: u64
-    acked: u64
-    acking: u64
-    ack_id: u64
-    ack_since: u64
-    /// Events that were read and wait for the rules of their buckets.
-    fresh: Vec<base.Event>
-    buckets: Vec<(str, Option<base.Bucket>)>
-    /// The numbers of all items in order, done or not, up to the first that isn't.
-    order: Line
     items: Map<u64, Item>
     lanes: Vec<Lane>
-    looked: u64
     calls: Map<u64, Call>
     admin: Map<u64, Asked>
     told: u64
@@ -119,53 +63,22 @@ pub struct Notify {
 
 /// `random` is 32 fresh bytes from the system. They seal the targets' secrets.
 pub fn Notify.new(me: base.Addr, ring: crypt.Ring, random: [u8]) -> Notify {
-    Notify { me, flaw: .None, ring: ring.clone(), pool: std.crypto.sha256(random), drawn: 0, now: base.Now { mono: 0, wall: 0 }, stage: .Rest, due: 0, asked: 0, since: 0, last_id: 0,
-        read: 0, acked: 0, acking: 0, ack_id: 0, ack_since: 0, fresh: [], buckets: [], order: Line { items: [], head: 0 }, items: Map.new(), lanes: [], looked: 0, calls: Map.new(), admin: Map.new(), told: 0,
-        delivered: 0, failed: 0, dropped: 0, trouble: "" }
+    Notify { me, feed: Feed.new(me, .Notify), ring: ring.clone(), pool: std.crypto.sha256(random), drawn: 0, now: base.Now { mono: 0, wall: 0 },
+        items: Map.new(), lanes: [], calls: Map.new(), admin: Map.new(), told: 0, delivered: 0, failed: 0, dropped: 0, trouble: "" }
 }
 
-priv fn next_id(mut a: Notify) -> u64 { a.last_id += 1; a.last_id }
-priv fn meta_of(a: Notify) -> base.Addr { base.at(a.me.node, .Meta) }
-
-priv fn ask(mut a: Notify, move stage: Stage, move r: base.MetaReq, mut out: base.Out) {
-    a.stage = move stage
-    a.asked = next_id(mut a)
-    a.since = a.now.mono
-    out.send(meta_of(a), a.asked, .Background, .MetaReq { r: move r })
-}
-/// s0's own changes. `Meta` doesn't remember them, so doing one twice has to be harmless.
-priv fn commit(mut a: Notify, move c: base.Change, mut out: base.Out) -> u64 {
-    let id = next_id(mut a)
-    out.send(meta_of(a), id, .Background, .MetaReq { r: .Commit { req: base.ReqId { session: 0, seq: id, client: (0, 0) }, docs: 0, change: move c } })
-    id
-}
-
-priv fn rest(mut a: Notify, pause: u64) {
-    a.stage = .Rest
-    a.asked = 0
-    a.fresh = []
-    a.buckets = []
-    a.due = a.now.mono + pause
-}
-
-/// Another machine leads, or nobody answers. Whoever leads begins with the oldest event that isn't acknowledged.
-priv fn give_up(mut a: Notify) {
-    rest(mut a, PAUSE)
-    a.read = 0
-    a.acked = 0
-    a.acking = 0
-    a.ack_id = 0
-    a.order = Line { items: [], head: 0 }
-    a.items = Map.new()
-    a.lanes = []
-    a.looked = 0
-    a.calls = Map.new()
+priv fn news(mut a: Notify, move n: News) {
+    match move n {
+        .Nothing => {}
+        .Lost => { a.items = Map.new(); a.lanes = []; a.calls = Map.new() }
+        .Targets { docs } => set_targets(mut a, docs),
+        .Events { events, buckets } => queue_up(mut a, move events, buckets),
+    }
 }
 
 // ---- Reading events
 
 priv fn set_targets(mut a: Notify, docs: Vec<base.Doc>) {
-    a.looked = a.now.mono
     for i in 0..a.lanes.len() {
         let t: Option<Target> = .None
         let there = false
@@ -184,31 +97,18 @@ priv fn set_targets(mut a: Notify, docs: Vec<base.Doc>) {
     }
     for d in docs {
         if a.lanes.any({ l => l.name == d.name }) { continue }
-        a.lanes.push(Lane { name: d.name.clone(), target: open(a.ring, d.name, d.body), wait: Line { items: [], head: 0 }, busy: 0, fails: 0, due: 0 })
+        a.lanes.push(Lane { name: d.name.clone(), target: open(a.ring, d.name, d.body), wait: Line.new(), busy: 0, fails: 0, due: 0 })
     }
 }
 
 /// One target of the event is done with it.
-priv fn settled(mut a: Notify, seq: u64) {
-    let .Some(x) = a.items.remove(seq) else { return }
-    x.left -= 1
-    if x.left > 0 { a.items.insert(seq, move x) } else if a.flaw == .AckNewest { a.acked = std.num.max(a.acked, seq) }
-}
+priv fn settled(mut a: Notify, seq: u64) { if a.feed.settle(seq) { let _ = a.items.remove(seq) } }
 
-/// Goes on with the bucket whose rules aren't known yet, or puts the events into the queues.
-priv fn next_bucket(mut a: Notify, mut out: base.Out) {
-    for e in a.fresh {
-        if a.buckets.any({ b => b.0 == e.bucket }) { continue }
-        let name = e.bucket.clone()
-        ask(mut a, .Buckets, .GetBucket { name }, mut out)
-        return
-    }
+/// Puts new events into the queues of the targets that want them.
+priv fn queue_up(mut a: Notify, move events: Vec<base.Event>, buckets: Vec<(str, Option<base.Bucket>)>) {
     let known: Vec<(str, str, Vec<Rule>)> = []
-    for b in a.buckets { if b.1 is .Some(x) { known.push((b.0.clone(), x.owner.clone(), rules(x))) } }
-    let fresh = std.mem.take(mut a.fresh)
-    let full = fresh.len() >= PAGE.to_u64()
-    for e in move fresh {
-        a.read = e.seq
+    for b in buckets { if b.1 is .Some(x) { known.push((b.0.clone(), x.owner.clone(), rules(x))) } }
+    for e in move events {
         let owner = ""
         let rule = ""
         let to: Vec<str> = []
@@ -224,50 +124,13 @@ priv fn next_bucket(mut a: Notify, mut out: base.Out) {
         let left: u32 = 0
         for name in to {
             let found = false
-            for i in 0..a.lanes.len() { if a.lanes[i].name == name { a.lanes[i].wait.items.push(e.seq); found = true } }
+            for i in 0..a.lanes.len() { if a.lanes[i].name == name { a.lanes[i].wait.push(e.seq); found = true } }
             if found { left += 1 } else { a.dropped += 1 }
         }
         if left == 0 { continue }
-        a.order.items.push(e.seq)
-        a.items.insert(e.seq, Item { event: move e, owner, rule, left })
+        a.feed.hold(e.seq, left)
+        a.items.insert(e.seq, Item { event: move e, owner, rule })
     }
-    rest(mut a, if full { 0 } else { POLL })
-}
-
-priv fn on_answer(mut a: Notify, r: base.MetaRsp, mut out: base.Out) {
-    match r {
-        .Docs { docs, .. } if a.stage is .Targets => {
-            set_targets(mut a, docs)
-            if a.items.len() >= WINDOW { rest(mut a, PAUSE); return }
-            ask(mut a, .Events, .Events { queue: .Notify, after: a.read, max: PAGE }, mut out)
-        }
-        .Events { events } if a.stage is .Events => {
-            a.fresh = events.clone()
-            a.buckets = []
-            next_bucket(mut a, mut out)
-        }
-        .Bucket { bucket: b } if a.stage is .Buckets => { a.buckets.push((b.name.clone(), .Some(b.clone()))); next_bucket(mut a, mut out) }
-        .Failed { fault } => match fault {
-            .NotLeader { .. } => give_up(mut a),
-            .S3 { code, .. } if code == "NoSuchBucket" && (a.stage is .Buckets) => {
-                for e in a.fresh { if !a.buckets.any({ b => b.0 == e.bucket }) { a.buckets.push((e.bucket.clone(), .None)); break } }
-                next_bucket(mut a, mut out)
-            }
-            _ => rest(mut a, PAUSE),
-        },
-        _ => {}
-    }
-}
-
-/// Tells `Meta` how far everything is done.
-priv fn acknowledge(mut a: Notify, mut out: base.Out) {
-    while a.order.len() > 0 && !a.items.contains(a.order.items[a.order.head]) { let _ = a.order.take() }
-    let upto = if a.flaw == .AckRead { a.read } else if a.flaw == .AckNewest { a.acked } else if a.order.len() == 0 { a.read } else { a.order.items[a.order.head] - 1 }
-    if a.ack_id != 0 && a.now.mono - a.ack_since > SILENT { a.ack_id = 0 }
-    if a.ack_id != 0 || upto <= a.acking || a.now.mono - a.ack_since < POLL { return }
-    a.acking = upto
-    a.ack_since = a.now.mono
-    a.ack_id = commit(mut a, .AckEvents { queue: .Notify, upto }, mut out)
 }
 
 // ---- Sending
@@ -283,7 +146,7 @@ pub fn jobs(mut a: Notify) -> Vec<Job> {
             let .Some(seq) = a.lanes[i].wait.take() else { break }
             let .Some(x) = a.items.get_view(seq) else { continue }
             let body = message(x.event, x.owner, x.rule)
-            let n = next_id(mut a)
+            let n = a.feed.next_id()
             a.calls.insert(n, Call { lane: a.lanes[i].name.clone(), seq, since: a.now.mono })
             a.lanes[i].busy += 1
             out.push(Job { n, call: post(t, move body) })
@@ -305,10 +168,11 @@ pub fn finished(mut a: Notify, now: base.Now, d: Done, mut out: base.Out) {
     a.now = now
     // From before this machine stopped leading, or given up as lost.
     let .Some(c) = a.calls.remove(d.n) else { return }
-    let ok = match d.reply { .Some(r) => (r.status >= 200 && r.status < 300) || a.flaw == .AnyAnswer, .None => a.flaw == .AnyAnswer }
+    let ok = match d.reply { .Some(r) => (r.status >= 200 && r.status < 300) || a.feed.flaw == .AnyAnswer, .None => a.feed.flaw == .AnyAnswer }
     let why = match d.reply { .Some(r) => "it answered ${r.status}", .None => d.why.clone() }
     ended(mut a, c, ok, why)
-    acknowledge(mut a, mut out)
+    // The next tick acknowledges it.
+    let _ = out.me
 }
 
 priv fn ended(mut a: Notify, c: Call, ok: bool, why: str) {
@@ -319,7 +183,7 @@ priv fn ended(mut a: Notify, c: Call, ok: bool, why: str) {
         a.lanes[i].fails = std.num.min(a.lanes[i].fails + 1, 1000)
         a.lanes[i].due = a.now.mono + backoff(a.lanes[i].fails)
         // To the end of the queue, so that one event which the target can't take doesn't hold up the others.
-        a.lanes[i].wait.items.push(c.seq)
+        a.lanes[i].wait.push(c.seq)
     }
     if ok { a.delivered += 1; settled(mut a, c.seq) } else { a.failed += 1; a.trouble = "${c.lane}: $why" }
 }
@@ -349,9 +213,9 @@ priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out
     let dry = yes(arg(r, "dry-run"))
     let change: base.Change = match r.name {
         "target.list" => {
-            let n = next_id(mut a)
+            let n = a.feed.next_id()
             a.admin.insert(n, Asked { to, id, name: "", since: a.now.mono })
-            out.send(meta_of(a), n, .Read, .MetaReq { r: .ListDocs { space: SPACE } })
+            out.send(base.at(a.me.node, .Meta), n, .Read, .MetaReq { r: .ListDocs { space: SPACE } })
             return
         }
         "target.set" => {
@@ -372,7 +236,7 @@ priv fn command(mut a: Notify, to: base.Addr, id: u64, r: base.AdminReq, mut out
         _ => return refuse(to, id, 404, "there is no command ${r.name}", mut out),
     }
     if dry { return tell(to, id, 200, std.json.encode(Said { ok: true, dry_run: true, note: "Nothing was changed" }), mut out) }
-    let n = commit(mut a, move change, mut out)
+    let n = a.feed.commit(move change, mut out)
     a.admin.insert(n, Asked { to, id, name, since: a.now.mono })
 }
 
@@ -390,8 +254,7 @@ priv fn on_admin(mut a: Notify, q: Asked, r: base.MetaRsp, mut out: base.Out) {
         }
         .Done { .. } => {
             // Whoever set it wants to see it work now.
-            a.due = 0
-            a.looked = 0
+            a.feed.hurry()
             tell(q.to, q.id, 200, std.json.encode(Said { ok: true, dry_run: false, note: "Done. Buckets name it as arn:s0:sqs::${q.name}:webhook for events, or arn:s0:replication::${q.name}:BUCKET for copies" }), mut out)
         }
         .Failed { fault: .NotLeader { .. } } => refuse(q.to, q.id, 503, "another machine leads now, try again", mut out),
@@ -406,8 +269,8 @@ priv fn stats(mut a: Notify, mut out: base.Out) {
     a.told = a.now.mono
     // Only to show it: how long the oldest event has waited.
     let oldest: u64 = 0
-    if a.order.len() > 0 && a.items.get_view(a.order.items[a.order.head]) is .Some(x) && a.now.wall > x.event.at_ms { oldest = a.now.wall - x.event.at_ms }
-    out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("notify_delivered", a.delivered), ("notify_failed", a.failed), ("notify_dropped", a.dropped), ("notify_waiting", a.items.len()), ("notify_oldest_ms", oldest)] })
+    if a.feed.oldest() is .Some(seq) && a.items.get_view(seq) is .Some(x) && a.now.wall > x.event.at_ms { oldest = a.now.wall - x.event.at_ms }
+    out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("notify_delivered", a.delivered), ("notify_failed", a.failed), ("notify_dropped", a.dropped), ("notify_waiting", a.feed.waiting()), ("notify_oldest_ms", oldest)] })
 }
 
 impl base.Actor for Notify {
@@ -416,11 +279,7 @@ impl base.Actor for Notify {
         match m.msg {
             .MetaRsp { r } => {
                 if a.admin.remove(m.id) is .Some(q) { on_admin(mut a, q, r, mut out) }
-                else if m.id == a.ack_id && m.id != 0 {
-                    a.ack_id = 0
-                    if r is .Done { .. } { a.acked = std.num.max(a.acked, a.acking) } else { a.acking = a.acked }
-                    if r is .Failed { fault: .NotLeader { .. } } { give_up(mut a) }
-                } else if m.id == a.asked && m.id != 0 { on_answer(mut a, r, mut out) }
+                else if a.feed.hear(now, m.id, r, mut out) is .Some(n) { news(mut a, n) }
             }
             .AdminReq { r } => command(mut a, m.from, m.id, r, mut out),
             _ => {}
@@ -435,15 +294,8 @@ impl base.Actor for Notify {
         let late: Vec<u64> = []
         for n in a.admin.keys_view() { if a.admin.get_view(n) is .Some(q) && now.mono - q.since > SILENT { late.push(n) } }
         for n in late { let _ = a.admin.remove(n) }
-        acknowledge(mut a, mut out)
+        let n = a.feed.tick(now, mut out)
+        news(mut a, move n)
         stats(mut a, mut out)
-        if !(a.stage is .Rest) {
-            if now.mono - a.since > SILENT { give_up(mut a) }
-            return
-        }
-        if now.mono < a.due { return }
-        if a.looked == 0 || now.mono - a.looked > REFRESH { ask(mut a, .Targets, .ListDocs { space: SPACE }, mut out) }
-        else if a.items.len() < WINDOW { ask(mut a, .Events, .Events { queue: .Notify, after: a.read, max: PAGE }, mut out) }
-        else { a.due = now.mono + PAUSE }
     }
 }

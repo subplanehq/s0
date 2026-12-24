@@ -34,7 +34,7 @@ priv fn over(p: Phase) -> bool { p is .WentBack | .Done }
 /// Drops the pass. Clients that wait for a key go on waiting.
 priv fn cancel(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let gone: Vec<u64> = []
-    for id in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(id) else { continue }; if t.waiters.is_empty() { gone.push(id) } }
+    for id in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(id) else { continue }; if t.wanted == 0 { gone.push(id) } }
     for id in gone { if a.tasks.remove(id) is .Some(t) { for x in t.asks { drop_ask(mut a, x, mut out) } } }
     let asks: Vec<u64> = []
     for id in a.asks.keys_view() { let .Some(k) = a.asks.get_view(id) else { continue }; if k.who == PASS { asks.push(id) } }
@@ -320,7 +320,7 @@ priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
 
 // ---- Comparing
 
-priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.waiters.is_empty() { n += 1 } }; n }
+priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.wanted == 0 { n += 1 } }; n }
 
 /// Goes on with what needs no answer from anyone. In a loop, so that it doesn't matter how much there is.
 priv fn drive(mut a: Migrate, now: base.Now, mut out: base.Out) {
@@ -455,12 +455,25 @@ priv fn fetch(mut a: Migrate, from: base.Addr, id: u64, name: str, key: Vec<u8>,
     if over(p) { out.reply(from, id, .Fetched { found: false, fault: .None }); return }
     let same: Option<u64> = .None
     let n: u64 = 0
-    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if !t.waiters.is_empty() { n += 1; if t.key == key && t.bucket.name == name { same = .Some(i) } } }
-    if same is .Some(i) { if a.tasks.remove(i) is .Some(t0) { let t = move t0; t.waiters.push((from, id)); a.tasks.insert(i, move t) }; return }
+    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if t.wanted != 0 { n += 1; if t.key == key && t.bucket.name == name { same = .Some(i) } } }
+    if same is .Some(i) { if a.tasks.remove(i) is .Some(t0) { let t = move t0; t.waiters.push((from, id)); t.wanted = now.mono; a.tasks.insert(i, move t) }; return }
     if n >= FETCHES { out.reply(from, id, .Fetched { found: false, fault: .Some(.Busy) }); return }
     let t = new_task(base.Bucket { id: 0, name: name.clone(), owner: "", created_ms: 0, settings: [], versioning: .Never, locks: false }, key, [.Fetch])
     t.waiters = [(from, id)]
+    t.wanted = now.mono
     spawn(mut a, move t, now, mut out)
+}
+
+/// Clients hear in time that it takes longer, and mostly ask again. The copy goes on meanwhile.
+priv fn hurry(mut a: Migrate, now: base.Now, mut out: base.Out) {
+    let slow: Vec<u64> = []
+    for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if !t.waiters.is_empty() && now.mono - t.wanted > PATIENCE { slow.push(i) } }
+    for i in slow {
+        let .Some(t0) = a.tasks.remove(i) else { continue }
+        let t = move t0
+        for w in std.mem.take(mut t.waiters) { out.reply(w.0, w.1, .Fetched { found: false, fault: .Some(.Busy) }) }
+        a.tasks.insert(i, move t)
+    }
 }
 
 // ---- What the operator orders
