@@ -391,22 +391,25 @@ priv fn use_seat(mut w: World, n: u32, seat: u64, tick: bool, mut cells: Vec<dis
 
 priv fn use_log(mut w: World, i: u64, move mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
     let before = w.machines[i].parts[0].mute
-    let got = w.machines[i].parts[0].write_log(server.by_class(move mail))
+    let line = server.Line.new()
+    line.add(move mail)
+    let got = w.machines[i].parts[0].write_log(line.take(std.u64.MAX, std.u64.MAX))
     if w.machines[i].parts[0].mute && !before { w.count.mutes += 1 }
     move got
 }
 
 priv fn use_drive(mut w: World, i: u64, seat: u64, move mail: Vec<base.Mail>, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> Vec<base.Mail> needs { std.sys.Fs } {
-    let todo = server.by_class(move mail)
-    if todo.is_empty() { return [] }
-    let id = todo[0].to.lane
-    // Readers and loaders do one after the other, and others can come in between.
+    if mail.is_empty() { return [] }
+    let id = mail[0].to.lane
     if !w.machines[i].disks.any({ d => d == id }) { return [] }
     let writes = false
     for k in 0..w.machines[i].disks.len() { if w.machines[i].seats.writer(k) == seat { writes = true } }
-    if !writes && todo.len() > 1 {
-        let rest = todo.slice(1, todo.len())
-        todo = todo.slice(0, 1)
+    let line = server.Line.new()
+    line.add(move mail)
+    // Readers and loaders do one after the other, and others can come in between.
+    let todo = line.take(server.BATCH_BYTES, if writes { server.BATCH_COUNT } else { 1 })
+    if !line.is_empty() {
+        let rest = line.take(std.u64.MAX, std.u64.MAX)
         rest.append_move(std.mem.take(mut w.machines[i].boxes[seat]))
         w.machines[i].boxes[seat] = move rest
         rouse(mut w, i, seat, mut t)
