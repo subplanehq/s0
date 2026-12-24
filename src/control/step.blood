@@ -110,9 +110,16 @@ priv fn start(mut a: Control, mut out: base.Out) {
 }
 priv fn blank(g: Guest) -> bool { !g.disks.is_empty() && !g.disks.any({ d => !(d.state is .Empty) }) && g.node.key.len() == 32 }
 
+/// The next unused number for a `node`, `disk` or `voter`. The counter also covers those that are gone.
 priv fn next(c: base.Cluster, name: str) -> u32 {
-    let n = number(place.setting(c, "next-$name") ?? "0")
-    if n == base.NO_NODE { 0 } else { n }
+    let n = number(place.setting(c, "next-$name") ?? "")
+    if n == base.NO_NODE { n = if name == "node" { 0 } else { 1 } }
+    match name {
+        "node" => for x in c.nodes { n = std.num.max(n, x.id + 1) },
+        "disk" => for x in c.disks { n = std.num.max(n, x.id + 1) },
+        _ => for x in c.voters { n = std.num.max(n, x.id + 1) },
+    }
+    n
 }
 
 /// A machine that was accepted, with its disks. Numbers are never used twice, so the counters go first.
@@ -361,8 +368,7 @@ priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
     if !good {
         if same(want, a.state.voters) { return if job is .Some(j) { [.DropJob { id: j.id }] } else { [] } }
         // Numbers are never used twice, so a new voter gets its number in the log before anyone hears of it.
-        let id = std.num.max(next(a.state, "voter"), 1)
-        for v in a.state.voters { id = std.num.max(id, v.id + 1) }
+        let id = next(a.state, "voter")
         if a.flaw == .SameVoter { id = 1; while a.state.voters.any({ v => v.id == id }) { id += 1 } }
         let note = ""
         for w in want {
@@ -374,7 +380,7 @@ priv fn voters(mut a: Control, mut out: base.Out) -> Vec<base.ClusterOp> {
             note.push("$n:${w.node}:${w.log_disk}:${w.note_disk}")
         }
         a.voters_due = 0
-        let n = if job is .Some(j) { j.id } else { a.at + 1 }
+        let n = if job is .Some(j) { j.id } else { a.at.index + 1 }
         return [.Setting { name: "next-voter", value: "$id" }, .SetJob { job: base.Job { id: n, kind: "voters", target: "", done: 0, total: want.len(), paused: false, note: move note } }]
     }
     let t = target ?? []

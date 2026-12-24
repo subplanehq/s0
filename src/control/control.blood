@@ -6,6 +6,7 @@
 namespace control
 
 const SECOND: u64 = 1_000_000
+const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
 /// A machine that is silent for this long is down.
 pub const SILENT: u64 = 10 * SECOND
 /// And after this long, its data is rebuilt elsewhere.
@@ -40,7 +41,7 @@ priv struct Answer { to: base.Addr, id: u64, msg: base.Msg }
 priv struct Asked { from: base.Addr, id: u64, r: base.AdminReq }
 priv struct Guest { from: base.Addr, id: u64, secret: Vec<u8>, node: base.Node, disks: Vec<base.Disk> }
 /// Reading cluster state from a checkpoint.
-priv struct Load { blob: base.BlobRef, at: u64, id: u64, bytes: Vec<u8>, since: u64, later: Vec<base.Entry> }
+priv struct Load { blob: base.BlobRef, at: base.LogPos, id: u64, bytes: Vec<u8>, since: u64, later: Vec<base.Entry> }
 
 /// What this machine asks for when it isn't a member yet. `disks` are blank, with state `Empty`.
 pub struct Wish { pub secret: Vec<u8>, pub node: base.Node, pub disks: Vec<base.Disk> }
@@ -63,7 +64,7 @@ pub struct Control {
 
     /// Cluster state from the log, up to entry `at`. Behind, or empty, on a machine that doesn't vote.
     log: base.Cluster
-    at: u64
+    at: base.LogPos
     /// The newest state known here, from the log or from the leader. Everyone on this machine works with it.
     pub state: base.Cluster
     load: Option<Load>
@@ -123,7 +124,7 @@ priv struct Look { short: bool, stuck: u64, usable: u64, could: Option<u32>, pro
 pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Control {
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
-        log: base.Cluster.empty(), at: 0, state: move state, load: .None, fresh: false, told: false, say: [], stop: false,
+        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, fresh: false, told: false, say: [], stop: false,
         beat: 0, beats: 0, stats: Map.new(), broken: [], offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
         settle_due: 0, news: [], gone: [], plan_due: 0, planned: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, hand_over: false,
@@ -132,9 +133,9 @@ pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Contro
 }
 
 /// `state` holds the log up to entry `at`. Both come from `take_saved`.
-pub fn Control.resume(me: base.Addr, move state: base.Cluster, at: u64, seed: u64) -> Control {
+pub fn Control.resume(me: base.Addr, move state: base.Cluster, at: base.LogPos, seed: u64) -> Control {
     let a = Control.new(me, state.clone(), seed)
-    if at > 0 { a.log = move state; a.at = at }
+    if at.index > 0 { a.log = move state; a.at = at }
     a
 }
 
@@ -151,11 +152,12 @@ pub fn Control.offer(mut a: Control, move d: base.Disk) { a.offers.retain { x =>
 /// 32 fresh random bytes from the system. Join tokens are made from them.
 pub fn Control.mix(mut a: Control, random: [u8]) { a.key = std.crypto.sha256(random).to_vec() }
 
-/// The state to write to every data folder, if there is a new one, and the last log entry in it. 0 if it came from the leader.
-pub fn Control.take_saved(mut a: Control) -> Option<(base.Cluster, u64)> {
+/// The state to write to every data folder, if there is a new one, and the last log entry in it. Index 0 if it came
+/// from the leader and not from the log. Give both to `resume` after a restart.
+pub fn Control.take_saved(mut a: Control) -> Option<(base.Cluster, base.LogPos)> {
     if !a.fresh { return .None }
     a.fresh = false
-    if a.log.ver >= a.state.ver && a.at > 0 { .Some((a.log.clone(), a.at)) } else { .Some((a.state.clone(), 0)) }
+    if a.log.ver >= a.state.ver && a.at.index > 0 { .Some((a.log.clone(), a.at)) } else { .Some((a.state.clone(), NIL)) }
 }
 /// Lines for the operator.
 pub fn Control.take_notices(mut a: Control) -> Vec<str> { std.mem.take(mut a.say) }
@@ -228,13 +230,14 @@ priv fn tell(mut a: Control, mut out: base.Out) {
         out.send(base.at_lane(a.me.node, .Blob, i), 0, .Read, .State { s: a.state.clone() })
         out.send(base.at_lane(a.me.node, .S3, i), 0, .Read, .State { s: a.state.clone() })
     }
+    for d in a.state.disks { if d.node == a.me.node && active(a.state, d.id) { out.send(base.at_lane(a.me.node, .Disk, d.id), 0, .Read, .DiskReq { r: .SetMap { ver: a.state.map_ver } }) } }
 }
 
 priv fn take_entries(mut a: Control, entries: Vec<base.Entry>, mut out: base.Out) {
     let news = false
     for e in entries {
         // The log is replayed after a start, and the saved state already holds a part of it.
-        if e.pos.index <= a.at { continue }
+        if e.pos.index <= a.at.index { continue }
         match e.op {
             .Cluster { op } => {
                 place.apply(mut a.log, op)
@@ -243,7 +246,7 @@ priv fn take_entries(mut a: Control, entries: Vec<base.Entry>, mut out: base.Out
             .Voters { voters } => place.set_voters(mut a.log, voters),
             _ => continue,
         }
-        a.at = e.pos.index
+        a.at = e.pos
         news = true
     }
     if !news { return }
@@ -254,7 +257,7 @@ priv fn take_entries(mut a: Control, entries: Vec<base.Entry>, mut out: base.Out
 }
 
 /// This machine's log begins after what it knows, so the state comes from the checkpoint.
-priv fn start_load(mut a: Control, blob: base.BlobRef, at: u64, mut out: base.Out) {
+priv fn start_load(mut a: Control, blob: base.BlobRef, at: base.LogPos, mut out: base.Out) {
     a.seq += 1
     a.load = .Some(Load { blob, at, id: a.seq, bytes: [], since: a.now.mono, later: if a.load is .Some(l) { l.later.clone() } else { [] } })
     out.send(base.at(a.me.node, .Blob), a.seq, .Read, .BlobReq { r: .Read { blob, off: 0, len: blob.len, room: blob.len } })
@@ -278,7 +281,7 @@ priv fn on_log(mut a: Control, e: base.LogEv, mut out: base.Out) {
     match e {
         .Start { checkpoint, at } => {
             a.load = .None
-            if at.index > a.at && checkpoint is .Some(b) { start_load(mut a, b, at.index, mut out) }
+            if at.index > a.at.index && checkpoint is .Some(b) { start_load(mut a, b, at, mut out) }
         }
         .Committed { entries } => {
             let .Some(l) = std.mem.replace(mut a.load, .None) else { take_entries(mut a, entries, mut out); return }
@@ -418,7 +421,7 @@ impl base.Actor for Control {
     fn on_time(mut a: Control, now: base.Now, mut out: base.Out) {
         a.now = now
         if !a.told && a.me.node != base.NO_NODE { tell(mut a, mut out) }
-        let late: Option<(base.BlobRef, u64)> = if a.load is .Some(l) && now.mono > l.since + 5 * SECOND { .Some((l.blob, l.at)) } else { .None }
+        let late: Option<(base.BlobRef, base.LogPos)> = if a.load is .Some(l) && now.mono > l.since + 5 * SECOND { .Some((l.blob, l.at)) } else { .None }
         if late is .Some(l) { start_load(mut a, l.0, l.1, mut out) }
         if now.mono >= a.beat {
             a.beat = now.mono + SECOND
