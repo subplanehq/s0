@@ -1,6 +1,4 @@
 #!/bin/bash
-# compose.cluster.yaml on this machine: three machines start, the leader dies under load, comes back, and all of them die at once.
-# Needs Docker, python3 with boto3, and an image from build.sh. Removes what it made.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
@@ -13,7 +11,7 @@ trap finish EXIT
 say() { echo "== $*"; }
 healthy() { for m in "$@"; do for _ in $(seq 300); do [ "$(docker inspect -f '{{.State.Health.Status}}' "$(dc ps -q "$m")" 2>/dev/null)" = healthy ] && continue 2; sleep 0.2; done; echo "$m isn't healthy" >&2; return 1; done; }
 client() { python3 test/client.py "https://localhost:1945$1" "$work/ca.crt" "$2" "$work/notes"; }
-safe() { # until data has spread
+safe() {
     for _ in $(seq 120); do dc exec -T "$1" s0-entrypoint status > "$work/status" || true; grep -q '^OK' "$work/status" && grep -q 'any one machine may be lost' "$work/status" && break; sleep 0.5; done
     head -1 "$work/status"; grep -E '^(machines|protection)' "$work/status"
 }
@@ -26,7 +24,7 @@ echo "healthy after $((($(date +%s%N) - t) / 1000000)) ms"
 dc cp s0-1:/var/lib/s0/caddy/pki/authorities/local/root.crt "$work/ca.crt" 2>/dev/null
 safe s0-1
 echo "data has spread after $((($(date +%s%N) - t) / 1000000)) ms"
-same_key() { # on all three, and their root secret key isn't on any disk
+same_key() {
     for m in s0-1 s0-2 s0-3; do
         dc logs --no-log-prefix "$m" | sed -n 's/^s0: encryption key .*print //p' | sort -u > "$work/print-$m"
         [ "$(wc -l < "$work/print-$m")" = 1 ] && cmp "$work/print-s0-1" "$work/print-$m"

@@ -1,5 +1,3 @@
-// Stands in front of a real `s0 server` for the browser tests: gives out the console from site/, with the headers of
-// console.blood, and answers the admin commands from recorded.mjs, because one machine alone has little to show.
 import { createServer, request } from "node:http"
 import { readFileSync } from "node:fs"
 import { recorded } from "./recorded.mjs"
@@ -9,7 +7,6 @@ const source = readFileSync(new URL("console.blood", here), "utf8")
 const headers = Object.fromEntries([...source.split("HEADERS: ")[1].split("\n]\n")[0].matchAll(/^ {4}\("([^"]+)", "([^"]+)"\)/gm)].map((m) => [m[1], m[2]]))
 const types = Object.fromEntries([...source.matchAll(/^ {4}\("(\/[^"]*)", (?:"([^"]+)"|SCRIPT)/gm)].map((m) => [m[1], m[2] ?? "text/javascript; charset=utf-8"]))
 
-// `broken(req)` may answer in place of the server, to try failures.
 export function front(port, server, state) {
   return new Promise((ok) => {
     const s = createServer((req, res) => {

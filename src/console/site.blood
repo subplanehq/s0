@@ -1,8 +1,7 @@
 /// Made by embed.sh from the files in site/. Change those instead.
 namespace console
 
-priv const API_JS: str = r##"// Calls to s0: the S3 API, the user API and the admin commands. Every request is signed here.
-import { bytes, encode, hex, presign, sha256, sign, sorted } from "./sign.js"
+priv const API_JS: str = r##"import { bytes, encode, hex, presign, sha256, sign, sorted } from "./sign.js"
 
 export class Refused extends Error {
   constructor(status, code, message) {
@@ -12,8 +11,7 @@ export class Refused extends Error {
   }
 }
 
-// Keys live in this variable only. Browsers share every kind of storage between pages of one address, and stored
-// objects are served from the same address, so an HTML file in a bucket could read them there.
+// In no kind of storage: a stored HTML file has the same address and could read them there.
 let keys = null
 let skew = 0
 export const signedIn = () => keys !== null
@@ -22,7 +20,6 @@ export const signOut = () => { keys = null }
 export const accessKey = () => keys?.access ?? ""
 export const now = () => Date.now() + skew
 
-// Object names are bytes, not text. The console keeps them percent-encoded, with plain slashes, and decodes them only to show.
 export const nameBytes = (enc) => {
   const out = []
   for (let i = 0; i < enc.length; i++) {
@@ -32,9 +29,7 @@ export const nameBytes = (enc) => {
 }
 export const nameText = (enc) => new TextDecoder().decode(nameBytes(enc))
 export const nameOf = (text) => encode(text, "/")
-// Listings come with encoding-type=url, where a space is a plus.
 export const nameOfListed = (s) => encode(nameBytes(s.replace(/\+/g, "%20")), "/")
-// Browsers resolve `.` and `..` in addresses, whatever the encoding, so such names can't be asked for.
 export const reachable = (enc) => !enc.split("/").some((p) => p === "." || p === "..")
 
 export const objectPath = (bucket, enc = "") => `/${encode(bucket)}${enc ? "/" + enc : ""}`
@@ -43,7 +38,6 @@ function checkPath(path) {
   if (!reachable(path)) throw new Refused(0, "BrowserLimit", "Browsers can't ask for names with “.” or “..” between slashes. Use the command line for this object.")
 }
 
-// `query` is an object of plain values, or of { enc } for ones that are encoded already.
 const pairs = (query) => Object.entries(query).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [encode(k), typeof v === "object" ? v.enc.replace(/\//g, "%2F") : encode(String(v))])
 
 export function prepare(method, path, { query = {}, headers = {}, body, service } = {}) {
@@ -65,7 +59,7 @@ export function refusal(status, body) {
   let code = ""
   let message = ""
   if (body.startsWith("{")) {
-    try { message = JSON.parse(body).error ?? "" } catch { /* not JSON after all */ }
+    try { message = JSON.parse(body).error ?? "" } catch {}
   } else if (body) {
     const x = new DOMParser().parseFromString(body, "application/xml")
     code = x.querySelector("Code")?.textContent ?? ""
@@ -88,7 +82,6 @@ export async function call(method, path, options = {}) {
     }
     if (answer.ok) return answer
     const bad = refusal(answer.status, method === "HEAD" ? "" : await answer.text())
-    // This computer's clock is wrong. The server's own is what counts.
     const date = Date.parse(answer.headers.get("date") ?? "")
     if (!again && bad.code === "RequestTimeTooSkewed" && date) { skew = date - Date.now(); continue }
     if (method === "HEAD" && !bad.code) bad.message = answer.status === 404 ? "It isn't there any more." : answer.status === 403 ? "Your key isn't allowed to do this." : bad.message
@@ -108,8 +101,6 @@ export const leaf = (node, name) => {
 export const all = (node, name) => Array.from(node.getElementsByTagNameNS("*", name))
 export const escape = (s) => String(s).replace(/[<>&"\r]/g, (c) => `&#${c.charCodeAt(0)};`)
 
-// ---- users
-
 async function form(service, version, action, args, signal) {
   const body = new URLSearchParams({ Action: action, Version: version, ...args }).toString()
   return xml("POST", "/", { service, body, signal, headers: { "content-type": "application/x-www-form-urlencoded" } })
@@ -117,14 +108,10 @@ async function form(service, version, action, args, signal) {
 export const iam = (action, args = {}, signal) => form("iam", "2010-05-08", action, args, signal)
 export const sts = (action, args = {}, signal) => form("sts", "2011-06-15", action, args, signal)
 
-// ---- commands
-
 export async function admin(name, args = {}, signal) {
   const answer = await call("POST", `/s0/admin/v1/${name}`, { body: JSON.stringify(args), signal, headers: { "content-type": "application/json" } })
   return answer.json()
 }
-
-// ---- buckets and objects
 
 export async function buckets(signal) {
   const out = []
@@ -158,7 +145,6 @@ export async function versions(bucket, { prefix = "", from, delimiter = "/", max
   }
 }
 
-// Deletes one by one, a few at a time. Unlike a bulk request in XML this works for every name a browser can ask for.
 export async function removeAll(bucket, items, onDone, signal) {
   const failed = []
   let at = 0
@@ -176,7 +162,6 @@ export async function removeAll(bucket, items, onDone, signal) {
   return failed
 }
 
-// A bucket setting as text, or null if there is none.
 export async function setting(bucket, name, signal) {
   try { return await (await call("GET", objectPath(bucket), { signal, query: { [name]: "" } })).text() } catch (e) {
     if (e.status === 404 && e.code !== "NoSuchBucket") return null
@@ -341,8 +326,7 @@ details > * + * { margin-top: .75rem; }
 }
 "##
 
-priv const BUCKETS_JS: str = r##"// The list of buckets, and what belongs to one bucket as a whole.
-import * as api from "./api.js"
+priv const BUCKETS_JS: str = r##"import * as api from "./api.js"
 import { button, check, confirm, dialog, field, h, head, later, note, row, table, tabs, tag, time } from "./ui.js"
 
 const at = (page, bucket) => `#/${page}/${encodeURIComponent(bucket)}`
@@ -353,7 +337,6 @@ export function bucketsPage(c) {
     let all
     try { all = await api.buckets(signal) } catch (e) {
       if (e.code !== "AccessDenied") throw e
-      // A key for one bucket often can't list them all.
       return h("form.card", { onsubmit: (x) => { x.preventDefault(); if (open.value.trim()) location.hash = at("b", open.value.trim()) } },
         h("p", null, "Your key isn't allowed to list all buckets. You can still open one by its name."), h("div.row", null, open, h("button.main", { type: "submit" }, "Open")))
     }
@@ -417,8 +400,6 @@ export function unfinishedPage(c, bucket) {
   }, c.signal)
   return list
 }
-
-// ---- settings
 
 const RULES = {
   lifecycle: ["Lifecycle rules", "Delete objects, old versions and unfinished uploads by age.", `<LifecycleConfiguration>
@@ -514,8 +495,6 @@ function indent(xml) {
   return line(x.documentElement, 0)
 }
 
-// ---- tags, of buckets and of objects
-
 function tagsCard(c, bucket) {
   const box = later(async (signal) => {
     const now = readTags(await api.setting(bucket, "tagging", signal))
@@ -544,14 +523,11 @@ export function tagEditor(tags, save) {
 }
 "##
 
-priv const CLUSTER_JS: str = r##"// Health, machines, disks, jobs and settings of the cluster, over the admin commands of docs/build-plan.md.
-import * as api from "./api.js"
+priv const CLUSTER_JS: str = r##"import * as api from "./api.js"
 import { button, confirm, count, dialog, field, fill, h, head, later, meter, note, num, pick, row, secret, size, span, table, tag, time } from "./ui.js"
 
 const EVERY = 5000
 
-// Like `later`, and then again every few seconds while somebody looks at the page. A failure later on leaves the last
-// answer on the page and says how old it is, because "all is well" from ten minutes ago must not look current.
 function live(c, load) {
   const box = later(async (signal) => {
     let good = Date.now()
@@ -564,7 +540,6 @@ function live(c, load) {
         try {
           const now = await load(signal)
           if (signal.aborted) return
-          // The page changes only if something did, so that focus and marked text stay.
           const next = h("div", null, now)
           if (next.innerHTML !== inner.innerHTML) fill(inner, ...next.childNodes)
           good = Date.now()
@@ -588,7 +563,6 @@ const missing = (what) => (e) => {
   throw e
 }
 
-// Every job is tried first. The server says what it would do, or why not, and only then can it be started.
 async function job(title, command, args, yes, done, kind = "main") {
   const plan = await api.admin(command, { ...args, "dry-run": "true" })
   const facts = plan.move_bytes === undefined ? null : h("dl", null, h("dt", null, "Data to move"), h("dd", null, size(plan.move_bytes)), h("dt", null, "Takes about"), h("dd", null, span(plan.seconds)),
@@ -707,8 +681,7 @@ priv const INDEX_HTML: str = r##"<!doctype html>
 </html>
 "##
 
-priv const MAIN_JS: str = r##"// Signing in, the frame around every page, and which page an address shows.
-import * as api from "./api.js"
+priv const MAIN_JS: str = r##"import * as api from "./api.js"
 import { button, field, fill, h, note } from "./ui.js"
 import { bucketPage, bucketsPage, settingsPage, unfinishedPage } from "./buckets.js"
 import { busyUploads, objectsPage } from "./objects.js"
@@ -719,7 +692,6 @@ const app = document.getElementById("app")
 let who = ""
 let leaving = new AbortController()
 
-// First part of the address after `#/`, the page, and its place in the menu.
 const PAGES = {
   "": [overviewPage, ""],
   machines: [machinesPage, "machines"],
@@ -749,7 +721,7 @@ function show() {
       h("div.who", null, h("span", { title: who }, who), button("Sign out", () => leave()))),
     main)
   let name = first
-  try { name = decodeURIComponent(first) } catch { /* shown as it is */ }
+  try { name = decodeURIComponent(first) } catch {}
   fill(main, make({ signal: leaving.signal, refresh: show, who }, name, rest.join("/")))
   document.title = `${main.querySelector("h1")?.textContent ?? "s0"} · s0 console`
 }
@@ -758,7 +730,6 @@ function leave(why) {
   if (busyUploads() && !window.confirm("Files are still uploading. Sign out and stop them?")) return
   api.signOut()
   who = ""
-  // The reload clears whatever the pages still hold in memory, such as a new user's secret.
   if (why) { showSignIn(why) } else location.reload()
 }
 
@@ -798,8 +769,7 @@ window.addEventListener("unhandledrejection", (e) => { if (e.reason?.name !== "A
 show()
 "##
 
-priv const OBJECTS_JS: str = r##"// The objects of a bucket: looking around, uploading, and everything about one object.
-import * as api from "./api.js"
+priv const OBJECTS_JS: str = r##"import * as api from "./api.js"
 import { crc32 } from "./sign.js"
 import { button, confirm, count, dialog, field, fill, h, later, note, num, pick, problem, row, secret, size, span, table, tag, time } from "./ui.js"
 import { readTags, tagEditor, tagsXml } from "./buckets.js"
@@ -884,8 +854,6 @@ async function walk(entry) {
   }
 }
 
-// ---- deleting
-
 async function dropMany(c, bucket, items, old, done) {
   const objects = items.filter((i) => !i.folder)
   for (const f of items.filter((i) => i.folder)) {
@@ -912,8 +880,6 @@ async function dropMany(c, bucket, items, old, done) {
   else if (ended) note(`Deleted ${count(ended, old ? "version" : "object")}`)
   if (ended) await done()
 }
-
-// ---- one object
 
 const PREVIEW = 2 * 1024 * 1024
 function about(c, bucket, o, done) {
@@ -991,8 +957,6 @@ async function share(bucket, o, query) {
   await dialog("Share a download link", [field("Works for", life), out], { yes: "", no: "Close" })
 }
 
-// ---- uploading
-
 const PART = 16 * 1024 * 1024
 const queue = []
 let running = 0
@@ -1032,7 +996,6 @@ function next() {
   }
 }
 
-// fetch can't tell how much was sent, so bodies go by XMLHttpRequest.
 function push(method, path, options, data, signal, sent) {
   return new Promise((ok, no) => {
     const r = api.prepare(method, path, { ...options, body: undefined, headers: { ...options.headers, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" } })
@@ -1077,7 +1040,7 @@ async function send(u) {
     let retried = false
     await patiently(signal, async () => {
       try { await push("PUT", path, { headers: { "content-type": type, "x-amz-checksum-crc32": crc32(data), ...only } }, data, signal, show) } catch (e) {
-        // The first try may have arrived although its answer didn't. Then the object is ours.
+        // The first try may have arrived although its answer didn't.
         if (retried && e.code === "PreconditionFailed" && (await sameObject(path, data, signal))) return
         retried = true
         throw e
@@ -1124,8 +1087,7 @@ async function sameObject(path, data, signal) {
 }
 "##
 
-priv const SIGN_JS: str = r##"// AWS Signature V4 and the checksums it needs. In plain JavaScript, because browsers offer crypto.subtle only over
-// HTTPS and on localhost, and s0 may also run on a private network without TLS.
+priv const SIGN_JS: str = r##"// Not crypto.subtle: browsers offer it only over HTTPS and on localhost.
 
 const text = new TextEncoder()
 export const bytes = (x) => (typeof x === "string" ? text.encode(x) : x)
@@ -1135,7 +1097,6 @@ export const base64 = (b) => btoa(String.fromCharCode(...b))
 const K = new Uint32Array(64)
 const START = new Uint32Array(8)
 {
-  // The first bits of the cube and square roots of the first primes.
   const part = (x) => ((x - Math.floor(x)) * 4294967296) | 0
   let n = 0
   for (let p = 2; n < 64; p++) {
@@ -1200,7 +1161,6 @@ for (let i = 0; i < 256; i++) {
 }
 for (let i = 0; i < 256; i++) for (let t = 1; t < 8; t++) CRC[t][i] = (CRC[t - 1][i] >>> 8) ^ CRC[0][CRC[t - 1][i] & 255]
 
-// CRC32 as S3 sends it: four bytes in base64.
 export function crc32(b) {
   const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC
   let c = -1
@@ -1214,7 +1174,6 @@ export function crc32(b) {
   return base64(new Uint8Array([c >>> 24, c >>> 16, c >>> 8, c]))
 }
 
-// Percent-encodes everything but A-Z a-z 0-9 - . _ ~, and the bytes in `keep`.
 export function encode(x, keep = "") {
   let out = ""
   for (const b of bytes(x)) {
@@ -1227,17 +1186,14 @@ export function encode(x, keep = "") {
 const stampOf = (ms) => new Date(ms).toISOString().replace(/[-:]|\.\d+/g, "")
 const REGION = "us-east-1"
 
-
 function signature(secret, stamp, service, canonical) {
   const day = stamp.slice(0, 8)
   const scope = `${day}/${REGION}/${service}/aws4_request`
   const key = [day, REGION, service, "aws4_request"].reduce((k, part) => hmac(k, part), bytes("AWS4" + secret))
   return hex(hmac(key, `AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${hex(sha256(canonical))}`))
 }
-// `query` holds [name, value] pairs that are already percent-encoded.
 export const sorted = (query) => query.map(([k, v]) => [k, v]).sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : 1) : a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join("&")
 
-// Returns the headers to send. `headers` have lower-case names. `hash` is the body's SHA-256 in hex, or UNSIGNED-PAYLOAD.
 export function sign(keys, { method, host, path, query = [], headers = {}, hash, service = "s3", now }) {
   const stamp = stampOf(now)
   const all = { ...headers, "x-amz-date": stamp, "x-amz-content-sha256": hash }
@@ -1249,7 +1205,6 @@ export function sign(keys, { method, host, path, query = [], headers = {}, hash,
   return all
 }
 
-// A link that works without a key for `seconds`.
 export function presign(keys, { host, path, query = [], seconds, now }) {
   const stamp = stampOf(now)
   const all = [...query,
@@ -1261,9 +1216,7 @@ export function presign(keys, { host, path, query = [], seconds, now }) {
 }
 "##
 
-priv const UI_JS: str = r##"// The few things every page is made of. Text goes in as text nodes, never as HTML.
-
-export function h(tag, props, ...kids) {
+priv const UI_JS: str = r##"export function h(tag, props, ...kids) {
   const [name, ...classes] = tag.split(".")
   const e = document.createElement(name || "div")
   if (classes.length) e.className = classes.join(" ")
@@ -1305,14 +1258,12 @@ export function note(message, bad = false) {
   const e = h(bad ? "div.note.bad" : "div.note", { role: bad ? "alert" : undefined }, h("span", null, message), h("button.plain", { type: "button", "aria-label": "Dismiss", onclick: () => e.remove() }, "×"))
   const notes = document.getElementById("notes")
   notes.append(e)
-  // Shown again each time, which puts it above a dialog that opened meanwhile.
   if (notes.matches(":popover-open")) notes.hidePopover()
   notes.showPopover()
   setTimeout(() => e.remove(), bad ? 12000 : 5000)
 }
 export const problem = (e) => { if (e.name !== "AbortError") note(e.message, true) }
 
-// A button that can't be pressed twice, and says what went wrong.
 export function button(label, act, { kind = "", ...props } = {}) {
   const b = h("button" + (kind ? "." + kind : ""), { type: "button", ...props }, label)
   b.addEventListener("click", async () => {
@@ -1324,7 +1275,6 @@ export function button(label, act, { kind = "", ...props } = {}) {
 
 export async function copy(value, e) {
   try { await navigator.clipboard.writeText(value); note("Copied") } catch {
-    // Without HTTPS there is no clipboard, so the text is selected for the keyboard.
     e.focus()
     e.select()
     note("Press Ctrl+C to copy")
@@ -1341,7 +1291,6 @@ export function field(label, input, hint) {
 export const check = (label, input, hint) => h("label.check", null, input, h("span", null, label, hint && h("span.hint", null, hint)))
 export const pick = (options, value, props) => h("select", props, options.map(([v, label]) => h("option", { value: v, selected: v === value }, label)))
 
-// A dialog that ends with the answer of `act`, or null if it was closed. `act` may refuse by throwing.
 export function dialog(title, body, { yes = "Save", act, kind = "main", no = "Cancel", wide = false } = {}) {
   return new Promise((done) => {
     const wrong = h("p.wrong", { role: "alert", hidden: true })
@@ -1385,7 +1334,6 @@ export const tabs = (items) => h("nav.tabs", { "aria-label": "Views" }, items.ma
 export const waiting = () => h("p.empty", { "aria-busy": "true" }, "Loading…")
 export const failure = (e, again) => h("div.card.failed", { role: "alert" }, h("p", null, e.message), again && button("Try again", again))
 
-// Runs `load` and shows what it returns in place of a waiting line.
 export function later(load, signal) {
   const box = h("div")
   const run = async () => {
@@ -1400,8 +1348,7 @@ export function later(load, signal) {
 }
 "##
 
-priv const USERS_JS: str = r##"// Users, groups, policies and access keys, over the same user API that AWS tools speak.
-import * as api from "./api.js"
+priv const USERS_JS: str = r##"import * as api from "./api.js"
 import { button, check, confirm, dialog, field, h, head, later, note, pick, row, secret, table, tabs, tag, time } from "./ui.js"
 import { edit, pretty } from "./buckets.js"
 
@@ -1422,7 +1369,6 @@ export function usersPage(c) {
 }
 
 async function createUser(c) {
-  // Whoever may create users can't always see the policies.
   const policies = await items(c.signal, "ListPolicies", "Policies", { Scope: "Local" }).catch(() => [])
   const name = h("input", { required: true, maxlength: "64", pattern: "[A-Za-z0-9+=,.@_\\-]+", title: "Letters, digits and +=,.@_-", spellcheck: "false", autocapitalize: "none" })
   const policy = pick([["", "None yet"], ...policies.map((p) => [p.Arn, p.PolicyName])], "")
@@ -1479,7 +1425,6 @@ export function userPage(c, name) {
   const root = name === "root"
   const remove = button("Delete user", async () => {
     const gone = await confirm(`Delete ${name}?`, "Its access keys stop working and its own policies are deleted. Objects stay.", "Delete user", async () => {
-      // The server only deletes a user that nothing belongs to any more.
       for (const k of await items(undefined, "ListAccessKeys", "AccessKeyMetadata", target)) await iam("DeleteAccessKey", { ...target, AccessKeyId: k.AccessKeyId })
       for (const p of await items(undefined, "ListAttachedUserPolicies", "AttachedPolicies", target)) await iam("DetachUserPolicy", { ...target, PolicyArn: p.PolicyArn })
       for (const p of await names(undefined, "ListUserPolicies", "PolicyNames", target)) await iam("DeleteUserPolicy", { ...target, PolicyName: p })

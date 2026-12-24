@@ -1,4 +1,3 @@
-// Signing in, the frame around every page, and which page an address shows.
 import * as api from "./api.js"
 import { button, field, fill, h, note } from "./ui.js"
 import { bucketPage, bucketsPage, settingsPage, unfinishedPage } from "./buckets.js"
@@ -10,7 +9,6 @@ const app = document.getElementById("app")
 let who = ""
 let leaving = new AbortController()
 
-// First part of the address after `#/`, the page, and its place in the menu.
 const PAGES = {
   "": [overviewPage, ""],
   machines: [machinesPage, "machines"],
@@ -40,7 +38,7 @@ function show() {
       h("div.who", null, h("span", { title: who }, who), button("Sign out", () => leave()))),
     main)
   let name = first
-  try { name = decodeURIComponent(first) } catch { /* shown as it is */ }
+  try { name = decodeURIComponent(first) } catch {}
   fill(main, make({ signal: leaving.signal, refresh: show, who }, name, rest.join("/")))
   document.title = `${main.querySelector("h1")?.textContent ?? "s0"} · s0 console`
 }
@@ -49,7 +47,6 @@ function leave(why) {
   if (busyUploads() && !window.confirm("Files are still uploading. Sign out and stop them?")) return
   api.signOut()
   who = ""
-  // The reload clears whatever the pages still hold in memory, such as a new user's secret.
   if (why) { showSignIn(why) } else location.reload()
 }
 

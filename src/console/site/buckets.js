@@ -1,4 +1,3 @@
-// The list of buckets, and what belongs to one bucket as a whole.
 import * as api from "./api.js"
 import { button, check, confirm, dialog, field, h, head, later, note, row, table, tabs, tag, time } from "./ui.js"
 
@@ -10,7 +9,6 @@ export function bucketsPage(c) {
     let all
     try { all = await api.buckets(signal) } catch (e) {
       if (e.code !== "AccessDenied") throw e
-      // A key for one bucket often can't list them all.
       return h("form.card", { onsubmit: (x) => { x.preventDefault(); if (open.value.trim()) location.hash = at("b", open.value.trim()) } },
         h("p", null, "Your key isn't allowed to list all buckets. You can still open one by its name."), h("div.row", null, open, h("button.main", { type: "submit" }, "Open")))
     }
@@ -74,8 +72,6 @@ export function unfinishedPage(c, bucket) {
   }, c.signal)
   return list
 }
-
-// ---- settings
 
 const RULES = {
   lifecycle: ["Lifecycle rules", "Delete objects, old versions and unfinished uploads by age.", `<LifecycleConfiguration>
@@ -170,8 +166,6 @@ function indent(xml) {
   }
   return line(x.documentElement, 0)
 }
-
-// ---- tags, of buckets and of objects
 
 function tagsCard(c, bucket) {
   const box = later(async (signal) => {

@@ -1,5 +1,3 @@
-/// Two whole clusters: the actor at the source, and real S3 front ends at both, which check signatures, conditions
-/// and locks. Only their metadata and blob stores are stand-ins.
 namespace replicate
 
 const ME: base.Addr = base.Addr { node: 0, role: base.Role.Replicate, lane: 0 }
@@ -25,7 +23,6 @@ priv fn site_with(ring: crypt.Ring) -> Site {
     s
 }
 
-/// Hands a signed request to the front end, as its web server would.
 priv fn Site.serve(mut s: Site, c: base.HttpCall) -> base.HttpReply {
     s.id += 1
     let id = s.id
@@ -79,7 +76,6 @@ priv fn Site.get(mut s: Site, name: str, key: str) -> base.HttpReply { s.ask("GE
 
 priv const TO: str = "arn:s0:replication::far:copy"
 priv fn rule_doc(inner: str) -> str { "<ReplicationConfiguration><Role></Role><Rule><Status>Enabled</Status>$inner<Destination><Bucket>$TO</Bucket></Destination></Rule></ReplicationConfiguration>" }
-/// Everything, with delete marks and deletes of versions.
 priv const ALL: str = "<ID>all</ID><Priority>1</Priority><Filter></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><DeleteReplication><Status>Enabled</Status></DeleteReplication>"
 
 priv struct World { near: Site, far: Site, a: Replicate, open: Vec<Job> }
@@ -114,7 +110,6 @@ priv fn World.wait(mut w: World, ms: u64) {
 priv fn World.finish(mut w: World, d: notify.Done) {
     let out = base.Out.new(ME)
     finished(mut w.a, w.near.b.now, d, mut out)
-    // The bench only takes mail to the actor, so what it wrote goes to the stand-ins here.
     let now = w.near.b.now
     for m in move out.mail {
         let back = base.Out.new(m.to)
@@ -127,9 +122,7 @@ priv fn World.finish(mut w: World, d: notify.Done) {
         for r in move back.mail { if r.to == ME { let (from, id) = (r.from, r.id); w.near.b.send(mut w.a, ME, from, id, r.msg.clone()) } }
     }
 }
-/// Sends a job to the other cluster and brings the answer back.
 priv fn World.run(mut w: World, j: Job) { let r = w.far.serve(migrate.call(j.server, j.want, j.now)); w.finish(notify.Done { n: j.n, reply: .Some(move r), why: "" }) }
-/// Goes on until nothing happens any more.
 priv fn World.settle(mut w: World) {
     for _ in 0..2000 {
         w.wait(300)
@@ -140,13 +133,17 @@ priv fn World.settle(mut w: World) {
 }
 priv fn held(mut s: Site) -> u64 { if s.b.ask(.Events { queue: .Replicate, after: 0, max: 100_000 }) is .Events { events } { events.len() } else { 0 } }
 
-/// All versions of a bucket, the newest first.
 priv fn versions(mut s: Site, name: str) -> Vec<(Vec<u8>, base.Object)> {
     let q = base.ListReq { bucket: name.clone(), kind: .Versions, prefix: [], delimiter: [], after: [], after_id: "", max: 1000 }
     let .Page { page } = s.b.ask(.List { q: move q, docs: 0 }) else { assert false; return [] }
     let out: Vec<(Vec<u8>, base.Object)> = []
     for r in page.rows { out.push((r.key.clone(), r.obj.clone())) }
     out
+}
+
+test "a request without an answer can't arrive after SETTLE" {
+    let c = migrate.call(server(), migrate.Want { method: "GET", bucket: "b", key: [], args: [], headers: [], body: [] }, base.Now { mono: 0, wall: 0 })
+    assert SETTLE > c.timeout_ms * 1000 && LOST > SETTLE
 }
 
 test "an object arrives with its headers and tags, and the event is forgotten" {
@@ -189,7 +186,6 @@ test "newer versions, delete marks and deletes of versions follow" {
     let two = w.near.put("box", "k", [], bytes("2"))
     w.settle()
     assert w.far.get("copy", "k").body == bytes("2") && versions(mut w.far, "copy").len() == 2
-    // An old version goes, then the newest.
     assert w.near.ask("DELETE", "box", "k", [("versionId", one)], [], []).status == 204
     w.settle()
     assert w.far.get("copy", "k").body == bytes("2") && versions(mut w.far, "copy").len() == 1
@@ -197,7 +193,6 @@ test "newer versions, delete marks and deletes of versions follow" {
     assert w.near.ask("DELETE", "box", "k", [], [], []).status == 204
     w.settle()
     assert w.far.get("copy", "k").status == 404 && versions(mut w.far, "copy").len() == 3
-    // The mark goes: what it hid is there again.
     for v in versions(mut w.near, "box") { if v.1.deleted { assert w.near.ask("DELETE", "box", "k", [("versionId", v.1.vid.clone())], [], []).status == 204 } }
     w.settle()
     assert w.near.get("box", "k").body == bytes("3") && w.far.get("copy", "k").body == bytes("3")
@@ -216,7 +211,6 @@ test "rules: only what they name, and deletes only if they say so" {
     assert w.near.ask("DELETE", "box", "in/yes", [], [], []).status == 204
     w.settle()
     assert w.far.get("copy", "in/yes").status == 200 && held(mut w.near) == 0
-    // An object that gets the tag later was never copied. AWS doesn't copy it then either.
     assert w.near.set("box", "in/no", "tagging", "", "<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>") == 200
     w.settle()
     assert w.far.get("copy", "in/no").status == 404 && held(mut w.near) == 0
@@ -251,24 +245,20 @@ test "locks come with the data, follow changes, and are never shortened" {
     w.settle()
     let after = versions(mut w.far, "copy")[0].1.lock
     assert !after.hold && (after.mode is .Compliance) && after.until_ms == (now + 2 * DAY) / 1000 * 1000
-    // Shorter at the source, by somebody with the right to do that. The copy keeps what it promised.
     let g = w.near.put("box", "g", [("x-amz-object-lock-mode", "GOVERNANCE"), ("x-amz-object-lock-retain-until-date", bucket.iso(now + 3 * DAY))], bytes("1"))
     w.settle()
     assert w.near.set("box", "g", "retention", g, retention("GOVERNANCE", now + DAY)) == 200
     w.settle()
     for x in versions(mut w.far, "copy") { if x.0 == bytes("g") { assert x.1.lock.until_ms == (now + 3 * DAY) / 1000 * 1000 } }
-    // The copy was made stricter by somebody there. A longer date from the source keeps that.
     let c = w.near.put("box", "c", [("x-amz-object-lock-mode", "GOVERNANCE"), ("x-amz-object-lock-retain-until-date", bucket.iso(now + DAY))], bytes("1"))
     w.settle()
     assert w.far.set("copy", "c", "retention", "", retention("COMPLIANCE", now + 2 * DAY)) == 200
     assert w.near.set("box", "c", "retention", c, retention("GOVERNANCE", now + 5 * DAY)) == 200
     w.settle()
     for x in versions(mut w.far, "copy") { if x.0 == bytes("c") { assert (x.1.lock.mode is .Compliance) && x.1.lock.until_ms == (now + 5 * DAY) / 1000 * 1000 } }
-    // Gone at the source, by the same right. The copy stays until its own lock ends.
     assert w.near.ask("DELETE", "box", "g", [("versionId", g)], [("x-amz-bypass-governance-retention", "true")], []).status == 204
     w.settle()
     assert w.far.get("copy", "g").status == 200 && w.a.skipped == 1 && w.a.failed == 0 && held(mut w.near) == 0
-    // A retention that is over is left out. The other cluster would refuse it.
     let _ = w.near.put("box", "short", [("x-amz-object-lock-mode", "COMPLIANCE"), ("x-amz-object-lock-retain-until-date", bucket.iso(now + 20_000 + w.near.b.now.wall - now))], bytes("1"))
     w.near.b.now.wall += 60_000
     w.settle()
@@ -289,7 +279,6 @@ test "while the other side is down everything is kept, and later it all arrives"
     for i in 0..30 { let _ = w.near.put("box", "k${i % 10}", [], bytes("$i")) }
     let tries: u64 = 0
     for _ in 0..400 { w.wait(300); for j in std.mem.take(mut w.open) { tries += 1; w.finish(notify.Done { n: j.n, reply: .None, why: "no route" }) } }
-    // Eight at once, then one at a time and more and more slowly.
     assert tries >= 9 && tries < 20 && held(mut w.near) == 30 && w.a.trouble.contains("no route")
     w.settle()
     for i in 0..10 { assert w.far.get("copy", "k$i").body == bytes("${20 + i}") }
@@ -326,7 +315,6 @@ test "copies aren't copied on" {
     let w = world(ALL, false)
     let _ = w.near.put("box", "k", [], bytes("1"))
     w.settle()
-    // The far cluster copies back to `box`.
     assert w.far.set("copy", "", "replication", "", rule_doc(ALL).replace(":copy<", ":box<")) == 200
     let v = versions(mut w.far, "copy")[0].1.clone()
     v.headers.retain { h => h.0 == MARK }
@@ -379,28 +367,20 @@ test "encrypted objects are opened here and sent whole, and those with a custome
     assert w.far.get("copy", "own").status == 404 && w.a.skipped == 1 && w.a.failed == 0 && held(mut w.near) == 0
 }
 
-// ---- Everything at once
-
 priv struct Plan { flaw: Flaw, feed: notify.Flaw }
 
-/// What a reader sees, apart from times and names of versions.
 priv fn newest(mut s: Site, name: str, key: str) -> Option<base.Object> {
     let .Found { obj, .. } = s.b.ask(.Lookup { bucket: name.clone(), key: bytes(key), vid: .None, docs: 0 }) else { return .None }
     if obj.deleted { .None } else { .Some(obj.clone()) }
 }
 
-/// A run with changes at the source, requests that are lost, late or answered to nobody, and new leaders.
-/// Empty if no copy ever had less protection than its source began with, no reader at the other side was taken back to
-/// an older version while the key was there, and both sides agree in the end.
 priv fn trial(mut t: std.Tape, plan: Plan) -> str {
     let w = world(ALL, true)
     w.a.grace = SETTLE
     w.a.flaw = plan.flaw
     w.a.feed.flaw = plan.feed
-    // The retention that each version of the source was made with.
     let first: Map<str, u64> = Map.new()
     let sent: Vec<(Job, u64)> = []
-    // Of `k1`, whose versions are never deleted one by one. That would bring older ones back rightly.
     let seen: u64 = 0
     for round in 0..140 {
         let calm = round >= 110
@@ -445,7 +425,6 @@ priv fn trial(mut t: std.Tape, plan: Plan) -> str {
             if !calm && t.pick(3) == 0 { left.push(x.clone()); continue }
             if !calm && t.pick(8) == 0 {
                 w.finish(notify.Done { n: j.n, reply: .None, why: "cut" })
-                // It may still be on its way.
                 if t.pick(2) == 0 { left.push(x.clone()) }
                 continue
             }

@@ -1,4 +1,3 @@
-// Users, groups, policies and access keys, over the same user API that AWS tools speak.
 import * as api from "./api.js"
 import { button, check, confirm, dialog, field, h, head, later, note, pick, row, secret, table, tabs, tag, time } from "./ui.js"
 import { edit, pretty } from "./buckets.js"
@@ -20,7 +19,6 @@ export function usersPage(c) {
 }
 
 async function createUser(c) {
-  // Whoever may create users can't always see the policies.
   const policies = await items(c.signal, "ListPolicies", "Policies", { Scope: "Local" }).catch(() => [])
   const name = h("input", { required: true, maxlength: "64", pattern: "[A-Za-z0-9+=,.@_\\-]+", title: "Letters, digits and +=,.@_-", spellcheck: "false", autocapitalize: "none" })
   const policy = pick([["", "None yet"], ...policies.map((p) => [p.Arn, p.PolicyName])], "")
@@ -77,7 +75,6 @@ export function userPage(c, name) {
   const root = name === "root"
   const remove = button("Delete user", async () => {
     const gone = await confirm(`Delete ${name}?`, "Its access keys stop working and its own policies are deleted. Objects stay.", "Delete user", async () => {
-      // The server only deletes a user that nothing belongs to any more.
       for (const k of await items(undefined, "ListAccessKeys", "AccessKeyMetadata", target)) await iam("DeleteAccessKey", { ...target, AccessKeyId: k.AccessKeyId })
       for (const p of await items(undefined, "ListAttachedUserPolicies", "AttachedPolicies", target)) await iam("DetachUserPolicy", { ...target, PolicyArn: p.PolicyArn })
       for (const p of await names(undefined, "ListUserPolicies", "PolicyNames", target)) await iam("DeleteUserPolicy", { ...target, PolicyName: p })

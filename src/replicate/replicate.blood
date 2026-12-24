@@ -1,52 +1,24 @@
-/// Copies changes to another cluster, one way. An `Actor` for `Role.Replicate`, plus the sender that does I/O.
-/// The design, and what it promises, is in docs/replication.md.
-///
-/// Every machine has one, and only the leader's does anything.
-///
-/// ```text
-/// meta ─events─► a chain for each key and destination ─► a task for its oldest change:
-///     look the version up ─► HEAD the copy ─► decide ─► read the body ─► conditional PUT or DELETE ─► done
-/// ```
-///
-/// ## What keeps the copy right
-///
-/// 1. Changes of one key go one after another. Each write has a condition: the copy is still what `HEAD` saw.
-/// 2. A copy carries the place of its source version in the source's log. So a change that comes again is recognised,
-///    and an older one never replaces a newer one.
-/// 3. A lock goes along with the same request as the data. Afterwards the copy's lock is read back.
-/// 4. A request without an answer may still arrive. Its key waits until it can't any more, and so does a new leader
-///    before its first request.
-/// 5. Nothing is given up: a change is tried again until it works, its rule is gone or the target is dropped.
 namespace replicate
 
-/// Tasks for one target at the same time, and bytes of bodies in memory.
 priv const LIMIT: u64 = 8
 priv const BUDGET: u64 = 67108864
-/// Microseconds. The sender gives up after 60 seconds, so after `SETTLE` a request can't arrive any more.
+/// After this long, a request without an answer can't arrive any more.
 priv const SETTLE: u64 = 90_000_000
 priv const LOST: u64 = 180_000_000
 priv const SLOWEST: u64 = 60_000_000
-/// Without news from `Meta` for this long, this machine may no longer lead, and starts nothing.
 priv const STALE: u64 = 10_000_000
 
-/// Planted mistakes, for tests only.
 @derive(Copy, Eq, Show)
 pub enum Flaw {
     None
-    /// Copies objects without their locks, and doesn't look afterwards.
     NoLock
-    /// Writes without a condition or a look at the copy.
     Blind
-    /// Works on several changes of a key at once.
     NoOrder
-    /// Takes the last machine's clock for the end of a lock.
     OwnClock
 }
 
-/// One request for a sender thread.
 pub struct Job { pub n: u64, pub server: migrate.Server, pub want: migrate.Want, pub now: base.Now, pub inside: bool }
 
-/// Signs and sends. Runs on any thread, and `finished` gets the result.
 pub fn work(j: Job) -> notify.Done needs { base.Outbound } {
     let c = migrate.call(j.server, j.want, j.now)
     if j.inside { c.head.peer = notify.INSIDE }
@@ -54,18 +26,13 @@ pub fn work(j: Job) -> notify.Done needs { base.Outbound } {
 }
 
 priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, busy: u64, fails: u32, due: u64 }
-/// The changes of one key for one destination, oldest first.
 priv struct Chain { name: str, lane: str, to: str, line: notify.Line, due: u64, fails: u32, busy: bool }
 
 @derive(Copy, Eq, Show)
 priv enum Stage {
-    /// Questions to `Meta` and the log.
     Bucket, Look, Newest, Clock
-    /// Looking at the copy.
     Head, List, Version, Check
-    /// Bodies. `Room` waits for memory.
     Room, Load, Put, Start, Part, Finish
-    /// Other changes.
     Delete, Retention, Hold, Tags, Drop
 }
 
@@ -76,18 +43,13 @@ priv struct Task {
     e: base.Event
     stage: Stage
     since: u64
-    /// Numbers of the open question or blob.
     asked: u64
     obj: base.Object
     origin: str
-    /// Looks at the newest version, after one was deleted.
     newest: bool
-    /// Headers with the condition of the write.
     cond: Vec<(str, str)>
-    /// The copy of the version, and its lock.
     copy_vid: str
     copy_lock: base.Lock
-    /// Versions of the copy that may be the one, and where the listing goes on.
     rows: Vec<str>
     more: Option<(str, str)>
     cuts: Vec<(u64, u64)>
@@ -96,7 +58,6 @@ priv struct Task {
     upload: str
     reader: Option<Reader>
     held: u64
-    /// How often somebody else was faster.
     races: u32
 }
 priv struct Call { task: u64, since: u64 }
@@ -105,7 +66,6 @@ pub struct Replicate {
     pub me: base.Addr
     pub feed: notify.Feed
     pub flaw: Flaw
-    /// How long a new leader waits, see `SETTLE`. Shorter only in tests.
     pub grace: u64
     ring: crypt.Ring
     cluster: Vec<u8>
@@ -116,30 +76,24 @@ pub struct Replicate {
     names: Map<str, u64>
     events: Map<u64, base.Event>
     tasks: Map<u64, Task>
-    /// Which task waits for the answer with this number.
     asks: Map<u64, u64>
     calls: Map<u64, Call>
     ready: Vec<Job>
     loaded: u64
     told: u64
-    /// Totals since the start.
     pub copied: u64
     pub copied_bytes: u64
     pub deleted: u64
     pub failed: u64
-    /// Changes that can't be copied: objects with a customer's key, and deletes that a lock at the copy forbids.
     pub skipped: u64
     pub dropped: u64
     pub trouble: str
 }
 
-/// `state` names the source in every copy, so it has to be the real one.
 pub fn Replicate.new(me: base.Addr, ring: crypt.Ring, state: base.Cluster) -> Replicate {
     Replicate { me, feed: notify.Feed.new(me, .Replicate), flaw: .None, grace: SETTLE, ring: ring.clone(), cluster: state.id.clone(), generation: state.generation, now: base.Now { mono: 0, wall: 0 }, lanes: [], chains: Map.new(), names: Map.new(),
         events: Map.new(), tasks: Map.new(), asks: Map.new(), calls: Map.new(), ready: [], loaded: 0, told: 0, copied: 0, copied_bytes: 0, deleted: 0, failed: 0, skipped: 0, dropped: 0, trouble: "" }
 }
-
-// ---- Events
 
 priv fn news(mut a: Replicate, move n: notify.News) {
     match move n {
@@ -182,7 +136,6 @@ priv fn set_targets(mut a: Replicate, docs: Vec<base.Doc>) {
 }
 priv fn settled(mut a: Replicate, seq: u64) { if a.feed.settle(seq) { let _ = a.events.remove(seq) } }
 
-/// Puts new events at the end of their chains.
 priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, Option<base.Bucket>)>) {
     let known: Vec<(str, Vec<Route>)> = []
     for b in buckets { if b.1 is .Some(x) { known.push((b.0.clone(), routes(x))) } }
@@ -198,7 +151,6 @@ priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, O
             for i in 0..a.lanes.len() { if a.lanes[i].name == d.0 { lane = .Some(i) } }
             let .Some(i) = lane else { a.dropped += 1; a.trouble = "there is no target ${d.0}, which the bucket ${e.bucket} names"; continue }
             n += 1
-            // Clients choose the keys, so the map gets a hash that they can't foresee.
             let b = a.cluster.clone()
             for s in [d.0.clone(), d.1.clone(), e.bucket.clone()] { b.push_str(s); b.push(0) }
             b.push_bytes(e.key)
@@ -218,9 +170,6 @@ priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, O
     }
 }
 
-// ---- Tasks
-
-/// Starts what may start.
 priv fn schedule(mut a: Replicate, mut out: base.Out) {
     let f = a.feed.leads_since
     if f == 0 || a.now.mono - f < a.grace || a.now.mono - a.feed.heard > STALE { return }
@@ -256,7 +205,6 @@ priv fn ask(mut a: Replicate, n: u64, mut k: Task, stage: Stage, move r: base.Me
     a.asks.insert(k.asked, n)
     out.send(base.at(a.me.node, .Meta), k.asked, .Background, .MetaReq { r: move r })
 }
-/// Sends a request to the other cluster.
 priv fn call(mut a: Replicate, n: u64, mut k: Task, stage: Stage, move w: migrate.Want) {
     k.stage = stage
     k.since = a.now.mono
@@ -272,7 +220,6 @@ priv fn push_job(mut a: Replicate, n: u64, lane: str, move w: migrate.Want) {
             return
         }
     }
-    // The target is gone. The call ends as lost.
 }
 priv fn want(k: Task, method: str, args: Vec<(str, str)>) -> migrate.Want { migrate.want(method, k.to, k.e.key, args) }
 
@@ -286,27 +233,20 @@ priv fn begin(mut a: Replicate, n: u64, mut k: Task, mut out: base.Out) {
     else { ask(mut a, n, mut k, .Look, .Lookup { bucket: bucket_name, key: k.e.key.clone(), vid: .Some(k.e.vid.clone()), docs: 0 }, mut out) }
 }
 
-/// How a step of a task ends.
 priv enum End {
-    /// It waits for an answer.
     Wait
     Done
-    /// Not the other cluster's fault: soon again.
     Again
-    /// `unknown` if the request may still take effect.
     Failed { why: str, unknown: bool }
-    /// Somebody else changed the copy in between. Look again.
     Race
 }
 
-/// Puts the task back, or ends it.
 priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base.Out) {
     if end is .Wait { a.tasks.insert(n, move k); return }
     if a.asks.contains(k.asked) { let _ = a.asks.remove(k.asked) }
     a.loaded -= k.held
     k.held = 0
     k.reader = .None
-    // Nobody else would clean it up.
     if !k.upload.is_empty() && !(end is .Done) { push_job(mut a, 0, k.lane, want(k, "DELETE", [("uploadId", k.upload.clone())])) }
     k.upload = ""
     if end is .Race && k.races < 5 {
@@ -320,7 +260,6 @@ priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base
     if a.chains.remove(k.chain) is .Some(x) {
         x.busy = false
         if done { let _ = x.line.take(); x.fails = 0 }
-        // Something that is always refused must not slow the others down for ever.
         if end is .Failed { unknown, .. } {
             x.fails = std.num.min(x.fails + 1, 1000)
             x.due = a.now.mono + if unknown { SETTLE } else { notify.backoff(x.fails) }
@@ -342,8 +281,6 @@ priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base
     if done { settled(mut a, k.e.seq) }
 }
 
-// ---- What the source says
-
 priv fn is_lock(e: base.Event) -> bool { e.name == "s0:ObjectLock:Put" }
 priv fn is_tags(e: base.Event) -> bool { e.name.starts_with("s3:ObjectTagging:") }
 priv fn gone(f: base.Fault) -> bool { if f is .S3 { code, .. } { code is "NoSuchKey" | "NoSuchVersion" | "NoSuchBucket" | "MethodNotAllowed" } else { false } }
@@ -354,7 +291,6 @@ priv fn on_meta(mut a: Replicate, n: u64, mut k: Task, r: base.MetaRsp, mut out:
             k.origin = origin(a.cluster, b.id)
             let .Some(rule) = route_for(routes(b), k.lane, k.to, k.e.key, .None) else { return .Done }
             if !rule.versions { return .Done }
-            // The copy of a version is found by its mark. Delete marks have none, so only the newest version counts then.
             if k.e.etag.is_empty() { return look_newest(mut a, n, mut k, mut out) }
             call(mut a, n, mut k, .Head, want(k, "HEAD", []))
             .Wait
@@ -364,7 +300,7 @@ priv fn on_meta(mut a: Replicate, n: u64, mut k: Task, r: base.MetaRsp, mut out:
             k.newest = k.stage == .Newest
             let .Some(rule) = route_for(routes(b), k.lane, k.to, k.e.key, if obj.deleted { .None } else { .Some(obj.tags.clone()) }) else { return .Done }
             if obj.deleted && !rule.marks { return .Done }
-            // A copy that arrived here isn't copied on, or two clusters that copy to each other would never rest.
+            // Or two clusters that copy to each other would never rest.
             if mark_of(obj.headers) is .Some(m) && m.place == place(b.name, k.e.key) { return .Done }
             if crypt.headers(obj.crypt).any({ h => h.0.contains("customer") }) { a.skipped += 1; return .Done }
             k.obj = obj.clone()
@@ -386,7 +322,7 @@ priv fn look_newest(mut a: Replicate, n: u64, mut k: Task, mut out: base.Out) ->
     .Wait
 }
 
-/// Only the lowest clock of a majority may say that a retention is over. Others refuse a date in the past.
+/// Only the lowest clock of a majority may say that a retention is over.
 priv fn on_clock(mut a: Replicate, n: u64, mut k: Task, clock: u64) -> End {
     let t = if a.flaw == .OwnClock { a.now.wall } else { clock }
     if k.obj.lock.until_ms <= t { k.obj.lock.mode = .None; k.obj.lock.until_ms = 0 }
@@ -394,9 +330,6 @@ priv fn on_clock(mut a: Replicate, n: u64, mut k: Task, clock: u64) -> End {
     .Wait
 }
 
-// ---- What the other cluster says
-
-/// The version of the copy that a `HEAD` describes.
 priv struct Seen { mark: Option<Mark>, etag: str, vid: str, lock: base.Lock }
 priv fn seen(k: Task, r: base.HttpReply) -> Seen fails { std.Malformed } {
     let t = migrate.read_object(r)?
@@ -422,7 +355,6 @@ priv fn on_reply(mut a: Replicate, n: u64, mut k: Task, d: notify.Done, mut out:
     if !good(r) {
         if is_write(k.stage) && (r.status == 412 || r.status == 409) { return .Race }
         let code = migrate.refusal(r)
-        // The lock at the copy still runs. That is what it is for.
         if k.stage == .Drop && code == "AccessDenied" { a.skipped += 1; return look_newest(mut a, n, mut k, mut out) }
         if k.stage == .Drop && (code == "NoSuchVersion" || code == "NoSuchKey") { return look_newest(mut a, n, mut k, mut out) }
         return .Failed { why: "${stage_name(k.stage)}: $code", unknown: is_write(k.stage) && r.status >= 500 }
@@ -485,10 +417,8 @@ priv fn stage_name(s: Stage) -> str {
     }
 }
 
-/// Is this the copy of the version that the event is about?
 priv fn is_it(k: Task, s: Seen) -> bool { if s.mark is .Some(m) { m.vid == k.e.vid } else { false } }
 
-/// The newest version of the copy is known. `None` if there is none.
 priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut out: base.Out) -> End {
     let one_version = !k.newest && (is_lock(k.e) || is_tags(k.e) || k.e.name == "s3:ObjectRemoved:Delete")
     if one_version {
@@ -501,7 +431,6 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
     k.cond = if a.flaw == .Blind { [] } else if act == .Create { [("if-none-match", "*")] } else { [("if-match", "\"$etag\"")] }
     match act {
         .Nothing => {
-            // The data arrived earlier. Its lock may have been refused, or changed since.
             if s is .Some(x) && there == (There.Ours { pos: rank(a.generation, k.obj.pos) }) && !k.obj.deleted && weaker(x.lock, k.obj.lock) && a.flaw != .NoLock { return fix_lock(mut a, n, mut k, x) }
             .Done
         }
@@ -522,11 +451,9 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
     }
 }
 
-/// What the copy is stored with.
 priv fn object_headers(a: Replicate, k: Task) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = []
     for x in k.obj.headers { if x.0 != MARK { h.push(x.clone()) } }
-    // What S3 says of objects without a type. Otherwise the HTTP client makes one up.
     if !h.any({ x => x.0 == "content-type" }) { h.push(("content-type", "binary/octet-stream")) }
     h.push((MARK, Mark { origin: k.origin.clone(), pos: rank(a.generation, k.obj.pos), place: place(k.to, k.e.key), vid: k.obj.vid.clone() }.text()))
     if !k.obj.tags.is_empty() {
@@ -547,12 +474,8 @@ priv fn object_headers(a: Replicate, k: Task) -> Vec<(str, str)> {
     if k.obj.lock.hold { h.push(("x-amz-object-lock-legal-hold", "ON")) }
     h
 }
-/// Dates are sent in whole seconds, so round up.
 priv fn until(l: base.Lock) -> u64 { (l.until_ms + 999) / 1000 * 1000 }
 
-// ---- Bodies
-
-/// The stretch that comes next.
 priv fn stretch(k: Task) -> (u64, u64) { if k.cuts.is_empty() { (0, k.obj.size) } else { k.cuts[k.part] } }
 
 priv fn load(mut a: Replicate, n: u64, mut k: Task, mut out: base.Out) -> End {
@@ -599,7 +522,6 @@ priv fn on_blob(mut a: Replicate, n: u64, mut k: Task, r: base.BlobRsp, mut out:
                 }
             }
         }
-        // `Gone` means that the version was deleted or has moved into a pack. Looking again tells.
         .Failed { fault } => if fault is .Damaged { .Failed { why: "reading it here: the data is damaged", unknown: false } } else { .Again },
         _ => { a.asks.insert(k.asked, n); .Wait }
     }
@@ -624,14 +546,11 @@ priv fn send_body(mut a: Replicate, n: u64, mut k: Task, move data: Vec<u8>) -> 
     call(mut a, n, mut k, .Part, move w)
     .Wait
 }
-/// The data is there. A server that ignored the lock must not go unnoticed.
 priv fn written(mut a: Replicate, n: u64, mut k: Task) -> End {
     if a.flaw == .NoLock || (!k.obj.lock.hold && (k.obj.lock.mode is .None)) { return .Done }
     call(mut a, n, mut k, .Check, want(k, "HEAD", []))
     .Wait
 }
-
-// ---- Changes to one version
 
 priv fn list_copies(mut a: Replicate, n: u64, mut k: Task, after: str, after_vid: str) -> End {
     let w = try { migrate.list_want(k.to, k.e.key, after, after_vid, 1000, true)? } catch { std.Malformed { .. } => { a.skipped += 1; return .Done } }
@@ -641,14 +560,12 @@ priv fn list_copies(mut a: Replicate, n: u64, mut k: Task, after: str, after_vid
 priv fn next_row(mut a: Replicate, n: u64, mut k: Task, mut out: base.Out) -> End {
     let v = k.rows.pop() ?? {
         if k.more is .Some(m) { return list_copies(mut a, n, mut k, m.0, m.1) }
-        // It was never copied, for example because the rule is younger.
         return if k.e.name == "s3:ObjectRemoved:Delete" { look_newest(mut a, n, mut k, mut out) } else { .Done }
     }
     call(mut a, n, mut k, .Version, want(k, "HEAD", [("versionId", v)]))
     .Wait
 }
 
-/// The copy of the version was found.
 priv fn change_copy(mut a: Replicate, n: u64, mut k: Task, s: Seen, mut out: base.Out) -> End {
     let _ = out.me
     k.copy_vid = s.vid.clone()
@@ -671,13 +588,11 @@ priv fn change_copy(mut a: Replicate, n: u64, mut k: Task, s: Seen, mut out: bas
     call(mut a, n, mut k, .Drop, want(k, "DELETE", [("versionId", s.vid.clone())]))
     .Wait
 }
-/// S3 wants a checksum with these.
 priv fn document(mut w: migrate.Want, move body: Vec<u8>) {
     w.headers.push(("content-md5", std.enc.base64_str(std.crypto.md5(body), .Standard)))
     w.body = move body
 }
 
-/// Makes the copy's lock as strong as the source's. A longer retention at the copy stays, and a hold follows both ways.
 priv fn fix_lock(mut a: Replicate, n: u64, mut k: Task, s: Seen) -> End {
     k.copy_vid = s.vid.clone()
     k.copy_lock = s.lock
@@ -685,14 +600,12 @@ priv fn fix_lock(mut a: Replicate, n: u64, mut k: Task, s: Seen) -> End {
     if !shorter(s.lock, k.obj.lock) { return set_hold(mut a, n, mut k) }
     let x = base.Xml.new()
     x.open("Retention ${bucket.XMLNS}")
-    // Never less than what the copy has: a longer date mustn't weaken the mode, and a stronger mode mustn't shorten it.
     let strict = (s.lock.mode is .Compliance) && s.lock.until_ms > a.now.wall
     x.leaf("Mode", mode_name(if strict { .Compliance } else { k.obj.lock.mode }))
     let t = std.num.max(until(k.obj.lock), if s.lock.mode is .None { 0 } else { s.lock.until_ms })
     x.leaf("RetainUntilDate", bucket.iso(t))
     x.close("Retention")
     let w = want(k, "PUT", [("retention", ""), ("versionId", s.vid.clone())])
-    // Any other mode than governance needs this, also a stronger one.
     if (s.lock.mode is .Governance) && !(k.obj.lock.mode is .Governance) { w.headers.push(("x-amz-bypass-governance-retention", "true")) }
     document(mut w, x.finish())
     call(mut a, n, mut k, .Retention, move w)
@@ -710,12 +623,8 @@ priv fn set_hold(mut a: Replicate, n: u64, mut k: Task) -> End {
     .Wait
 }
 
-// ---- Around it
-
-/// The requests that may start now. Hand each to `work`, on a thread that may wait.
 pub fn jobs(mut a: Replicate) -> Vec<Job> { std.mem.take(mut a.ready) }
 
-/// Takes the result of a job.
 pub fn finished(mut a: Replicate, now: base.Now, d: notify.Done, mut out: base.Out) {
     a.now = now
     let .Some(c) = a.calls.remove(d.n) else { return }
@@ -727,7 +636,6 @@ pub fn finished(mut a: Replicate, now: base.Now, d: notify.Done, mut out: base.O
 priv fn stats(mut a: Replicate, mut out: base.Out) {
     if a.now.mono - a.told < 1_000_000 { return }
     a.told = a.now.mono
-    // Shown only. This is what would be missing at the other site if this one were lost now.
     let oldest: u64 = 0
     if a.feed.oldest() is .Some(seq) && a.events.get_view(seq) is .Some(e) && a.now.wall > e.at_ms { oldest = a.now.wall - e.at_ms }
     out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("replicate_copied", a.copied), ("replicate_copied_bytes", a.copied_bytes), ("replicate_deleted", a.deleted), ("replicate_failed", a.failed),

@@ -1,5 +1,4 @@
 #!/bin/bash
-# Installs s0 on one Linux machine with systemd, or upgrades it. Downloads nothing.
 set -euo pipefail
 
 usage() { cat <<'U'
@@ -57,8 +56,6 @@ while [ $# -gt 0 ]; do
     shift 2
 done
 
-# ---- everything is checked before anything changes
-
 [ "$(id -u)" = 0 ] || die "run it as root, for example with sudo"
 [ -d /run/systemd/system ] || die "this machine doesn't run systemd. Use the container image instead"
 
@@ -81,7 +78,6 @@ done
 fresh=1
 if [ -f "$etc/s0.env" ]; then
     fresh=
-    # A machine that isn't in its cluster yet may get another token.
     [ -z "$join" ] || [ -f "$etc/join.env" ] || die "this machine is in a cluster already"
     [ ${#data[@]} -eq 0 ] && [ -z "$address$port$internal$name$zone$keys$nokeys" ] && [ "$tls" = internal ] ||
         die "s0 is installed already. Run this without options to upgrade it, or change $etc/s0.env and restart s0"
@@ -92,7 +88,6 @@ fi
 if [ -n "$fresh" ]; then
     [ "${MINIO_ROOT_USER:+set}" = "${MINIO_ROOT_PASSWORD:+set}" ] ||
         die "set both MINIO_ROOT_USER and MINIO_ROOT_PASSWORD, or neither"
-    # The file that systemd reads has its own rules for quotes and spaces, so those are left out.
     [[ "${MINIO_ROOT_USER:-}${MINIO_ROOT_PASSWORD:-}" =~ ^[A-Za-z0-9/+=_.@%:,~^*!-]*$ ]] || die "use letters, digits and / + = _ . @ % : , ~ ^ * ! - for the root key"
     [[ "$address" =~ ^[A-Za-z0-9.-]*$ ]] || die "--address takes one name or IPv4 address"
     case "$tls" in
@@ -146,20 +141,16 @@ if [ -n "$fresh" ]; then
         { [ -f "$keys" ] && [ "$(head -1 "$keys" | tr -d '\r')" = "s0-keys 1" ]; } || die "$keys isn't an s0 key file"
         [ ! -f "$etc/keys" ] || cmp -s "$keys" "$etc/keys" || die "$etc/keys is another key file, and is never replaced. Move it away yourself if it isn't needed"
     elif [ -z "$nokeys" ] && [ ! -f "$etc/keys" ]; then
-        # With a wrong key, or none, s0 would start and not be able to read what is there.
         [ -z "$join" ] || die "every machine of a cluster needs the same key file. Copy $etc/keys from a machine that is in it, and add --keys FILE. If the cluster has none, add --no-keys"
         [ -z "$used" ] || die "$used holds data from an earlier install, and its key file is missing. Add --keys FILE. If it never had one, add --no-keys"
     fi
 fi
 [[ "$join" =~ ^[A-Za-z0-9/+=_.:,-]*$ ]] || die "the join token is damaged. Copy all of it"
 
-# ---- programs
-
 for u in s0 s0-proxy; do
     id "$u" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$(command -v nologin || echo /bin/false)" "$u"
 done
 install -d -m 755 "$etc" /usr/local/bin /usr/local/lib/s0
-# A new file under a temporary name, then one step: a running program is never half replaced.
 put() { install -m "$1" "$2" "$3.new" && mv -f "$3.new" "$3"; }
 [ ! -f /usr/local/bin/s0 ] || cp -p /usr/local/bin/s0 /usr/local/lib/s0/s0.previous
 put 755 "$here/s0" /usr/local/bin/s0
@@ -167,8 +158,6 @@ put 755 "$here/caddy" /usr/local/lib/s0/caddy
 put 644 "$here/Caddyfile" "$etc/Caddyfile"
 put 644 "$here/s0.service" "$units/s0.service"
 put 644 "$here/s0-proxy.service" "$units/s0-proxy.service"
-
-# ---- settings, only the first time
 
 if [ -n "$fresh" ]; then
     bind=127.0.0.1
@@ -179,7 +168,6 @@ if [ -n "$fresh" ]; then
         # If a disk isn't mounted, s0 must not start: it would take the empty folder below for a new disk.
         for d in "${data[@]}"; do echo "RequiresMountsFor=$d"; echo "AssertPathIsMountPoint=$(stat -c %m "$d")"; done
         echo "[Service]"
-        # The first one prepares the blank disk that replaces a dead one, so that s0 can use it.
         for d in "${data[@]}"; do echo "ExecStartPre=+$(command -v install) -d -o s0 -g s0 -m 700 $d"; echo "ReadWritePaths=$d"; done
     } > "$units/s0.service.d/data.conf"
 
@@ -196,7 +184,7 @@ if [ -n "$fresh" ]; then
     fi
 
     made=
-    if [ -n "$join" ]; then user='' # The cluster has its root key already.
+    if [ -n "$join" ]; then user=''
     elif [ -n "${MINIO_ROOT_USER:-}" ]; then user="$MINIO_ROOT_USER" secret="$MINIO_ROOT_PASSWORD"
     else
         made=1
@@ -228,8 +216,6 @@ fi
 
 [ -z "$join" ] || (umask 077; printf 'S0_JOIN="--join %s"\n' "$join" > "$etc/join.env")
 
-# ---- start
-
 systemctl daemon-reload
 systemctl enable --quiet s0-proxy.service s0.service
 systemctl restart s0-proxy.service
@@ -248,7 +234,6 @@ if [ -z "$up" ]; then
     die "s0 didn't come up within a minute. Its last lines are above"
 fi
 
-# The token has done its work.
 rm -f "$etc/join.env"
 
 ca=/var/lib/s0-proxy/caddy/pki/authorities/local/root.crt

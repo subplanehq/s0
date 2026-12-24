@@ -1,4 +1,3 @@
-// Calls to s0: the S3 API, the user API and the admin commands. Every request is signed here.
 import { bytes, encode, hex, presign, sha256, sign, sorted } from "./sign.js"
 
 export class Refused extends Error {
@@ -9,8 +8,7 @@ export class Refused extends Error {
   }
 }
 
-// Keys live in this variable only. Browsers share every kind of storage between pages of one address, and stored
-// objects are served from the same address, so an HTML file in a bucket could read them there.
+// In no kind of storage: a stored HTML file has the same address and could read them there.
 let keys = null
 let skew = 0
 export const signedIn = () => keys !== null
@@ -19,7 +17,6 @@ export const signOut = () => { keys = null }
 export const accessKey = () => keys?.access ?? ""
 export const now = () => Date.now() + skew
 
-// Object names are bytes, not text. The console keeps them percent-encoded, with plain slashes, and decodes them only to show.
 export const nameBytes = (enc) => {
   const out = []
   for (let i = 0; i < enc.length; i++) {
@@ -29,9 +26,7 @@ export const nameBytes = (enc) => {
 }
 export const nameText = (enc) => new TextDecoder().decode(nameBytes(enc))
 export const nameOf = (text) => encode(text, "/")
-// Listings come with encoding-type=url, where a space is a plus.
 export const nameOfListed = (s) => encode(nameBytes(s.replace(/\+/g, "%20")), "/")
-// Browsers resolve `.` and `..` in addresses, whatever the encoding, so such names can't be asked for.
 export const reachable = (enc) => !enc.split("/").some((p) => p === "." || p === "..")
 
 export const objectPath = (bucket, enc = "") => `/${encode(bucket)}${enc ? "/" + enc : ""}`
@@ -40,7 +35,6 @@ function checkPath(path) {
   if (!reachable(path)) throw new Refused(0, "BrowserLimit", "Browsers can't ask for names with “.” or “..” between slashes. Use the command line for this object.")
 }
 
-// `query` is an object of plain values, or of { enc } for ones that are encoded already.
 const pairs = (query) => Object.entries(query).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [encode(k), typeof v === "object" ? v.enc.replace(/\//g, "%2F") : encode(String(v))])
 
 export function prepare(method, path, { query = {}, headers = {}, body, service } = {}) {
@@ -62,7 +56,7 @@ export function refusal(status, body) {
   let code = ""
   let message = ""
   if (body.startsWith("{")) {
-    try { message = JSON.parse(body).error ?? "" } catch { /* not JSON after all */ }
+    try { message = JSON.parse(body).error ?? "" } catch {}
   } else if (body) {
     const x = new DOMParser().parseFromString(body, "application/xml")
     code = x.querySelector("Code")?.textContent ?? ""
@@ -85,7 +79,6 @@ export async function call(method, path, options = {}) {
     }
     if (answer.ok) return answer
     const bad = refusal(answer.status, method === "HEAD" ? "" : await answer.text())
-    // This computer's clock is wrong. The server's own is what counts.
     const date = Date.parse(answer.headers.get("date") ?? "")
     if (!again && bad.code === "RequestTimeTooSkewed" && date) { skew = date - Date.now(); continue }
     if (method === "HEAD" && !bad.code) bad.message = answer.status === 404 ? "It isn't there any more." : answer.status === 403 ? "Your key isn't allowed to do this." : bad.message
@@ -105,8 +98,6 @@ export const leaf = (node, name) => {
 export const all = (node, name) => Array.from(node.getElementsByTagNameNS("*", name))
 export const escape = (s) => String(s).replace(/[<>&"\r]/g, (c) => `&#${c.charCodeAt(0)};`)
 
-// ---- users
-
 async function form(service, version, action, args, signal) {
   const body = new URLSearchParams({ Action: action, Version: version, ...args }).toString()
   return xml("POST", "/", { service, body, signal, headers: { "content-type": "application/x-www-form-urlencoded" } })
@@ -114,14 +105,10 @@ async function form(service, version, action, args, signal) {
 export const iam = (action, args = {}, signal) => form("iam", "2010-05-08", action, args, signal)
 export const sts = (action, args = {}, signal) => form("sts", "2011-06-15", action, args, signal)
 
-// ---- commands
-
 export async function admin(name, args = {}, signal) {
   const answer = await call("POST", `/s0/admin/v1/${name}`, { body: JSON.stringify(args), signal, headers: { "content-type": "application/json" } })
   return answer.json()
 }
-
-// ---- buckets and objects
 
 export async function buckets(signal) {
   const out = []
@@ -155,7 +142,6 @@ export async function versions(bucket, { prefix = "", from, delimiter = "/", max
   }
 }
 
-// Deletes one by one, a few at a time. Unlike a bulk request in XML this works for every name a browser can ask for.
 export async function removeAll(bucket, items, onDone, signal) {
   const failed = []
   let at = 0
@@ -173,7 +159,6 @@ export async function removeAll(bucket, items, onDone, signal) {
   return failed
 }
 
-// A bucket setting as text, or null if there is none.
 export async function setting(bucket, name, signal) {
   try { return await (await call("GET", objectPath(bucket), { signal, query: { [name]: "" } })).text() } catch (e) {
     if (e.status === 404 && e.code !== "NoSuchBucket") return null

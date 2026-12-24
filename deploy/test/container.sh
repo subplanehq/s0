@@ -1,6 +1,4 @@
 #!/bin/bash
-# The image and compose.yaml on this machine: first start, awkward names, stop, kill, restart, a proxy that dies.
-# Needs Docker, python3 with boto3, and an image from build.sh. Takes about a minute. Removes what it made.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"

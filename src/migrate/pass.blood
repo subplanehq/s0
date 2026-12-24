@@ -1,15 +1,10 @@
-/// One round over all buckets, and what the operator can order.
 namespace migrate
 
-/// Settings that must be there before the objects come, and those that must not act before the end.
 priv const EARLY: [str; 4] = ["migrate", "versioning", "object-lock", "encryption"]
 priv const LATE: [str; 4] = ["lifecycle", "policy", "tagging", "cors"]
-/// These speak of other servers. The operator sets them again.
 priv const LEFT: [str; 2] = ["notification", "replication"]
-/// Clients that may wait for a key at the same time.
 priv const FETCHES: u64 = 64
 
-/// Names this move in the bucket setting, so that buckets of an earlier one aren't taken for its own.
 priv fn token(s: Saved) -> Vec<u8> { std.bytes.of_str("${s.at_ms}") }
 
 priv fn begin(mut a: Migrate, now: base.Now, mut out: base.Out) {
@@ -31,7 +26,6 @@ priv fn start_pass(mut a: Migrate, move kind: Kind, now: base.Now) {
 }
 priv fn over(p: Phase) -> bool { p is .WentBack | .Done }
 
-/// Drops the pass. Clients that wait for a key go on waiting.
 priv fn cancel(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let gone: Vec<u64> = []
     for id in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(id) else { continue }; if t.wanted == 0 { gone.push(id) } }
@@ -41,7 +35,6 @@ priv fn cancel(mut a: Migrate, now: base.Now, mut out: base.Out) {
     for id in asks { let _ = a.asks.remove(id) }
     rest(mut a, now, 0)
 }
-/// Answers whoever asked for the check, once.
 priv fn tell_trial(mut a: Migrate, r: base.AdminRsp, mut out: base.Out) {
     if a.trial is .Some(t0) {
         let t = t0.clone()
@@ -49,7 +42,6 @@ priv fn tell_trial(mut a: Migrate, r: base.AdminRsp, mut out: base.Out) {
         a.trial = .Some((t.0.clone(), t.1, 0))
     }
 }
-/// The pass can't go on. The next one begins anew.
 priv fn halt(mut a: Migrate, why: str, now: base.Now, mut out: base.Out) {
     a.trouble = why.clone()
     if a.pass.kind is .Check {
@@ -63,7 +55,6 @@ priv fn halt(mut a: Migrate, why: str, now: base.Now, mut out: base.Out) {
 priv fn names(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.stage = .Names
     if a.pass.kind is .Late | .Push | .Cut {
-        // The last comparison wrote down which buckets are part of the move.
         a.pass.names = if a.saved is .Some(s) { s.buckets.clone() } else { [] }
         return next_bucket(mut a, now, mut out)
     }
@@ -82,7 +73,6 @@ priv fn next_bucket(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.pass.b = .None
     a.pass.sets = []
     if a.pass.names.is_empty() {
-        // What is still under way decides when the pass ends.
         a.pass.name = ""
         a.stage = .Merge
         a.go = true
@@ -109,16 +99,13 @@ priv fn set_bucket(mut a: Migrate, name: str, doc: Vec<u8>, now: base.Now, mut o
 
 priv fn strings(list: [str]) -> Vec<str> { let v: Vec<str> = []; for s in list { v.push(s.clone()) }; v }
 
-/// Lists a little of a bucket, the way that a move would.
 priv fn probe(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.stage = .Probe
     let w = try { list_want(a.pass.name, [], "", "", 1, a.pass.simple)? } catch { std.Malformed { .. } => return next_bucket(mut a, now, mut out) }
     let _ = ask_old(mut a, PASS, w, now)
 }
-/// Such a server doesn't know what only MinIO understands.
 priv fn only_plain(r: base.HttpReply) -> bool { r.status == 501 || r.status == 400 }
 
-/// The next setting. After the last one, the bucket is looked up again, because the objects depend on them.
 priv fn set_next(mut a: Migrate, now: base.Now, mut out: base.Out) {
     a.stage = .Set
     if a.pass.sets.is_empty() {
@@ -144,13 +131,11 @@ priv fn set_next(mut a: Migrate, now: base.Now, mut out: base.Out) {
 
 priv fn setting_on(mut a: Migrate) { a.stage = .Set; a.go = true }
 
-/// `doc` is what the old server has, or empty.
 priv fn copy_setting(mut a: Migrate, name: str, doc: Vec<u8>, now: base.Now, mut out: base.Out) {
     let .Some(b) = a.pass.b else { return }
     a.pass.sets.drop_front(1)
     let new: Vec<u8> = doc.clone()
     if name == "versioning" && !doc.is_empty() {
-        // MinIO adds elements of its own.
         let n = try { bucket.read(doc)? } catch { std.Malformed { .. } => bucket.leaf("", "") }
         new = match n.get_text("Status") {
             .Some(s) => bucket.Node { name: "VersioningConfiguration", text: "", kids: [bucket.leaf("Status", s)] }.write(),
@@ -196,7 +181,6 @@ priv fn on_pass(mut a: Migrate, got: Got, now: base.Now, mut out: base.Out) {
                 .Set => {
                     if a.pass.kind is .Cut { a.stage = .Merge; a.go = true; return }
                     if !a.pass.sets.is_empty() && a.pass.sets[0] == "migrate" { a.pass.sets.drop_front(1); a.stage = .Here; let _ = ask_meta(mut a, PASS, .GetBucket { name: a.pass.name.clone() }, now, mut out); return }
-                    // Later settings are judged by the earlier ones.
                     here(mut a, now, mut out)
                 }
                 _ => {}
@@ -301,7 +285,6 @@ priv fn on_pass_old(mut a: Migrate, r: base.HttpReply, now: base.Now, mut out: b
     }
 }
 
-/// Lines of `bucket/key`, the key percent-encoded, because it may hold anything. The script `hidden.sh` writes them.
 pub fn read_hidden(body: [u8]) -> Vec<(str, Vec<u8>)> fails { std.Malformed } {
     let text = std.text.from_utf8_slice(body)?
     let out: Vec<(str, Vec<u8>)> = []
@@ -325,7 +308,6 @@ priv fn hidden(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let _ = ask_old(mut a, PASS, want("GET", l[..at].clone(), std.bytes.of_str(l[(at + 1)..].clone()), []), now)
 }
 
-/// The state is safe, and `pos` is where this pass begins.
 priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
     a.saved = std.mem.replace(mut a.next, .None)
     a.pass.pos = pos
@@ -335,11 +317,8 @@ priv fn saved(mut a: Migrate, pos: u64, now: base.Now, mut out: base.Out) {
     if a.pass.kind is .Compare { a.pass.lists = s.hidden.clone(); hidden(mut a, now, mut out) } else { names(mut a, now, mut out) }
 }
 
-// ---- Comparing
-
 priv fn pass_tasks(a: Migrate) -> u64 { let n: u64 = 0; for x in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(x) else { continue }; if t.wanted == 0 { n += 1 } }; n }
 
-/// Goes on with what needs no answer from anyone. In a loop, so that it doesn't matter how much there is.
 priv fn drive(mut a: Migrate, now: base.Now, mut out: base.Out) {
     while a.go {
         a.go = false
@@ -347,7 +326,6 @@ priv fn drive(mut a: Migrate, now: base.Now, mut out: base.Out) {
     }
 }
 
-/// Starts work on the next keys, as far as there is room. Called whenever something is finished.
 priv fn step(mut a: Migrate, now: base.Now, mut out: base.Out) {
     while a.stage is .Merge {
         let busy = pass_tasks(a)
@@ -360,7 +338,6 @@ priv fn step(mut a: Migrate, now: base.Now, mut out: base.Out) {
         if both && old_dry && !a.pass.old.done { more_old(mut a, now, mut out); if here_dry && !a.pass.here.done { more_here(mut a, now, mut out) }; return }
         if here_dry && !a.pass.here.done { more_here(mut a, now, mut out); return }
         if here_dry && (!both || old_dry) {
-            // Now the keys that the listing left out.
             if both && next_hidden(mut a, b, now, mut out) { continue }
             next_bucket(mut a, now, mut out)
             return
@@ -371,7 +348,6 @@ priv fn step(mut a: Migrate, now: base.Now, mut out: base.Out) {
             let y = a.pass.heres[a.pass.here.at].key.clone()
             if std.bytes.cmp(x, y) is .Greater { move y } else { move x }
         }
-        // All versions of the key, on both sides.
         let i = a.pass.old.at
         while i < a.pass.olds.len() && a.pass.olds[i].key == key { i += 1 }
         if i == a.pass.olds.len() && !a.pass.old.done { more_old(mut a, now, mut out); return }
@@ -403,7 +379,6 @@ priv fn more_here(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let q = base.ListReq { kind: .Versions, bucket: a.pass.name.clone(), prefix: [], delimiter: [], after: a.pass.here.next_key.clone(), after_id: a.pass.here.next_id.clone(), max: PAGE }
     let _ = ask_meta(mut a, PASS, .List { q: move q, docs: 0 }, now, mut out)
 }
-/// Starts on the next hidden key of this bucket, if there is one.
 priv fn next_hidden(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: base.Out) -> bool {
     while a.pass.hidden_at < a.pass.hidden.len() {
         let h = a.pass.hidden[a.pass.hidden_at].clone()
@@ -415,7 +390,6 @@ priv fn next_hidden(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: base
     }
     false
 }
-/// Passes that look at s0 alone.
 priv fn one_row(mut a: Migrate, b: base.Bucket, now: base.Now, mut out: base.Out) {
     let x = a.pass.heres[a.pass.here.at].clone()
     a.pass.here.at += 1
@@ -447,12 +421,10 @@ priv fn end_pass(mut a: Migrate, now: base.Now, mut out: base.Out) {
     match p {
         .Compare => {
             if s.phase is .Copy { pause = slow }
-            // Only the last look counts, and only if clients had stopped before it began.
             else if clean && a.pass.frozen { s.buckets = a.pass.ours.clone(); a.pass.kind = .Late; a.next = .Some(move s) }
         }
         .Late => { a.pass.kind = .Compare; if fine { s.phase = .Ready; s.accept = false; a.next = .Some(move s) } }
         .Push => {
-            // What a client of s0 wrote is asked about anew. The earlier yes was about the old server's objects.
             if fine { s.pushed = a.pass.pos; a.next = .Some(s.clone()) }
             if s.phase is .Ready { pause = slow }
             else if clean { s.phase = .WentBack; s.server.secret = ""; a.next = .Some(move s) }
@@ -463,11 +435,8 @@ priv fn end_pass(mut a: Migrate, now: base.Now, mut out: base.Out) {
     rest(mut a, now, pause)
 }
 
-// ---- A client asks for a key
-
 priv fn fetch(mut a: Migrate, from: base.Addr, id: u64, name: str, key: Vec<u8>, now: base.Now, mut out: base.Out) {
     let p = phase(a) ?? .Done
-    // Before the last look nobody knows what is missing. Clients shouldn't be here yet.
     if (p is .Copy | .Final) || !a.broken.is_empty() || a.session == 0 { out.reply(from, id, .Fetched { found: false, fault: .Some(.Busy) }); return }
     if over(p) { out.reply(from, id, .Fetched { found: false, fault: .None }); return }
     let same: Option<u64> = .None
@@ -481,7 +450,6 @@ priv fn fetch(mut a: Migrate, from: base.Addr, id: u64, name: str, key: Vec<u8>,
     spawn(mut a, move t, now, mut out)
 }
 
-/// Clients hear in time that it takes longer, and mostly ask again. The copy goes on meanwhile.
 priv fn hurry(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let slow: Vec<u64> = []
     for i in a.tasks.keys_view() { let .Some(t) = a.tasks.get_view(i) else { continue }; if !t.waiters.is_empty() && now.mono - t.wanted > PATIENCE { slow.push(i) } }
@@ -492,8 +460,6 @@ priv fn hurry(mut a: Migrate, now: base.Now, mut out: base.Out) {
         a.tasks.insert(i, move t)
     }
 }
-
-// ---- What the operator orders
 
 pub fn refused(code: u32, why: str) -> base.AdminRsp {
     let b = std.bytes.Bytes.new()
@@ -507,7 +473,6 @@ priv fn given(r: base.AdminReq, name: str) -> bool { arg(r, name) is "true" | "y
 priv fn listed(s: str) -> Vec<str> { let v: Vec<str> = []; for p in s.split(",") { if !p.is_empty() { v.push(p.clone()) } }; v }
 
 priv fn command(mut a: Migrate, from: base.Addr, id: u64, r: base.AdminReq, now: base.Now, mut out: base.Out) {
-    // A dry run finds out whether the order would be carried out, and leaves everything as it was.
     let dry = !arg(r, "dry-run").is_empty()
     let next = a.next.clone()
     let n = a.n
@@ -524,7 +489,6 @@ priv fn command(mut a: Migrate, from: base.Addr, id: u64, r: base.AdminReq, now:
     }
 }
 
-/// `true` if the answer needs nothing more than what is known.
 priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { base.AdminRsp } {
     if r.name == "migrate.status" { return true }
     if !a.broken.is_empty() { fail refused(500, a.broken) }
@@ -583,7 +547,6 @@ priv fn order(mut a: Migrate, r: base.AdminReq, now: base.Now) -> bool fails { b
 priv fn phase_name(p: Phase) -> str {
     match p { .Copy => "copying", .Final => "finishing", .Ready => "ready", .Cutover => "cutting over", .Back => "going back", .WentBack => "went back", .Done => "done" }
 }
-/// What to do next, in words.
 priv fn hint(a: Migrate) -> str {
     if !a.broken.is_empty() { return a.broken.clone() }
     if a.pass.kind is .Check {
@@ -612,7 +575,6 @@ pub fn status(a: Migrate) -> str {
     if !a.trouble.is_empty() { text(mut b, "trouble", a.trouble) }
     let now = if a.stage is .Rest { a.pass.keys } else { a.last.keys }
     b.push_str(",\"passes\":${a.n.passes},\"keys\":$now,\"keys_this_pass\":${a.pass.keys},\"copied\":${a.n.copied},\"bytes\":${a.n.bytes},\"removed\":${a.n.dropped},\"unverified\":${a.n.unverified},\"kept_from_s0\":${std.num.max(a.pass.theirs, a.last.theirs)},\"fetched\":${a.n.fetched},\"sent_back\":${a.n.pushed}")
-    // A pass that has only begun knows little. Then the one before says more.
     let same = a.stage is .Rest || a.pass.stuck > 0 || a.pass.kind is .Check
     b.push_str(",\"problem_count\":${if same { a.pass.stuck } else { a.last.stuck }},\"problems\":[")
     let list = if same { a.pass.problems.clone() } else { a.last.problems.clone() }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests a real s0 server from the outside. See README.md.
+"""Tests a real s0 server from the outside.
 
     tests/run.py                    everything
     tests/run.py s3                 the required tests of the Ceph S3 suite
@@ -26,7 +26,6 @@ OPTIONS = {"s3": ["--customer-keys-over-http", "--lifecycle-day", "10"], "securi
 
 
 def enter_venv():
-    """Installs the Python packages once, then runs this script with them."""
     home = CACHE / "venv"
     python = home / "bin/python"
     wanted = (HERE / "requirements.txt").read_text()
@@ -57,8 +56,6 @@ def ceph_suite():
 
 
 class Servers:
-    """Starts servers with the options a part needs, in memory or on fresh data folders."""
-
     def __init__(self, binary, out, on_disk, cluster):
         self.binary, self.out, self.on_disk, self.cluster = binary, out, on_disk, cluster
         self.keys = out / "keys"
@@ -91,7 +88,6 @@ def ceph_config(server, main, alt, tenant):
 
 
 def outcomes(report):
-    """Test name -> (passed, first line of the reason), from a pytest report log."""
     out = {}
     if not report.exists():
         return out
@@ -114,7 +110,6 @@ def pytest(args, log, env, cwd):
 
 
 def ceph_run(server, suite, tests, name, workers, out):
-    """Runs these tests as fresh users. Returns their outcomes."""
     from server import OWN_BUCKETS, make_user
     names, conf, report = out / f"{name}-tests.txt", out / f"{name}.conf", out / f"{name}.jsonl"
     names.write_text("\n".join(tests))
@@ -139,7 +134,6 @@ def run_s3(server, servers, out, only, accept):
             first |= ceph_run(other, suite, [t for t in chosen if t in ALONE], "s3-alone", 0, out)
         finally:
             other.stop()
-    # Failures get a second try, as spike 8 gave other servers. With few of them, one at a time.
     again = [t for t in together if t in first and not first[t][0]]
     second = ceph_run(server, suite, again, "s3-again", 0 if len(again) < 40 else 4, out) if again else {}
     final = {t: second.get(t) or first.get(t, (False, "did not run")) for t in chosen}

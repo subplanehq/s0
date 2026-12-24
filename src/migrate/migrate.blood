@@ -1,81 +1,38 @@
-/// Moving here from MinIO or another S3 server, while clients go on. An `Actor` for `Role.Migrate`.
-///
-/// Every machine has one. The leader's does the work, the others hand it what they are asked.
-///
-/// ```text
-/// Copy ──freeze──► Final ──nothing differs──► Ready ──► Cutover ──► Done
-///                                               └──► Back ──► WentBack
-/// pass: save ─► buckets ─► for each: settings, compare both listings, hidden keys ─► rest
-/// key:  plan ─► copy, drop, tags, lock ─► next key
-/// ```
-///
-/// ## What keeps it from losing an object
-///
-/// 1. Nothing about progress is remembered. Every pass compares everything, so a crash costs only time.
-/// 2. Clients are let in only after a pass that began after the freeze and found nothing to do.
-/// 3. What clients of s0 write or delete always wins: imported versions have the owner `IMPORT`, every write here
-///    has a condition that the leader judges, and deletes leave marks while the bucket has the setting `migrate`.
-/// 4. A key that the old server doesn't list is asked for by name before its copy is dropped, because MinIO hides
-///    `a/b` when there is an object `a`.
-/// 5. Data is checked against the ETag of the old server, and against the blob store's checksum.
-///
-/// It does no I/O. Calls to the old server come out of `jobs`, and their results go into `finished`.
 namespace migrate
 
-/// Keys that are worked on at the same time. Each holds at most one chunk.
 priv const WINDOW: u64 = 16
 priv const PAGE: u32 = 1000
-/// Microseconds.
 priv const SECOND: u64 = 1_000_000
-/// An answer from inside s0 that takes longer isn't coming.
 priv const SILENT: u64 = 60_000_000
-/// How often a call to the old server is repeated.
 priv const TRIES: u32 = 5
-/// A check, or a client's wait for a key, that takes longer is answered before it ends, because whoever asked gives up
-/// after a minute.
 priv const PATIENCE: u64 = 20_000_000
-/// Problems that are kept word for word. The others are counted.
 priv const SHOWN: u64 = 100
-/// `who` of a question: the pass, the look at the saved state, the session, and nobody.
 priv const PASS: u64 = 0
 priv const LOOK: u64 = 1
 priv const SESSION: u64 = 2
 priv const NOBODY: u64 = 3
 
-/// Planted mistakes, for tests only.
 @derive(Copy, Eq, Show)
 pub enum Flaw {
     None
-    /// Copies over whatever is there.
     CopyOverwrites
-    /// Leaves out the setting that makes deletes leave marks.
     NoMarks
-    /// A pass from before the freeze counts.
     TrustEarlyCopy
-    /// Lets clients in without comparing at all.
     NoFinalCompare
-    /// Calls the way back done without a last look.
     RollBackEarly
-    /// Believes the old server's listing.
     TrustListing
 }
 
-/// A call to the old server, for a thread that may wait. `Done` brings back the answer.
 pub struct Job { pub id: u64, pub call: base.HttpCall }
 pub struct Done { pub id: u64, pub reply: Result<base.HttpReply, base.Unreachable> }
 pub fn work(j: Job) -> Done needs { base.Outbound } { Done { id: j.id, reply: try { base.Outbound.call(j.call)? } } }
 
 priv enum What { Old { w: Want }, Meta { r: base.MetaReq }, Blob }
-/// A question that is open. With `due`, it waits to be asked again.
 priv struct Ask { who: u64, what: What, since: u64, due: Option<u64>, tries: u32 }
 
-/// Why work on a key ended early.
 priv enum Stop {
-    /// The next pass may have more luck.
     Later { why: str }
-    /// Something changed meanwhile. The next pass looks again.
     Moved
-    /// It can't move as it is.
     Never { why: str }
 }
 priv fn never(why: str) -> Stop { Stop.Never { why: why.clone() } }
@@ -84,51 +41,41 @@ priv fn later(why: str) -> Stop { Stop.Later { why: why.clone() } }
 priv enum Kind { Compare, Late, Push, Cut, Check }
 priv enum Stage {
     Rest
-    /// Saves, and learns the place in the log where the pass begins.
     Save
     Hidden
     Names
-    /// The settings of one bucket.
     Locks
     Here
     Empty
     Create
     Set
-    /// A check tries one listing.
     Probe
     Merge
 }
 
-/// One side of the comparison: the rows that are here, from `at` on.
 priv struct Side { at: u64, done: bool, asked: bool, next: str, next_key: Vec<u8>, next_id: str }
 priv fn no_side() -> Side { Side { at: 0, done: false, asked: false, next: "", next_key: [], next_id: "" } }
 
 priv struct Pass {
     kind: Kind
     began: u64
-    /// This pass began after the freeze.
     frozen: bool
     pos: u64
     names: Vec<str>
     name: str
-    /// The buckets that really move, once they are compared.
     ours: Vec<str>
-    /// Hidden keys by bucket, and the lists of them that are still to be read.
     hidden: Vec<(str, Vec<u8>)>
     lists: Vec<str>
     hidden_at: u64
-    /// The bucket at hand. `old_locks` is what the old server says.
     b: Option<base.Bucket>
     old_locks: bool
     lock_doc: Vec<u8>
     sets: Vec<str>
-    /// In a check: the old server refuses to list the way MinIO does.
     simple: bool
     old: Side
     olds: Vec<Row>
     here: Side
     heres: Vec<base.ListRow>
-    /// What it had to change, what went wrong for now, and what can't move.
     acts: u64
     faults: u64
     stuck: u64
@@ -141,7 +88,6 @@ priv fn no_pass(move kind: Kind) -> Pass {
         acts: 0, faults: 0, stuck: 0, problems: [], keys: 0, theirs: 0 }
 }
 
-/// Totals since this machine leads.
 @derive(Copy)
 priv struct Totals { passes: u64, copied: u64, bytes: u64, dropped: u64, unverified: u64, fetched: u64, pushed: u64 }
 
@@ -149,7 +95,6 @@ pub struct Migrate {
     me: base.Addr
     ring: crypt.Ring
     pub flaw: Flaw
-    /// Bytes of an object that one call brings. Smaller only in tests.
     pub chunk: u64
     pool: [u8; 32]
     drawn: u64
@@ -158,29 +103,21 @@ pub struct Migrate {
     leader: u32
     look_at: u64
     session: u64
-    /// The confirmed state, and the one that is being saved.
     saved: Option<Saved>
     next: Option<Saved>
-    /// The saved state can't be read. Then nothing may be done about it by itself.
     broken: str
     asks: Map<u64, Ask>
     jobs: Vec<Job>
-    /// Calls that change the old server and are still under way, also those that nobody waits for any more.
     writes: Set<u64>
     tasks: Map<u64, Task>
     stage: Stage
-    /// The pass can go on, see `drive`.
     go: bool
     due: u64
     pass: Pass
-    /// The pass before this one, for the status.
     last: Pass
     trouble: str
-    /// Commands that are answered when the state is saved.
     waiting: Vec<(base.Addr, u64)>
-    /// A `migrate.check` that is under way, and who asked. With number 0 they were told to look at the status.
     trial: Option<(Server, base.Addr, u64)>
-    /// What was handed to the leader: who asked, their number, since when, and whether it was a command.
     relays: Map<u64, (base.Addr, u64, u64, bool)>
     n: Totals
 }
@@ -191,14 +128,12 @@ pub fn Migrate.new(me: base.Addr, ring: crypt.Ring, random: [u8; 32]) -> Migrate
         n: Totals { passes: 0, copied: 0, bytes: 0, dropped: 0, unverified: 0, fetched: 0, pushed: 0 } }
 }
 
-/// Calls to make. Any number may run at once, in any order.
 pub fn jobs(mut a: Migrate) -> Vec<Job> {
     let out = std.mem.take(mut a.jobs)
     for j in out { if j.call.head.method != "GET" && j.call.head.method != "HEAD" { let _ = a.writes.insert(j.id) } }
     out
 }
 
-/// 32 bytes nobody can guess.
 priv fn draw(mut a: Migrate) -> [u8; 32] {
     a.drawn += 1
     std.crypto.hmac_sha256(a.pool, std.bytes.of_str("${a.drawn}"))
@@ -214,8 +149,6 @@ priv fn phase(a: Migrate) -> Option<Phase> { if a.saved is .Some(s) { .Some(s.ph
 priv fn accepts(a: Migrate) -> bool { if a.saved is .Some(s) { s.accept } else { false } }
 priv fn plain(a: Migrate) -> bool { if a.saved is .Some(s) { s.plain } else { false } }
 
-// ---- Questions
-
 priv fn ask_old(mut a: Migrate, who: u64, move w: Want, now: base.Now) -> u64 {
     let id = new_id(mut a)
     a.jobs.push(Job { id, call: call(server(a), w, now) })
@@ -229,7 +162,6 @@ priv fn ask_meta(mut a: Migrate, who: u64, r: base.MetaReq, now: base.Now, mut o
     id
 }
 priv fn commit(mut a: Migrate, who: u64, move change: base.Change, now: base.Now, mut out: base.Out) -> u64 {
-    // The number of the question makes it unique in this session, so asking again does it only once.
     let req = base.ReqId { session: a.session, seq: a.last_id + 1, client: (0, 0) }
     ask_meta(mut a, who, .Commit { req, docs: 0, change: move change }, now, mut out)
 }
@@ -240,12 +172,10 @@ priv fn blob_ask(mut a: Migrate, who: u64, now: base.Now) -> u64 {
 }
 priv fn blobs(a: Migrate) -> base.Addr { base.at_lane(a.me.node, .Blob, 0) }
 
-/// The answer to a call.
 pub fn finished(mut a: Migrate, now: base.Now, move d: Done, mut out: base.Out) {
     let _ = a.writes.remove(d.id)
     let .Some(k0) = a.asks.remove(d.id) else { return }
     let k = move k0
-    // 501 is a lasting no, not trouble.
     let bad = match d.reply { .Ok(r) => (r.status >= 500 && r.status != 501) || r.status == 429, .Err(_) => true }
     if bad && k.tries < TRIES {
         k.due = .Some(now.mono + (SECOND / 2 << k.tries.to_u64()))
@@ -262,7 +192,6 @@ pub fn finished(mut a: Migrate, now: base.Now, move d: Done, mut out: base.Out) 
 
 priv enum Got {
     Old { r: base.HttpReply }
-    /// Nobody answered.
     Lost { why: str }
     Meta { r: base.MetaRsp }
     Blob { r: base.BlobRsp }
@@ -277,7 +206,6 @@ priv fn dispatch(mut a: Migrate, who: u64, id: u64, got: Got, now: base.Now, mut
         _ => {
             let .Some(t0) = a.tasks.remove(who) else { return }
             let t = move t0
-            // An open blob answers more than once.
             if a.asks.get_view(id) is .None { t.asks.retain { x => x != id } }
             let went: Result<(), Stop> = try { on_task(mut a, who, mut t, id, got, now, mut out)? }
             settle(mut a, who, move t, went, mut out)
@@ -285,7 +213,6 @@ priv fn dispatch(mut a: Migrate, who: u64, id: u64, got: Got, now: base.Now, mut
     }
 }
 
-/// Puts a task back, or ends it.
 priv fn settle(mut a: Migrate, id: u64, move t: Task, went: Result<(), Stop>, mut out: base.Out) {
     if went is .Ok(_) && !t.done { a.tasks.insert(id, move t); return }
     let fault: Option<base.Fault> = .None
@@ -293,7 +220,6 @@ priv fn settle(mut a: Migrate, id: u64, move t: Task, went: Result<(), Stop>, mu
         t.done = true
         fault = .Some(base.Fault.Busy)
         for x in t.asks { drop_ask(mut a, x, mut out) }
-        // A client that asked is told now. Only the pass keeps books.
         if t.wanted == 0 {
             match s {
                 .Later { why } => { a.pass.faults += 1; a.trouble = why.clone() }
@@ -312,8 +238,6 @@ priv fn problem(mut a: Migrate, text: str) {
     a.pass.stuck += 1
     if a.pass.problems.len() < SHOWN { a.pass.problems.push(text.clone()) }
 }
-
-// ---- Who leads
 
 priv fn looked(mut a: Migrate, got: Got, now: base.Now) {
     let .Meta { r } = got else { return }
@@ -341,7 +265,6 @@ priv fn looked(mut a: Migrate, got: Got, now: base.Now) {
         _ => {}
     }
 }
-/// Another machine leads. It finds out by itself what is left to do.
 priv fn step_down(mut a: Migrate, hint: u32) {
     a.leader = hint
     if !a.leads { return }
@@ -369,7 +292,6 @@ impl base.Actor for Migrate {
             .BlobRsp { r } => {
                 let .Some(k) = a.asks.get_view(m.id) else { return }
                 let who = k.who
-                // Room and data can come many times. Everything else is the end.
                 if r is .Room { .. } { touch(mut a, m.id, now) } else if r is .Data { last, .. } && !last { touch(mut a, m.id, now) } else { let _ = a.asks.remove(m.id) }
                 dispatch(mut a, who, m.id, .Blob { r: r.clone() }, now, mut out)
             }
@@ -407,7 +329,6 @@ priv fn waits_for(a: Migrate, who: u64) -> bool { for x in a.asks.keys_view() { 
 priv fn touch(mut a: Migrate, id: u64, now: base.Now) { if a.asks.remove(id) is .Some(k0) { let k = move k0; k.since = now.mono; a.asks.insert(id, move k) } }
 
 priv fn relay(mut a: Migrate, m: base.Mail, admin: bool, now: base.Now, mut out: base.Out) {
-    // Only one step, or two machines that take each other for the leader would play ball.
     if m.from.role is .Migrate || a.leader == base.NO_NODE || a.leader == a.me.node { return no_answer(m.from, m.id, admin, mut out) }
     let id = new_id(mut a)
     a.relays.insert(id, (m.from, m.id, now.mono, admin))
@@ -417,13 +338,11 @@ priv fn no_answer(to: base.Addr, id: u64, admin: bool, mut out: base.Out) {
     if admin { out.reply(to, id, .AdminRsp { r: refused(503, "No machine leads right now. Try again in a moment.") }) } else { out.reply(to, id, .Fetched { found: false, fault: .Some(.Busy) }) }
 }
 
-/// Repeats what is due, and gives up on what never comes.
 priv fn sweep(mut a: Migrate, now: base.Now, mut out: base.Out) {
     let again: Vec<u64> = []
     let lost: Vec<u64> = []
     for id in a.asks.keys_view() { let .Some(k) = a.asks.get_view(id) else { continue }
         if k.due is .Some(t) { if now.mono >= t { again.push(id) } }
-        // The thread that calls the old server has its own limit.
         else if !(k.what is .Old { .. }) && now.mono - k.since > SILENT { lost.push(id) }
     }
     for id in again {
@@ -456,7 +375,6 @@ priv fn on_meta(mut a: Migrate, id: u64, r: base.MetaRsp, now: base.Now, mut out
     let k = move k0
     if r is .Failed { fault } {
         match fault {
-            // It may have happened. The same number again does it only once.
             .Unknown | .Busy => { k.due = .Some(now.mono + SECOND / 5); a.asks.insert(id, move k); return }
             .NotLeader { hint } if k.who != LOOK => { step_down(mut a, hint); a.look_at = now.mono + SECOND; return }
             .Fenced => a.session = 0,

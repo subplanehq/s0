@@ -31,7 +31,7 @@ mkdir -p /tmp/s0
 MINIO_ROOT_USER=admin MINIO_ROOT_PASSWORD=change-this ./s0 server --data /tmp/s0 --listen 127.0.0.1:9000
 ```
 
-[deploy/](deploy/README.md) installs s0 with systemd, containers or Kubernetes. `s0 help` lists the commands. `./check.sh` runs the unit tests and [tests/run.py](tests/README.md) the S3, security and client tests.
+[deploy/](deploy/README.md) installs s0 with systemd, containers or Kubernetes. `s0 help` lists the commands. `./check.sh` runs the unit tests and [tests/run.py](tests/run.py) the S3, security and client tests.
 
 ## Benchmarks
 

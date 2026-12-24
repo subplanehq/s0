@@ -1,23 +1,16 @@
-/// What the old server is asked, and what its answers mean. Pure: `notify.Outbound.Live` does the sending.
-///
-/// Its answers are input from outside. Everything is checked, and nothing here traps on it.
 namespace migrate
 
-/// The server that data comes from.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Server {
-    /// `http://host:9000` or `https://host`, without a path.
     pub url: str
     pub access: str
     pub secret: str
     pub aws_region: str
 }
 
-/// Bytes of an object that one request asks for.
 pub const CHUNK: u64 = 8388608
 priv const TIMEOUT_MS: u64 = 60_000
 
-/// `None` if the address can be used.
 pub fn bad_url(url: str) -> Option<str> {
     let rest = if url.starts_with("http://") { url[7..].clone() } else if url.starts_with("https://") { url[8..].clone() } else { return .Some("the address must start with http:// or https://") }
     if rest.is_empty() { return .Some("the address has no host") }
@@ -30,13 +23,11 @@ pub fn bad_url(url: str) -> Option<str> {
 }
 priv fn host_of(url: str) -> str { url[((url.find("://") ?? 0) + 3)..].clone() }
 
-/// One request. `args` and `headers` are plain text, the headers' names in lower case.
 pub struct Want { pub method: str, pub bucket: str, pub key: Vec<u8>, pub args: Vec<(str, str)>, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
 pub fn want(method: str, bucket: str, key: Vec<u8>, args: Vec<(str, str)>) -> Want {
     Want { method: method.clone(), bucket: bucket.clone(), key: key.clone(), args: args.clone(), headers: [], body: [] }
 }
 
-/// Signs a request. The hash of its body goes along, so that a body changed on its way is refused.
 pub fn call(s: Server, w: Want, now: base.Now) -> base.HttpCall {
     let path = "/"
     if !w.bucket.is_empty() { path.push(w.bucket) }
@@ -50,7 +41,6 @@ pub fn call(s: Server, w: Want, now: base.Now) -> base.HttpCall {
     }
     let h: Vec<(str, str)> = [("host", host_of(s.url))]
     for x in w.headers { h.push(x.clone()) }
-    // The operator typed the address, and an old server is mostly next door. So plain HTTP and private addresses are fine.
     let head = base.Head { method: w.method.clone(), path, query, headers: move h, length: .Some(w.body.len()), peer: notify.INSIDE, tls: s.url.starts_with("https://") }
     let keys = auth.Keys { access: s.access.clone(), secret: s.secret.clone(), token: "", aws_region: s.aws_region.clone() }
     auth.sign(mut head, keys, std.enc.hex_str(std.crypto.sha256(w.body)), now)
@@ -60,7 +50,6 @@ pub fn call(s: Server, w: Want, now: base.Now) -> base.HttpCall {
     base.HttpCall { url, head: move head, body: w.body.clone(), timeout_ms: TIMEOUT_MS }
 }
 
-/// The S3 code of a refusal. MinIO gives it in a header where there can be no body.
 pub fn refusal(r: base.HttpReply) -> str {
     if header(r, "x-minio-error-code") is .Some(c) { return c }
     let n = try { bucket.read(r.body)? } catch { std.Malformed { .. } => return if r.status == 404 { "NoSuchKey" } else { "HTTP ${r.status}" } }
@@ -71,19 +60,14 @@ pub fn header(r: base.HttpReply, name: str) -> Option<str> {
     .None
 }
 
-// ---- Listings
-
-/// One version of a key, as the old server lists it.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct Row {
     pub key: Vec<u8>
-    /// `null` without versioning.
     pub vid: str
     pub mark: bool
     pub etag: str
     pub size: u64
     pub modified_ms: u64
-    /// The listing also told tags and lock. MinIO does, others don't.
     pub told: bool
     pub tags: Vec<(str, str)>
     pub lock: base.Lock
@@ -91,9 +75,7 @@ pub struct Row {
 
 pub struct OldPage { pub rows: Vec<Row>, pub more: bool, pub next: str, pub next_vid: str }
 
-/// All versions, oldest names first. `plain` leaves out what only MinIO understands.
 pub fn list_want(bucket: str, prefix: Vec<u8>, after: str, after_vid: str, max: u64, plain: bool) -> Want fails { std.Malformed } {
-    // Sorted, and an empty value is written too, because the signature covers it.
     let args: Vec<(str, str)> = [("encoding-type", "url")]
     if !after.is_empty() { args.push(("key-marker", after.clone())) }
     args.push(("max-keys", "$max"))
@@ -109,7 +91,6 @@ priv fn plain_key(n: bucket.Node, name: str, coded: bool) -> Vec<u8> fails { std
     if coded { std.enc.percent_decode_form_bytes(std.bytes.of_str(t))? } else { std.bytes.of_str(t) }
 }
 
-/// Reads a page. Refuses one that isn't in order, because comparing two sorted listings relies on it.
 pub fn read_page(body: [u8]) -> OldPage fails { std.Malformed } {
     let n = bucket.read(body)?
     let bad = std.Malformed { at: 0 }
@@ -138,13 +119,11 @@ pub fn read_page(body: [u8]) -> OldPage fails { std.Malformed } {
         rows.push(move r)
     }
     let more = (n.get_text("IsTruncated") ?? "false") == "true"
-    // Opaque to us: MinIO hides a note of its own in it.
     let next = std.text.from_utf8(plain_key(n, "NextKeyMarker", coded)?)?
     if more && next.is_empty() { fail bad }
     OldPage { rows: move rows, more, next, next_vid: n.get_text("NextVersionIdMarker") ?? "" }
 }
 
-/// Tags as in a query, sorted. s0 has the same limits as MinIO, but data that is there already must move.
 pub fn tags_of(t: str) -> Vec<(str, str)> fails { std.Malformed } {
     let out: Vec<(str, str)> = []
     for p in t.split("&") {
@@ -174,7 +153,6 @@ priv fn lock_of(h: Vec<(str, str)>) -> base.Lock fails { std.Malformed } {
     l
 }
 
-/// The buckets' names.
 pub fn read_buckets(body: [u8]) -> Vec<str> fails { std.Malformed } {
     let n = bucket.read(body)?
     if n.name != "ListAllMyBucketsResult" { fail std.Malformed { at: 0 } }
@@ -183,7 +161,6 @@ pub fn read_buckets(body: [u8]) -> Vec<str> fails { std.Malformed } {
     out
 }
 
-/// The tags in the answer to `?tagging`.
 pub fn read_tags(body: [u8]) -> Vec<(str, str)> fails { std.Malformed } {
     let n = bucket.read(body)?
     let out: Vec<(str, str)> = []
@@ -192,10 +169,7 @@ pub fn read_tags(body: [u8]) -> Vec<(str, str)> fails { std.Malformed } {
     out
 }
 
-// ---- Objects
-
 priv const KEPT: [str; 7] = ["content-type", "cache-control", "content-disposition", "content-language", "content-encoding", "expires", "x-amz-website-redirect-location"]
-/// Who put an imported version here. No user can have this name, because of the colon.
 pub const IMPORT: str = "s0:import"
 
 priv fn kind_in(name: str) -> Option<base.SumKind> {
@@ -203,11 +177,8 @@ priv fn kind_in(name: str) -> Option<base.SumKind> {
     listing.kind_named(t)
 }
 
-/// What the headers of a GET or HEAD say about the object.
 pub struct Told {
-    /// Without body and tags. Size and ETag are those of the whole object.
     pub obj: base.Object
-    /// The old server stores it encrypted.
     pub sealed: bool
     pub tags: u64
 }
@@ -224,7 +195,6 @@ pub fn read_object(r: base.HttpReply) -> Told fails { std.Malformed } {
     o.owner = IMPORT
     for h in r.headers {
         if !bucket.one_of(KEPT, h.0) && !h.0.starts_with("x-amz-meta-") { continue }
-        // Bytes that weren't UTF-8 arrive as this mark. Better not moved than changed.
         if h.1.contains("\u{FFFD}") { fail bad }
         o.headers.push(h.clone())
     }
@@ -234,19 +204,16 @@ pub fn read_object(r: base.HttpReply) -> Told fails { std.Malformed } {
         if !h.0.starts_with("x-amz-checksum-") || h.0 == "x-amz-checksum-type" { continue }
         let .Some(kind) = kind_in(h.0) else { continue }
         let t = h.1.clone()
-        // A checksum of part checksums ends in the number of parts.
         let dash = t.find("-") ?? t.len()
         o.sums.push(base.Sum { kind, value: std.enc.base64_decode_vec(std.bytes.of_str(t[0..dash]), .Standard)?, full: full && dash == t.len() })
     }
     Told { obj: move o, sealed: header(r, "x-amz-server-side-encryption").is_some(), tags: std.num.parse_u64(header(r, "x-amz-tagging-count") ?? "0") ?? 0 }
 }
 
-/// How many parts an ETag speaks of. 0 if it is no ETag of a multipart upload.
 pub fn parts_in(etag: str) -> u32 {
     let at = etag.find("-") ?? (return 0)
     if at != 32 { return 0 }
     let n = std.num.parse_u64(etag[(at + 1)..]) ?? (return 0)
     if n > 10000 { 0 } else { n.to_u32() }
 }
-/// Whether an ETag can be the MD5 of the data.
 pub fn is_md5(etag: str) -> bool { etag.len() == 32 && std.enc.is_lower_hex(etag) }
