@@ -16,7 +16,7 @@ fi
 
 # These parts compute a lot, so their tests run optimized. The groups run side by side, each with its own store,
 # because a store runs one test command at a time. They should take about equally long.
-groups="disk|restore repair gc raft|sim replicate control wal|blob s3 meta place migrate table coding notify wire"
+groups="disk repair gc|restore raft|sim replicate control wal|blob s3 meta place migrate table coding notify wire"
 store=
 find_store() { # the store of one part, or nothing for a part that runs in the main store
     store=$(echo "$groups" | tr '|' '\n' | grep -nw -- "$1" | cut -d: -f1)
