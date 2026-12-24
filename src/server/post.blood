@@ -9,14 +9,14 @@ priv struct Unsaved { want: Option<(str, Saved)>, given: u64, done: u64, error: 
 priv const STUCK_US: u64 = 5_000_000
 priv const PROBE_US: u64 = 10_000_000
 
-pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, crowd: std.sync.Mutex<Vec<u64>>, states: std.sync.Mutex<Vec<Unsaved>>, pub seats: Seats }
+pub linear struct Post { pub calls: Calls, boxes: Vec<Letterbox>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, sure: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, crowd: std.sync.Mutex<Vec<u64>>, states: std.sync.Mutex<Vec<Unsaved>>, pub seats: Seats }
 
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<Letterbox>()
     for _ in 0..wakers.len() { boxes.push_linear(Letterbox.new()) }
     let gates = seats.gates
     let states: Vec<Unsaved> = [Unsaved { want: .None, given: 0, done: 0, error: .None, busy: 0, probed: 0, probe: false } for _ in seats.disks]
-    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), crowd: std.sync.Mutex.new<Vec<u64>>(Vec.filled(gates, 0)), states: std.sync.Mutex.new<Vec<Unsaved>>(move states), seats: move seats }
+    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), sure: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), crowd: std.sync.Mutex.new<Vec<u64>>(Vec.filled(gates, 0)), states: std.sync.Mutex.new<Vec<Unsaved>>(move states), seats: move seats }
 }
 
 priv fn Letterbox.new() -> Letterbox { Letterbox { mail: std.sync.Mutex.new<Vec<base.Mail>>([]), callers: std.sync.Mutex.new<Vec<i32>>([]), full: std.sync.Atomic.new(false), asleep: std.sync.Atomic.new(false) } }
@@ -151,6 +151,8 @@ pub fn Post.open_doors(p: Post) {
     p.ready.store(true, .Release)
     for i in 0..p.seats.gates { p.wakers[i].wake() }
 }
+pub fn Post.let_clients_in(p: Post) { p.sure.store(true, .Release) }
+pub fn Post.is_sure(p: Post) -> bool { p.sure.load(.Acquire) }
 pub fn Post.is_open(p: Post) -> bool { p.ready.load(.Acquire) }
 
 pub fn Post.stop_for_good(p: Post) {
@@ -177,7 +179,7 @@ pub fn Post.refuse(p: Post) {
 pub fn Post.has_refused(p: Post) -> bool { p.refused.load(.Acquire) }
 
 pub fn Post.close(move p: Post) needs { std.sys.Net } {
-    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, names, ips, crowd, states, .. } = move p
+    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, sure, names, ips, crowd, states, .. } = move p
     let _ = std.sync.Mutex.into_inner(move states)
     Calls.close(move calls)
     let _ = std.sync.Atomic.into_inner(move stop)
@@ -187,6 +189,7 @@ pub fn Post.close(move p: Post) needs { std.sys.Net } {
     let _ = std.sync.Atomic.into_inner(move refused)
     let _ = std.sync.Atomic.into_inner(move again)
     let _ = std.sync.Atomic.into_inner(move ready)
+    let _ = std.sync.Atomic.into_inner(move sure)
     let _ = std.sync.Mutex.into_inner(move names)
     let _ = std.sync.Mutex.into_inner(move ips)
     let _ = std.sync.Mutex.into_inner(move crowd)

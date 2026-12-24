@@ -47,6 +47,9 @@ pub struct Plan {
     pub brisk: bool = false
     /// One entry in each message between voters.
     pub tight: bool = false
+    /// Mail between machines goes over the real links.
+    pub wired: bool = false
+    pub cable: wire.Flaw = .None
     pub sealed: bool = false
     pub aging: bool = false
     pub hasty: lifecycle.Flaw = lifecycle.Flaw.None
@@ -66,6 +69,8 @@ priv enum Event {
     /// Also takes the mail that waits.
     Tick { node: u32, life: u64, seat: u64 }
     Seat { node: u32, life: u64, seat: u64 }
+    Links { node: u32, life: u64, tick: bool }
+    Post { node: u32, life: u64, m: base.Mail }
     Client { i: u64 }
     Start { node: u32 }
     Fault
@@ -99,12 +104,12 @@ priv struct Net { lose: u64, repeat: u64, late: u64, slow: u64, cut: Vec<(u32, u
 @derive(Copy, Show)
 pub struct Counts {
     pub leaders: u64 = 0, pub crashes: u64 = 0, pub midway: u64 = 0, pub ok: u64 = 0, pub unknown: u64 = 0, pub reads: u64 = 0, 
-    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub away: u64 = 0, pub ruins: u64 = 0, pub bared: u64 = 0, pub mutes: u64 = 0, pub saves: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0, pub parts: u64 = 0, pub aged: u64 = 0, pub refused: u64 = 0, pub plays: u64 = 0, pub keys: u64 = 0,
+    pub doubts: u64 = 0, pub lies: u64 = 0, pub entries: u64 = 0, pub mails: u64 = 0, pub retries: u64 = 0, pub lists: u64 = 0, pub rot: u64 = 0, pub locks: u64 = 0, pub dead: u64 = 0, pub joins: u64 = 0, pub swaps: u64 = 0, pub away: u64 = 0, pub ruins: u64 = 0, pub bared: u64 = 0, pub mutes: u64 = 0, pub saves: u64 = 0, pub leaves: u64 = 0, pub deaths: u64 = 0, pub parts: u64 = 0, pub aged: u64 = 0, pub refused: u64 = 0, pub plays: u64 = 0, pub notes: u64 = 0, pub keys: u64 = 0,
 }
 
 pub fn Counts.plus(a: Counts, b: Counts) -> Counts {
     Counts {
-        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, away: a.away + b.away, ruins: a.ruins + b.ruins, bared: a.bared + b.bared, mutes: a.mutes + b.mutes, saves: a.saves + b.saves, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths, parts: a.parts + b.parts, aged: a.aged + b.aged, refused: a.refused + b.refused, plays: a.plays + b.plays, keys: a.keys + b.keys,
+        leaders: a.leaders + b.leaders, swaps: a.swaps + b.swaps, away: a.away + b.away, ruins: a.ruins + b.ruins, bared: a.bared + b.bared, mutes: a.mutes + b.mutes, saves: a.saves + b.saves, crashes: a.crashes + b.crashes, midway: a.midway + b.midway, ok: a.ok + b.ok, unknown: a.unknown + b.unknown, reads: a.reads + b.reads, doubts: a.doubts + b.doubts, lies: a.lies + b.lies, entries: a.entries + b.entries, mails: a.mails + b.mails, retries: a.retries + b.retries, lists: a.lists + b.lists, rot: a.rot + b.rot, locks: a.locks + b.locks, dead: a.dead + b.dead, joins: a.joins + b.joins, leaves: a.leaves + b.leaves, deaths: a.deaths + b.deaths, parts: a.parts + b.parts, aged: a.aged + b.aged, refused: a.refused + b.refused, plays: a.plays + b.plays, notes: a.notes + b.notes, keys: a.keys + b.keys,
     }
 }
 
@@ -209,13 +214,13 @@ priv fn grown(w: World) -> bool {
     up.to_u64() + out >= w.machines.len() && c.jobs.is_empty() && !c.groups.is_empty() && c.voters.len() == place.voters_of(c.promise).to_u64() && c.promise >= place.plan_with(c, place.Options { per_disk: 8, ..place.OPTIONS }).promise
 }
 
-priv fn start(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn start(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     let i = n.to_u64()
     if w.machines[i].up() || w.machines[i].lost { return }
     wake_up(mut w, n, .None, mut cells, mut t)
 }
 
-priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     let i = n.to_u64()
     Rack.turn(i)
     let b = Boot { node: n, disks: w.plan.disks, expect: w.expect.clone(), secret: w.machines[i].secret.clone(), seed: t.pick(1 << 40), docs: w.docs.clone(), flaw: w.plan.flaw, brisk: w.plan.brisk, tight: w.plan.tight, ring: w.rings[w.want].clone(), aging: w.plan.aging, hasty: w.plan.hasty }
@@ -229,11 +234,12 @@ priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Ve
         std.os.Errno { .. } => { why = "no random numbers"; .None }
     }
     match move got {
-        .Some(.Member { p, dirs, disks, state: has }) => {
+        .Some(.Member { p, dirs, disks, state: has, seed }) => {
             if p.doubt { w.count.doubts += 1 }
             talk(w, "start $n doubt ${p.doubt} last ${p.last}")
             w.judge.started(i)
             w.machines[i].asker = []
+            if w.plan.wired { plug(mut w, n, move seed, has, mut t) }
             w.machines[i].parts = [move p]
             w.machines[i].dirs = move dirs
             w.machines[i].disks = move disks
@@ -241,9 +247,10 @@ priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Ve
             w.machines[i].sit()
             for seat in 0..=GATES { at(mut w, t.pick(10000), .Tick { node: n, life: w.machines[i].life, seat }) }
         }
-        .Some(.Asks { c }) => {
+        .Some(.Asks { c, seed }) => {
             talk(w, "$n asks to join")
             w.machines[i].asker = [move c]
+            if w.plan.wired { plug(mut w, n, move seed, base.Cluster.empty(), mut t) }
             at(mut w, t.pick(10000), .Tick { node: n, life: w.machines[i].life, seat: GATES })
         }
         .None => {
@@ -257,14 +264,26 @@ priv fn wake_up(mut w: World, n: u32, state: Option<base.Cluster>, mut cells: Ve
     if Rack.is_cut() { w.count.midway += 1; stop(mut w, n, mut cells, mut t); at(mut w, 200_000, .Start { node: n }) }
 }
 
-priv fn stop(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+priv fn plug(mut w: World, n: u32, move seed: Vec<u8>, state: base.Cluster, mut t: std.Tape) needs { Cables } {
+    let i = n.to_u64()
+    w.machines[i].post = []
+    w.machines[i].posting = false
+    let door = w.machines[i].door.clone()
+    if w.machines[i].asker.is_empty() { door.hosts = []; door.keys = [] }
+    if !Cables.plug(n, seed, door, state, clock(w, w.machines[i]), w.plan.cable) { w.wrong("machine $n can't listen") }
+    at(mut w, t.pick(10_000), .Links { node: n, life: w.machines[i].life, tick: true })
+}
+
+priv fn stop(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     talk(w, "stop $n")
     Rack.turn(n.to_u64())
+    if w.plan.wired { Cables.silence(n) }
     halt(mut w, n, mut cells, mut t)
     Rack.crash(t.pick(1 << 40))
 }
-priv fn halt(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { std.sys.Fs } {
+priv fn halt(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Cables, std.sys.Fs } {
     let i = n.to_u64()
+    if w.plan.wired { Cables.unplug(n) }
     w.machines[i].parts = []
     w.machines[i].asker = []
     w.machines[i].life += 1
@@ -280,7 +299,7 @@ priv fn halt(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) n
     for id in w.desk.lost_gate(n) { at(mut w, 1000 + t.pick(100_000), .Cutoff { id }) }
 }
 
-priv fn come_in(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn come_in(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     let i = n.to_u64()
     if w.machines[i].asker.is_empty() { return }
     let .Some(node) = w.machines[i].asker[0].take_joined() else { return }
@@ -293,13 +312,14 @@ priv fn come_in(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape
 
 /// What the store does after each round of mail, in the same order as `server.run_store`: nobody is told anything before
 /// the state is saved.
-priv fn end_round(mut w: World, n: u32, move away: Vec<base.Mail>, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+priv fn end_round(mut w: World, n: u32, move away: Vec<base.Mail>, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     let i = n.to_u64()
     if server.Crew.news(mut w.machines[i].parts[0].store) is .Some(s) {
         w.machines[i].state = s.state.clone()
         for d in w.machines[i].dirs { let _ = try server.put_state(d, s) }
         if Rack.is_cut() { w.count.midway += 1; stop(mut w, n, mut cells, mut t); at(mut w, 1000 + t.pick(3_000_000), .Start { node: n }); return }
         server.Crew.kept(mut w.machines[i].parts[0].store)
+        if w.plan.wired { post(mut w, n, base.Mail { from: base.at(n, .Control), to: base.at(n, .Control), id: 0, class: .Read, msg: .State { s: s.state.clone() } }, mut t) }
     }
     let over = server.Crew.over(w.machines[i].parts[0].store)
     deliver(mut w, n, move away, mut t)
@@ -357,7 +377,7 @@ priv fn tell(w: World, m: base.Mail) {
 }
 
 /// One round of a thread.
-priv fn use_seat(mut w: World, n: u32, seat: u64, tick: bool, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+priv fn use_seat(mut w: World, n: u32, seat: u64, tick: bool, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     let i = n.to_u64()
     if w.machines[i].parts.is_empty() { return }
     Rack.turn(i)
@@ -455,6 +475,7 @@ priv fn settle(mut w: World, i: u64, seat: u64, now: base.Now, move todo: Vec<ba
             if seat == GATES { mm = own(mut w, move mm) }
             if seat == GATES && mm.to.role == base.Role.Meta { watch(mut w, i, mm) }
             let o = base.Out.new(mm.to)
+            if seat < GATES { w.machines[i].parts[0].gates[seat].held = !server.Crew.sure(w.machines[i].parts[0].store) }
             if seat == GATES { server.Crew.hand(mut w.machines[i].parts[0].store, now, move mm, mut o) } else { server.Crew.hand(mut w.machines[i].parts[0].gates[seat], now, move mm, mut o) }
             list.append_move(move o.mail)
         }
@@ -524,7 +545,10 @@ priv fn watch(mut w: World, i: u64, m: base.Mail) {
 }
 
 priv fn send(mut w: World, from: u32, move m: base.Mail, mut t: std.Tape) {
+    // The best moment for a machine to lose its power: the cluster has let it in, and it doesn't know yet.
+    if w.plan.faults && !w.desk.stop && (m.msg is .Control { m: .Joined { node, .. } }) && node.to_u64() < w.machines.len() && t.pick(8) == 0 { at(mut w, 0, .Blink { node }) }
     let to = m.to.node
+    if w.plan.wired && (to >= wire.GUEST || !w.machines[from.to_u64()].asker.is_empty()) { post(mut w, from, move m, mut t); return }
     if to == base.NO_NODE {
         let doors: Vec<u32> = []
         for x in w.machines { if !x.parts.is_empty() && x.node != from { doors.push(x.node) } }
@@ -534,9 +558,10 @@ priv fn send(mut w: World, from: u32, move m: base.Mail, mut t: std.Tape) {
         m.to.node = to
     } else if to >= wire.GUEST { to -= wire.GUEST }
     if to.to_u64() >= w.machines.len() || to == from { return }
-    for c in w.net.cut { if c.0 == from && c.1 == to { return } }
+    if !w.plan.wired { for c in w.net.cut { if c.0 == from && c.1 == to { return } } }
     let more: u64 = 0
     if w.play != .None && m.msg is .Raft { m: r } { match act(mut w, from, to, r, mut t) { .Some((other, us)) => { m.msg = .Raft { m: move other }; more = us }, .None => return } }
+    if w.plan.wired { if more > 0 { at(mut w, more, .Post { node: from, life: w.machines[from.to_u64()].life, m: move m }) } else { post(mut w, from, move m, mut t) }; return }
     if w.net.lose > 0 && t.pick(w.net.lose) == 0 { return }
     let copies: u64 = if w.net.repeat > 0 && t.pick(w.net.repeat) == 0 { 2 } else { 1 }
     for _ in 0..copies {
@@ -544,6 +569,26 @@ priv fn send(mut w: World, from: u32, move m: base.Mail, mut t: std.Tape) {
         if w.net.late > 0 && t.pick(w.net.late) == 0 { us += t.pick(3_000_000) }
         at(mut w, us, .Mail { to, m: m.clone() })
     }
+}
+
+priv fn post(mut w: World, n: u32, move m: base.Mail, mut t: std.Tape) { let i = n.to_u64(); w.machines[i].post.push(move m); ring(mut w, i, 1 + t.pick(20)) }
+priv fn ring(mut w: World, i: u64, us: u64) {
+    if w.machines[i].posting || !w.machines[i].up() { return }
+    w.machines[i].posting = true
+    at(mut w, us, .Links { node: w.machines[i].node, life: w.machines[i].life, tick: false })
+}
+
+priv fn use_links(mut w: World, n: u32, tick: bool, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
+    let i = n.to_u64()
+    Rack.turn(i)
+    if !tick { w.machines[i].posting = false }
+    let asks = !w.machines[i].asker.is_empty()
+    let h = Cables.round(if asks { base.NO_NODE } else { n }, n, clock(w, w.machines[i]), std.mem.take(mut w.machines[i].post), w.net.cut, tick)
+    for x in h.notes { talk(w, "$n links: $x"); w.count.notes += 1 }
+    if h.busy { for k in 0..w.machines.len() { if k != i { ring(mut w, k, 50 + t.pick(200 * w.net.slow)) } } }
+    if !asks { deliver(mut w, n, move h.mail, mut t); return }
+    for m in move h.mail { if !w.machines[i].asker.is_empty() && m.to.role == .Control { ask(mut w, n, .Some(move m), mut t) } }
+    come_in(mut w, n, mut cells, mut t)
 }
 
 priv fn part(mut w: World, a: u32, b: u32) { w.net.cut.push((a, b)); w.net.cut.push((b, a)) }
@@ -621,13 +666,13 @@ priv fn log_dir(w: World, n: u32) -> str {
     "/d0"
 }
 
-pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
+pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     let .Some(due) = w.queue.pop() else { return false }
     let .Some(e) = w.events.remove(std.u64.MAX - due.seq) else { return true }
     w.now = std.num.max(w.now, std.u64.MAX - due.at)
     let who: Option<(u32, u64)> = match e {
         .Mail { to, .. } => .Some((to, w.machines[to.to_u64()].life)),
-        .Tick { node, life, .. } | .Seat { node, life, .. } => .Some((node, life)),
+        .Tick { node, life, .. } | .Seat { node, life, .. } | .Links { node, life, .. } | .Post { node, life, .. } => .Some((node, life)),
         _ => .None,
     }
     if who is .Some((n, life)) {
@@ -647,6 +692,8 @@ pub fn World.step(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> b
         }
         .Seat { node, seat, .. } => use_seat(mut w, node, seat, false, mut cells, mut t),
         .Start { node } => start(mut w, node, mut cells, mut t),
+        .Links { node, life, tick } => { if tick { at(mut w, 10_000, .Links { node, life, tick }) }; use_links(mut w, node, tick, mut cells, mut t) }
+        .Post { node, m, .. } => post(mut w, node, move m, mut t),
         .Client { i } => {
             at(mut w, 1000 + t.pick(if w.calm && !w.idle { w.plan.pace } else { 300_000 }), .Client { i })
             let up: Vec<u32> = []
@@ -687,7 +734,7 @@ priv fn ask(mut w: World, n: u32, m: Option<base.Mail>, mut t: std.Tape) {
     for x in out.mail { send(mut w, n, x.clone(), mut t) }
 }
 
-priv fn client(mut w: World, i: u64, gate: u32, mut t: std.Tape) needs { std.sys.Fs, Rack } {
+priv fn client(mut w: World, i: u64, gate: u32, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     let mail = w.desk.next(i, gate, w.now, mut t)
     deliver(mut w, gate, move mail, mut t)
 }
@@ -698,7 +745,7 @@ priv fn members(w: World) -> Vec<u32> {
     [n.id for n in c.nodes if n.id.to_u64() < w.machines.len() && !w.machines[n.id.to_u64()].lost]
 }
 
-priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     let .Some(what) = chore_of(w) else { return }
     let c = w.state()
     let said = std.mem.replace(mut w.said, .None)
@@ -711,6 +758,7 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
                     let n = w.machines.len().to_u32()
                     let m = Machine.new(n, w.plan.disks, 0 - t.pick(2000).to_i64())
                     m.secret = ticket.secret.clone()
+                    m.door = wire.Door { hosts: ticket.hosts.clone(), keys: ticket.keys.clone(), secret: [] }
                     w.machines.push(move m)
                     w.about = .Some(n)
                     talk(w, "machine $n is bought")
@@ -827,7 +875,7 @@ priv fn operate(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs 
 }
 
 /// New keys, one machine after the other, each with a restart.
-priv fn change_keys(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs } {
+priv fn change_keys(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     if w.rings.len() == 1 || t.pick(3) > 0 { return }
     for m in w.machines { if !m.up() && !m.lost { return } }
     for i in 0..w.machines.len() {
@@ -854,17 +902,17 @@ priv fn right(w: World, c: base.Cluster, mut t: std.Tape) -> u32 {
     good[t.pick(good.len())]
 }
 
-priv fn command(mut w: World, name: str, move args: Vec<(str, str)>, mut t: std.Tape) needs { std.sys.Fs, Rack } {
+priv fn command(mut w: World, name: str, move args: Vec<(str, str)>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     if w.judge.leader() is .Some(l) { order(mut w, l.to_u32(), name, move args, mut t) }
 }
-priv fn order(mut w: World, n: u32, name: str, move args: Vec<(str, str)>, mut t: std.Tape) needs { std.sys.Fs, Rack } {
+priv fn order(mut w: World, n: u32, name: str, move args: Vec<(str, str)>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs } {
     let l = n.to_u64()
     if w.machines[l].parts.is_empty() || w.machines[l].frozen > w.now { return }
     talk(w, "operator says $name $args")
     deliver(mut w, n, [base.Mail { from: base.at(n, .Client), to: base.at(n, .Control), id: 1, class: .Read, msg: .AdminReq { r: base.AdminReq { name: name.clone(), args: move args, who: "root" } } }], mut t)
 }
 
-priv fn fault(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn fault(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     if w.play != .None { return }
     let n = t.pick(w.machines.len()).to_u32()
     if t.pick(if w.plan.only.is_some() { 5 } else { 2 }) < (if w.plan.only.is_some() { 4u64 } else { 1 }) && w.judge.leader() is .Some(l) { n = l.to_u32() }
@@ -888,7 +936,9 @@ priv fn fault(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { 
         5 => { for _ in 0..3 { at(mut w, t.pick(3_000_000), .Visit { node: n }) }; w.net.cut = []; for m in w.machines { if m.node != n { w.net.cut.push((n, m.node)); w.net.cut.push((m.node, n)) } } }
         6 => { let o = t.pick(w.machines.len()).to_u32(); w.net.cut.push((n, o)); if t.pick(2) == 0 { w.net.cut.push((o, n)) } }
         7 | 8 => { w.net.cut = [] }
-        9 => { w.net = Net { lose: [0u64, 100, 20, 5][t.pick(4)], repeat: [0u64, 50, 10][t.pick(3)], late: [0u64, 100, 20][t.pick(3)], slow: [1u64, 5, 50][t.pick(3)], cut: std.mem.take(mut w.net.cut) } }
+        9 => { w.net = Net { lose: [0u64, 100, 20, 5][t.pick(4)], repeat: [0u64, 50, 10][t.pick(3)], late: [0u64, 100, 20][t.pick(3)], slow: [1u64, 5, 50][t.pick(3)], cut: std.mem.take(mut w.net.cut) }
+            if w.plan.wired { Cables.rough(std.sim.NetFaults { short_io: t.pick(2) == 0, eagain_one_in: [0u64, 5][t.pick(2)], reset_one_in: [0u64, 5000, 500][t.pick(3)] }) }
+        }
         // Only one clock is ever ahead: locks rely on one right clock in every majority.
         10 => {
             let ms = t.pick(if w.plan.aging { 2000 } else { 100_000 }).to_i64()
@@ -929,10 +979,11 @@ priv fn illness(mut w: World, n: u32, mut cells: Vec<disk.Cell>, mut t: std.Tape
     talk(w, "ill $n $under")
 }
 
-priv fn heal(mut w: World) needs { Rack } {
+priv fn heal(mut w: World) needs { Rack, Cables } {
     w.calm = true
     w.play = .None
     w.net = Net { lose: 0, repeat: 0, late: 0, slow: 1, cut: [] }
+    Cables.rough(std.sim.NetFaults.none())
     for i in 0..w.machines.len() {
         w.machines[i].frozen = 0
         Rack.turn(i)
@@ -942,7 +993,7 @@ priv fn heal(mut w: World) needs { Rack } {
     }
 }
 
-priv fn go(mut w: World, ms: u64, mut cells: Vec<disk.Cell>, mut t: std.Tape, done: |World| -> bool) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn go(mut w: World, ms: u64, mut cells: Vec<disk.Cell>, mut t: std.Tape, done: |World| -> bool) -> bool needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     let end = w.now + ms * 1000
     while w.now < end && w.bad.is_empty() {
         if done(w) { return true }
@@ -952,11 +1003,12 @@ priv fn go(mut w: World, ms: u64, mut cells: Vec<disk.Cell>, mut t: std.Tape, do
     done(w)
 }
 
-pub fn run(plan: Plan, seed: u64) -> World needs { Rack, std.sys.Fs, std.sys.Random } {
+pub fn run(plan: Plan, seed: u64) -> World needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     let t = std.tape.fresh(seed)
     let w = World.new(plan, mut t)
     Rack.reset((plan.machines + SPARE).to_u64(), seed)
     Rack.sloppy(plan.bug == .Sloppy)
+    Cables.reset(seed)
     let cells: Vec<disk.Cell> = Vec.new_linear()
     story(mut w, mut cells, mut t)
     if !w.bad.is_empty() && plan.talk {
@@ -993,7 +1045,7 @@ priv fn writable(w: World, gone: Vec<u32>) -> bool {
     false
 }
 
-priv fn settle_down(mut w: World, chores: bool, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn settle_down(mut w: World, chores: bool, mut cells: Vec<disk.Cell>, mut t: std.Tape) -> bool needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     w.idle = true
     defer w.idle = false
     for _ in 0..600 {
@@ -1004,9 +1056,11 @@ priv fn settle_down(mut w: World, chores: bool, mut cells: Vec<disk.Cell>, mut t
     false
 }
 
-priv fn story(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, std.sys.Fs, std.sys.Random } {
+priv fn story(mut w: World, mut cells: Vec<disk.Cell>, mut t: std.Tape) needs { Rack, Cables, std.sys.Fs, std.sys.Random } {
     for n in 0..w.plan.machines { at(mut w, t.pick(20_000), .Start { node: n }) }
     for i in 0..w.plan.clients { at(mut w, 100_000, .Client { i }) }
+    // Also while the cluster is founded.
+    if w.plan.faults && w.plan.machines > 1 && t.pick(3) == 0 { for _ in 0..2 { at(mut w, t.pick(1_500_000), .Blink { node: t.pick(w.plan.machines.to_u64()).to_u32() }) } }
     if !go(mut w, 60_000, mut cells, mut t, { w => w.desk.ready() }) { w.wrong("the cluster doesn't get going"); return }
     // A disk that hangs so early may hold the only copy of something. Then the promise waits until it is swapped or works again.
     if (w.plan.only.is_some() || t.pick(2) == 0) && !settle_down(mut w, false, mut cells, mut t) && w.plan.stuck.is_none() { w.wrong("the cluster never gets to its full size"); return }
