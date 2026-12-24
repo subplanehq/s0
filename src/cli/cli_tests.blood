@@ -1,0 +1,244 @@
+namespace cli
+
+const ACCESS: str = "root-access"
+const SECRET: str = "very-secret-value"
+
+priv fn signed_by_root(c: base.HttpCall, wall_ms: u64) -> bool {
+    let docs: Vec<base.Doc> = []
+    for x in auth.first_docs(ACCESS, SECRET, b"0123456789abcdef0123456789abcdef").ok() ?? [] {
+        if x is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), body: body.clone(), ver: 1 }) }
+    }
+    match auth.authenticate_body(auth.Directory.load(move docs, 1), c.head, c.body, base.Now { mono: 0, wall: wall_ms }) { .Ok(who) => who.root, .Err(_) => false }
+}
+
+/// What the fake server will say.
+priv shareable service Script { fn will_say(status: u32, body: str); }
+
+priv struct Say { status: u32, body: str }
+priv fn nothing_yet() -> Say { Say { status: 0, body: "" } }
+
+/// Checks the signature as the gateway does. With status 0 it repeats what it was asked.
+priv layer Outbound.Server(): base.Outbound, Script needs { std.sys.Clock } {
+    let next: std.sync.Shared<std.sync.Mutex<Say>> = std.sync.Shared.new_mutex<Say>(nothing_yet())
+    fn will_say(status: u32, body: str) { std.sync.Shared.with_mutex(next, { mut x => x.status = status; x.body = body.clone() }) }
+    fn call(c: base.HttpCall) -> base.HttpReply {
+        let (status, body) = std.sync.Shared.with_mutex(next, { mut x => (x.status, x.body.clone()) })
+        reply_to(c, status, body, wall())
+    }
+}
+priv fn reply_to(c: base.HttpCall, status: u32, body: str, wall_ms: u64) -> base.HttpReply {
+    if c.head.method == "GET" { return base.HttpReply { status, headers: [], body: std.bytes.of_str(c.url) } }
+    if !signed_by_root(c, wall_ms) { return base.HttpReply { status: 403, headers: [], body: std.bytes.of_str("<Error><Code>SignatureDoesNotMatch</Code></Error>") } }
+    let said = if status == 0 { std.json.encode(Echo { note: "${c.url} ${std.text.from_utf8_lossy(c.body)}" }) } else { body.clone() }
+    base.HttpReply { status: if status == 0 { 200 } else { status }, headers: [], body: std.bytes.of_str(said) }
+}
+@derive(std.Json)
+priv struct Echo { note: str }
+
+/// Runs a command as root, and gives its exit status, output and error output.
+priv fn try_out(line: str, status: u32, body: str) -> (u8, str, str) needs { base.Outbound, Script, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Env.TestControl } fails { std.Malformed } {
+    for (k, v) in [("S0_ACCESS_KEY", ACCESS), ("S0_SECRET_KEY", SECRET), ("S0_FROM_ACCESS_KEY", "old"), ("S0_FROM_SECRET_KEY", "old-secret")] { std.sys.Env.Test.set(k, v) }
+    Script.will_say(status, body)
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let args: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { args.push(w.clone()) } }
+    let e = run_command(args)
+    (e, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "every command reaches the server under its name, signed, with its arguments" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        let all: [(str, str, str); 34] = [
+            ("status", "status", "{}"),
+            ("token create", "token.create", "{}"),
+            ("token create --count 2", "token.create", "{\"count\":\"2\"}"),
+            ("token list", "token.list", "{}"),
+            ("token drop ab12", "token.drop", "{\"token\":\"ab12\"}"),
+            ("machine list", "machine.list", "{}"),
+            ("machine remove m4", "machine.remove", "{\"machine\":\"m4\"}"),
+            ("machine remove m4 --dry-run", "machine.remove", "{\"machine\":\"m4\",\"dry-run\":\"true\"}"),
+            ("machine remove --dead m4 --yes", "machine.remove", "{\"machine\":\"m4\",\"dead\":\"true\"}"),
+            ("machine replace m2 --with m5", "machine.replace", "{\"machine\":\"m2\",\"with\":\"m5\"}"),
+            ("machine stop m1", "machine.stop", "{\"machine\":\"m1\"}"),
+            ("disk list", "disk.list", "{}"),
+            ("disk replace m1:/mnt/disk1", "disk.replace", "{\"disk\":\"m1:/mnt/disk1\"}"),
+            ("disk wipe 3 --yes", "disk.wipe", "{\"disk\":\"3\"}"),
+            ("rebalance pause", "rebalance.pause", "{}"),
+            ("rebalance resume", "rebalance.resume", "{}"),
+            ("rebalance --limit=1.5GB", "rebalance.limit", "{\"limit\":\"1500000000\"}"),
+            ("scrub start", "scrub.start", "{}"),
+            ("upgrade check 1.5", "upgrade.check", "{\"release\":\"1.5\"}"),
+            ("upgrade status", "upgrade.status", "{}"),
+            ("upgrade hold", "upgrade.hold", "{}"),
+            ("upgrade hold --off", "upgrade.hold", "{\"off\":\"true\"}"),
+            ("restore --dry-run", "restore.check", "{}"),
+            ("restore --yes", "restore.start", "{}"),
+            ("job list", "job.list", "{}"),
+            ("job cancel 7", "job.cancel", "{\"job\":\"7\"}"),
+            ("config get", "config.get", "{}"),
+            ("config set promise 2", "config.set", "{\"name\":\"promise\",\"value\":\"2\"}"),
+            ("migrate check --from http://old:9000", "migrate.check", "{\"from\":\"http://old:9000\",\"access-key\":\"old\",\"secret-key\":\"old-secret\"}"),
+            ("migrate start --from http://old:9000 --bucket b", "migrate.start", "{\"from\":\"http://old:9000\",\"bucket\":\"b\",\"access-key\":\"old\",\"secret-key\":\"old-secret\"}"),
+            ("migrate status", "migrate.status", "{}"),
+            ("migrate cutover --yes", "migrate.cutover", "{}"),
+            ("migrate back", "migrate.back", "{}"),
+            ("status --server https://S0.example.com:443/", "status", "{}"),
+        ]
+        let seen: Set<str> = Set.new()
+        for (line, name, body) in all {
+            let (e, out, err) = try_out(line, 0, "")?
+            assert e == DONE && err.is_empty()
+            let host = if line.contains("https") { "https://s0.example.com" } else { "http://127.0.0.1:9000" }
+            assert out.contains("$host/s0/admin/v1/$name $body.")
+            assert !out.contains(SECRET)
+            let _ = seen.insert(name.clone())
+        }
+        // Nothing in the table was forgotten here. `restore.check` is the trial run of another.
+        for s in specs() { assert seen.contains(s.name) }
+    }
+}
+
+test "what can't be undone is only tried out until --yes is there" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        for line in ["disk wipe 3", "machine remove m4 --dead", "migrate cutover"] {
+            let (e, out, _) = try_out(line, 0, "")?
+            assert e == DONE && out.contains("\"dry-run\":\"true\"") && out.contains("--yes")
+        }
+        let (_, out, _) = try_out("restore", 0, "")?
+        assert out.contains("restore.check") && !out.contains("restore.start")
+    }
+}
+
+test "wrong usage is told before anything is sent" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        for line in ["", "nonsense", "machine", "machine remove", "machine remove a b", "machine replace m2", "status --dry-run", "status --yes", "status --json --json", "machine list --dead", "rebalance",
+            "rebalance --limit 30%", "rebalance --limit 1.55GB", "rebalance --limit 99999999999999GB", "token create --count", "token create --count --json", "status --json=1", "-x", "status --server ftp://x", "status --server http://u:p@h/", "status --server http://", "status --server http://127.0.0.1:9000/path"] {
+            let (e, out, err) = try_out(line, 0, "")?
+            assert e == MISUSED && !out.contains("/s0/admin") && (line.is_empty() || err.starts_with("s0: "))
+        }
+    }
+}
+
+test "keys don't go to another machine's plain address, unless the operator allows it" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        for h in ["10.0.0.5:9000", "s0.lan", "localhost.evil.com", "127.0.0.1.evil.com", "127.0.0.999", "[::2]:9000"] {
+            assert try_out("status --server http://$h", 0, "")?.0 == MISUSED
+            assert try_out("status --server http://$h --plain-http", 0, "")?.0 == DONE || h == "127.0.0.999"
+        }
+        for h in ["localhost", "127.8.0.1:9000", "[::1]:9000"] { assert try_out("status --server http://$h", 0, "")?.0 == DONE }
+    }
+}
+
+test "both halves of a key come from one place" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        assert run_command(["status"]) == MISUSED
+        std.sys.Env.Test.set("S0_ACCESS_KEY", ACCESS)
+        std.sys.Env.Test.set("MINIO_ROOT_PASSWORD", SECRET)
+        assert run_command(["status"]) == MISUSED
+        std.sys.Env.Test.unset("S0_ACCESS_KEY")
+        std.sys.Env.Test.set("MINIO_ROOT_USER", ACCESS)
+        assert run_command(["status"]) == DONE
+        std.sys.Env.Test.set("S0_ACCESS_KEY", ACCESS)
+        std.sys.Env.Test.set("S0_SECRET_KEY", "wrong-secret")
+        assert run_command(["status"]) == FAILED
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("the secret is wrong") && !err.contains(SECRET) && !err.contains("wrong-secret")
+    }
+}
+
+test "a refusal shows the reason, and a lost answer isn't called a failure" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        let (e, out, err) = try_out("machine remove m4", 409, "{\"error\":\"m4 is\\u001b[2J the only machine\"}")?
+        assert e == FAILED && out.is_empty() && err == "s0: m4 is?[2J the only machine\n"
+        let (_, _, xml) = try_out("machine remove m4", 403, "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>")?
+        assert xml.contains("s0:machine.remove")
+        let (_, _, busy) = try_out("machine remove m4", 503, "<Error><Code>ServiceUnavailable</Code><Message>x</Message></Error>")?
+        assert busy.contains("may still have been carried out")
+        assert !try_out("machine list", 503, "<Error><Code>ServiceUnavailable</Code></Error>")?.2.contains("may still")
+        assert try_out("machine list", 200, "<html>")?.0 == FAILED && try_out("machine list", 502, "")?.2.contains("502")
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, fake.Outbound.Down } {
+            std.sys.Env.Test.set("S0_ACCESS_KEY", ACCESS)
+            std.sys.Env.Test.set("S0_SECRET_KEY", SECRET)
+            assert run_command(["machine", "remove", "m4"]) == FAILED
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("may still have been carried out")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_command(["machine", "remove", "m4", "--dry-run"]) == FAILED
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("may still")
+        }
+    }
+}
+
+const STATUS: str = "{\"health\":\"trouble\",\"line\":\"Something needs you, see below\",\"todo\":[\"m2 is down\"],\"machines\":4,\"up\":3,\"voters\":3,\"promise\":1,\"code\":\"4+4\",\"used_bytes\":1649267441664,\"size_bytes\":4398046511104,\"usable_bytes\":2199023255552,\"groups\":64,\"groups_moving\":3,\"can_heal\":false,\"version\":9,\"leader\":\"m1\"}"
+
+test "status leads with health and what to do, and its exit status tells scripts" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        let (e, out, _) = try_out("status", 200, STATUS)?
+        assert e == TROUBLE && out.starts_with("TROUBLE: Something needs you, see below\n  - m2 is down\n\nmachines    3 of 4 up")
+        assert out.contains("1.5 TiB of 4.0 TiB") && out.contains("3 of 64 groups")
+        let (j, raw, _) = try_out("status --json", 200, STATUS)?
+        assert j == TROUBLE && raw == "$STATUS\n"
+        assert try_out("status", 200, STATUS.replace("trouble", "working"))?.0 == DONE
+    }
+}
+
+test "lists become columns" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        let (_, out, _) = try_out("disk list", 200, "[{\"id\":1,\"machine\":\"m1\",\"path\":\"/a\",\"size_bytes\":1024,\"slow_ms\":3},{\"id\":12,\"machine\":\"é\",\"path\":\"\",\"size_bytes\":1000,\"slow_ms\":0,\"new\":1}]")?
+        assert out == "ID  MACHINE  PATH  SIZE     SLOW\n1   m1       /a    1.0 KiB  3 ms\n12  é        -     1000 B   0 ms\n"
+        assert try_out("job list", 200, "[]")?.1 == "none\n"
+        let (_, t, _) = try_out("token list", 200, "[{\"token\":\"ab\",\"left\":1,\"until_ms\":3540000}]")?
+        assert t.contains("in 59 min")
+    }
+}
+
+test "a new token is shown with how to use it, and a forecast in words" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        let (_, out, _) = try_out("token create", 200, "{\"ok\":true,\"token\":\"s0j_abc\",\"left\":2,\"until_ms\":3600000}")?
+        assert out.starts_with("s0j_abc\n\nThis lets 2 machines join for the next 1 h 0 min.")
+        let (_, f, _) = try_out("machine remove m4", 200, "{\"ok\":true,\"dry_run\":false,\"note\":\"m4 goes\",\"move_bytes\":1073741824,\"seconds\":120,\"promise_before\":1,\"promise_during\":1,\"promise_after\":1}")?
+        assert f == "m4 goes.\nMoves about 1.0 GiB, in roughly 2 min.\nLost machines that cost no object: 1 now, 1 meanwhile, 1 afterwards.\n"
+    }
+}
+
+test "health needs no key" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
+        Script.will_say(200, "")
+        assert run_command(["health"]) == DONE && run_command(["health", "cluster", "--server=http://10.0.0.1:9000"]) == DONE && run_command(["health", "nonsense"]) == MISUSED
+        Script.will_say(503, "")
+        assert run_command(["health"]) == FAILED
+        Script.will_say(404, "")
+        assert run_command(["health"]) == FAILED
+    }
+}
+
+/// Nothing a server says may move the cursor. The planted `mistake` prints it as it came.
+priv fn tame(mistake: bool) -> verify.Proof<()> {
+    verify.check(.{ name: "tame", seed: 3, trials: 400 }) { mut t =>
+        let evil = "${t.draw<str>()}${["\u{1b}[2J", "\u{9b}31m", "\r", "\u{7f}"][t.pick(4)]}${t.draw<str>()}"
+        let b = std.bytes.Bytes.new()
+        std.json.push_str(mut b, evil)
+        let s = b.to_str() ?? "\"\""
+        let v = std.json.Value.parse("[{$s:$s,\"x\":[$s]}]") ?? std.json.Value.Null
+        let out = if mistake { evil.clone() } else { show("machine.list", v, 0) }
+        let good = true
+        for c in out.chars() { if (c < 32 && c != 10) || (c >= 127 && c < 160) { good = false } }
+        good
+    }
+}
+test "nothing a server says can move the cursor" {
+    tame(false).assert_ok()
+    verify.breaks("printed raw", tame(true), .{}).assert_caught()
+}
+
+test "any words are read or refused, never a trap" {
+    verify.check(.{ name: "words", seed: 9, trials: 2000 }) { mut t =>
+        let known = ["machine", "remove", "rebalance", "--limit", "--limit=", "--", "-", "--dead", "--yes", "1.", ".5GB", "--server", "é", "config", "set", "", "token", "create"]
+        let args: Vec<str> = []
+        for _ in 0..t.pick(6) { args.push(if t.pick(5) == 0 { t.draw<str>() } else { known[t.pick(known.len())].clone() }) }
+        let _ = (try read_order(args)).is_ok()
+        let _ = (try read_url("http://${t.draw<str>()}")).is_ok()
+        let _ = is_here(t.draw<str>())
+        true
+    }.assert_ok()
+}

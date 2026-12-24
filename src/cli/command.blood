@@ -1,0 +1,211 @@
+/// The commands of `docs/operations.md`, and what each takes. Pure.
+namespace cli
+
+/// Which jobs are only shown, not done, until the operator adds `--yes`.
+@derive(Copy, Eq)
+priv enum Grave { No, Always, IfDead }
+
+priv struct Spec {
+    /// What the operator types, and what the server calls it.
+    words: str
+    name: str
+    /// Arguments without a name, in order. All are needed.
+    takes: Vec<str> = []
+    /// `--NAME VALUE`. Those in `needs` can't be left out.
+    options: Vec<str> = []
+    needs: Vec<str> = []
+    flags: Vec<str> = []
+    /// Takes `--dry-run`.
+    changes: bool = true
+    grave: Grave = .No
+    help: str
+}
+
+priv fn specs() -> Vec<Spec> {
+    [
+        Spec { words: "status", name: "status", changes: false, help: "health in one line, and what to do about it" },
+        Spec { words: "token create", name: "token.create", options: ["count"], help: "a token that lets new machines join within an hour" },
+        Spec { words: "token list", name: "token.list", changes: false, help: "open tokens" },
+        Spec { words: "token drop", name: "token.drop", takes: ["token"], help: "make a token useless" },
+        Spec { words: "machine list", name: "machine.list", changes: false, help: "all machines" },
+        Spec { words: "machine remove", name: "machine.remove", takes: ["machine"], flags: ["dead"], grave: .IfDead, help: "move its data away, then drop it. --dead if it won't come back" },
+        Spec { words: "machine replace", name: "machine.replace", takes: ["machine"], options: ["with"], needs: ["with"], help: "let a new machine take over" },
+        Spec { words: "machine stop", name: "machine.stop", takes: ["machine"], help: "hand over and stop, for an upgrade or a repair" },
+        Spec { words: "disk list", name: "disk.list", changes: false, help: "all disks" },
+        Spec { words: "disk replace", name: "disk.replace", takes: ["disk"], help: "empty a disk that still works, to swap it" },
+        Spec { words: "disk wipe", name: "disk.wipe", takes: ["disk"], grave: .Always, help: "erase a disk that is out, and take it as a new one" },
+        Spec { words: "rebalance pause", name: "rebalance.pause", help: "move data only to repair it or to empty a machine" },
+        Spec { words: "rebalance resume", name: "rebalance.resume", help: "move data again" },
+        Spec { words: "rebalance", name: "rebalance.limit", options: ["limit"], needs: ["limit"], help: "how fast each machine may move data, such as 200MB a second" },
+        Spec { words: "scrub start", name: "scrub.start", help: "read and compare everything now" },
+        Spec { words: "upgrade check", name: "upgrade.check", takes: ["release"], changes: false, help: "whether an upgrade to this release can start" },
+        Spec { words: "upgrade status", name: "upgrade.status", changes: false, help: "releases, and until when you can go back" },
+        Spec { words: "upgrade hold", name: "upgrade.hold", flags: ["off"], help: "keep new formats off. --off lets them go on" },
+        Spec { words: "restore", name: "restore.start", grave: .Always, help: "bring the metadata back after its disks are lost" },
+        Spec { words: "job list", name: "job.list", changes: false, help: "what is going on" },
+        Spec { words: "job cancel", name: "job.cancel", takes: ["job"], help: "stop a job" },
+        Spec { words: "config get", name: "config.get", changes: false, help: "all settings of the cluster" },
+        Spec { words: "config set", name: "config.set", takes: ["name", "value"], help: "change a setting" },
+        Spec { words: "migrate check", name: "migrate.check", options: ["from", "bucket"], needs: ["from"], changes: false, help: "what can move here from another S3 server" },
+        Spec { words: "migrate start", name: "migrate.start", options: ["from", "bucket"], needs: ["from"], help: "copy while clients still use the old server" },
+        Spec { words: "migrate status", name: "migrate.status", changes: false, help: "how far it is" },
+        Spec { words: "migrate cutover", name: "migrate.cutover", grave: .Always, help: "stop using the old server. There is no way back" },
+        Spec { words: "migrate back", name: "migrate.back", help: "return to the old server" },
+    ]
+}
+
+/// The command line can't be right.
+@derive(Eq, Show)
+pub struct Misuse { pub why: str }
+
+/// What to send.
+@derive(Eq)
+priv struct Order {
+    name: str
+    args: Vec<(str, str)>
+    changes: bool
+    /// Only tried out, because it can't be undone and `--yes` is missing.
+    held: bool
+    dry: bool
+    server: Option<str>
+    json: bool
+    plain: bool
+}
+
+/// `args` without the program's name.
+priv fn read_order(args: Vec<str>) -> Order fails { Misuse } {
+    let words: Vec<str> = []
+    let named: Vec<(str, Option<str>)> = []
+    let i: u64 = 0
+    let plain_only = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain_only || !a.starts_with("--") {
+            if !plain_only && a.starts_with("-") && a.len() > 1 { fail Misuse { why: "unknown option $a" } }
+            words.push(move a)
+            continue
+        }
+        if a == "--" { plain_only = true; continue }
+        let body = a[2..].clone()
+        let eq = body.find("=") ?? body.len()
+        let name = body[..eq].clone()
+        for x in named { if x.0 == name { fail Misuse { why: "--$name is there twice" } } }
+        if eq < body.len() {
+            if !takes_value(name) { fail Misuse { why: "--$name takes no value" } }
+            named.push((move name, .Some(body[eq + 1..].clone())))
+        } else if takes_value(name) {
+            if i == args.len() || args[i].starts_with("--") { fail Misuse { why: "--$name needs a value" } }
+            named.push((move name, .Some(args[i].clone())))
+            i += 1
+        } else { named.push((move name, .None)) }
+    }
+    let (s, used) = find_spec(words)?
+    let o = Order { name: s.name.clone(), args: [], changes: s.changes, held: false, dry: false, server: .None, json: false, plain: false }
+    let rest = words.slice(used, words.len())
+    if rest.len() != s.takes.len() { fail Misuse { why: "usage: ${usage(s)}" } }
+    for j in 0..rest.len() {
+        if rest[j].is_empty() && s.takes[j] != "value" { fail Misuse { why: "usage: ${usage(s)}" } }
+        o.args.push((s.takes[j].clone(), rest[j].clone()))
+    }
+    let yes = false
+    for (name, value) in named {
+        if name == "json" { o.json = true }
+        else if name == "plain-http" { o.plain = true }
+        else if name == "server" { o.server = value.clone() }
+        else if name == "yes" && s.grave != Grave.No { yes = true }
+        else if name == "dry-run" && s.changes { o.dry = true }
+        else if s.flags.contains(name) { o.args.push((name.clone(), "true")) }
+        else if s.options.contains(name) { let v = value.clone() ?? ""; o.args.push((name.clone(), if name == "limit" { speed(v)? } else { move v })) }
+        else { fail Misuse { why: "`s0 ${s.words}` doesn't know --$name. Usage: ${usage(s)}" } }
+    }
+    for n in s.needs { if !o.args.any({ x => x.0 == n && !x.1.is_empty() }) { fail Misuse { why: "usage: ${usage(s)}" } } }
+    let grave = match s.grave { .No => false, .Always => true, .IfDead => o.args.any({ x => x.0 == "dead" }) }
+    if grave && !yes && !o.dry { o.held = true; o.dry = true }
+    if o.dry {
+        if o.name == "restore.start" { o.name = "restore.check" } else { o.args.push(("dry-run", "true")) }
+    }
+    o
+}
+
+priv fn takes_value(name: str) -> bool { name is "server" | "count" | "with" | "limit" | "from" | "bucket" }
+
+/// The longest command that `words` begin with, and how many words it has.
+priv fn find_spec(words: Vec<str>) -> (Spec, u64) fails { Misuse } {
+    let best: Option<Spec> = .None
+    let length: u64 = 0
+    let near: Vec<str> = []
+    for s in specs() {
+        let parts = s.words.split(" ")
+        if !words.is_empty() && parts[0] == words[0] { near.push("s0 ${s.words}") }
+        if parts.len() <= length || parts.len() > words.len() { continue }
+        let same = true
+        for i in 0..parts.len() { if parts[i] != words[i] { same = false } }
+        if same { length = parts.len(); best = .Some(s.clone()) }
+    }
+    if best is .Some(s) { return (s.clone(), length) }
+    if near.is_empty() { fail Misuse { why: if words.is_empty() { "no command given. `s0 help` shows them" } else { "there is no command ${words[0]}. `s0 help` shows them" } } }
+    fail Misuse { why: "say which: ${std.text.join(near, ", ")}" }
+}
+
+priv fn usage(s: Spec) -> str {
+    let u = "s0 ${s.words}"
+    for t in s.takes { u.push(" ${std.text.ascii_upper_str(t)}") }
+    for o in s.options {
+        let what = match o { "count" => "N", "with" => "NEW-MACHINE", "limit" => "SPEED", "from" => "URL", _ => std.text.ascii_upper_str(o).clone() }
+        u.push(if s.needs.contains(o) { " --$o $what" } else { " [--$o $what]" })
+    }
+    for f in s.flags { u.push(" [--$f]") }
+    u
+}
+
+/// `200MB`, `1.5GiB` or a plain number, in bytes per second.
+priv fn speed(s: str) -> str fails { Misuse } {
+    let bad = Misuse { why: "--limit needs bytes per second for each machine, such as 200MB or 1GB" }
+    let t = s.trim().clone()
+    if t.ends_with("/s") { t = t[..t.len() - 2].clone() }
+    let units: [(str, u64); 9] = [("KiB", 1 << 10), ("MiB", 1 << 20), ("GiB", 1 << 30), ("KB", 1000), ("MB", 1_000_000), ("GB", 1_000_000_000), ("kB", 1000), ("k", 1000), ("B", 1)]
+    let unit: u64 = 1
+    for (name, n) in units { if t.ends_with(name) { unit = n; t = t[..t.len() - name.len()].trim().clone(); break } }
+    let dot = t.find(".") ?? t.len()
+    let whole = std.num.parse_u64(t[..dot]) ?? (fail bad.clone())
+    let tenth: u64 = 0
+    if dot < t.len() {
+        if t.len() != dot + 2 { fail bad.clone() }
+        tenth = std.num.parse_u64(t[dot + 1..]) ?? (fail bad.clone())
+    }
+    if whole > 1_000_000_000_000 / unit { fail bad.clone() }
+    "${whole * unit + tenth * unit / 10}"
+}
+
+pub fn manual() -> str {
+    let t = "usage: s0 COMMAND [--server URL] [--json] [--dry-run]\n\n"
+    let width: u64 = 0
+    for s in specs() { width = std.num.max(width, usage(s).len()) }
+    t.push("  ${pad("s0 server ...", width)}  run a server. `s0 server --help` shows its options\n")
+    for s in specs() { t.push("  ${pad(usage(s), width)}  ${s.help}\n") }
+    t.push("  ${pad("s0 health [live|ready|cluster]", width)}  exit status 0 if so. Needs no key\n")
+    t.push("""
+
+  --server URL   the server to ask (default: S0_SERVER, or http://127.0.0.1:9000)
+  --json         the server's answer as it is, for scripts
+  --dry-run      check, and show what would happen, without doing it
+  --yes          for what can't be undone. Without it, s0 only shows what would happen
+  --plain-http   allow a server on another machine without TLS. Only for a private network
+
+The key comes from S0_ACCESS_KEY and S0_SECRET_KEY, or MINIO_ROOT_USER and MINIO_ROOT_PASSWORD.
+For `migrate`, the key of the old server comes from S0_FROM_ACCESS_KEY and S0_FROM_SECRET_KEY.
+Keys are never taken as arguments, because other users of the machine can see those.
+
+Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 `s0 status` found trouble.
+
+""")
+    t
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let n = count(s)
+    let t = s.clone()
+    while n < width { t.push(" "); n += 1 }
+    t
+}

@@ -1,0 +1,145 @@
+/// Turns the server's JSON into text for people. Pure. Unknown shapes still show, so that a newer server works.
+namespace cli
+
+/// What a server says goes to a terminal, so it may not contain anything that moves the cursor.
+priv fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        // The second half of these controls takes two bytes, C2 80 to C2 9F.
+        if b == 0xc2 && i + 1 < s.len() && s.byte(i + 1) < 0xa0 { out.push_byte('?'); i += 2; continue }
+        out.push_byte(if b < 32 || b == 127 { '?' } else { b })
+        i += 1
+    }
+    out.to_str() ?? "?"
+}
+
+/// `1.5 TiB`
+priv fn size(n: u64) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let i: u64 = 0
+    let unit: u64 = 1
+    while i < 6 && n / unit >= 1024 { unit *= 1024; i += 1 }
+    if i == 0 { return "$n B" }
+    let tenths = n / unit * 10 + n % unit / (unit / 64) * 10 / 64
+    if tenths >= 1000 { "${tenths / 10} ${units[i]}" } else { "${tenths / 10}.${tenths % 10} ${units[i]}" }
+}
+/// `3 h 20 min`
+priv fn span(s: u64) -> str {
+    if s < 60 { return "$s s" }
+    if s < 3600 { return "${s / 60} min" }
+    if s < 172_800 { return "${s / 3600} h ${s % 3600 / 60} min" }
+    "${s / 86400} days"
+}
+priv fn moment(ms: u64, now: u64) -> str {
+    if ms == 0 { return "-" }
+    if ms >= now { "in ${span((ms - now) / 1000)}" } else { "${span((now - ms) / 1000)} ago" }
+}
+
+/// One value. `name` says what the number means.
+priv fn cell(name: str, v: std.json.Value, now: u64) -> str {
+    if v.as_u64() is .Some(n) {
+        if name.ends_with("_bytes") { return size(n) }
+        if name == "seconds" || name.ends_with("_seconds") { return span(n) }
+        if name == "until_ms" || name.ends_with("_at_ms") { return moment(n, now) }
+        if name.ends_with("_ms") { return "$n ms" }
+        return "$n"
+    }
+    if v.as_bool() is .Some(b) { return if b { "yes" } else { "no" } }
+    if v.as_str() is .Some(s) { return if s.is_empty() { "-" } else { clean(s) } }
+    if v.is_null() { "-" } else { clean(v.encode()) }
+}
+priv fn title(name: str) -> str {
+    let t = name.clone()
+    for end in ["_bytes", "_seconds", "_at_ms", "_ms"] { if t.ends_with(end) && t.len() > end.len() { t = t[..t.len() - end.len()].clone(); break } }
+    clean(t.replace("_", " "))
+}
+
+/// A list of objects as columns. The columns are those of the first one.
+priv fn table(rows: std.json.Value, now: u64) -> str {
+    let lines: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    let names: Vec<str> = []
+    let .Some(first) = rows.at_view(0) else { return "none\n" }
+    if first is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys.get(i).clone()) } }
+    if names.is_empty() {
+        let t = ""
+        for i in 0..rows.len() { if rows.at_view(i) is .Some(v) { t.push("${cell("", v, now)}\n") } }
+        return t
+    }
+    let head: Vec<str> = []
+    for n in names { head.push(std.text.ascii_upper_str(title(n)).clone()) }
+    lines.push(move head)
+    for i in 0..rows.len() {
+        let line: Vec<str> = []
+        for n in names { line.push(if rows.at_view(i) is .Some(r) && r.get_view(n) is .Some(v) { cell(n, v, now) } else { "-" }) }
+        lines.push(move line)
+    }
+    for j in 0..names.len() {
+        let w: u64 = 0
+        for l in lines { w = std.num.max(w, count(l[j])) }
+        widths.push(w)
+    }
+    let t = ""
+    for l in lines {
+        let s = ""
+        for j in 0..l.len() { s.push(if j + 1 < l.len() { "${pad(l[j], widths[j])}  " } else { l[j].clone() }) }
+        t.push("$s\n")
+    }
+    t
+}
+priv fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn number(v: std.json.Value, name: str) -> u64 { if v.get_view(name) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+priv fn text(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) && x.as_str() is .Some(s) { clean(s) } else { "" } }
+
+/// The whole answer to the command `name`.
+priv fn show(name: str, v: std.json.Value, now: u64) -> str {
+    if v.is_array() { return table(v, now) }
+    if !v.is_object() { return "${cell("", v, now)}\n" }
+    if name == "status" && v.get_view("health").is_some() { return show_status(v) }
+    if name == "token.create" && !text(v, "token").is_empty() {
+        let left = number(v, "left")
+        let until = number(v, "until_ms")
+        return "${text(v, "token")}\n\nThis lets ${if left == 1 { "one machine" } else { "$left machines" }} join for the next ${span((until - std.num.min(until, now)) / 1000)}. It is a secret, and is shown only once.\nOn the new machine:\n\n  s0 server --data /mnt/disk1 --join TOKEN\n"
+    }
+    let t = ""
+    let note = text(v, "note")
+    if !note.is_empty() { t.push("$note.\n") }
+    if v.get_view("promise_after").is_some() {
+        let bytes = number(v, "move_bytes")
+        if bytes > 0 { t.push("Moves about ${size(bytes)}, in roughly ${span(number(v, "seconds"))}.\n") } else { t.push("Moves no data.\n") }
+        t.push("Lost machines that cost no object: ${number(v, "promise_before")} now, ${number(v, "promise_during")} meanwhile, ${number(v, "promise_after")} afterwards.\n")
+        return t
+    }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k is "ok" | "note" | "dry_run" { continue }
+            let x = values.get(i)
+            if x.is_array() { t.push("\n${title(k)}:\n${table(x, now)}") } else { t.push("${title(k)}: ${cell(k, x, now)}\n") }
+        }
+    }
+    t
+}
+
+priv fn show_status(v: std.json.Value) -> str {
+    let t = "${std.text.ascii_upper_str(text(v, "health"))}: ${text(v, "line")}\n"
+    if v.get_view("todo") is .Some(todo) {
+        for i in 0..todo.len() { if todo.at_view(i) is .Some(x) { t.push("  - ${cell("", x, 0)}\n") } }
+    }
+    let promise = number(v, "promise")
+    t.push("\nmachines    ${number(v, "up")} of ${number(v, "machines")} up, ${number(v, "voters")} hold the metadata log, ${text(v, "leader")} leads\n")
+    t.push("protection  ${if promise == 0 { "no machine may be lost" } else if promise == 1 { "any one machine may be lost" } else { "any $promise machines may be lost" }}, stored as ${text(v, "code")}\n")
+    t.push("space       ${size(number(v, "used_bytes"))} of ${size(number(v, "size_bytes"))} on disk is used, room for ${size(number(v, "usable_bytes"))} of objects in all\n")
+    let moving = number(v, "groups_moving")
+    if moving > 0 { t.push("moving      $moving of ${number(v, "groups")} groups\n") }
+    let heals = v.get_view("can_heal") is .Some(h) && h.as_bool() == .Some(true)
+    t.push("healing     ${if heals { "the rest can rebuild a machine that is lost for good" } else { "a machine that is lost for good has to be replaced" }}\n")
+    t
+}
