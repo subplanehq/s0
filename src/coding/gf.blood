@@ -32,28 +32,34 @@ priv fn gf_inv(a: u64) -> u64
     GF_EXP[255 - GF_LOG[a].to_u64()].to_u64()
 }
 
-priv fn gf_table_into(c: u64, mut t: Vec<u8>) {
-    for i in 0..64 { t.push(gf_mul(c, i & 15).to_u8()) }
-    for i in 0..64 { t.push(gf_mul(c, (i & 15) << 4).to_u8()) }
+priv const GF_ROWS: [u8; 32768] = gf_rows()
+
+priv fn gf_rows() -> [u8; 32768] {
+    let e = gf_exp_table()
+    let l = gf_log_table()
+    let t: [u8; 32768] = [0; 32768]
+    for c in 1..256 {
+        for i in 0..64 {
+            let lo = i & 15
+            let hi = (i & 15) << 4
+            t[c * 128 + i] = if lo == 0 { 0 } else { e[l[c].to_u64() + l[lo].to_u64()] }
+            t[c * 128 + 64 + i] = if hi == 0 { 0 } else { e[l[c].to_u64() + l[hi].to_u64()] }
+        }
+    }
+    t
 }
+
+priv fn gf_table_into(c: u64, mut t: Vec<u8>) requires c < 256 { t.push_bytes(GF_ROWS[c * 128..c * 128 + 128]) }
 
 priv const PARITY_T: [u8; 4096] = parity_tables()
 
 priv fn parity_tables() -> [u8; 4096] {
-    let e = gf_exp_table()
-    let l = gf_log_table()
+    let rows = gf_rows()
     let t: [u8; 4096] = [0; 4096]
     for p in 0..4 {
         for d in 0..8 {
-            let x = (8 + p) ^ d
-            let c = e[255 - l[x].to_u64()].to_u64()
-            let at = (p * 8 + d) * 128
-            for i in 0..64 {
-                let lo = i & 15
-                let hi = (i & 15) << 4
-                t[at + i] = if lo == 0 { 0 } else { e[l[c].to_u64() + l[lo].to_u64()] }
-                t[at + 64 + i] = if hi == 0 { 0 } else { e[l[c].to_u64() + l[hi].to_u64()] }
-            }
+            let c = gf_inv((8 + p) ^ d)
+            for i in 0..128 { t[(p * 8 + d) * 128 + i] = rows[c * 128 + i] }
         }
     }
     t
@@ -147,15 +153,13 @@ priv fn code_row(k: u64, s: u64, d: u64) -> u64 {
 }
 
 priv fn solve(k: u64, rows: [u64], want: u64) -> Vec<u64>
-    requires rows.len() == k && want < k + 4
+    requires rows.len() == k && k <= 8 && want < k + 4
     ensures { r => r.len() == k || r.is_empty() }
 {
-    let a: Vec<Vec<u64>> = []
+    let a: [[u64; 16]; 8] = [[0; 16]; 8]
     for r in 0..k {
-        let row: Vec<u64> = []
-        for d in 0..k { row.push(code_row(k, rows[r], d)) }
-        for d in 0..k { row.push(if d == r { 1 } else { 0 }) }
-        a.push(move row)
+        for d in 0..k { a[r][d] = code_row(k, rows[r], d) }
+        a[r][k + r] = 1
     }
     for c in 0..k {
         let p = c
@@ -163,9 +167,9 @@ priv fn solve(k: u64, rows: [u64], want: u64) -> Vec<u64>
         // Distinct rows of a Cauchy code are independent, so a pivot always exists.
         if p == k { return [] }
         if p != c {
-            let tmp = a[p].clone()
-            a[p] = a[c].clone()
-            a[c] = move tmp
+            let tmp = a[p]
+            a[p] = a[c]
+            a[c] = tmp
         }
         let inv = gf_inv(a[c][c])
         for j in 0..2 * k { a[c][j] = gf_mul(a[c][j], inv) }
