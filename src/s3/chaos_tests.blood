@@ -41,6 +41,7 @@ priv fn world(bug: Bug) -> World {
         let a = S3.new(base.at(n, .S3), auth.Directory.empty(), crypt.Ring.none(), n.to_u64())
         a.voters = [1, 2, 3]
         a.leader = 1
+        a.level = if n == GATES[0] { 2 } else { 1 }
         gates.push(move a)
     }
     World { bug, now: r.b.now, turn: 0, net: proof.Chaos.new(6, 6), meta: std.mem.replace(mut r.b.meta, fake.Meta.new()), blob: fake.Blob.new(1000), gates: move gates,
@@ -139,17 +140,18 @@ priv fn deliver(mut w: World, move m: base.Mail) {
         .Blob => w.blob.on_mail(w.now, move m, mut out),
         .Meta => {
             if m.msg is .MetaReq { r } {
-                if m.to.node != w.leader && r is .GetBucket { quick, .. } && quick && w.old.any({ x => x.0 == m.to.node }) {
-                    for x in w.old { if x.0 == m.to.node { out.reply(m.from, m.id, .MetaRsp { r: .Bucket { bucket: x.2.clone(), term: x.1 } }); break } }
+                if m.to.node != w.leader && r is .QuickBucket { .. } && w.old.any({ x => x.0 == m.to.node }) {
+                    for x in w.old { if x.0 == m.to.node { out.reply(m.from, m.id, .MetaRsp { r: .BucketIn { bucket: x.2.clone(), term: x.1 } }); break } }
                 } else if m.to.node != w.leader { out.reply(m.from, m.id, .MetaRsp { r: .Failed { fault: .NotLeader { hint: if w.turn % 3 == 0 { base.NO_NODE } else { w.leader } } } }) }
                 else {
                     let q = r.clone()
-                    if w.bug == Bug.NewIds && q is .Commit { docs, change, .. } {
+                    if w.bug == Bug.NewIds {
                         w.fresh += 1
-                        q = .Commit { req: base.ReqId { session: 77, seq: w.fresh, client: (0, 0) }, docs, change: change.clone() }
+                        let req = base.ReqId { session: 77, seq: w.fresh, client: (0, 0) }
+                        q = match r { .Commit { docs, change, .. } => .Commit { req, docs, change: change.clone() }, .CommitIn { docs, change, term, .. } => .CommitIn { req, docs, change: change.clone(), term }, _ => r.clone() }
                     }
                     if w.bug == Bug.OldUsers { q = with_docs(q, 0) }
-                    if w.bug == Bug.OldTerm && q is .Commit { req, docs, change, .. } { q = .Commit { req, docs, change: change.clone() } }
+                    if w.bug == Bug.OldTerm && q is .CommitIn { req, docs, change, .. } { q = .Commit { req, docs, change: change.clone() } }
                     if q is .Lookup { .. } {
                         let guess = base.Object.new(8, "x", [.Inline { data: body_of(1_000_001) }])
                         if w.bug == Bug.Early && w.turn % 4 == 0 && w.meta.buckets.len() > 0 { out.reply(m.from, m.id, .MetaRsp { r: .Found { obj: move guess, latest: true, bucket: w.meta.buckets[0].clone() } }) }
