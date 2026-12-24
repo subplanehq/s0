@@ -186,6 +186,61 @@ pub fn log_outlives(c: base.Cluster) -> Option<bool> {
     some
 }
 
+/// Is there, whichever `promise` machines are silent, a group that takes writes and has enough shards for reading off
+/// the disks that `avoids` names? With promise 0: whichever disk is silent. Disks that are out count as lost, but
+/// not machines that are down, so the answer stays the same when one goes down.
+pub fn logs_apart(c: base.Cluster) -> bool {
+    let homes = homes(c)
+    let picks: Vec<Pick> = []
+    // Groups made for machines that are down come last, and they are the most likely to do.
+    for i in 0..c.groups.len() {
+        let g = c.groups[c.groups.len() - 1 - i]
+        if g.disks.len() != g.code.total() { continue }
+        let set = avoids(c.voters, g)
+        if set.is_empty() { continue }
+        let p = Pick { code: g.code, on: [], units: [], there: [], off: [] }
+        for d in g.disks {
+            let h = homes.lookup(d) ?? (base.NO_NODE, false)
+            p.on.push(h.0)
+            p.units.push(if c.promise == 0 { d } else { h.0 })
+            p.there.push(h.1)
+            p.off.push(!set.contains(d))
+        }
+        if p.works([], c.promise) { picks.push(move p) }
+    }
+    let seen: Set<str> = Set.new()
+    !blocked(picks, [], std.num.max(c.promise, 1), c.promise, mut seen)
+}
+/// A group as `logs_apart` sees it. `units` are what can go silent: machines, or disks with promise 0.
+priv struct Pick { code: base.Code, on: Vec<u32>, units: Vec<u32>, there: Vec<bool>, off: Vec<bool> }
+priv fn Pick.works(p: Pick, down: Vec<u32>, m: u32) -> bool {
+    let there: Vec<bool> = []
+    let have: u64 = 0
+    let off: u64 = 0
+    for i in 0..p.units.len() { if p.there[i] && !down.contains(p.units[i]) { have += 1; if p.off[i] { off += 1 } } }
+    // Most fail here: each further machine takes at least one shard.
+    if off < p.code.data() || have < p.code.data() + m.to_u64() { return false }
+    for i in 0..p.units.len() { there.push(p.there[i] && !down.contains(p.units[i])) }
+    safe_on(p.code, p.on, there, m)
+}
+/// Can `left` more silent units, beside `down`, leave no group that works? They would have to hit the first one that
+/// still does, so only its units need a try. That is exact, because no group gets better when more is silent.
+priv fn blocked(picks: Vec<Pick>, down: Vec<u32>, left: u32, m: u32, mut seen: Set<str>) -> bool {
+    let first: Option<u64> = .None
+    for i in 0..picks.len() { if picks[i].works(down, m) { first = .Some(i); break } }
+    let .Some(i) = first else { return true }
+    if left == 0 { return false }
+    for u in picks[i].units {
+        if down.contains(u) { continue }
+        let more = down.clone()
+        more.push(u)
+        more.sort()
+        if !seen.insert("$more") { continue }
+        if blocked(picks, more, left - 1, m, mut seen) { return true }
+    }
+    false
+}
+
 /// Every shard of the group is where the map says.
 pub fn settled(g: base.Group) -> bool { g.from == g.disks }
 
