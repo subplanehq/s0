@@ -52,11 +52,9 @@ priv fn may_change(r: Raft) -> bool {
 }
 
 priv fn write_voters(mut r: Raft, move v: Vec<base.Voter>, mut out: base.Out) {
-    let e = append(mut r, .Voters { voters: move v })
-    save(mut r, .None, [move e], mut out)
+    append(mut r, .Voters { voters: move v })
     meet(mut r)
-    send_all(mut r, mut out)
-    ship(mut r, mut out)
+    go(mut r, mut out)
 }
 
 priv fn step_voters(mut r: Raft, mut out: base.Out) {
@@ -118,10 +116,12 @@ priv fn named_after(r: Raft, index: u64) -> bool {
 }
 
 priv fn trim_to(mut r: Raft, at: base.LogPos, checkpoint: base.BlobRef, mut out: base.Out) {
+    if r.wrote < r.log.last().index { save(mut r, .None, mut out) }
     let id = next_id(mut r)
     if r.log.voters(at.index) is .Some((_, v)) { r.first_voters = .Some(v.clone()) }
     if r.log.term_at(at.index) != .Some(at.term) { cut_saves(mut r, 0) }
     r.log.trim(at)
+    r.wrote = r.log.last().index
     if r.checkpoint != .Some(checkpoint) { r.gone_until = 0 }
     r.checkpoint = .Some(checkpoint)
     r.store = true
@@ -129,7 +129,7 @@ priv fn trim_to(mut r: Raft, at: base.LogPos, checkpoint: base.BlobRef, mut out:
     if r.ship_next.index < at.index || r.ships.any({ s => s.prev.index < at.index && s.to > at.index }) { r.ship_next = at; r.ships.clear() }
     r.ships.retain { s => s.to > at.index }
     r.shipped = if r.part == .Leader && at.index >= r.own { std.num.max(r.shipped, at.index) } else { r.shipped }
-    r.saves.push(Save { id, last: r.log.last().index, hard: r.hard_after(), doubt: r.doubt_after() })
+    r.saves.push(Save { id, last: r.wrote, hard: r.hard_after(), doubt: r.doubt_after() })
     out.send(base.at(r.me.node, .Wal), id, .Read, .WalReq { r: .Trim { at, checkpoint } })
 }
 /// A `Trim` doesn't save the term or the doubt. What was sent before it does.

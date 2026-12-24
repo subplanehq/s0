@@ -86,13 +86,14 @@ pub struct Wire {
     last: u64
     counts: Counts
     notes: Vec<str>
+    fresh: Vec<u32>
 }
 
 pub fn Wire.new(move c: Config, state: base.Cluster) -> Wire {
     let key = std.crypto.ed25519_public(c.seed)
     let me = Me { seed: c.seed, key, card: Card { cluster: [], boot: 0, release: c.release.clone(), level: c.level }, secret: c.door.secret.clone() }
     let t = Wire { c: move c, me: move me, node: base.NO_NODE, state: base.Cluster.empty(), listener: -1, listening: false, conns: [], free: [], peers: [], door: fresh_way(0), door_at: 0,
-        names: Map.new(), next_guest: 0, held: [false; 3], last: 0, counts: Counts { sent: 0, received: 0, dropped: 0, unread: 0, refused: 0, lost: 0 }, notes: [] }
+        names: Map.new(), next_guest: 0, held: [false; 3], last: 0, counts: Counts { sent: 0, received: 0, dropped: 0, unread: 0, refused: 0, lost: 0 }, notes: [], fresh: [] }
     t.adopt(state)
     t
 }
@@ -469,7 +470,8 @@ priv fn Wire.on_open(mut t: Wire, mut poll: std.sys.Poller, slot: u32) needs { s
     t.close(mut poll, slot)
 }
 
-pub fn Wire.send(mut t: Wire, mut poll: std.sys.Poller, m: base.Mail) needs { std.sys.Poll } {
+/// Nothing leaves before `flush_all`, so that one call to the kernel carries all mail of a turn.
+pub fn Wire.send(mut t: Wire, m: base.Mail) {
     let slot = t.route(m)
     if slot == NONE { t.counts.dropped += 1; return }
     let i = slot.to_u64()
@@ -477,7 +479,10 @@ pub fn Wire.send(mut t: Wire, mut poll: std.sys.Poller, m: base.Mail) needs { st
     if bytes.len() > MAX_FRAME || bytes.len() + t.conns[i].link.queued() > QUEUE_MAX { t.counts.dropped += 1; return }
     t.conns[i].link.post(move bytes)
     t.counts.sent += 1
-    if !t.conns[i].writing { t.watch(mut poll, slot) }
+    if !t.conns[i].writing && !t.fresh.contains(slot) { t.fresh.push(slot) }
+}
+pub fn Wire.flush_all(mut t: Wire, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    while (try t.fresh.pop()) is .Ok(slot) { t.flush(mut poll, slot) }
 }
 priv fn Wire.route(t: Wire, m: base.Mail) -> u32 {
     if m.to.node >= GUEST && m.to.node != base.NO_NODE {
