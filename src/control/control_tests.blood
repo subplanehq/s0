@@ -655,6 +655,33 @@ priv fn refused(mut t: Town, name: str, args: Vec<(str, str)>, why: str) -> bool
     if r.status < 400 || !r.json.contains(why) || !same { let _ = dbg("$name: ${r.status} ${r.json}"); return false }
     true
 }
+test "a machine that dies for good while data is moving can be replaced, also when every disk is needed" {
+    for seed in 1u64..9 {
+        let t = Town.new(seed, 2, [], .None)
+        t.wait(3000)
+        // From 3 machines the new one makes room for wider groups, which the dead one mustn't be part of.
+        let few = seed > 6
+        grow(mut t, if few { 3 } else { 4 }, 2)
+        write_some(mut t, 60)
+        t.pace = if few { 1000 } else { seed % 2 }
+        t.boxes[1].up = false
+        // The last new one comes before anybody has noticed.
+        t.wait(if seed == 8 { 4000 } else { 15_000 })
+        let two = t.token(1)
+        let _ = t.arrive("m5", 2, 1 << 40, two)
+        t.wait(if few { 60_000 } else { 10_000 })
+        // A new leader has heard from nobody yet, so the dead machine doesn't come back to life for it.
+        if few { t.any_leader(); for _ in 0..40 { t.wait(500); assert t.state().nodes.any({ n => n.name == "m2" && (n.state is .Down) }) } }
+        assert ok(t.run("machine.replace", [("machine", "m2"), ("with", "m5")]))
+        t.pace = 1000
+        calm(mut t)
+        let c = t.state()
+        assert !c.nodes.any({ n => n.name == "m2" }) && !c.groups.any({ g => !place.settled(g) })
+        assert t.broken(1, false) == .None
+        assert t.run("status", []).json.contains("\"health\":\"ok\"")
+    }
+}
+
 test "refusals while something is wrong or going on" {
     let t = Town.new(13, 4, [], .None)
     t.wait(3000)

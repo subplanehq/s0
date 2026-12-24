@@ -1,6 +1,6 @@
 namespace server
 
-priv struct Probe { todo: Vec<u64>, seen: Vec<u64>, term: u64, state: u64, pieces: u64 }
+priv struct Probe { todo: Vec<u64>, seen: Vec<u64>, term: u64, state: u64, pieces: u64, open: bool }
 impl base.Actor for Probe {
     fn on_mail(mut a: Probe, now: base.Now, move m: base.Mail, mut out: base.Out) {
         let _ = now.mono
@@ -11,6 +11,7 @@ impl base.Actor for Probe {
                 for n in a.todo { out.send(base.at(0, .Log), term, .Read, .LogReq { r: .Propose { ops: [base.Op.Fence { n }] } }) }
             }
             .State { s } => { a.state = s.map_ver }
+            .MetaReq { r } => out.reply(m.from, m.id, .MetaRsp { r: .Docs { docs: if r is .GetDoc { .. } { [base.Doc { space: "user", name: auth.ROOT, body: [], ver: 1 }] } else { [] }, ver: 1 } }),
             _ => {}
         }
     }
@@ -20,7 +21,8 @@ impl base.Actor for Probe {
 const DATA: [str; 2] = ["/a", "/b"]
 const PERSON: base.Node = base.Node { id: 0, name: "m1", addr: "", key: [], zone: "", release: "0.1.0", state: .Up }
 
-priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives } fails { std.sys.IoError, BadSetting } {
+priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives } fails { std.sys.IoError, BadSetting } { live_with(todo, ms, [])? }
+priv fn live_with(todo: Vec<u64>, ms: u64, others: Vec<str>) -> Probe needs { std.sys.Fs, base.Drives } fails { std.sys.IoError, BadSetting } {
     let looks: Vec<Look> = []
     let paths: Vec<str> = []
     for d in DATA { std.sys.Fs.make_dir_all(d)?; looks.push(look(d)?); paths.push(d.clone()) }
@@ -49,9 +51,9 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
         let disks: Vec<base.Disk> = []
         for l in looks { if l.label is .Some(x) { disks.push(base.Disk { id: 0, node: 0, path: l.path.clone(), serial: x.serial.clone(), size: 0, ssd: true, state: .Up }) } }
         let (ops, _) = control.found(ID, PERSON, disks)
-        c.create(move ops, [])
+        c.create(move ops, others.clone())
     }
-    let store = DiskStore.new(Probe { todo: todo.clone(), seen: [], term: 0, state: 0, pieces: 0 }, .Some(move r), move c, Root { docs: [], given: false, notice: "", lost_keys: false }, crypt.Ring.none(), [3; 32], saved, .None, [1, 2])
+    let store = DiskStore.new(Probe { todo: todo.clone(), seen: [], term: 0, state: 0, pieces: 0, open: false }, .Some(move r), move c, Root { docs: [], given: false, notice: "", lost_keys: false }, crypt.Ring.none(), [3; 32], saved, .None, [1, 2])
     let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1, 2], linked: false }
     let post: Vec<Vec<base.Mail>> = []
     for _ in 0..seats.count() { post.push([]) }
@@ -85,6 +87,7 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
             }
         }
     }
+    store.meta.open = Crew.ready(store)
     store.meta
 }
 
@@ -112,5 +115,13 @@ test "a first start that is cut off early is finished by the next one" {
             assert b.seen.len() > 0 && b.seen[b.seen.len() - 1] == 2
             assert (look("/a")?.state ?? Saved.of(base.Cluster.empty())).state.map_ver == 1
         }
+    }
+}
+
+test "the first machine of a new cluster serves nobody before the others are there" {
+    provide { std.sys.MemFs, fake.Drives.Memory } {
+        let a = live_with([], 20_000, ["m2", "m3"])?
+        assert a.term > 0 && a.state == 0 && !a.open
+        assert live([], 500)?.open
     }
 }
