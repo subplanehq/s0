@@ -1,6 +1,4 @@
 #!/bin/sh
-# Builds the packages from this checkout, on this machine. Publishes nothing.
-#   deploy/build.sh            image s0:VERSION and .blood/deploy/s0-VERSION-linux-x86_64.tar.gz
 # S0_BIN=FILE uses a binary that is already built.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -20,7 +18,6 @@ else # Without this, the binary needs glibc 2.36, which Ubuntu 22.04 and RHEL 9 
     (cd "$root" && blood pkg fetch && BLOOD_NO_RELR=1 blood build server.main -o "$out/image/s0"); fi
 chmod 755 "$out/image/s0"
 
-# The proxy comes from its official image, pinned by digest.
 box="$(docker create "$CADDY_IMAGE")"
 trap 'docker rm -f "$box" >/dev/null' EXIT
 docker cp -q "$box:/usr/bin/caddy" "$out/image/caddy"

@@ -1,21 +1,17 @@
-/// Work on one key: copying a version here, and what else the plan says. One act after the other.
 namespace migrate
 
 priv enum Step {
     Next
-    /// Waits for the leader's answer to the act.
     Commit
     Head
     Sizes
     Body
     Tags
-    /// All bytes are here, not all blobs are stored.
     Store
     LookHere
     Where
     ByName
     NameTags
-    // Going back, see push.blood
     Find
     Read
     Start
@@ -23,17 +19,13 @@ priv enum Step {
     Sent
 }
 
-/// One blob of the body.
 priv struct Piece { id: u64, len: u64, crc: u32, blob: Option<base.BlobRef> }
 
-/// A version on its way here.
 priv struct Copy {
     row: Row
     over: base.Cond
     told: Option<Told>
-    /// Sizes of the parts of a multipart upload.
     sizes: Vec<u64>
-    /// Bytes that came, and those of the part at hand.
     got: u64
     in_part: u64
     part: u64
@@ -44,7 +36,6 @@ priv struct Copy {
     envelope: Vec<u8>
     total: u64
     buf: Vec<u8>
-    /// The blob being written, or 0.
     cur: u64
     room: u64
     sent: u64
@@ -61,14 +52,11 @@ priv struct Task {
     step: Step
     copy: Option<Copy>
     up: Option<Up>
-    /// The version that the old server showed for a key asked by name, and what s0 has of it.
     row: Option<Row>
     have: Vec<Have>
     asks: Vec<u64>
     done: bool
-    /// Clients that wait for the key.
     waiters: Vec<(base.Addr, u64)>
-    /// When the last of them came. 0 if no client asked, so that it belongs to the pass.
     wanted: u64
     found: bool
 }
@@ -87,7 +75,6 @@ priv fn old_call(mut a: Migrate, id: u64, mut t: Task, move step: Step, move w: 
 priv fn meta_call(mut a: Migrate, id: u64, mut t: Task, move step: Step, r: base.MetaReq, now: base.Now, mut out: base.Out) { t.step = step; t.asks.push(ask_meta(mut a, id, r, now, mut out)) }
 priv fn meta_commit(mut a: Migrate, id: u64, mut t: Task, move c: base.Change, now: base.Now, mut out: base.Out) { t.step = .Commit; t.asks.push(commit(mut a, id, move c, now, mut out)) }
 
-/// A bucket that never had versions knows only `null`, which not every server takes as a name.
 priv fn vid_args(t: Task, vid: str) -> Vec<(str, str)> { if vid.is_empty() || (vid == "null" && (t.bucket.versioning is .Never)) { [] } else { [("versionId", vid.clone())] } }
 
 priv fn next_act(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
@@ -138,7 +125,6 @@ priv fn on_task(mut a: Migrate, id: u64, mut t: Task, ask: u64, got: Got, now: b
         .Meta { r } => match r {
             .Failed { fault } => match fault {
                 .S3 { code, .. } if code == "PreconditionFailed" || code == "NoSuchKey" || code == "NoSuchVersion" || code == "NoSuchBucket" => {
-                    // Whoever was first has the say. For a client that waits, the key is there now.
                     t.found = true
                     if t.acts[t.at] is .Push { t.done = true; return }
                     fail .Moved
@@ -192,15 +178,11 @@ priv fn describe(mut t: Task, tags: Vec<(str, str)>) {
     if std.mem.replace(mut t.copy, .None) is .Some(c0) { let c = move c0; c.row.told = true; c.row.tags = tags.clone(); t.copy = .Some(move c) }
 }
 
-// ---- Asked by name
-
-/// The answer for a key that isn't in the listing. MinIO hides `a/b` when there is an object `a`.
 priv fn named(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base.Now, mut out: base.Out) fails { Stop } {
     let fetching = t.acts[t.at] is .Fetch
     match t.step {
         .ByName => {
             if r.status == 404 || r.status == 405 {
-                // Not there, or deleted there.
                 if fetching { t.done = true; return }
                 t.acts = drop_all(t.have)
                 t.at = 0
@@ -224,21 +206,16 @@ priv fn named(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base
     let .Some(w) = t.row else { fail .Moved }
     t.at = 0
     if fetching {
-        // Listed there or not, it must come. A key that seemed moved may only have been hidden until somebody deleted
-        // the one above it. Deleted here is something else: that left a mark, and then nobody asks.
         t.acts = [.Take { row: w.clone(), over: absent() }]
         return next_act(mut a, id, mut t, now, mut out)?
     }
     for h in t.have { if h.owner != IMPORT { a.pass.theirs += 1; t.done = true; return } }
-    // Only the newest version can be seen. Older ones that were copied earlier stay.
     if t.have.is_empty() { t.acts = [.Take { row: w.clone(), over: absent() }] }
     else if !same(w, t.have[0]) { t.acts = [.Take { row: w.clone(), over: upon(t.have[0].mark, t.have[0].etag, t.have[0].size, t.have[0].modified_ms) }] }
     else if plan([w.clone()], [t.have[0].clone()]) is .Do { acts } { t.acts = acts.clone() }
     else { t.done = true; return }
     next_act(mut a, id, mut t, now, mut out)?
 }
-
-// ---- Copying here
 
 priv fn get_more(mut a: Migrate, id: u64, mut t: Task, now: base.Now) {
     let .Some(c) = t.copy else { return }
@@ -250,13 +227,11 @@ priv fn get_more(mut a: Migrate, id: u64, mut t: Task, now: base.Now) {
     old_call(mut a, id, mut t, .Body, move w, now)
 }
 
-/// Why the old server doesn't hand out a version.
 priv fn refused_by(r: base.HttpReply) -> Stop {
     if r.status == 404 || r.status == 412 || r.status == 405 || r.status == 416 { return .Moved }
     never("the old server answers ${refusal(r)}")
 }
 
-/// Checks that it is the version from the listing, and gets ready to store it.
 priv fn begin_copy(mut a: Migrate, mut t: Task, mut c: Copy, r: base.HttpReply) fails { Stop } {
     let told = try { read_object(r)? } catch { std.Malformed { .. } => fail never("the old server's answer can't be read") }
     let o = told.obj.clone()
@@ -302,7 +277,6 @@ priv fn sized(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: base
         if whole {
             let sum: u64 = 0
             for s in c.sizes { sum = std.u64.saturating_add(sum, s) }
-            // Then the server doesn't really know the parts, and the data can't be checked by them.
             if sum != c.row.size { c.sizes = [] }
         }
     } else if r.status == 404 || r.status == 412 { fail .Moved } else { c.sizes = []; whole = true }
@@ -345,7 +319,6 @@ priv fn received(mut a: Migrate, id: u64, mut t: Task, r: base.HttpReply, now: b
     store(mut a, id, mut t, now, mut out)?
 }
 
-/// Runs the MD5 over the data, part by part if the parts are known.
 priv fn digest(mut c: Copy, data: Vec<u8>) {
     if c.sizes.is_empty() { c.md5.update(data); return }
     let at: u64 = 0
@@ -361,7 +334,6 @@ priv fn digest(mut c: Copy, data: Vec<u8>) {
     }
 }
 
-/// Everything came. Is it what the old server once stored?
 priv fn check(mut a: Migrate, mut c: Copy) fails { Stop } {
     let etag = c.row.etag.clone()
     let mine = if c.sizes.is_empty() { std.enc.hex_str(std.mem.replace(mut c.md5, coding.Md5.new()).finish()) } else { listing.etag_of(c.etags) }
@@ -378,14 +350,10 @@ priv fn check(mut a: Migrate, mut c: Copy) fails { Stop } {
     }
     if summed { return }
     let sealed = if c.told is .Some(x) { x.sealed } else { false }
-    // Some ETags are no MD5 at all, but nobody can tell which. So the operator is asked once.
     if (is_md5(etag) || !c.sizes.is_empty()) && !sealed && !accepts(a) { fail never("its data doesn't match its ETag on the old server") }
     a.n.unverified += 1
 }
 
-// ---- Storing
-
-/// Moves what is here into blobs, as far as there is room. Then asks for more, or commits.
 priv fn store(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base.Out) fails { Stop } {
     let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
     let c = move c0
@@ -398,7 +366,6 @@ priv fn store(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base
             c.room = 0
             c.sent = 0
             c.crc = 0
-            // The size is only a promise if nothing is added to the bytes.
             let size = if c.envelope.is_empty() { std.num.min(c.row.size - (c.total - c.buf.len()), base.BLOB_MAX) } else { 0 }
             out.send(blobs(a), c.cur, .Background, .BlobReq { r: .Open { session: a.session, kind: .Data, owner: owner.clone(), size } })
         }
@@ -428,14 +395,12 @@ priv fn store(mut a: Migrate, id: u64, mut t: Task, now: base.Now, mut out: base
     o.body = move body
     o.crypt = c.envelope.clone()
     if c.row.told { o.tags = c.row.tags.clone(); o.lock = c.row.lock }
-    // s0 encrypts part by part, so an object that was encrypted here as one piece has no parts.
     if c.envelope.is_empty() {
         for i in 0..c.etags.len() { o.parts.push(base.Part { n: i.to_u32() + 1, size: c.sizes[i], etag: c.etags[i].clone(), modified_ms: o.modified_ms, body: [], sums: [], crypt: [] }) }
     }
     if o.parts.is_empty() { o.sums.retain { s => s.full } }
     meta_commit(mut a, id, mut t, .Put { bucket: t.bucket.name.clone(), key: t.key.clone(), obj: move o, cond: c.over.clone(), import: true }, now, mut out)
 }
-/// Whether the next chunk is already on its way.
 priv fn waits_old(a: Migrate, t: Task) -> bool { for x in t.asks { if a.asks.get_view(x) is .Some(k) && k.what is .Old { .. } { return true } }; false }
 
 priv fn close(a: Migrate, mut c: Copy, mut out: base.Out) {
@@ -443,7 +408,6 @@ priv fn close(a: Migrate, mut c: Copy, mut out: base.Out) {
     c.pieces.push(Piece { id: c.cur, len: c.sent, crc: c.crc, blob: .None })
     c.cur = 0
 }
-/// A blob is safe. What the disks hold must be what we sent, or the object must not exist.
 priv fn stored(mut t: Task, ask: u64, blob: base.BlobRef, crc: u32) fails { Stop } {
     let .Some(c0) = std.mem.replace(mut t.copy, .None) else { return }
     let c = move c0

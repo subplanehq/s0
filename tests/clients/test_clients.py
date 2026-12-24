@@ -1,4 +1,3 @@
-"""Real clients doing their usual work. A program that isn't installed is skipped, and the run says so."""
 import json, pathlib, socket, threading
 
 from boto3.s3.transfer import TransferConfig
@@ -75,7 +74,6 @@ def test_rclone(c, tree):
 
 
 def test_restic(c, tree):
-    """A backup tool: many small objects, conditions, deletes, and it checks every byte."""
     c.need("restic")
     env = {"RESTIC_REPOSITORY": f"s3:{c.url}/{c.bucket}", "RESTIC_PASSWORD": "test", "RESTIC_CACHE_DIR": str(c.home / "cache")}
     restic = lambda *a, **k: c.run("restic", *a, **env, **k)
@@ -107,7 +105,6 @@ def test_s3cmd(c, tree):
 
 
 def test_boto3_transfers(c, tree):
-    """Parallel parts and ranges, as training jobs and data tools do them."""
     c.s3.create_bucket(Bucket=c.bucket)
     how = TransferConfig(multipart_threshold=6 * 2**20, multipart_chunksize=5 * 2**20, max_concurrency=8)
     c.s3.upload_file(str(tree / "big.bin"), c.bucket, "big", Config=how)
@@ -136,7 +133,6 @@ def test_early_answers_close_the_connection(c):
 
 
 def test_readers_never_see_a_mix(c):
-    """Promise 2 through real connections: while writers replace an object, every read is one whole version."""
     c.s3.create_bucket(Bucket=c.bucket)
     size, wrong, reads = 300_000, [], []
     c.s3.put_object(Bucket=c.bucket, Key="k", Body=b"0" * size)
@@ -166,7 +162,6 @@ def test_readers_never_see_a_mix(c):
 
 
 def test_one_winner(c):
-    """Promise 4 through real connections: of 8 create-only writes at once, exactly one succeeds."""
     c.s3.create_bucket(Bucket=c.bucket)
     for i in range(30):
         won = []

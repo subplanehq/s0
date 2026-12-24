@@ -1,7 +1,4 @@
 #!/bin/bash
-# On a one-node k3s in a container: kubernetes/s0.yaml, with lost pods under load, deleted and applied again.
-# Then cluster.yaml, with a machine lost under load, a rolling restart, and all pods lost at once.
-# Needs Docker, python3 with boto3, openssl, and an image from build.sh. Removes what it made.
 #   kubernetes.sh one | cluster      only that part
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,13 +21,11 @@ uid() { k get pod s0-0 -o 'jsonpath={.metadata.uid}/{.status.containerStatuses[0
 
 say "a cluster"
 docker run -d --name "$m" --privileged --tmpfs /run --tmpfs /var/run -p "127.0.0.1:$port:30443" "$k3s" server --disable traefik,metrics-server >/dev/null
-# Some cloud machines, containers and CI runners may not lower a program's out-of-memory score, and then no pod starts.
-# containerd has a setting for that. It goes into a copy of the settings that k3s made.
+# Some machines may not lower a program's out-of-memory score, and then no pod starts without this setting.
 conf=/var/lib/rancher/k3s/agent/etc/containerd
 for _ in $(seq 100); do docker exec "$m" test -s $conf/config.toml 2>/dev/null && break; sleep 0.3; done
 docker exec "$m" sh -c "sed \"/^\[plugins.'io.containerd.cri.v1.runtime'\]/a restrict_oom_score_adj = true\" $conf/config.toml > $conf/config-v3.toml.tmpl && grep -q restrict_oom $conf/config-v3.toml.tmpl"
 docker restart -t 5 "$m" >/dev/null
-# The node gets its images from this machine, so it needs no registry.
 need=("$image" rancher/mirrored-pause:3.6 rancher/local-path-provisioner:v0.0.31 rancher/mirrored-library-busybox:1.36.1 rancher/mirrored-coredns-coredns:1.12.3)
 for i in "${need[@]:1}"; do docker image inspect "$i" >/dev/null 2>&1 || docker pull -q "$i" >/dev/null; done
 for _ in $(seq 100); do docker exec "$m" ctr version >/dev/null 2>&1 && break; sleep 0.3; done
@@ -38,7 +33,7 @@ docker save --platform linux/amd64 "${need[@]}" | docker exec -i "$m" ctr -n k8s
 for _ in $(seq 100); do k get serviceaccount default >/dev/null 2>&1 && break; sleep 0.3; done
 
 printf 's0-keys 1\ns0 1 raw %s\n' "$(openssl rand -base64 32)" | k create secret generic s0-keys --from-file=keys=/dev/stdin
-sealed() { # PODS: all have the same key, and the root secret key isn't on their disks
+sealed() {
     for p in "$@"; do
         k logs "$p" | sed -n 's/^s0: encryption key .*print //p' | sort -u >> "$work/prints"
         if k exec "$p" -- sh -c 'grep -rqaF testroot-secret /data*'; then echo "the root secret key is on a disk of $p" >&2; return 1; fi
@@ -50,7 +45,6 @@ sealed() { # PODS: all have the same key, and the root secret key isn't on their
 if [ "${1:-one}" = one ]; then
 say "apply"
 k create secret generic s0-root --from-literal=user=testroot --from-literal=password=testroot-secret
-# To this test the cluster is localhost, on a port of the node.
 sed 's/value: s0.default.svc.cluster.local/value: localhost/; s/^  selector: { app: s0 }$/&\n  type: NodePort/; s/targetPort: https }/targetPort: https, nodePort: 30443 }/' kubernetes/s0.yaml > "$work/s0.yaml"
 k apply -f - < "$work/s0.yaml"
 ready
@@ -101,7 +95,6 @@ chmod 644 "$work/tls.key"
 docker cp -q "$work/tls.key" "$m:/tmp/tls.key"; docker cp -q "$work/ca.crt" "$m:/tmp/tls.crt"
 k create secret tls s0-tls --cert=/tmp/tls.crt --key=/tmp/tls.key
 k create secret generic s0-root --from-literal=user=testroot --from-literal=password=testroot-secret --from-literal=bootstrap=only-for-this-test-0123
-# This cluster has one node, and to this test it is localhost.
 sed 's/DoNotSchedule/ScheduleAnyway/; s/name: S0_NAME, value: s0 }/name: S0_NAME, value: localhost }/; s/cpu: "1", memory: 2Gi/cpu: 100m, memory: 256Mi/; 0,/^  selector: { app: s0 }$/s//&\n  type: NodePort/; s/targetPort: https }/targetPort: https, nodePort: 30443 }/' kubernetes/cluster.yaml > "$work/cluster.yaml"
 k apply -f - < "$work/cluster.yaml"
 all_ready; safe s0-0

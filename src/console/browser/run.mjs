@@ -1,9 +1,4 @@
-// The console in Chromium, against a real `s0 server --memory`. Run from anywhere:
-//
 //     node src/console/browser/run.mjs [--direct] [--pictures DIR] [-k TEXT] [--part 1/3]
-//
-// It needs `.blood/s0`, which check.sh builds, and Playwright with its Chromium. `--direct` tests the console inside
-// the binary instead of the files in site/. `--part` runs every third test, so that three runs share the work.
 import { createRequire } from "node:module"
 import { spawn } from "node:child_process"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"

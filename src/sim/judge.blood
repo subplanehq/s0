@@ -1,22 +1,14 @@
-/// Sees what the metadata of every machine is told, which no client can.
-///
-/// All machines have to confirm the same entries in the same order. Each change in them is done again by
-/// `fake.Meta`, and the answer in the log has to be the same.
 namespace sim
 
 pub struct Judge {
-    /// Every confirmed entry, encoded.
     truth: Vec<Vec<u8>>
     at: Vec<base.LogPos>
-    /// For each machine: how many confirmed entries it was told of, and the term it leads.
     told: Vec<u64>
     led: Vec<u64>
     leaders: Map<u64, u64>
-    /// Changes that were asked for.
     asked: Map<(u64, u64), base.MetaReq>
     pub store: fake.Meta
     pub elections: u64
-    /// Times the metadata was saved outside the log.
     pub saves: u64
 }
 
@@ -25,7 +17,6 @@ pub fn Judge.new(machines: u64) -> Judge {
 }
 pub fn Judge.entries(j: Judge) -> u64 { j.truth.len() }
 
-/// The machine that leads with the highest term.
 pub fn Judge.leader(j: Judge) -> Option<u64> {
     let best: Option<u64> = .None
     let term: u64 = 0
@@ -33,14 +24,12 @@ pub fn Judge.leader(j: Judge) -> Option<u64> {
     best
 }
 
-/// A machine was turned on, or off.
 pub fn Judge.started(mut j: Judge, i: u64) { j.told[i] = 0; j.led[i] = 0 }
 
 pub fn Judge.on_ask(mut j: Judge, r: base.MetaReq) {
     if r is .Commit { req, .. } && !j.asked.contains((req.session, req.seq)) { j.asked.insert((req.session, req.seq), r.clone()) }
 }
 
-/// What a machine's log says. `wall` is the true time. Returns what is wrong with it.
 pub fn Judge.on_log(mut j: Judge, i: u64, e: base.LogEv, wall: u64) -> Option<str> {
     match e {
         .Start { at, .. } => {
@@ -67,24 +56,21 @@ pub fn Judge.on_log(mut j: Judge, i: u64, e: base.LogEv, wall: u64) -> Option<st
             j.at.push(x.pos)
             if replay(mut j, x, wall) is .Some(why) { return .Some("entry ${x.pos.index}: $why") }
         },
-        // The lowest clock of a majority may be late, never early.
         .ReadOk { clock } => if clock > wall { return .Some("trusts a clock that is ${clock - wall} ms ahead") },
         .ReadFailed { .. } | .Ahead { .. } | .Broken { .. } => {}
     }
     .None
 }
 
-/// Does a confirmed change again.
 priv fn replay(mut j: Judge, e: base.Entry, wall: u64) -> Option<str> {
     match e.op {
         .Fence { n } => { let _ = j.store.answer(base.Now { mono: 0, wall }, .Fence { session: n }); return .None }
         .Apply { req, pos, at_ms, answer, .. } => {
-            // The metadata's own work uses up a number too.
             let .Some(q) = j.asked.get_cloned((req.session, req.seq)) else { return if req.session == 0 { j.store.pos = pos; .None } else { .Some("a change that nobody asked for") } }
             let .Commit { change, .. } = q else { return .None }
             let got: base.MetaRsp = base.decode<base.MetaRsp>(answer) catch { std.Malformed { .. } => return .Some("an answer that can't be read") }
-            // Whether a lock has ended is judged by another clock than the entry's. A refusal is always right
-            // while a lock might hold, and a permission only once it has ended for real.
+            // Another clock than the entry's judges locks. A refusal is right while a lock might hold, a permission only
+            // once it has ended by the true time.
             let locks = change is .Delete { vid: .Some(_), .. } | .SetLock { .. } | .SetRetention { .. }
             let refused = got is .Failed { .. }
             let now = if !locks { at_ms } else if refused { 0 } else { wall }

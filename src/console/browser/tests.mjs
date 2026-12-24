@@ -1,4 +1,3 @@
-// What a person does in the console, one test each. Buckets have different names, because the tests share one server.
 import { randomBytes } from "node:crypto"
 
 const make = async (t, name, ...boxes) => {
@@ -39,11 +38,9 @@ export const tests = [
     const evil = "<title>evil</title><script>const w = open('/s0/console/', 'x'); setTimeout(() => { let r; try { r = w.closed || !w.document ? 'cut' : 'reached' } catch { r = 'cut' } document.title = r }, 1500); const f = document.createElement('iframe'); f.src = '/s0/console/'; document.documentElement.append(f); setTimeout(() => { let g; try { g = f.contentDocument?.getElementById('app') ? 'framed' : 'empty' } catch { g = 'empty' } document.documentElement.dataset.frame = g }, 1200)</script>"
     await give(t, { name: "evil.html", mimeType: "text/html", buffer: Buffer.from(evil) })
     await entry(t, "evil.html").waitFor()
-    // The console's own link must only ever download it.
     await entry(t, "evil.html").click()
     const [d] = await Promise.all([t.page.waitForEvent("download"), t.page.getByRole("button", { name: "Download" }).click()])
     t.assert.equal(d.suggestedFilename(), "evil.html")
-    // Someone opens the object by a link that shows it.
     const href = await t.page.evaluate(async () => (await import("/s0/console/api.js")).link("hostile", "evil.html", 60, {}))
     const other = await t.context.newPage()
     await other.goto(href)
@@ -278,7 +275,6 @@ export const tests = [
   ["health shows what to do, and old news is marked", async (t) => {
     await t.signIn()
     await t.page.getByText("Needs you", { exact: true }).waitFor()
-    // Text from the server is never HTML.
     await t.page.getByText("serial WD-<b>7781</b>").waitFor()
     await t.picture("overview")
     t.state.health = "ok"

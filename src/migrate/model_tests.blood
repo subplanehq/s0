@@ -1,42 +1,29 @@
-/// One key on its way from the old server to s0 and perhaps back, searched to the end. It follows `Migrate.tla` of
-/// spike 7, brought up to what was built: whole passes that compare, a client's request for a key, and a way back
-/// that sends the newest state. Any step may wait as long as the others like. The model is apart from the code:
-/// `move_tests.blood` runs the real actor with the same mistakes.
 namespace migrate
 
 @derive(Copy, Eq, Show)
 priv enum Slip {
     None, OldStoreStillWritable, DeleteLeavesNoMark, CopyOverwrites, TrustEarlyCopy, NoFinalCompare, RollBackEarly
-    /// Not mistakes: the search must be able to reach these.
     DeleteBeatsCopy, LateRequestRefused, FetchedOnDemand
 }
-/// In a pass: nothing yet, looked at the old server, done with the key.
 @derive(Copy, Eq, Hash, Show)
 priv enum Eye { Off, Begun, Looked, Settled }
-/// Values are numbers, and 0 means that there is no object.
 priv const NONE: u8 = 99
 
 @derive(Copy, Eq, Hash, Show)
 priv struct Way {
     phase: Phase
-    /// MinIO doesn't list the key, and nobody named it.
     hidden: bool
     old: u8
     new: u8
-    /// A client of s0 wrote or deleted it, so there is a version or a mark that is not an import.
     theirs: bool
-    /// The newest value that any client was told is safe.
     last: u8
     n: u8
-    /// A request to the old server that is still on its way.
     late: u8
     eye: Eye
-    /// The pass began after the freeze, it changed something, and what it saw.
     frozen: bool
     dirty: bool
     saw: u8
     fetch: u8
-    /// A client's change isn't on the old server yet, and the value that is being sent there.
     behind: bool
     push: u8
 }
@@ -68,7 +55,6 @@ impl verify.Model<Way, Turn> for Journey {
             .SendOld => if !(w.phase is .Copy) || !more || w.late != NONE { .None } else { .Some(Way { late: w.n + 1, n: w.n + 1, ..w }) },
             .LandOld => {
                 if w.late == NONE { return .None }
-                // After the freeze the old server refuses it, and the client knows.
                 if !(w.phase is .Copy) && !(m.slip == .OldStoreStillWritable && (w.phase is .Final | .Ready)) { return .Some(Way { late: NONE, ..w }) }
                 .Some(Way { old: w.late, last: w.late, late: NONE, ..w })
             }
@@ -84,7 +70,6 @@ impl verify.Model<Way, Turn> for Journey {
                 let ready = (w.phase is .Final) && w.frozen && !w.dirty
                 .Some(Way { phase: if ready { .Ready } else { w.phase }, eye: .Off, dirty: false, frozen: false, ..w })
             }
-            // What was sent to the old server may have arrived, or may still be on its way until the next pass.
             .Crash => if w.eye == Eye.Off && w.push == NONE && w.fetch == NONE { .None } else { .Some(Way { eye: .Off, saw: 0, dirty: false, frozen: false, fetch: NONE, behind: w.behind || w.push != NONE, push: NONE, ..w }) },
             .Freeze => {
                 if !(w.phase is .Copy) { return .None }
@@ -110,7 +95,6 @@ impl verify.Model<Way, Turn> for Journey {
         }
     }
     fn check(m: Self, w: Way, mut broken: Vec<verify.FailureId>) {
-        // What only the operator could have named may be missing after the end, see docs.
         let missed = w.hidden && !w.theirs && w.new == 0
         if (w.phase is .Ready) && seen(w) != w.last { broken.push(wrong("read")) }
         if (w.phase is .Done) && w.new != w.last && !missed { broken.push(wrong("lost")) }

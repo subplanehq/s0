@@ -1,5 +1,4 @@
-// AWS Signature V4 and the checksums it needs. In plain JavaScript, because browsers offer crypto.subtle only over
-// HTTPS and on localhost, and s0 may also run on a private network without TLS.
+// Not crypto.subtle: browsers offer it only over HTTPS and on localhost.
 
 const text = new TextEncoder()
 export const bytes = (x) => (typeof x === "string" ? text.encode(x) : x)
@@ -9,7 +8,6 @@ export const base64 = (b) => btoa(String.fromCharCode(...b))
 const K = new Uint32Array(64)
 const START = new Uint32Array(8)
 {
-  // The first bits of the cube and square roots of the first primes.
   const part = (x) => ((x - Math.floor(x)) * 4294967296) | 0
   let n = 0
   for (let p = 2; n < 64; p++) {
@@ -74,7 +72,6 @@ for (let i = 0; i < 256; i++) {
 }
 for (let i = 0; i < 256; i++) for (let t = 1; t < 8; t++) CRC[t][i] = (CRC[t - 1][i] >>> 8) ^ CRC[0][CRC[t - 1][i] & 255]
 
-// CRC32 as S3 sends it: four bytes in base64.
 export function crc32(b) {
   const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC
   let c = -1
@@ -88,7 +85,6 @@ export function crc32(b) {
   return base64(new Uint8Array([c >>> 24, c >>> 16, c >>> 8, c]))
 }
 
-// Percent-encodes everything but A-Z a-z 0-9 - . _ ~, and the bytes in `keep`.
 export function encode(x, keep = "") {
   let out = ""
   for (const b of bytes(x)) {
@@ -101,17 +97,14 @@ export function encode(x, keep = "") {
 const stampOf = (ms) => new Date(ms).toISOString().replace(/[-:]|\.\d+/g, "")
 const REGION = "us-east-1"
 
-
 function signature(secret, stamp, service, canonical) {
   const day = stamp.slice(0, 8)
   const scope = `${day}/${REGION}/${service}/aws4_request`
   const key = [day, REGION, service, "aws4_request"].reduce((k, part) => hmac(k, part), bytes("AWS4" + secret))
   return hex(hmac(key, `AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${hex(sha256(canonical))}`))
 }
-// `query` holds [name, value] pairs that are already percent-encoded.
 export const sorted = (query) => query.map(([k, v]) => [k, v]).sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : 1) : a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join("&")
 
-// Returns the headers to send. `headers` have lower-case names. `hash` is the body's SHA-256 in hex, or UNSIGNED-PAYLOAD.
 export function sign(keys, { method, host, path, query = [], headers = {}, hash, service = "s3", now }) {
   const stamp = stampOf(now)
   const all = { ...headers, "x-amz-date": stamp, "x-amz-content-sha256": hash }
@@ -123,7 +116,6 @@ export function sign(keys, { method, host, path, query = [], headers = {}, hash,
   return all
 }
 
-// A link that works without a key for `seconds`.
 export function presign(keys, { host, path, query = [], seconds, now }) {
   const stamp = stampOf(now)
   const all = [...query,

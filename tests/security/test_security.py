@@ -1,7 +1,4 @@
-"""Attacks. Each test names the flaw of docs/spikes/09-security-flaw-catalog.md that it stands for.
-
-Most have a control: the same request, made honestly, works. Without it a server that refuses
-everything, or a test with a typing mistake, would look safe."""
+"""Attacks. Most have a control, the same request made honestly, or a server that refuses everything would look safe."""
 import base64, datetime, hashlib, hmac, json, socket, time
 
 import pytest
@@ -15,7 +12,6 @@ def arn(bucket, key=""):
 
 
 def refused(call, *codes, **args):
-    """The call must fail as one of these codes. AccessDenied, if none is given."""
     with pytest.raises(ClientError) as e:
         call(**args)
     code = e.value.response["Error"]["Code"]
@@ -28,13 +24,10 @@ def tomorrow(days=1):
     return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)
 
 
-# ---- Keys never become paths ----
-
 SNEAKY = ["../{b}/victim", "x/../../{b}/victim", "..%2f{b}%2fvictim", "..\\{b}\\victim", "./../{b}/victim", "/../{b}/victim"]
 
 
 def test_copy_source_traversal(w):
-    """F-COPYSRC-TRAVERSAL"""
     mine, theirs = w.bucket("own"), w.bucket("victim")
     u = w.client(w.user(("s3:*", [arn(mine), arn(mine, "*")])))
     u.copy_object(Bucket=mine, Key="control", CopySource=f"{mine}/own")
@@ -44,7 +37,6 @@ def test_copy_source_traversal(w):
 
 
 def test_part_copy_from_a_denied_bucket(w):
-    """F-UPLOADPARTCOPY-CROSS"""
     mine, theirs = w.bucket("own"), w.bucket("victim")
     u = w.client(w.user(("s3:*", [arn(mine), arn(mine, "*")])))
     up = dict(Bucket=mine, Key="big", UploadId=u.create_multipart_upload(Bucket=mine, Key="big")["UploadId"], PartNumber=1)
@@ -53,7 +45,6 @@ def test_part_copy_from_a_denied_bucket(w):
 
 
 def test_delete_body_traversal(w):
-    """F-DELETE-BODY-TRAVERSAL"""
     mine, theirs = w.bucket("own"), w.bucket("victim")
     u = w.client(w.user(("s3:*", [arn(mine), arn(mine, "*")])))
     u.delete_objects(Bucket=mine, Delete={"Objects": [{"Key": s.format(b=theirs)} for s in SNEAKY]})
@@ -63,7 +54,6 @@ def test_delete_body_traversal(w):
 
 
 def test_url_traversal(w):
-    """F-URL-PATH-TRAVERSAL"""
     mine, theirs = w.bucket("own"), w.bucket("victim")
     key = w.user(("s3:*", [arn(mine), arn(mine, "*")]))
     assert raw.signed("GET", w.url, f"/{mine}/own", key).body == b"SECRET own"
@@ -74,7 +64,6 @@ def test_url_traversal(w):
 
 
 def test_dots_are_plain_letters_of_a_key(w):
-    """Keys are bytes: each of these is an object of its own, and is listed under its own name."""
     b = w.bucket()
     names = ["a", "/a", "a/", "a//b", "a/b", "./a", "../a", "a/../b", "a/.", "a\\b", "%2e", "é", "e\u0301", "a b", "a+b"]
     for n in names:
@@ -84,10 +73,7 @@ def test_dots_are_plain_letters_of_a_key(w):
     assert sorted(o["Key"] for o in w.s3.list_objects_v2(Bucket=b)["Contents"]) == sorted(names)
 
 
-# ---- Every request is signed ----
-
 def test_a_wrong_secret_opens_nothing(w):
-    """F-SIG-UNSIGNED-TRAILER, for every way a body can come"""
     b = w.bucket()
     bad = {**w.root, "secret": "wrong" * 8}
     body = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n"
@@ -114,7 +100,6 @@ def test_changed_body_is_refused(w):
 
 
 def test_changed_chunk_is_refused(w):
-    """Each chunk is signed, and the chain covers their order and the end."""
     b = w.bucket()
     parts = [b"a" * 8192, b"b" * 8192, b"c" * 10]
     size = sum(map(len, parts))
@@ -144,7 +129,6 @@ def _head(method, target, headers, length):
 
 
 def test_unsigned_header_is_never_obeyed(w):
-    """F-SIG-UNSIGNED-HEADER"""
     b = w.bucket("source")
     sha = raw.EMPTY
     extras = [{"x-amz-copy-source": f"/{b}/source"}, {"x-amz-tagging": "a=b"}, {"x-amz-meta-owner": "me"},
@@ -197,7 +181,6 @@ def test_old_signed_request_is_refused(w):
 
 
 def test_two_identities_in_one_request(w):
-    """Which signature counts must not be a matter of taste."""
     b = w.bucket("k")
     nobody = w.user()
     target = raw.presign("GET", w.url, f"/{b}/k", w.root)
@@ -218,10 +201,7 @@ def test_version_2_signatures(w):
     assert got.status in (400, 403), got
 
 
-# ---- One place decides, and it asks for the right thing ----
-
 def test_nobody_gets_nothing(w):
-    """F-ANON-LIST-FALLBACK, F-ANON-COND-INFOLEAK: every operation without a signature"""
     b = w.bucket("victim")
     subs = ["", "?versions", "?uploads", "?list-type=2", "?location", "?versioning", "?lifecycle", "?cors", "?policy", "?policyStatus", "?tagging", "?notification",
             "?replication", "?encryption", "?object-lock", "?publicAccessBlock", "?ownershipControls"]
@@ -241,7 +221,6 @@ def test_nobody_gets_nothing(w):
 
 
 def test_version_needs_its_own_right(w):
-    """F-VERSION-ACTION-READ"""
     b = w.bucket()
     w.s3.put_bucket_versioning(Bucket=b, VersioningConfiguration={"Status": "Enabled"})
     vid = w.s3.put_object(Bucket=b, Key="k", Body=b"old")["VersionId"]
@@ -257,7 +236,6 @@ def test_version_needs_its_own_right(w):
 
 
 def test_version_is_never_overwritten(w):
-    """F-VERSION-OVERWRITE"""
     b = w.bucket()
     w.s3.put_bucket_versioning(Bucket=b, VersioningConfiguration={"Status": "Enabled"})
     vid = w.s3.put_object(Bucket=b, Key="k", Body=b"old")["VersionId"]
@@ -267,7 +245,6 @@ def test_version_is_never_overwritten(w):
 
 
 def test_object_rights_change_no_settings(w):
-    """F-BUCKETCONFIG-VIA-WRITE"""
     b = w.bucket("k")
     key = w.user((["s3:PutObject", "s3:GetObject", "s3:DeleteObject"], [arn(b), arn(b, "*")]))
     assert raw.signed("PUT", w.url, f"/{b}/k", key, body=b"x").status == 200
@@ -290,7 +267,6 @@ def test_deny_beats_allow(w):
 
 
 def test_client_address_cannot_be_claimed(w):
-    """F-SOURCEIP-SPOOF"""
     b = w.bucket("k")
     where = lambda ip: w.user(("s3:GetObject", arn(b, "*"), {"IpAddress": {"aws:SourceIp": ip}}))
     here, elsewhere = where("127.0.0.0/8"), where("203.0.113.9/32")
@@ -309,7 +285,6 @@ def test_tls_cannot_be_claimed(w):
 
 
 def test_identity_cannot_be_claimed(w):
-    """F-COND-KEY-SPOOF"""
     b = w.bucket("k")
     root_only = w.user(("s3:GetObject", arn(b, "*"), {"StringEquals": {"aws:username": "root"}}))
     not_mallory = w.user(("s3:GetObject", arn(b, "*"), {"StringNotEquals": {"aws:PrincipalType": "User"}}))
@@ -324,7 +299,6 @@ def test_identity_cannot_be_claimed(w):
 
 
 def test_keys_never_give_more_than_their_maker_has(w):
-    """F-PRIVESC-INHERIT"""
     b = w.bucket("k")
     everything = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
     plain = w.user(("s3:GetObject", arn(b, "*")))
@@ -355,7 +329,6 @@ def test_keys_never_give_more_than_their_maker_has(w):
 
 
 def test_admin_commands_need_their_own_right(w):
-    """F-ENDPOINT-AUTH"""
     everything_s3 = w.user(("s3:*", "*"))
     for name in ("status", "config.get", "config.set", "disk.wipe", "machine.remove", "token.create", "nonsense"):
         got = raw.signed("POST", w.url, f"/s0/admin/v1/{name}", everything_s3, body=b"{}")
@@ -374,7 +347,6 @@ def test_removed_user_and_key_stop_working(w):
 
 
 def test_form_upload_follows_its_policy(w):
-    """F-POST-POLICY"""
     import requests
     b = w.bucket()
     key = w.user(("s3:PutObject", arn(b, "up/*")))
@@ -398,8 +370,6 @@ def test_form_upload_follows_its_policy(w):
     assert [o["Key"] for o in w.s3.list_objects_v2(Bucket=b)["Contents"]] == ["up/ok"]
 
 
-# ---- Locks hold ----
-
 def locked(w, mode, days=1):
     b = w.bucket(ObjectLockEnabledForBucket=True)
     vid = w.s3.put_object(Bucket=b, Key="k", Body=b"kept", ObjectLockMode=mode, ObjectLockRetainUntilDate=tomorrow(days))["VersionId"]
@@ -407,7 +377,6 @@ def locked(w, mode, days=1):
 
 
 def test_governance_lock(w):
-    """F-GOVERNANCE-DELETE"""
     b, it = locked(w, "GOVERNANCE")
     refused(w.s3.delete_object, **it)
     u = w.client(w.user((["s3:GetObjectVersion", "s3:DeleteObjectVersion", "s3:PutObjectRetention"], arn(b, "*"))))
@@ -419,7 +388,6 @@ def test_governance_lock(w):
 
 
 def test_compliance_lock_binds_root(w):
-    """Promise 7, F-LOCK-FORCE-DELETE"""
     b, it = locked(w, "COMPLIANCE", 2)
     refused(w.s3.delete_object, BypassGovernanceRetention=True, **it)
     for retention in ({"Mode": "COMPLIANCE", "RetainUntilDate": tomorrow(1)}, {"Mode": "GOVERNANCE", "RetainUntilDate": tomorrow(3)}):
@@ -445,7 +413,6 @@ def test_legal_hold(w):
 
 
 def test_no_lock_without_a_lock_bucket(w):
-    """F-RETENTION-NO-LOCK"""
     b = w.bucket()
     w.s3.put_bucket_versioning(Bucket=b, VersioningConfiguration={"Status": "Enabled"})
     vid = w.s3.put_object(Bucket=b, Key="k", Body=b"x")["VersionId"]
@@ -454,10 +421,7 @@ def test_no_lock_without_a_lock_bucket(w):
     refused(w.s3.put_object, "InvalidRequest", Bucket=b, Key="k", Body=b"x", ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=tomorrow())
 
 
-# ---- Nothing leaks, nothing is changed in silence ----
-
 def test_customer_key_etag(w):
-    """F-SSE-C-ETAG-LEAK"""
     b, key, body = w.bucket(), b"k" * 32, b"guess me"
     try:
         w.s3.put_object(Bucket=b, Key="k", Body=body, SSECustomerAlgorithm="AES256", SSECustomerKey=key)
@@ -481,7 +445,6 @@ def test_encryption_is_never_skipped_in_silence(w):
 
 
 def test_internal_metadata_cannot_be_sent(w):
-    """F-SSE-METADATA-INJECT"""
     b = w.bucket()
     names = ["x-amz-meta-x-minio-internal-server-side-encryption-iv", "x-minio-internal-server-side-encryption-iv", "x-s0-internal-crypt", "x-amz-meta-s0-crypt"]
     got = raw.signed("PUT", w.url, f"/{b}/k", w.root, headers={n: "AAAA" for n in names}, body=b"readable")
@@ -492,7 +455,6 @@ def test_internal_metadata_cannot_be_sent(w):
 
 
 def test_wrong_checksum_stores_nothing(w):
-    """Spike 8 found a server that stored such data and said 200."""
     b = w.bucket()
     good = {"crc32": "NhCmhg==", "sha256": base64.b64encode(hashlib.sha256(b"hello").digest()).decode(), "sha1": base64.b64encode(hashlib.sha1(b"hello").digest()).decode()}
     for name, value in good.items():
@@ -505,7 +467,6 @@ def test_wrong_checksum_stores_nothing(w):
 
 
 def test_answers_cannot_be_dressed_up_by_strangers(w):
-    """F-STORED-XSS: response-* arguments only for signed requests"""
     b = w.bucket("page")
     w.s3.put_bucket_policy(Bucket=b, Policy=json.dumps({"Version": "2012-10-17", "Statement": [
         {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": arn(b, "*")}]}))
@@ -522,10 +483,7 @@ def test_answer_headers_cannot_be_split(w):
         assert got.status in (200, 400), got
 
 
-# ---- Hostile bytes. The server must refuse them and live on ----
-
 def test_two_readings_of_one_request(w):
-    """Request smuggling: when a proxy and s0 could disagree on where a request ends, s0 must refuse."""
     host = w.url.split("//")[1]
     hidden = f"GET /hidden HTTP/1.1\r\nhost: {host}\r\n\r\n"
     heads = {
@@ -565,7 +523,6 @@ BOMB = b'<!DOCTYPE x [<!ENTITY a "aaaaaaaaaa">' + b"".join(b'<!ENTITY %c "%s">' 
 
 
 def test_hostile_documents(w):
-    """XML bombs, outside entities, deep nesting, and policies that are not policies"""
     b = w.bucket("k")
     bodies = [BOMB + b"<Delete><Object><Key>&k;</Key></Object></Delete>",
               b'<!DOCTYPE x [<!ENTITY f SYSTEM "file:///etc/passwd">]><Delete><Object><Key>&f;</Key></Object></Delete>',
@@ -582,7 +539,6 @@ def test_hostile_documents(w):
 
 
 def test_huge_claims_reserve_nothing(w):
-    """A claimed length must not be believed, or a few requests would take all memory."""
     b = w.bucket()
     socks = []
     for _ in range(50):
@@ -602,7 +558,6 @@ def test_huge_claims_reserve_nothing(w):
 
 
 def test_idle_strangers_do_not_shut_others_out(w):
-    """F-KEEPALIVE-DOS"""
     port = int(w.url.rpartition(":")[2])
     socks = [socket.create_connection(("127.0.0.1", port), 5) for _ in range(800)]
     for s in socks[::2]:
@@ -617,7 +572,6 @@ def test_idle_strangers_do_not_shut_others_out(w):
 
 
 def test_no_secret_in_the_log(w):
-    """F-SECRET-IN-LOG"""
     b = w.bucket("k")
     u = w.user(("s3:GetObject", arn(b, "*")))
     raw.signed("GET", w.url, f"/{b}/k", u)

@@ -1,4 +1,3 @@
-/// A pretend old server with MinIO's habits, and the actor between it and a pretend s0.
 namespace migrate
 
 pub struct OldObject { key: Vec<u8>, vid: str, mark: bool, data: Vec<u8>, etag: str, sizes: Vec<u64>, at: u64, headers: Vec<(str, str)>, tags: Vec<(str, str)> }
@@ -13,7 +12,6 @@ pub fn Minio.bucket(mut m: Minio, name: str, status: str) {
 }
 pub fn Minio.at(m: Minio, name: str) -> Option<u64> { for i in 0..m.buckets.len() { if m.buckets[i].name == name { return .Some(i) } }; .None }
 
-/// Adds a version, the newest first within a key, keys sorted.
 pub fn Minio.add(mut m: Minio, b: u64, move o: OldObject) {
     let vid = if m.buckets[b].status == "Enabled" { m.n += 1; "old-${m.n}" } else { "null" }
     m.now += 1000
@@ -53,7 +51,6 @@ pub fn Minio.newest(m: Minio, name: str, key: Vec<u8>) -> Option<OldObject> {
     for o in m.buckets[m.at(name) ?? 0].objects { if o.key == key { return if o.mark { .None } else { .Some(o.clone()) } } }
     .None
 }
-/// MinIO doesn't list `a/b` while there is an object `a`.
 priv fn hides(b: OldBucket, key: Vec<u8>) -> bool {
     for o in b.objects { if !o.mark && key.len() > o.key.len() + 1 && key[o.key.len()] == '/' && std.bytes.starts_with(key, o.key) { return true } }
     false
@@ -219,10 +216,6 @@ pub fn Minio.answer(mut m: Minio, c: base.HttpCall) -> base.HttpReply {
     sorry(404, "NoSuchKey")
 }
 
-// ---- The actor with its calls
-
-/// Plays the threads that call the old server: a call is answered at the next tick, or not at all.
-/// While `silent`, calls wait in `held`.
 pub struct Pair { a: Migrate, m: Minio, seed: u64, trouble: u64, silent: bool, held: Vec<Job> }
 priv fn roll(mut p: Pair, n: u64) -> u64 {
     p.seed = std.u64.wrapping_add(std.u64.wrapping_mul(p.seed, 6364136223846793005), 1442695040888963407)
@@ -235,7 +228,6 @@ impl base.Actor for Pair {
         p.held.append_move(jobs(mut p.a))
         if p.silent { return }
         for j in std.mem.take(mut p.held) {
-            // The old server may have done it, and only its answer is lost.
             let r = p.m.answer(j.call)
             let bad = p.trouble > 0 && roll(mut p, p.trouble) == 0
             finished(mut p.a, now, Done { id: j.id, reply: if bad { .Err(base.Unreachable { why: "cut off" }) } else { .Ok(move r) } }, mut out)
@@ -258,9 +250,7 @@ pub fn World.crash(mut w: World) {
     w.p.a.chunk = 1000
 }
 pub fn World.wait(mut w: World, ms: u64) { w.b.wait(mut w.p, ME, ms) }
-/// Gives an order and waits for the answer.
 pub fn World.order(mut w: World, name: str, args: Vec<(str, str)>) -> base.AdminRsp {
-    // A machine that has just started doesn't know yet who leads.
     w.wait(30)
     w.b.send(mut w.p, ME, base.at(0, .Control), 9, .AdminReq { r: base.AdminReq { name: name.clone(), args: args.clone(), who: "ann" } })
     for _ in 0..3000 {
@@ -274,13 +264,11 @@ pub fn World.until(mut w: World, name: str, seconds: u64) -> bool {
     for _ in 0..(seconds * 10) { if w.at() == name { return true }; w.wait(100) }
     false
 }
-/// Empty, or what is wrong.
 pub fn World.reach(mut w: World, name: str) -> str { if w.until(name, 60) { "" } else { status(w.p.a) } }
 priv fn good(r: base.AdminRsp) -> str { if r.status == 200 { "" } else { "${r.status} ${r.json}" } }
 priv const FROM: [(str, str); 3] = [("from", "http://old:9000"), ("access-key", "k"), ("secret-key", "s")]
 priv fn from_old() -> Vec<(str, str)> { let v: Vec<(str, str)> = []; for x in FROM { v.push(x.clone()) }; v }
 
-/// The bytes of a version on s0.
 pub fn World.bytes(w: World, o: base.Object) -> Vec<u8> {
     let d: Vec<u8> = []
     for e in o.body { match e { .Inline { data } => d.push_bytes(data), .Whole { blob } => { if w.b.blob.blobs.get_view(blob.id) is .Some(x) { d.push_bytes(x.slice(0, x.len())) } }, _ => {} } }
@@ -290,7 +278,6 @@ pub fn World.look(mut w: World, name: str, key: str, vid: Option<str>) -> Option
     if w.b.ask(.Lookup { bucket: name.clone(), key: std.bytes.of_str(key), vid: vid.clone(), docs: 0 }) is .Found { obj, .. } { .Some(obj.clone()) } else { .None }
 }
 pub fn World.shown(mut w: World, name: str, key: str) -> str { if w.look(name, key, .None) is .Some(o) { "${o.size} bytes, deleted ${o.deleted}, by ${o.owner}" } else { "nothing" } }
-/// What is different on s0. Empty if every version of the old server is there, in order, and nothing else.
 pub fn World.differs(mut w: World) -> str {
     for b in w.p.m.buckets.clone() {
         let .Page { page } = w.b.ask(.List { q: base.ListReq { kind: .Versions, bucket: b.name.clone(), prefix: [], delimiter: [], after: [], after_id: "", max: 100000 }, docs: 0 }) else { return "no bucket ${b.name}" }

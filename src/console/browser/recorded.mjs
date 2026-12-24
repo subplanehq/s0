@@ -1,4 +1,3 @@
-// Answers to admin commands, in the shapes of src/control/status.blood and src/control/admin.blood.
 const GiB = 2 ** 30
 const TiB = 2 ** 40
 

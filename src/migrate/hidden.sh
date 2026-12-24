@@ -18,7 +18,6 @@ disks() {
     for disk in "$@"; do [ -d "$disk/.minio.sys" ] || { echo "$disk is not a disk of MinIO: it has no .minio.sys" >&2; exit 1; }; done
 }
 
-# Every object as bucket/key, the key percent-encoded, so that a name can hold anything.
 names() {
     for disk in "$@"; do
         (cd "$disk" && find . -name .minio.sys -prune -o -name xl.meta -type f -print0) | tr '\n\0' '\001\n'
@@ -39,7 +38,6 @@ names() {
         }'
 }
 
-# Those that have an object above them. Every name must come before those below it, so all are read first.
 hidden() {
     sort -u | awk '
         { seen[$0] = 1; line[NR] = $0 }

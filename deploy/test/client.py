@@ -13,10 +13,9 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 url, ca, what, notes = sys.argv[1:]
-os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"  # the server is always on this computer
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
 s3 = boto3.client("s3", endpoint_url=url, verify=ca, region_name="us-east-1",
                   config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 1}, connect_timeout=5, read_timeout=30))
-# Names that a proxy might tidy up, which would break the signature or reach another object.
 NAMES = ["plain", "a/b/c", "a//b", "a/", "with space", "plus+plus", "per%cent", "%2F", "a%2Fb", "q?x=1&y=2", "hash#x", "é/ü/漢字",
          "semi;colon", "(paren)!*'", "tilde~", "a/./b", "a/../b", "back\\slash", 'quo"te', "x" * 1000]
 
@@ -28,7 +27,7 @@ if what == "write":
     done = {}
     s3.create_bucket(Bucket="deploy")
     for i, n in enumerate(NAMES):
-        body = os.urandom(1000 * i)  # the first one is empty
+        body = os.urandom(1000 * i)
         try:
             s3.put_object(Bucket="deploy", Key=n, Body=body, ContentType="text/x-test", Metadata={"n": str(i)})
         except ClientError as e:

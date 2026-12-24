@@ -1,11 +1,8 @@
-// Health, machines, disks, jobs and settings of the cluster, over the admin commands of docs/build-plan.md.
 import * as api from "./api.js"
 import { button, confirm, count, dialog, field, fill, h, head, later, meter, note, num, pick, row, secret, size, span, table, tag, time } from "./ui.js"
 
 const EVERY = 5000
 
-// Like `later`, and then again every few seconds while somebody looks at the page. A failure later on leaves the last
-// answer on the page and says how old it is, because "all is well" from ten minutes ago must not look current.
 function live(c, load) {
   const box = later(async (signal) => {
     let good = Date.now()
@@ -18,7 +15,6 @@ function live(c, load) {
         try {
           const now = await load(signal)
           if (signal.aborted) return
-          // The page changes only if something did, so that focus and marked text stay.
           const next = h("div", null, now)
           if (next.innerHTML !== inner.innerHTML) fill(inner, ...next.childNodes)
           good = Date.now()
@@ -42,7 +38,6 @@ const missing = (what) => (e) => {
   throw e
 }
 
-// Every job is tried first. The server says what it would do, or why not, and only then can it be started.
 async function job(title, command, args, yes, done, kind = "main") {
   const plan = await api.admin(command, { ...args, "dry-run": "true" })
   const facts = plan.move_bytes === undefined ? null : h("dl", null, h("dt", null, "Data to move"), h("dd", null, size(plan.move_bytes)), h("dt", null, "Takes about"), h("dd", null, span(plan.seconds)),

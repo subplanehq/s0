@@ -1,9 +1,7 @@
 #!/bin/bash
-# Runs s0 and its TLS proxy in one container. If either one ends, both do, so the container never only looks alive.
 set -u
 
 if [ "${1:-}" = check ]; then
-    # s0 can serve clients, and the proxy takes connections.
     (exec 3<>"/dev/tcp/127.0.0.1/${S0_HTTPS_PORT:-9443}") 2>/dev/null || { echo "the TLS proxy doesn't answer"; exit 1; }
     exec s0 health ready
 fi
@@ -30,7 +28,6 @@ if [ "${1:-}" = make-keys ]; then
     exit
 fi
 
-# For Docker and Kubernetes secrets: NAME_FILE holds the value of NAME.
 for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD S0_BOOTSTRAP_SECRET S0_METRICS_TOKEN; do
     file="${name}_FILE"
     if [ -n "${!file:-}" ]; then
@@ -40,11 +37,9 @@ for name in MINIO_ROOT_USER MINIO_ROOT_PASSWORD S0_BOOTSTRAP_SECRET S0_METRICS_T
     fi
 done
 
-# Commands such as `s0-entrypoint status` use the root key as well.
 [ "${1:-}" = server ] || exec s0 "$@"
 shift
 
-# The key file. S0_KEYS_FILE names one from outside. S0_KEYS=none goes without, and stores users' secret keys as plain text.
 data=() many='' own=''
 for ((i = 1; i <= $#; i++)); do
     next=$((i + 1))
@@ -57,7 +52,7 @@ done
 if [ -z "$own" ] && [ "${S0_KEYS:-}" != none ]; then
     keys=/var/lib/s0/keys
     if [ -n "${S0_KEYS_FILE:-}" ]; then
-        # Files from Kubernetes and Docker secrets can be read by a group, which s0 refuses. This copy is in memory only.
+        # s0 refuses key files that a group can read, as mounted secrets are. This copy is in memory only.
         keys=/dev/shm/s0-keys
         rm -f "$keys"
         (umask 077; cat "$S0_KEYS_FILE" > "$keys") && [ -s "$keys" ] || { echo "s0: can't read the key file $S0_KEYS_FILE, named by S0_KEYS_FILE" >&2; exit 2; }
@@ -74,10 +69,9 @@ s0=0 proxy=0 stopping=
 stop() { stopping=1; [ "$s0" = 0 ] || kill -TERM "$s0" 2>/dev/null; }
 trap stop TERM INT
 
-# The proxy says who the client is. It never passes on what a client claims about that.
+# Only this proxy may say who the client is.
 s0 server --proxy 127.0.0.1 "$@" &
 s0=$!
-# The proxy gets no keys: it needs none.
 env -u MINIO_ROOT_USER -u MINIO_ROOT_PASSWORD -u S0_BOOTSTRAP_SECRET -u S0_METRICS_TOKEN caddy run --config /etc/s0/Caddyfile --adapter caddyfile &
 proxy=$!
 
@@ -92,7 +86,6 @@ else
     wait "$s0"
     status=$?
 fi
-# s0 has sent its last answers. Now the proxy may go.
 kill -TERM "$proxy" 2>/dev/null
 wait "$proxy" 2>/dev/null
 exit "$status"

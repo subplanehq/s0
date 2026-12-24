@@ -1,64 +1,43 @@
-/// One machine, started the way the server starts: from its folders, with `server`'s own crews, `control` and all.
-/// Only what does I/O differs: the threads and sockets of `server.main` aren't here, and `Rack` has the disks.
 namespace sim
 
-/// Small, so that segments fill up, are cleaned and are reused within a run.
 priv const WAL_SEGMENT: u64 = 16384
 priv const DISK_SIZE: disk.Config = disk.Config { capacity: 25165824, segment: 65536, large: 16384 }
 priv const RELEASE: str = "1.0.0"
 
-/// What runs on a member of the cluster. All of it is gone after a crash.
 pub struct Parts {
-    /// None or one: only a voter has a log.
     pub wal: Vec<wal.Wal>
     pub store: server.DiskStore<meta.Meta>
     pub gate: server.Gateway
-    /// It started with doubt about its log.
     pub doubt: bool
     pub last: base.LogPos
-    /// The disk of its log or of its note has failed since it started, so its voter is silent.
     pub mute: bool
     pub mute_note: bool
 }
 
-/// A machine that has started is part of the cluster, or asks to be.
 pub enum Life { Member { p: Parts, dirs: Vec<str>, disks: Vec<u32>, state: base.Cluster }, Asks { c: control.Control } }
 
 pub struct Machine {
-    /// Its number in the cluster is always its place in the list.
     pub node: u32
     pub parts: Option<Parts>
-    /// Asks a cluster to take this machine in. Then there are no `parts` yet.
     pub asker: Option<control.Control>
-    /// The secret of the token it joins with.
     pub secret: Vec<u8>
-    /// The folders in use, and the number of the disk in each.
     pub dirs: Vec<str>
     pub disks: Vec<u32>
-    /// The newest cluster state it has saved.
     pub state: base.Cluster
-    /// Counts the starts. What was scheduled for an earlier life is dropped.
     pub life: u64
-    /// What its clock shows too much or too little, in milliseconds.
     pub skew: i64
-    /// Frozen until then: it neither hears nor does anything.
     pub frozen: u64
-    /// Its disks are gone for good.
     pub lost: bool
-    /// Mail that waits for the log disk, and for each data disk.
     pub log_mail: Vec<base.Mail>
     pub disk_mail: Vec<Vec<base.Mail>>
-    /// Those are scheduled already.
     pub busy: Vec<bool>
 }
 pub fn Machine.new(node: u32, disks: u64, skew: i64) -> Machine {
     Machine { node, parts: .None, asker: .None, secret: [], dirs: [], disks: [], state: base.Cluster.empty(), life: 0, skew, frozen: 0, lost: false, log_mail: [], disk_mail: [[] for _ in 0..disks], busy: [false for _ in 0..disks + 1] }
 }
 pub fn Machine.up(m: Machine) -> bool { m.parts.is_some() || m.asker.is_some() }
-/// Clients get in.
 pub fn Machine.open(m: Machine) -> bool { if m.parts is .Some(p) { server.Crew.ready(p.store) } else { false } }
 
-/// What a machine needs to start. `expect` names the machines that make the cluster together with machine 0.
 pub struct Boot { pub node: u32, pub disks: u64, pub expect: Vec<str>, pub secret: Vec<u8>, pub seed: u64, pub docs: Vec<base.Change>, pub flaw: raft.Flaw, pub brisk: bool }
 
 priv fn folders(n: u64) -> Vec<str> { ["/d$i" for i in 0..n] }
@@ -71,7 +50,6 @@ priv fn looks(b: Boot) -> Vec<server.Look> needs { std.sys.Fs } fails { std.sys.
     all
 }
 
-/// Starts a machine from its disks, like `begin` and `live_on_disks` in `server.main`. `Rack` has to be turned to it.
 pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs, server.BadSetting, std.os.Errno } {
     let seen = looks(b)?
     let start = server.judge(seen, [])?
@@ -95,7 +73,6 @@ pub fn boot(b: Boot, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.
     wake(b, .Again { node: 0, seed: move seed, dirs: folders(b.disks), blank: [], disks: [(i + 1).to_u32() for i in 0..b.disks], saved: move saved, vote: .Some(vote) }, mut cells)?
 }
 
-/// The cluster has let this machine in.
 pub fn enter(b: Boot, state: base.Cluster, mut cells: Vec<disk.Cell>) -> Life needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, disk.NotOurs, server.BadSetting, std.os.Errno } {
     let saved = server.Saved.of(state)
     server.belong(folders(b.disks), b.node, saved)?
@@ -134,7 +111,6 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     c.release = RELEASE
     c.seal = saved.seal.clone()
     for d in offers { c.offer(d.clone()) }
-    // Fewer groups than the default, or a run would mostly plan.
     c.per_disk = 8
     if saved.state.id.is_empty() {
         let known: Vec<base.Disk> = []
@@ -162,8 +138,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     for i in 0..32 { random[i] = dice[i] }
     let root = server.Root { docs: b.docs.clone(), given: false, notice: "", lost_keys: false }
     let m = meta.Meta.new(base.at(node, .Meta), b.seed + 2)
-    // What takes hours in a real cluster has to happen several times in a few seconds.
-    // `Control` tries a failed load again after 5 s, so a save has to stay for longer than that, as it does in real use.
+    // Longer than the 5 s after which `Control` tries a failed load again.
     if b.brisk { m.tune = meta.Tune { flush_bytes: 16384, flush_after: 1_500_000, keep_ms: 8000, table_bytes: 2048, pack_bytes: 4096, fresh_runs: 2, level_bytes: 8192 } }
     let store = server.DiskStore.new(move m, move r, move c, move root, crypt.Ring.none(), random, saved, lost, disks)
     store.offered = offers.clone()
@@ -172,9 +147,7 @@ priv fn wake(b: Boot, start: server.Start, mut cells: Vec<disk.Cell>) -> Life ne
     .Member { p: Parts { wal: move logs, store: move store, gate: move gate, doubt, last, mute: false, mute_note: false }, dirs: dirs.clone(), disks: disks.clone(), state: saved.state.clone() }
 }
 
-/// Hands one message to its actor.
 pub fn Parts.hand(mut p: Parts, now: base.Now, move m: base.Mail, mut out: base.Out) {
-    // A gateway without metadata has a stand-in for `Meta`, which only its own thread reaches.
     let own = !(m.to.role is .Meta) || (m.from.node == m.to.node && (m.from.role is .S3))
     if own && server.Crew.plays(p.gate, m.to) { server.Crew.hand(mut p.gate, now, move m, mut out) }
     else if server.Crew.plays(p.store, m.to) { server.Crew.hand(mut p.store, now, move m, mut out) }
@@ -186,7 +159,6 @@ pub fn Parts.tick(mut p: Parts, now: base.Now) -> Vec<base.Mail> {
     all
 }
 
-/// Answers of the log disk, in the order of `mail`.
 pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
     let reqs: Vec<base.WalReq> = []
     for m in mail { if m.msg is .WalReq { r } { reqs.push(r.clone()) } }
@@ -200,7 +172,6 @@ pub fn Parts.write_log(mut p: Parts, mail: Vec<base.Mail>) -> Vec<base.Mail> nee
 
 priv fn only_reads(r: base.DiskReq) -> bool { r is .Read { .. } | .Head { .. } | .Holds { .. } | .Stat | .Check { .. } }
 
-/// Answers of a data disk: one sync for all writes, then the reads.
 pub fn use_disk(c: disk.Cell, mail: Vec<base.Mail>) -> Vec<base.Mail> needs { std.sys.Fs } {
     let reqs: Vec<base.DiskReq> = []
     let who: Vec<u64> = []

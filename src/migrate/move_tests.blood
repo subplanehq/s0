@@ -2,7 +2,6 @@ namespace migrate
 
 priv fn body(n: u64, x: u64) -> Vec<u8> { let d: Vec<u8> = []; for i in 0..n { d.push(((i * 7 + x) % 251).to_u8()) }; d }
 
-/// A server with a bit of everything.
 priv fn filled(seed: u64) -> World {
     let w = world(seed, .None)
     w.p.m.bucket("plain", "")
@@ -54,11 +53,8 @@ priv fn hides_later(flaw: Flaw) -> str {
     if w.look("plain", "a/b", .None).is_none() { "a/b is lost" } else { "" }
 }
 
-// ---- Stories: random work on both servers, crashes and lost answers, from start to end
-
 priv const KEYS: [str; 5] = ["a", "a/b", "a/b/c", "k", "z"]
 priv const BUCKETS: [str; 2] = ["plain", "versions"]
-/// What clients should see: bucket, key, bytes.
 priv struct Truth { all: Vec<(str, str, Vec<u8>)> }
 priv fn truth_set(mut t: Truth, b: str, k: str, d: Option<Vec<u8>>) {
     let next: Vec<(str, str, Vec<u8>)> = []
@@ -68,7 +64,6 @@ priv fn truth_set(mut t: Truth, b: str, k: str, d: Option<Vec<u8>>) {
 }
 priv fn truth_of(t: Truth, b: str, k: str) -> Option<Vec<u8>> { for x in t.all { if x.0 == b && x.1 == k { return .Some(x.2.clone()) } }; .None }
 
-/// A client of the old server.
 priv fn on_old(mut w: World, mut t: Truth, mut tape: std.Tape, n: u64) {
     let b = BUCKETS[tape.pick(2)].clone()
     let k = KEYS[tape.pick(5)].clone()
@@ -78,7 +73,6 @@ priv fn on_old(mut w: World, mut t: Truth, mut tape: std.Tape, n: u64) {
     w.p.m.put(b, k, d, sizes)
     truth_set(mut t, b, k, .Some(d))
 }
-/// A client of s0. Reads a key as the S3 part does: if nothing at all is there, it asks for it.
 priv fn read_new(mut w: World, b: str, k: str) -> Option<Vec<u8>> {
     for _ in 0..200 {
         if w.look(b, k, .None) is .Some(o) { return if o.deleted { .None } else { .Some(w.bytes(o)) } }
@@ -105,7 +99,6 @@ priv fn write_new(mut w: World, mut t: Truth, b: str, k: str, d: Option<Vec<u8>>
 priv fn maybe_crash(mut w: World, mut tape: std.Tape) { if tape.pick(4) == 0 { w.crash() } }
 
 priv fn size_of(d: Option<Vec<u8>>) -> str { if d is .Some(x) { "${x.len()} bytes" } else { "nothing" } }
-/// Empty, or what a client lost.
 priv fn story(mut tape: std.Tape, flaw: Flaw) -> str {
     let w = world(tape.pick(1000000), flaw)
     let t = Truth { all: [] }
@@ -122,7 +115,6 @@ priv fn story(mut tape: std.Tape, flaw: Flaw) -> str {
         w.wait([10u64, 50, 1000, 70000][tape.pick(4)])
         maybe_crash(mut w, mut tape)
     }
-    // From here on the old server takes no writes. The list of hidden keys may be missing something.
     let honest = tape.pick(2) == 0
     let lists = ""
     if honest { for b in w.p.m.buckets { for k in KEYS { if hides(b, std.bytes.of_str(k)) && w.p.m.newest(b.name, std.bytes.of_str(k)).is_some() { lists.push("${b.name}/$k\n") } } } }
@@ -147,7 +139,6 @@ priv fn story(mut tape: std.Tape, flaw: Flaw) -> str {
         match tape.pick(5) {
             0 => write_new(mut w, mut t, b, k, .None),
             1 | 2 => {
-                // While somebody else is asking for the same key.
                 if w.look(b, k, .None).is_none() { w.b.send(mut w.p, ME, base.at(0, .Client), 6, .Fetch { bucket: b.clone(), key: std.bytes.of_str(k) }); w.wait(tape.pick(4) * 10) }
                 write_new(mut w, mut t, b, k, .Some(body(tape.pick(3000), n)))
                 w.wait(tape.pick(3) * 30)
@@ -197,8 +188,6 @@ test "mistake: a pass from before the freeze counts" { verify.breaks("TrustEarly
 test "mistake: no last look" { verify.breaks("NoFinalCompare", told(.NoFinalCompare, 44, 300), .{}).assert_caught() }
 test "mistake: back without a last look" { verify.breaks("RollBackEarly", told(.RollBackEarly, 45, 600), .{}).assert_caught() }
 
-// ---- What the operator sees
-
 test "check changes nothing and names what stays behind" {
     let w = filled(3)
     w.p.m.buckets[0].settings = [("lifecycle", "<LifecycleConfiguration><Rule><ID>x</ID><Status>Enabled</Status><Filter><Prefix/></Filter><Expiration><Days>3</Days></Expiration></Rule></LifecycleConfiguration>"),
@@ -247,7 +236,6 @@ test "orders at the wrong time are refused" {
     assert w.order("migrate.start", from_old()).status == 409
     assert w.order("migrate.cutover", []).status == 409
     assert w.order("migrate.freeze", []).status == 400
-    // Asked only what would happen, nothing does.
     assert w.order("migrate.freeze", [("hidden", "none"), ("dry-run", "true")]).status == 200
     w.wait(3000)
     assert w.at() == "copying"
@@ -308,7 +296,6 @@ test "a client that asks for a key while the old server is silent hears so in ti
     w.wait(2000)
     let got = w.b.taken(.S3)
     assert got.len() == 1 && (got[0] is .Fetched { found: false, fault: .Some(.Busy) })
-    // The next try gets the copy that went on meanwhile.
     w.b.send(mut w.p, ME, base.at_lane(0, .S3, 0), 8, ask.clone())
     w.p.silent = false
     w.wait(1000)

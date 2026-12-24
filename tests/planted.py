@@ -8,7 +8,6 @@ import os, pathlib, re, shutil, subprocess, sys, tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 FIRST_LINE = lambda fn: rf"(\n(?:pub|priv) fn {fn}\([^\n]*\{{\n)"
-# Name, test that must fail, and in which files to replace what
 PLANTED = [
     ("signatures are not compared", "test_signature_covers_everything", ["src/auth/sigv4.blood"], r'(\n    if )([^\n]*\{\n        fail bad\("SignatureDoesNotMatch")', r"\1false && \2"),
     ("unsigned x-amz headers are accepted", "test_unsigned_header_is_never_obeyed", ["src/auth/sigv4.blood"], r"if !all_signed", "if false && !all_signed"),

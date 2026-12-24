@@ -1,4 +1,3 @@
-"""Starts an s0 server for tests, and makes the users that the tests sign in as."""
 import asyncio, itertools, json, os, re, secrets, signal, socket, subprocess, threading, time
 
 import boto3
@@ -7,9 +6,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 REGION = "us-east-1"
 
-# All users of s0 are in one account, and creating a bucket gives its owner nothing by itself.
-# With this policy each user rules over its own buckets only, as separate AWS accounts would.
-# A bucket has no owner yet while it is made, and making one with object lock needs two more rights.
+# All users of s0 are in one account. This lets each rule over its own buckets only, as separate AWS accounts would.
 OWN_BUCKETS = {
     "Version": "2012-10-17",
     "Statement": [
@@ -23,7 +20,6 @@ OWN_BUCKETS = {
 
 
 def client(service, url, key, **config):
-    """A boto3 client that never retries, so that no failure is hidden."""
     s3 = {"addressing_style": "path"}
     return boto3.client(
         service, endpoint_url=url, region_name=REGION,
@@ -47,8 +43,6 @@ def free_port():
 
 
 class Server:
-    """One `s0 server` on a free port of this machine."""
-
     def __init__(self, binary, log, options=()):
         self.start_all(log)
         self.port = free_port()
@@ -80,7 +74,6 @@ class Server:
         raise SystemExit(f"s0 did not start, see {self.log}")
 
     def stop(self):
-        """Returns what went wrong, or an empty string."""
         early = [p.poll() for p in self.processes if p.poll() is not None]
         for p in self.processes:
             if p.poll() is None:
@@ -106,10 +99,6 @@ class Server:
 
 
 class Cluster(Server):
-    """Three `s0 server` processes on this machine, behind one port.
-
-    Each new connection goes to the next one, so what one of them wrote is read from another."""
-
     def __init__(self, binary, log, folder, options=()):
         self.start_all(log)
         inside = [free_port() for _ in range(3)]
@@ -129,7 +118,6 @@ class Cluster(Server):
 
 
 def spread(ports):
-    """Opens a port that passes each new connection to the next of `ports`, and returns it."""
     turn = itertools.cycle(ports)
 
     async def pump(source, sink):
