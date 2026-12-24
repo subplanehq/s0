@@ -77,6 +77,11 @@ pub struct Control {
     sworn: Vec<(base.Addr, u64, base.ControlMsg)>
     saving: Vec<(base.Addr, u64, base.ControlMsg)>
     safe: Vec<(base.Addr, u64, base.ControlMsg)>
+    /// How often `seal` has changed, and which change `take_seal` handed out and the server has on disk.
+    vows: u64
+    vow_out: u64
+    vow_kept: u64
+    /// The cluster was restored, and this process still belongs to the old one.
     anew: bool
     /// This machine as the server knows it, if that may have changed.
     mine: Option<base.Node>
@@ -135,7 +140,7 @@ priv struct Look { short: bool, stuck: u64, usable: u64, could: Option<u32>, pro
 pub fn Control.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Control {
     Control {
         me, seed, key: [], lanes: 1, level: LEVEL, release: "", per_disk: place.PER_DISK, flaw: .None, now: base.Now { mono: 0, wall: 0 },
-        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], anew: false, mine: .None, told: false, say: [], stop: false,
+        log: base.Cluster.empty(), at: NIL, state: move state, load: .None, fresh: false, seal: restore.Seal.new(), sworn: [], saving: [], safe: [], vows: 0, vow_out: 0, vow_kept: 0, anew: false, mine: .None, told: false, say: [], stop: false,
         beat: 0, beats: 0, stats: Map.new(), broken: [], offers: [], wish: .None, joined: .None, relays: [], seq: seed >> 1,
         term: .None, led_at: 0, open: 0, queue: [], answers: [], asked: [], guests: [], welcome: [], releases: Map.new(), seen: Map.new(), outs: [], settled: [], settled_ver: 0,
         settle_due: 0, news: [], gone: [], plan_due: 0, planned: .None, last: Look { short: false, stuck: 0, usable: 0, could: .None, promise: 0 }, voters_due: 0, hand_over: false,
@@ -173,15 +178,17 @@ pub fn Control.take_saved(mut a: Control) -> Option<(base.Cluster, base.LogPos)>
 /// The promise to a restore, if it has to be written to every data folder. Once that is synced, call `seal_saved`,
 /// and only then does the answer leave.
 pub fn Control.take_seal(mut a: Control) -> Option<restore.Seal> {
-    if a.sworn.is_empty() { return .None }
+    if a.vows == a.vow_out { return .None }
+    a.vow_out = a.vows
     a.saving.append_move(std.mem.take(mut a.sworn))
     .Some(a.seal.clone())
 }
-pub fn Control.seal_saved(mut a: Control) { a.safe.append_move(std.mem.take(mut a.saving)) }
+pub fn Control.seal_saved(mut a: Control) { a.vow_kept = a.vow_out; a.safe.append_move(std.mem.take(mut a.saving)) }
 /// A restore has ended the cluster that this machine knows. Raft and the S3 lanes stay off until it hears of the new one.
-pub fn Control.sealed(a: Control) -> bool { !a.seal.allows(a.state.generation) }
+pub fn Control.sealed(a: Control) -> bool { a.anew || !a.seal.allows(a.state.generation) }
 /// The cluster was restored. Start everything again from `take_saved`, or a gateway would go on with an old session.
-pub fn Control.restored(a: Control) -> bool { a.anew }
+/// Not before `seal` is on disk.
+pub fn Control.restored(a: Control) -> bool { a.anew && a.vow_kept == a.vows }
 /// The server's address, zone or name may have changed since the last start. The cluster is told until it knows.
 pub fn Control.here(mut a: Control, move n: base.Node) { a.mine = .Some(move n) }
 /// Lines for the operator.
@@ -234,17 +241,32 @@ priv fn newer(x: base.Cluster, y: base.Cluster) -> bool { x.generation > y.gener
 /// The version as machines report it, so that a restored cluster is ahead of the old one.
 priv fn mark(c: base.Cluster) -> u64 { (c.generation << 40) + c.ver }
 
+/// Nothing of an older cluster may go on here from now on, also not after a restart.
+priv fn heed(mut a: Control, generation: u64) {
+    let before = a.seal.over
+    a.seal.learn(generation)
+    if a.seal.over != before { a.vows += 1 }
+}
+
 /// Takes over a newer state and tells everyone on this machine.
 priv fn learn(mut a: Control, s: base.Cluster, mut out: base.Out) {
     if !newer(s, a.state) || !a.seal.allows(s.generation) { return }
-    if s.generation > a.state.generation && !a.state.id.is_empty() { a.anew = true }
+    if s.generation > a.state.generation {
+        heed(mut a, s.generation)
+        if !a.state.id.is_empty() {
+            a.anew = true
+            if a.term.is_some() { yield_lead(mut a, base.NO_NODE, mut out) }
+        }
+    }
     // Only a wish that is new since this process started counts, or a restarted machine would stop again.
     if stops(s, a.me.node) && !stops(a.state, a.me.node) && !a.state.id.is_empty() { a.stop = true }
     a.state = s.clone()
     a.fresh = true
     a.broken.retain { b => active(a.state, b.0) }
     a.offers.retain { o => !a.state.disks.any({ d => d.node == a.me.node && d.path == o.path && d.serial == o.serial }) }
-    tell(mut a, mut out)
+    // With the new map, `Blob` would store what the old Raft still wants to confirm. So the others hear of it only
+    // after everything has started again.
+    if !a.anew { tell(mut a, mut out) }
 }
 priv fn stops(c: base.Cluster, node: u32) -> bool { c.jobs.any({ j => j.kind == "stop" && j.target == "$node" }) }
 priv fn active(c: base.Cluster, disk: u32) -> bool { c.disks.any({ d => d.id == disk && ((d.state is .Up) || (d.state is .Leaving)) }) }
@@ -388,6 +410,7 @@ priv fn on_control(mut a: Control, m: base.Mail, c: base.ControlMsg, mut out: ba
             if pass_back(mut a, m, mut out) { return }
             if a.wish.is_none() || a.me.node != base.NO_NODE { return }
             a.wish = .None
+            heed(mut a, s.generation)
             a.state = s.clone()
             a.fresh = true
             a.joined = .Some(node)
@@ -402,6 +425,7 @@ priv fn on_control(mut a: Control, m: base.Mail, c: base.ControlMsg, mut out: ba
         .DiskOut { node, disk, why } => if leads && m.from.node == node && a.state.node_of(disk) == node && active(a.state, disk) && !a.outs.any({ o => o.0 == disk }) { a.outs.push((disk, why.clone())) },
         .Seal { generation } => {
             let answer = a.seal.ask(a.me.node, m.from, m.id, generation)
+            a.vows += 1
             if a.sworn.len() < 64 { a.sworn.push((m.from, m.id, move answer)) }
             // Whatever this machine was deciding is over.
             if leads && a.sealed() { yield_lead(mut a, base.NO_NODE, mut out) }
@@ -458,6 +482,8 @@ impl base.Actor for Control {
     fn on_time(mut a: Control, now: base.Now, mut out: base.Out) {
         a.now = now
         for x in std.mem.take(mut a.safe) { out.reply(x.0, x.1, .Control { m: x.2.clone() }) }
+        // It isn't part of the new cluster before it has started again, so it doesn't say so either.
+        if a.anew { return }
         if !a.told && a.me.node != base.NO_NODE { tell(mut a, mut out) }
         let late: Option<(base.BlobRef, base.LogPos)> = if a.load is .Some(l) && now.mono > l.since + 5 * SECOND { .Some((l.blob, l.at)) } else { .None }
         if late is .Some(l) { start_load(mut a, l.0, l.1, mut out) }

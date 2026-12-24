@@ -108,13 +108,13 @@ priv fn disk_of(a: Blob, b: base.BlobRef, shard: u64, place: u64) -> Option<u32>
     if place == 1 && g.disks.get_view(shard) != .Some(d) && usable(a.homes, d) { .Some(d) } else { .None }
 }
 
-priv fn with_read(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, p: Pull) {
+priv fn with_read(mut a: Blob, t: u64, now: base.Now, mut out: base.Out, move p: Pull) {
     let .Some(r) = a.reads.remove(t) else { return }
     let over = false
-    match p {
+    match move p {
         .More { bytes } => { r.room += std.num.min(bytes, base.BLOB_MAX) }
         .Cancel => { over = true }
-        .Answer { id, k, r: rsp } => { r.moved = now.mono; on_part(mut a, mut r, id, k, rsp) }
+        .Answer { id, k, r: rsp } => { r.moved = now.mono; on_part(mut a, mut r, id, k, move rsp) }
         .Late { id } => { for q in mut r.parts { for w in mut q.waits { if w.ask == id { w.late = true } } }; for v in mut r.views { if v.ask == id { v.late = true } } }
         .Go | .Tick => {}
     }
@@ -346,12 +346,12 @@ priv fn bad(mut a: Blob, mut r: Read, s: u64, disk: u32, health: Health) {
     }
 }
 
-priv fn on_part(mut a: Blob, mut r: Read, id: u64, k: Ask, rsp: base.DiskRsp) {
+priv fn on_part(mut a: Blob, mut r: Read, id: u64, k: Ask, move rsp: base.DiskRsp) {
     let s = k.shard.to_u64()
     if s >= r.views.len() { return }
     if r.views[s].ask == id { r.views[s].ask = 0; r.views[s].late = false }
     for q in mut r.parts { answered(mut q.waits, id) }
-    match rsp {
+    match move rsp {
         .Head { head } => {
             let blocks = (coding.shard_size(r.blob) + base.BLOCK - 1) / base.BLOCK
             if head.blob == r.blob && head.shard == k.shard && head.own.len() == blocks { remember(mut a, r.blob.id, k.shard, head) }
@@ -360,7 +360,7 @@ priv fn on_part(mut a: Blob, mut r: Read, id: u64, k: Ask, rsp: base.DiskRsp) {
         .Data { off, data } => {
             let .Data { seg, from, to } = k.what else { return }
             if off != from || data.len() != to - from { bad(mut a, mut r, s, k.disk, .Damaged); return }
-            for q in mut r.parts { if q.n == seg { q.got.push(Got { shard: k.shard, from, data: data.clone(), right: false }) } }
+            for q in mut r.parts { if q.n == seg { q.got.push(Got { shard: k.shard, from, data: move data, right: false }); break } }
         }
         .Missing => bad(mut a, mut r, s, k.disk, .Missing),
         .Damaged => bad(mut a, mut r, s, k.disk, .Damaged),
@@ -387,9 +387,13 @@ priv fn check(mut a: Blob, mut r: Read, i: u64) {
 priv fn finish(mut a: Blob, mut r: Read, i: u64) {
     let q = r.parts[i]
     let one = r.blob.code.data() == 1
-    for g in q.got {
+    for j in 0..q.got.len() {
+        let g = q.got[j]
         if !g.right || (!one && g.shard != q.shard) || g.from > q.at || g.from + g.data.len() < q.at + q.len { continue }
-        r.parts[i].ready = .Some(part_of(g.data, q.at - g.from, q.at - g.from + q.len))
+        let (from, len, all) = (q.at - g.from, q.len, g.data.len() == q.len)
+        let data = std.mem.take(mut r.parts[i].got[j].data)
+        r.parts[i].got = []
+        r.parts[i].ready = .Some(if all { move data } else { part_of(data, from, from + len) })
         return
     }
     if !q.wide || one { return }
