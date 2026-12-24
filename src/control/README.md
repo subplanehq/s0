@@ -33,6 +33,7 @@
   - `take_seal()`, before `take_saved()`: a promise that an older cluster is over. Write it to every data folder, sync, then call `seal_saved()`, which lets the answer go. At each start, put it back into the field `seal`.
   - `sealed()`: stop Raft and the S3 lanes at once, and don't start them while it is true.
   - `restored()`: this machine has heard of the restored cluster, and `sealed()` has been true since. The other actors don't hear of it in this process, because the old Raft could still confirm something with the new map. Start everything again from `take_saved`.
+  - If the log of the voter here is gone and the cluster still has a majority, call `log_lost(voter)`. The leader drops that voter and adds one with a new number, on the same disks if they are still good.
   - `should_stop()` and `take_notices()`.
 - **Joining:** `Control.new` with `base.NO_NODE` and an empty state, then `join(Wish)`. It asks every second by itself. The addresses and keys for the first connection come from `read_ticket`.
 - **Set** `lanes`, `level` and `release`, and give `mix` 32 random bytes. Without them no token is made.
