@@ -235,3 +235,32 @@ test "a quick look at a bucket needs no round, and a change judged by it is refu
     send(mut w, 0, 6, .CommitIn { req, docs, change: change.clone(), term })
     assert told(mut w, 6) is .Some(.Done { .. })
 }
+
+test "on full disks new data is refused, deletes go on, and old checkpoints go sooner" {
+    let w = with_bucket()
+    send(mut w, 0, 2, put_x(2, "a", base.Cond.none()))
+    confirm(mut w, 1)
+    mail(mut w, base.at(0, .Control), 0, .Control { m: .Space { used: 81, size: 100 } })
+    send(mut w, 0, 3, put_x(3, "b", base.Cond.none()))
+    send(mut w, 0, 4, .Commit { req: base.ReqId { session: 1, seq: 4, client: (0, 0) }, docs: 0, change: .CreateBucket { name: "y", owner: "o", locks: false } })
+    assert told(mut w, 3) is .Some(.Failed { fault: .Full }) && told(mut w, 4) is .Some(.Failed { fault: .Full })
+    // The first answer to a repeated request stays what it was.
+    send(mut w, 0, 5, put_x(2, "a", base.Cond.none()))
+    assert told(mut w, 5) is .Some(.Done { .. })
+    send(mut w, 0, 6, .Commit { req: base.ReqId { session: 1, seq: 6, client: (0, 0) }, docs: 0, change: .Delete { bucket: "x", key: [107], vid: .None, cond: base.Cond.none(), bypass: false } })
+    confirm(mut w, 1)
+    assert told(mut w, 6) is .Some(.Done { .. })
+    let blob = base.BlobRef { id: base.BlobId { session: 0, seq: 0 }, group: 0, code: .C44, unit: 0, len: 1 }
+    for i in 0..2u64 { w.a.s.kept.push(Kept { blob, index: 0, ver: i + 1, at_ms: w.now.wall }) }
+    for (used, wait, gone) in [(79u64, 700_000u64, false), (81, 0, true)] {
+        mail(mut w, base.at(0, .Control), 0, .Control { m: .Space { used, size: 100 } })
+        w.now.wall += wait
+        w.now.mono += 100_000
+        pass_time(mut w)
+        assert w.open.any({ x => if x is .Apply { req, .. } { req == OWN } else { false } }) == gone
+    }
+    mail(mut w, base.at(0, .Control), 0, .Control { m: .Space { used: 79, size: 100 } })
+    send(mut w, 0, 7, put_x(7, "c", base.Cond.none()))
+    confirm(mut w, 9)
+    assert told(mut w, 7) is .Some(.Done { .. })
+}
