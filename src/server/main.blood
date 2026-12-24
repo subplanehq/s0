@@ -29,12 +29,14 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                 std.sys.Stdio.eprintln("s0 $RELEASE: everything is in memory and is lost when the server stops")
                 provide { fake.Drives.Memory, LogStore.None } { run_all(s, "", Seats { node: 0, gates: s.gates, blobs_at_gates: false, disks: [], linked: false }, .Memory { c: move c }, .None, ring)? ?? 0 }
             } else {
-                let locks = lock_all(s.data)?
+                let bad: Vec<Bad> = []
+                let locks = lock_all(s.data, mut bad)?
                 defer unlock_all(move locks)
+                for b in bad { std.sys.Stdio.eprintln(without(b)) }
                 if s.name.is_empty() { s.name = host_name() }
                 let code: Option<u8> = .None
                 // Each round is a whole life of the server. There is another one when this machine gets a new part to play.
-                while code.is_none() { code = live_on_disks(s, ring)? }
+                while code.is_none() { code = live_on_disks(s, ring, mut bad)? }
                 code ?? 1
             }
         }
@@ -122,17 +124,43 @@ priv fn host_name() -> str needs { std.sys.Fs } {
 
 priv fn seed_of_life() -> u64 needs { std.sys.Random } fails { std.os.Errno } { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) }
 
+priv fn without(b: Bad) -> str { "s0: can't use ${b.path}: ${b.why}. If other data folders work, this machine goes on without it" }
+
+/// One life of the server, without the folders in `bad`. If another one turns out to be on a failing disk, it joins them
+/// and everything starts again.
+priv fn live_on_disks(s: Settings, ring: crypt.Ring, mut bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+    let lost = s.lost.clone()
+    for b in bad { lost.push(b.path.clone()) }
+    let t = Settings { data: s.data.filter({ d => !bad.any({ b => b.path == d }) }), lost: move lost, ..s.clone() }
+    if t.data.is_empty() { fail BadSetting { why: "no data folder works. ${bad[0].path}: ${bad[0].why}" } }
+    try { one_life(t, ring, bad)? } catch {
+        std.sys.IoError { kind, path } => {
+            if faulty(kind) && folder_of(t.data, path) is .Some(d) {
+                bad.push(Bad { path: d.clone(), why: "$kind" })
+                std.sys.Stdio.eprintln(without(bad[bad.len() - 1]))
+                .None
+            } else { fail std.sys.io(kind, path) }
+        }
+        _ => ?
+    }
+}
+
 /// Reads the folders, creates or joins a cluster if they are blank, and runs until the server stops.
 /// `None` if everything should start again.
-priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
-    let start = begin(s)?
+priv fn one_life(s: Settings, ring: crypt.Ring, bad: Vec<Bad>) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume, base.Outbound } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+    let start = begin(s, bad)?
     let .Again { node, seed, dirs, disks, blank, saved, vote } = start else { fail BadSetting { why: "the data folders changed while s0 started" } }
     if control.may_run(saved.state, RELEASE, control.LEVEL) is .Some(why) { fail BadSetting { why } }
+    for d in s.data { if !dirs.contains(d) && !blank.contains(d) { std.sys.Stdio.eprintln("s0: $d holds a disk that this cluster has replaced, so it isn't used. Empty the folder to use it as a new disk") } }
     let offers: Vec<base.Disk> = []
     for d in blank {
         let .Some(like) = look(dirs[0])?.label else { fail BadSetting { why: "${dirs[0]} has lost its label" } }
         // Whoever forgot to mount the new disk would otherwise fill the system's.
-        if !is_mount(d)? && dirs.any({ x => is_mount(x) ?? false }) { fail BadSetting { why: "$d is empty, and no disk is mounted there. The other data folders are disks of their own" } }
+        if !is_mount(d)? && dirs.any({ x => is_mount(x) ?? false }) {
+            // The cluster has given up on the disk that was here, so nobody waits for it.
+            if !expects(saved.state, node, d) { std.sys.Stdio.eprintln("s0: no disk is mounted at $d, so it isn't used"); continue }
+            fail BadSetting { why: "$d is empty, and no disk is mounted there. The other data folders are disks of their own. If this one is dead, use --lost-disk $d" }
+        }
         let x = new_disk(look(d)?, like, std.sys.Random.bytes(8)?)?
         x.size = room_for(s, d)?.0
         std.sys.Stdio.eprintln("s0: $d is empty, so it becomes a new disk")
@@ -179,7 +207,7 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.s
     let cluster: Option<(base.Cluster, Links)> = .Some((saved.state.clone(), Links { seed: seed.clone(), secret: if s.bootstrap.is_empty() { [] } else { list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? }, root: if shut { .Some(root.docs.clone()) } else { .None } }))
     provide { disk.Drives.Live(move drives) } {
         if vote is .Some(v) {
-            let (w, found) = wal.open(std.path.join(s.data[v.log], "log"), std.path.join(s.data[v.note], "note"))?
+            let (w, found) = open_log(s.data[v.log], s.data[v.note])?
             let r: Option<raft.Raft> = if shut { .None } else { .Some(raft.Raft.new(v.voter, found, saved.state, seed_of_life()?)) }
             let store = DiskStore.new(move m, move r, move c, move root, ring, fixed(std.sys.Random.bytes(32)?), saved, lost, disks)
             store.life.day_ms = s.day_ms
@@ -213,7 +241,7 @@ priv fn founders(s: Settings) -> (Vec<u8>, Vec<base.Disk>) needs { std.sys.Fs, d
 }
 
 /// Decides what the folders are. Afterwards they belong to a cluster, or to one that is about to be created.
-priv fn begin(s: Settings) -> Start needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn begin(s: Settings, bad: Vec<Bad>) -> Start needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let looks: Vec<Look> = []
     for d in s.data { looks.push(look(d)?) }
     let wiping: Vec<str> = []
@@ -223,6 +251,7 @@ priv fn begin(s: Settings) -> Start needs { std.sys.Host, disk.Volume } fails { 
     let start = judge(looks, s.lost)?
     if start is .Again { dirs, disks, .. } { if look(dirs[0])?.label is .Some(like) { number_disks(dirs, disks, like)? } }
     let .Fresh { joining } = start else { return start }
+    if !bad.is_empty() { fail BadSetting { why: "can't use the folder ${bad[0].path}: ${bad[0].why}. A first start needs all of them" } }
     let (id, seed) = identity(looks, std.sys.Random.bytes(48)?)
     if s.join.is_empty() && (s.bootstrap.is_empty() || s.bootstrap[0].0 == s.name) {
         if joining { fail BadSetting { why: "this machine was about to join a cluster. Start it with --join again, or empty its data folders" } }
@@ -271,12 +300,22 @@ priv fn room_for(s: Settings, dir: str) -> (u64, bool) needs { std.sys.Fs, disk.
     ((room + free) / 100 * 98 / sharing, sharing > 1)
 }
 
+/// Opens the log of this voter. An error names the folder of the log or of the note, if one of them is to blame.
+priv fn open_log(log: str, note: str) -> (wal.Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { wal.open(std.path.join(log, "log"), std.path.join(note, "note"))? } catch {
+        std.sys.IoError { kind, path } => {
+            // An open file knows no path. Then only a disk that holds both is surely the one.
+            fail std.sys.io(kind, if path.is_empty() && log == note { log } else { path })
+        }
+    }
+}
+
 priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError } {
     let drives: Vec<disk.Disk> = []
     for i in 0..disks.len() {
         let dir = std.path.join(s.data[i], "shards")
         let (size, shared) = room_for(s, s.data[i])?
-        let d = try { if shared { disk.open_with(dir, disks[i], disk.Config.for_size(size))? } else { disk.open(dir, disks[i])? } } catch { disk.NotOurs { why } => fail BadSetting { why }, _ => ? }
+        let d = try { if shared { disk.open_with(dir, disks[i], disk.Config.for_size(size))? } else { disk.open(dir, disks[i])? } } catch { disk.NotOurs { why } => fail BadSetting { why }, std.sys.IoError { kind, .. } => fail std.sys.io(kind, s.data[i]) }
         drives.push(move d)
     }
     drives
@@ -341,7 +380,7 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
             let _ = jobs.try_send(.Links { seat, poll: move poll, w: move w })
         }
         let trail: Vec<observe.Trail> = []
-        if !s.memory { trail.push(observe.Trail.open(std.path.join(s.data[0], "audit"), observe.TRAIL_BYTES, observe.TRAIL_FILES)?) }
+        if !s.memory { trail.push(try { observe.Trail.open(std.path.join(s.data[0], "audit"), observe.TRAIL_BYTES, observe.TRAIL_FILES)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, s.data[0]) }) }
         let o = observe.Observe.new(base.at(seats.node, .Observe), observe.Config { release: RELEASE, token: std.sys.Env.var("S0_METRICS_TOKEN") ?? "", memory: s.memory })
         let _ = jobs.try_send(.Watch { seat: seats.watch(), poll: open_poll(mut wakers)?, o: move o, trail: move trail })
         let _ = jobs.try_send(.Calls)

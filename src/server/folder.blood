@@ -13,6 +13,8 @@
 /// - A folder with other files in it is refused.
 /// - A label says `ready` before the first client is let in. From then on the log of a voter has to be there.
 /// - A machine that began to join a cluster never starts one of its own.
+/// - A folder on a disk that fails is left out, and the machine goes on with the others. A first start needs all of them.
+/// - A folder with a disk that the cluster has given up and replaced is left out too.
 /// - A blank folder beside labelled ones is a new disk, for example after a swap. It gets a label with disk 0 and a new
 ///   serial, and is offered to the cluster. Once the state names that serial, the folder is in use.
 namespace server
@@ -76,12 +78,33 @@ pub enum Start {
     /// `joining` if it had begun to join a cluster.
     Fresh { joining: bool }
     /// `disks[i]` is the number of the disk in `dirs[i]`. The folders in `blank` wait for a number.
+    /// Folders that are in neither hold disks that the cluster has replaced, and stay unused.
     Again { node: u32, seed: Vec<u8>, dirs: Vec<str>, disks: Vec<u32>, blank: Vec<str>, saved: Saved, vote: Option<Vote> }
 }
 /// This machine votes. `log` and `note` are places in `Start.Again.dirs`. A `blank` voter has no log yet, and what is
 /// left there belongs to an earlier voter. A `lost` one had a log and it is gone, so this machine must not vote.
 @derive(Copy, Eq)
 pub struct Vote { pub voter: base.Voter, pub log: u64, pub note: u64, pub blank: bool, pub lost: bool }
+
+/// Whether an error means that the disk itself has failed. Not if it is full, or if this process ran out of something or
+/// lacks a right. The same rule as in `wal`.
+pub fn faulty(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied | .WouldBlock => false,
+        // EINTR, ENOMEM, ENFILE, EMFILE, EFBIG, ENOSPC, and EDQUOT on Linux and macOS.
+        .Other { code } => !(code is 4 | 12 | 23 | 24 | 27 | 28 | 69 | 122),
+        _ => true,
+    }
+}
+
+/// The disk that the cluster expects at this path of this machine.
+pub fn expects(s: base.Cluster, node: u32, path: str) -> bool { s.disks.any({ d => d.node == node && d.path == path && !(d.state is .Out) }) }
+
+/// Which of `dirs` a failed file operation was in.
+pub fn folder_of(dirs: Vec<str>, path: str) -> Option<str> {
+    for d in dirs { if path == d || path.starts_with("$d/") { return .Some(d.clone()) } }
+    .None
+}
 
 /// The decision, without I/O. `gone` are the paths of disks that the operator says are lost.
 pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
@@ -101,6 +124,8 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
     let used: Vec<Look> = []
     let best: Option<Saved> = .None
     let seal = restore.Seal.new()
+    // The highest number of a voter that any label names.
+    let newest: u32 = 0
     for l in looks {
         let .Some(x) = l.label else { blank.push(l.path.clone()); continue }
         // Its label says nothing about the log.
@@ -111,10 +136,9 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
         disks.push(x.disk)
         dirs.push(l.path.clone())
         used.push(l.clone())
-        // A crash may have come between two labels. The lower number then means that the new log isn't there yet.
-        let voter = if first is .Some(f) { std.num.min(f.voter, x.voter) } else { x.voter }
+        newest = std.num.max(newest, x.voter)
         let lost = if first is .Some(f) { std.num.max(f.lost, x.lost) } else { x.lost }
-        first = .Some(Label { voter, lost, ..x.clone() })
+        first = .Some(Label { lost, ..x.clone() })
         // A promise counts even if the crash came before it was in every folder.
         if l.state is .Some(s) && s.seal.over > seal.over { seal = s.seal.clone() }
         if l.state is .Some(s) && (if best is .Some(b) { newer(s, b) } else { true }) { best = .Some(s.clone()) }
@@ -131,10 +155,19 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
         for d in saved.state.disks { if d.node == me.node && d.path == l.path && d.serial == x.serial && !(d.state is .Out) { id = d.id } }
         if id == 0 { blank.push(l.path.clone()) } else { disks.push(id); dirs.push(l.path.clone()); used.push(l.clone()) }
     }
-    for i in 0..disks.len() {
-        if saved.state.id.is_empty() || saved.state.disks.any({ d => d.id == disks[i] }) { continue }
-        if !saved.state.nodes.any({ n => n.id == me.node }) { fail BadSetting { why: "this machine has been removed from the cluster. Empty its data folders to let it join again" } }
-        fail BadSetting { why: "${dirs[i]} holds a disk that this cluster has replaced. Empty the folder to use it as a new disk" }
+    if !saved.state.id.is_empty() {
+        let keep: Vec<u64> = []
+        for i in 0..disks.len() {
+            if saved.state.disks.any({ d => d.id == disks[i] }) { keep.push(i); continue }
+            if !saved.state.nodes.any({ n => n.id == me.node }) { fail BadSetting { why: "this machine has been removed from the cluster. Empty its data folders to let it join again" } }
+            if disks.len() == 1 || expects(saved.state, me.node, dirs[i]) { fail BadSetting { why: "${dirs[i]} holds a disk that this cluster has replaced. Empty the folder to use it as a new disk" } }
+        }
+        if keep.is_empty() { fail BadSetting { why: "${dirs[0]} holds a disk that this cluster has replaced, and so do the others. Empty the folders to use them as new disks" } }
+        if keep.len() < disks.len() {
+            dirs = keep.map({ i => dirs[i].clone() })
+            used = keep.map({ i => used[i].clone() })
+            disks = keep.map({ i => disks[i] })
+        }
     }
     let vote: Option<Vote> = .None
     if control.voter_on(saved.state, me.node) is .Some(v) {
@@ -150,8 +183,11 @@ pub fn judge(looks: Vec<Look>, gone: Vec<str>) -> Start fails { BadSetting } {
         let log = place_of(used, disks, v.log_disk, "Raft log")?
         let note = place_of(used, disks, v.note_disk, "voter's note")?
         // Voter numbers only go up, so a lower one means that the saved state is older than the log.
-        if v.id < me.voter { fail BadSetting { why: "the cluster state on these folders is older than the Raft log" } }
-        let empty = v.id != me.voter && v.id != saved.log
+        if v.id < newest { fail BadSetting { why: "the cluster state on these folders is older than the Raft log" } }
+        // The label beside the log is the one that counts, and it is written after the new log is there. The others may be
+        // older or newer: a crash came between them, or that disk failed for a while.
+        let own: u32 = if used[log].label is .Some(x) { x.voter } else { 0 }
+        let empty = v.id != own && v.id != saved.log
         let lost = !empty && (v.id == me.lost || !used[log].log)
         if !empty && !lost && !used[note].note { fail BadSetting { why: "the voter's note is missing from its folder" } }
         vote = .Some(Vote { voter: v, log, note, blank: empty, lost })
@@ -164,7 +200,11 @@ priv fn place_of(looks: Vec<Look>, disks: Vec<u32>, disk: u32, what: str) -> u64
     fail BadSetting { why: "the folder with the $what (disk $disk) isn't among the --data folders. If that disk is gone, put an empty one in its place, at the same path, or name the folder with --lost-disk" }
 }
 
+/// Its errors name the folder, also those of open files, which know no path.
 pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { read_folder(path)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, path) }
+}
+priv fn read_folder(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
     let l = Look { path: path.clone(), label: .None, state: .None, bad: false, strangers: false, log: false, note: false, shards: false }
     for e in std.sys.Fs.list(path)? {
         match e.name {
@@ -181,8 +221,11 @@ pub fn look(path: str) -> Look needs { std.sys.Fs } fails { std.sys.IoError } {
     l
 }
 
-/// Replaces `name` in one step: after a crash it is the old file or the new one.
+/// Replaces `name` in one step: after a crash it is the old file or the new one. Its errors name the folder.
 priv fn replace(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { put_file(dir, name, bytes)? } catch { std.sys.IoError { kind, .. } => fail std.sys.io(kind, dir) }
+}
+priv fn put_file(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, name)
     let temp = "$path.new"
     // A leftover may have other rights.
@@ -313,13 +356,22 @@ pub fn make_ready(dirs: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, 
     }
 }
 
+/// A folder that can't be used, and why.
+pub struct Bad { pub path: str, pub why: str }
+
 /// Takes every folder for this process alone, or fails if another server has one of them. The system lets go
-/// of the locks when the process ends, however that happens.
-pub fn lock_all(dirs: Vec<str>) -> Vec<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+/// of the locks when the process ends, however that happens. Folders on failing disks go to `bad`.
+pub fn lock_all(dirs: Vec<str>, mut bad: Vec<Bad>) -> Vec<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
     let held = Vec.new_linear<std.os.Fd>()
     let got: Result<(), BadSetting> = try {
         for d in dirs {
-            let fd = try { std.sys.Fs.open(std.path.join(d, "s0.lock"), .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { kind, .. } => fail BadSetting { why: "can't use the folder $d: $kind" } }
+            let fd = try { std.sys.Fs.open(std.path.join(d, "s0.lock"), .ReadWriteCreateNoFollow)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !faulty(kind) { fail BadSetting { why: "can't use the folder $d: $kind" } }
+                    bad.push(Bad { path: d.clone(), why: "$kind" })
+                    continue
+                }
+            }
             let mine = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
             held.push_linear(move fd)
             if mine is .Err(_) { fail BadSetting { why: "another server is using $d" } }
