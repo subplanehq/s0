@@ -16,13 +16,14 @@ Plain HTML, CSS and JavaScript in `site/`, without a build step or outside code.
 
 - Browsers can't ask for names with `.` or `..` between slashes, so the console lists such objects but can't open or delete them.
 - Lifecycle, CORS, encryption and retention are edited as XML.
-- Machines, disks, jobs and cluster settings follow the answers of `src/control`. They are tested against recorded answers only.
+- Only recorded answers have tested removing or replacing a machine and emptying or erasing a disk. Joining, stopping, settings and checking all data ran on a real cluster.
 
 ## Tests
 
 ```sh
 ./check.sh console                                          # what the binary holds
 for i in 1 2 3; do node src/console/browser/run.mjs --part $i/3 & done; wait
+node src/console/browser/cluster.mjs                       # three real machines, about 45 seconds
 ```
 
-The second one starts `.blood/s0 server --memory` and uses the console in Chromium. It needs Playwright. `--pictures DIR` keeps screenshots, and `--direct` tests the console inside the binary.
+The second one starts `.blood/s0 server --memory` and uses the console in Chromium. The third one grows a real cluster from one machine to three, from the console in `.blood/s0`. Both need Playwright. `--pictures DIR` keeps screenshots, and `--direct` tests the console inside the binary.
