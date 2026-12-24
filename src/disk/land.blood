@@ -6,7 +6,7 @@ priv const LAND_MAX: u64 = 2097152
 priv fn land_max(p: Place) -> u64 { std.num.min(LAND_MAX, Shared.with_mutex(p.fast[0].w) { mut w => w.cfg.capacity / 64 }) }
 priv const MOVE: u64 = 4194304
 
-linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, spare: Shared<Mutex<Vec<std.bytes.Bytes>>>, asked: Shared<Mutex<Vec<u32>>> }
+linear struct Place { main: Cell, fast: Vec<Cell>, moving: Shared<Mutex<Move1>>, spare: Shared<Mutex<Vec<std.bytes.Bytes>>>, past: Shared<Mutex<Past>> }
 struct Move1 { past: u64, count: u64 }
 
 fn Place.of(move d: Disk) -> Place {
@@ -14,20 +14,20 @@ fn Place.of(move d: Disk) -> Place {
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for f in move fast { cells.push_linear(Cell.of(move f)) }
     let main = Cell.of(Disk { writer: move writer, view: move view, fast: [] })
-    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), spare: Shared.new_mutex<Vec<std.bytes.Bytes>>([]), asked: Shared.new_mutex<Vec<u32>>([]) }
+    Place { main: move main, fast: move cells, moving: Shared.new_mutex<Move1>(Move1 { past: 0, count: 0 }), spare: Shared.new_mutex<Vec<std.bytes.Bytes>>([]), past: Shared.new_mutex<Past>(Past { asked: [], pace: 0, turn: 0 }) }
 }
 fn Place.done(move p: Place) needs { std.sys.Fs } {
-    let Place { main, fast, moving, spare, asked } = move p
+    let Place { main, fast, moving, spare, past } = move p
     Cell.done(move main)
     fast.drain_with { move c => Cell.done(move c) }
     Shared.release_mutex(move moving)
     Shared.release_mutex(move spare)
-    Shared.release_mutex(move asked)
+    Shared.release_mutex(move past)
 }
 fn Place.again(p: Place) -> Place {
     let cells: Vec<Cell> = Vec.new_linear<Cell>()
     for i in 0..p.fast.len() { cells.push_linear(p.fast[i].again()) }
-    Place { main: p.main.again(), fast: move cells, moving: p.moving.share(), spare: p.spare.share(), asked: p.asked.share() }
+    Place { main: p.main.again(), fast: move cells, moving: p.moving.share(), spare: p.spare.share(), past: p.past.share() }
 }
 
 fn Place.took(p: Place, which: u64, from: u64, bytes: u64) needs { std.sys.Clock } {
@@ -45,6 +45,11 @@ fn Place.stretch(p: Place, more: |str, u64, u64| -> ()) {
 /// Enough for the last 8 GiB. A collision only means one more read from the disk.
 priv const ASKED: u64 = 16384
 priv const PIECE: u64 = 524288
+/// With eight pieces on the way, a disk that takes longer than this brings less than about 1 GB/s.
+priv const FAST_NS: u64 = 4_000_000
+
+/// What the long reads of a disk have seen: which pieces, and how long they wait for the disk.
+struct Past { asked: Vec<u32>, pace: u64, turn: u32 }
 
 /// Whether this piece of a large shard was read not long ago. One pass over much data then leaves the page cache alone.
 fn Place.asked_again(p: Place, req: base.DiskReq) -> bool {
@@ -52,13 +57,17 @@ fn Place.asked_again(p: Place, req: base.DiskReq) -> bool {
     if len < DIRECT_MIN { return false }
     let h = std.hash.mix64(hash_of(id) ^ (off / PIECE << 8 | shard.to_u64()))
     let mark = (h >> 32).to_u32()
-    Shared.with_mutex(p.asked) { mut a =>
-        if a.is_empty() { a = Vec.filled(ASKED, 0) }
-        let was = a[h % ASKED]
-        a[h % ASKED] = mark
+    Shared.with_mutex(p.past) { mut x =>
+        if x.asked.is_empty() { x.asked = Vec.filled(ASKED, 0) }
+        let was = x.asked[h % ASKED]
+        x.asked[h % ASKED] = mark
         was == mark
     }
 }
+/// A slow disk should read nothing twice, so there the first read already fills the page cache. Few reads still go
+/// past it, to notice when the disk is fast again.
+fn Past.is_fast(mut x: Past) -> bool { x.turn = x.turn.wrapping_add(1); x.pace < FAST_NS || x.turn % 32 == 0 }
+fn Past.took(mut x: Past, ns: u64) { x.pace = (x.pace * 63 + std.num.min(ns, 16 * FAST_NS)) / 64 }
 
 @derive(Copy, Eq)
 priv enum Goes { Main, Fast, Both }

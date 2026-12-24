@@ -92,11 +92,16 @@ const DIRECT_MIN: u64 = 131072
 
 /// Past the page cache a long read costs a fifth of the CPU. `kept` is for what is read again and again: that goes
 /// through the page cache, and stays there.
-pub layer std.sys.Fs.Straight(kept: bool): std.sys.Fs needs { std.sys.Fs, Volume, std.os.Libc } {
+pub layer std.sys.Fs.Straight(move past: Shared<Mutex<Past>>, kept: bool): std.sys.Fs needs { std.sys.Fs, Volume, std.os.Libc, std.sys.Clock } {
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         if into.is_empty() && len >= DIRECT_MIN && len % base.BLOCK == 0 && at % base.BLOCK == 0 {
-            let here = kept || read_now(fd, at + len / 2 / base.BLOCK * base.BLOCK, base.BLOCK).is_some()
-            if (if here { read_whole(fd, at, len, 0) } else { read_aligned(fd, at, len) }) is .Some(b) { into = move b; return len }
+            let cached = kept || read_now(fd, at + len / 2 / base.BLOCK * base.BLOCK, base.BLOCK).is_some()
+            let straight = !cached && Shared.with_mutex(past) { mut x => x.is_fast() }
+            let from = std.sys.Clock.now()
+            let got = if straight { read_aligned(fd, at, len) } else { read_whole(fd, at, len, 0) }
+            let ns = std.sys.Clock.now() - from
+            if straight { Shared.with_mutex(past) { mut x => x.took(ns) } }
+            if move got is .Some(b) { into = move b; return len }
         }
         std.sys.Fs.read_at(fd, at, len, mut into)?
     }
