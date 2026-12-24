@@ -160,8 +160,16 @@ pub fn judge(s: State, mut c: Cache, k: Case, change: base.Change) -> Verdict fa
         .DropBucket { .. } => {
             // Nobody else writes to the bucket now, so this can't miss one. A key with old versions has a newest one.
             let all = space(CURRENT, b.id)
-            let sc = Scan.new(s, all, past(all), std.u64.MAX)
-            if sc.next(s, mut c)? is .Some(_) { return no("BucketNotEmpty") }
+            // There may be more delete marks than the cache holds, so don't start over each time a block is missing.
+            let sc = Scan.new(s, c.empty_to.remove(b.id) ?? all, past(all), std.u64.MAX)
+            let left = sc.next(s, mut c) catch {
+                Wait { .. } => {
+                    if !sc.at.is_empty() { c.empty_to.insert(b.id, sc.at.clone()) }
+                    fail Wait {}
+                }
+                _ => ?
+            }
+            if left.is_some() { return no("BucketNotEmpty") }
             v.effects.push(.DropBucket { id: b.id })
         }
         .SetBucket { setting, doc, .. } => {
