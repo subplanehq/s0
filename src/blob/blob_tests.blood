@@ -201,6 +201,53 @@ test "confirmations from before a map change don't count after it" {
     assert moved > 0
 }
 
+test "a new leader's log piece goes by the map in its log when the disks refuse the older one" {
+    for (machines, per) in [(1u32, 2u32), (3, 2), (3, 4), (6, 2)] {
+        let b = fake.Bench.new()
+        let c = place.example(machines, per)
+        place.set_voters(mut c, place.choose_voters(c, [], place.voters_of(c.promise)))
+        let a = Blob.new(ME, c.clone(), 1)
+        // The last leader confirmed new groups and told the disks. This machine doesn't know that it was confirmed.
+        let new = c.clone()
+        place.apply(mut new, .SetGroups { groups: place.plan(c).groups })
+        for g in mut new.groups { g.id += 5000 }
+        let o = base.Out.new(base.at(0, .Repair))
+        for d in c.disks { b.disks.on_mail(b.now, base.Mail { from: o.me, to: base.at_lane(d.node, .Disk, d.id), id: 1, class: .Read, msg: .DiskReq { r: .SetMap { ver: new.map_ver } } }, mut o) }
+        // The stand-in for the log would take mail for `Role.Log`.
+        let session = base.leader_session(0, 9)
+        let piece = base.Msg.BlobReq { r: .Put { session, kind: .Piece, owner: [], data: noise(3000, 1) } }
+        b.send(mut a, ME, base.at(0, .Restore), 1, piece.clone())
+        b.wait(mut a, ME, 3000)
+        assert b.taken(.Restore).is_empty()
+        b.send(mut a, ME, base.at(0, .Control), 0, .BlobReq { r: .Ahead { session, s: new.clone() } })
+        b.wait(mut a, ME, 100)
+        let first = b.taken(.Restore)
+        assert first.len() == 1 && placed_by(b, new, first[0])
+        // The next one at once. Nobody else goes by it: neither other blobs, nor pieces of an earlier leader.
+        b.send(mut a, ME, base.at(0, .Restore), 2, move piece)
+        let second = b.taken(.Restore)
+        assert second.len() == 1 && placed_by(b, new, second[0])
+        b.send(mut a, ME, ASKER, 3, .BlobReq { r: .Put { session, kind: .Data, owner: [], data: noise(3000, 1) } })
+        b.send(mut a, ME, ASKER, 4, .BlobReq { r: .Put { session: session - 1, kind: .Piece, owner: [], data: noise(3000, 1) } })
+        b.wait(mut a, ME, 3000)
+        assert b.taken(.S3).is_empty() && a.state.map_ver == c.map_ver
+        // Now it is confirmed.
+        b.send(mut a, ME, base.at(0, .Control), 0, .State { s: new.clone() })
+        b.wait(mut a, ME, 100)
+        let rest = b.taken(.S3)
+        assert rest.len() == 2 && a.ahead.is_none()
+        for m in rest { assert placed_by(b, new, m) }
+    }
+}
+/// Stored where the map says, and safely.
+priv fn placed_by(b: fake.Bench, c: base.Cluster, m: base.Msg) -> bool {
+    let .BlobRsp { r: .Stored { blob, .. } } = m else { return false }
+    let .Some(i) = c.group_at(blob.group) else { return false }
+    let there: Vec<bool> = []
+    for s in 0..c.groups[i].disks.len() { there.push(b.disks.has(c.groups[i].disks[s], blob.id, s.to_u8())) }
+    place.safe(c, c.groups[i].code, c.groups[i].disks, there, c.promise)
+}
+
 test "a blob whose parity was wrong from the start is damaged, not wrong bytes" {
     let b = fake.Bench.new()
     let a = Blob.new(ME, place.example(3, 4), 1)

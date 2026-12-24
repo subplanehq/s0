@@ -50,6 +50,9 @@ priv struct Rank {
     groups: Vec<u64>
 }
 
+/// A cluster state and what follows from it.
+priv struct Outlook { state: base.Cluster, homes: Map<u32, (u32, bool)>, ranks: Vec<Rank>, apart: Vec<Rank>, voter_disks: Vec<u32> }
+
 priv struct Known { own: Vec<u32>, all: Vec<u32> }
 
 pub struct Blob {
@@ -62,6 +65,10 @@ pub struct Blob {
     ranks: Vec<Rank>
     apart: Vec<Rank>
     voter_disks: Vec<u32>
+    /// For the log pieces of the leader with this session: what its log leads to. The disks may refuse older maps
+    /// already, because the last leader had confirmed a new one. That map is in the log, but the new leader can't
+    /// confirm it before its piece is stored. If a piece ever counts, all that is before it in the log does too.
+    ahead: Option<(u64, Outlook)>
     /// For those that write with session 0. Asked for when first needed.
     session: u64
     leader: u32
@@ -95,7 +102,7 @@ pub struct Blob {
 }
 
 pub fn Blob.new(me: base.Addr, move state: base.Cluster, seed: u64) -> Blob {
-    let a = Blob { me, state: base.Cluster.empty(), homes: Map.new(), ranks: [], apart: [], voter_disks: [], session: 0, leader: me.node, session_ask: 0,
+    let a = Blob { me, state: base.Cluster.empty(), homes: Map.new(), ranks: [], apart: [], voter_disks: [], ahead: .None, session: 0, leader: me.node, session_ask: 0,
         session_sent: 0, seq: 0, dice: seed ^ (me.node.to_u64() << 32) ^ me.lane.to_u64(), last: 0, names: Map.new(), writes: Map.new(), reads: Map.new(), frees: Map.new(),
         asks: Map.new(), suspect: Map.new(), heard: Map.new(), quiet: Set.new(), probed: 0, heads: Map.new(), heads_before: Map.new(), heads_size: 0, stats_at: 0, stored: 0, bytes_in: 0, bytes_out: 0,
         failed: 0, rebuilt: 0, wrong: 0 }
@@ -207,7 +214,34 @@ priv fn nodes_of(homes: Map<u32, (u32, bool)>, disks: Vec<u32>) -> Vec<u32> {
     for d in disks { out.push(if homes.lookup(d) is .Some(h) { h.0 } else { base.NO_NODE }) }
     out
 }
-priv fn node_of(a: Blob, disk: u32) -> u32 { if a.homes.lookup(disk) is .Some(h) { h.0 } else { base.NO_NODE } }
+priv fn node_of(a: Blob, disk: u32) -> u32 {
+    if a.homes.lookup(disk) is .Some(h) { return h.0 }
+    // A disk that only a log piece knows of.
+    if a.ahead is .Some(x) && x.1.homes.lookup(disk) is .Some(h) { h.0 } else { base.NO_NODE }
+}
+
+/// Swaps the cluster state with the one in `ahead`, and everything that follows from it.
+priv fn swap_ahead(mut a: Blob) {
+    let .Some(x) = std.mem.replace(mut a.ahead, .None) else { return }
+    std.mem.swap(mut a.state, mut x.1.state)
+    std.mem.swap(mut a.homes, mut x.1.homes)
+    std.mem.swap(mut a.ranks, mut x.1.ranks)
+    std.mem.swap(mut a.apart, mut x.1.apart)
+    std.mem.swap(mut a.voter_disks, mut x.1.voter_disks)
+    a.ahead = .Some(move x)
+}
+/// Whether a write goes by `ahead`.
+priv fn looks_ahead(a: Blob, kind: base.BlobKind, session: u64) -> bool {
+    if a.ahead is .Some(x) { (kind is .Piece) && x.0 == session } else { false }
+}
+priv fn on_ahead(mut a: Blob, session: u64, s: base.Cluster, now: base.Now, mut out: base.Out) {
+    if (s.generation, s.ver) <= (a.state.generation, a.state.ver) { return }
+    a.ahead = .Some((session, Outlook { state: base.Cluster.empty(), homes: Map.new(), ranks: [], apart: [], voter_disks: [] }))
+    swap_ahead(mut a)
+    learn(mut a, s.clone())
+    swap_ahead(mut a)
+    for t in a.writes.keys() { with_write(mut a, t, now, mut out, .Moved) }
+}
 
 priv fn suspected(a: Blob, disk: u32, now: base.Now) -> bool {
     !usable(a.homes, disk) || (a.suspect.lookup(disk) ?? 0) > now.mono || a.quiet.contains(node_of(a, disk))
@@ -349,6 +383,8 @@ impl base.Actor for Blob {
             .State { s } => {
                 if s.generation < a.state.generation || (s.generation == a.state.generation && s.ver < a.state.ver) { return }
                 learn(mut a, s.clone())
+                let caught_up = if a.ahead is .Some(x) { (s.generation, s.ver) >= (x.1.state.generation, x.1.state.ver) } else { false }
+                if caught_up { a.ahead = .None }
                 for t in a.writes.keys() { with_write(mut a, t, now, mut out, .Moved) }
                 for t in a.reads.keys() { with_read(mut a, t, now, mut out, .Go) }
             }
@@ -411,6 +447,7 @@ priv fn on_req(mut a: Blob, name: Name, class: base.Class, move r: base.BlobReq,
             let t = start_write(mut a, name, class, session, kind, owner, data.len(), true, now, mut out)
             with_write(mut a, t, now, mut out, .Whole { data: move data })
         }
+        .Ahead { session, s } => on_ahead(mut a, session, s, now, mut out),
         .Chunk { data } => with_write(mut a, job, now, mut out, .Chunk { data: move data }),
         .Close => with_write(mut a, job, now, mut out, .Close),
         .Cancel => {
