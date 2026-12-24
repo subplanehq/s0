@@ -1,15 +1,11 @@
-/// Object data on its way out: `GetObject` and `HeadObject`.
 namespace s3
 
-/// A stretch of stored bytes to fetch.
 @derive(Eq)
 priv enum Fetch {
     Here { data: Vec<u8> }
-    /// With `crc`, the whole stretch has this CRC32.
     Blob { blob: base.BlobRef, off: u64, len: u64, crc: Option<u32> }
 }
 
-/// The part of `body` from byte `from`, `len` bytes long.
 priv fn plan(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
     let out: Vec<Fetch> = []
     let at: u64 = 0
@@ -32,25 +28,19 @@ priv fn plan(body: Vec<base.Extent>, from: u64, len: u64) -> Vec<Fetch> {
     out
 }
 
-/// What to read of one part of an encrypted object. Each part has a key of its own.
 priv struct Leg { envelope: Vec<u8>, size: u64, off: u64, len: u64, body: Vec<base.Extent> }
 
-/// An answer in progress.
 priv struct Down {
-    /// The parts still to read, after the one in `fetch`, with what opens them.
     legs: Vec<Leg>
     leg: u64
     envelope: Vec<u8>
     head: Option<base.Head>
     fetch: Vec<Fetch>
     next: u64
-    /// The blob being read, or 0.
     cur: u64
-    /// Stored bytes of it: allowed but not here yet, and not allowed yet.
     coming: u64
     later: u64
     crc: u32
-    /// Bytes the client hasn't taken yet.
     unsent: u64
     open: Option<crypt.Opener>
     status: u32
@@ -62,7 +52,6 @@ priv fn no_down() -> Down {
     Down { legs: [], leg: 0, envelope: [], head: .None, fetch: [], next: 0, cur: 0, coming: 0, later: 0, crc: 0, unsent: 0, open: .None, status: 200, headers: [], length: 0, given: 0 }
 }
 
-/// Sets up reading `len` bytes from byte `from`. Fails if `h` doesn't have the right key, also when there is nothing to read.
 priv fn aim(a: S3, mut d: Down, x: base.Object, h: base.Head, from: u64, len: u64) fails { base.Fault } {
     let whole = x.crypt.is_empty() || x.parts.is_empty()
     let opener = crypt.open(a.ring, x.crypt, h, x.size, if whole { from } else { 0 }, if whole { len } else { 0 })?
@@ -112,12 +101,10 @@ priv fn next_leg(a: S3, mut d: Down) fails { base.Fault } {
     if d.fetch.is_empty() { fail .Damaged }
 }
 
-/// Headers that say what an object is.
 priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = [("etag", "\"${x.etag}\""), ("last-modified", http_date(x.modified_ms)), ("accept-ranges", "bytes")]
     let typed = false
     for s in x.headers {
-        // A signed request may choose how a browser shows the object. `overrides` was checked before.
         if o.r.arg("response-${s.0}").is_some() { continue }
         if s.0 == "content-type" { typed = true }
         h.push(s.clone())
@@ -140,7 +127,6 @@ priv fn object_headers(o: Op, x: base.Object) -> Vec<(str, str)> {
     h
 }
 
-/// The leader confirmed the object and the caller may read it.
 priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
     if x.deleted {
         let h: Vec<(str, str)> = [("x-amz-delete-marker", "true"), ("x-amz-version-id", x.vid.clone())]
@@ -174,7 +160,6 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: bas
         } else {
             let found = false
             let at: u64 = 0
-            // Parts keep the numbers they were uploaded with, but are counted from 1 here, as in S3.
             for i in 0..x.parts.len() {
                 if i + 1 == n {
                     from = at
@@ -218,23 +203,19 @@ priv fn send_object(mut a: S3, mut o: Op, x: base.Object, latest: bool, now: bas
     fetch_next(mut a, mut o, now, mut out)?
 }
 
-/// The checksums of one part, with the type of the whole object's.
 priv fn part_sums(x: base.Object, i: u64, mut h: Vec<(str, str)>) {
     if x.sums.is_empty() { return }
     for s in x.parts[i].sums { sum_headers([base.Sum { kind: s.kind, value: s.value.clone(), full: x.sums[0].full }], 0, mut h) }
 }
 
-/// `If-Range`: the range only counts if the object is still the one the client knows.
 priv fn same_version(h: base.Head, x: base.Object) -> bool {
     let .Some(t) = h.header("if-range") else { return true }
     if parse_date(t) is .Some(d) { return d / 1000 == x.modified_ms / 1000 }
     !t.starts_with("W/") && bare_tag(t) == x.etag
 }
 
-/// Bytes read from the store that nobody has taken yet.
 priv fn waiting(o: Op) -> u64 { if o.stage == Stage.Copy { o.up.buf.len() } else { o.down.unsent } }
 
-/// Starts the next stretch if none is running and the client keeps up.
 priv fn fetch_next(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { base.Fault } {
     while !o.done && o.down.cur == 0 && o.down.next < o.down.fetch.len() && waiting(o) < WINDOW {
         let i = o.down.next
@@ -274,9 +255,7 @@ priv fn on_data(mut a: S3, mut o: Op, id: u64, move data: Vec<u8>, last: bool, n
     allow_more(a, mut o, now, mut out)
 }
 
-/// Turns stored bytes into the client's bytes and sends them.
 priv fn opened(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out: base.Out) fails { base.Fault } {
-    // `last` ends one body: the object's, or that of one part.
     let last = o.down.next == o.down.fetch.len()
     let end = last && o.down.leg == o.down.legs.len()
     let plain: Vec<u8> = []
@@ -289,8 +268,6 @@ priv fn opened(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out:
     give(mut a, mut o, move plain, end, now, mut out)?
 }
 
-/// Hands bytes to the client, or to the upload half of a copy. The status line waits for the first of them, so that a blob that
-/// can't be read at all still gives a proper error.
 priv fn give(mut a: S3, mut o: Op, move plain: Vec<u8>, last: bool, now: base.Now, mut out: base.Out) fails { base.Fault } {
     if plain.is_empty() && !last { return }
     let n = plain.len()

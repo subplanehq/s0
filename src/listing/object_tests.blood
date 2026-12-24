@@ -78,7 +78,6 @@ test "deleting many" {
     assert n.kids[3].get_text("Code") == .Some("PreconditionFailed") && n.kids[4].get_text("Code") == .Some("KeyTooLongError")
     let quiet = doc(kill(mut b, .None, [BYPASS], "<Delete><Quiet>true</Quiet><Object><Key>k</Key><VersionId>$v</VersionId></Object></Delete>"))
     assert quiet.kids.is_empty() && latest(mut b).etag == "missing"
-    // Nobody may delete nothing, and a refusal says so key by key.
     let denied = doc(kill(mut b, .Some(base.Identity.nobody()), [], "<Delete><Object><Key>b</Key></Object></Delete>"))
     assert denied.all("Error").len() == 1 && denied.kids[0].get_text("Code") == .Some("AccessDenied")
     assert b.ask(.Lookup { bucket: "box", key: [98], vid: .None, docs: 0 }) is .Found { .. }
@@ -86,7 +85,6 @@ test "deleting many" {
     for bad in ["<Delete>$much</Delete>", "<Delete></Delete>", "<Delete><Object><Key>b</Key><IfNothing/></Object></Delete>", "junk"] { assert is_error(kill(mut b, .None, [], bad), 400, "MalformedXML") }
 }
 
-/// A bucket policy that lets `ann` delete, but not under `safe/`, and not past a lock.
 test "each key of a multi-delete is judged by the policy" {
     let b = box(["free", "safe/x", "k"], true)
     let v = latest(mut b).vid.clone()
@@ -119,13 +117,11 @@ test "what a new object carries" {
         r.head.headers = [h.clone()]
         assert describe(b.now, r, k) is .Err(_)
     }
-    // Without locks in the bucket, a lock would be a promise that nobody keeps.
     let open = box([], false)
     r.head.headers = [("x-amz-object-lock-legal-hold", "ON")]
     assert describe(b.now, r, open.meta.buckets[0]) is .Err(_)
 }
 
-/// Starts an upload and adds parts with these contents, as the S3 actor would.
 priv fn upload(mut b: fake.Bench, headers: Vec<(str, str)>, parts: Vec<Vec<u8>>) -> str {
     let a = on(mut b, .CreateMultipartUpload, .None, headers, "")
     let id = doc(a).get_text("UploadId") ?? ""
@@ -165,7 +161,6 @@ test "a multipart upload from start to end" {
     assert is_error(finish(mut b, id, [("x-amz-mp-object-size", "3")], list), 400, "InvalidRequest")
     assert is_error(finish(mut b, id, [], ""), 400, "MalformedXML")
     assert is_error(finish(mut b, id, [], list.replace("PartNumber>2<", "PartNumber>3<")), 400, "InvalidPart")
-    // A part that was sent twice may be listed twice. The last one counts, and has to be there.
     let gone = "<Part><PartNumber>1</PartNumber><ETag>${std.text.repeat("0", 32)}</ETag></Part>"
     let after = list.replace("<Part><PartNumber>2<", "$gone<Part><PartNumber>2<")
     assert after != list && is_error(finish(mut b, id, [], after), 400, "InvalidPart")
@@ -174,7 +169,6 @@ test "a multipart upload from start to end" {
     assert a.status == 200 && doc(a).get_text("ChecksumCRC64NVME") == .Some(crc) && head_of(a, "x-amz-version-id").starts_with("v")
     let o = latest(mut b)
     assert o.etag.ends_with("-2") && o.size == whole.len() && o.headers == [("content-type", "a/b")]
-    // The answer got lost, and the client asks again.
     assert finish(mut b, id, [], list).status == 200
     put(mut b, "k")
     assert is_error(finish(mut b, id, [], list), 404, "NoSuchUpload")
@@ -217,7 +211,6 @@ test "checksums of checksums, conditions and giving up" {
     assert is_error(on(mut b, .CreateMultipartUpload, .None, [("x-amz-checksum-algorithm", "MD4")], ""), 400, "InvalidRequest")
 }
 
-/// `mistake` joins with the length of the wrong part.
 priv fn joins(mistake: bool) -> verify.Proof<()> {
     verify.check(.{ name: "joined checksums", seed: 31, trials: 300 }) { mut t =>
         let kind = [base.SumKind.Crc32, base.SumKind.Crc32c, base.SumKind.Crc64Nvme][t.pick(3)]

@@ -1,14 +1,9 @@
-/// Bucket settings: which there are, what they may say, and how they are read back.
-/// Everything but the policy is stored in the fixed form of `Node.write`, so that every reader sees the
-/// document that was checked. Elements s0 doesn't know are refused, never ignored.
 namespace bucket
 
-/// The query that names a setting, and the name it is stored under.
 const SETTINGS: [(str, str); 13] = [("versioning", "versioning"), ("lifecycle", "lifecycle"), ("cors", "cors"), ("policy", "policy"),
     ("policyStatus", "policy-status"), ("tagging", "tagging"), ("notification", "notification"), ("replication", "replication"),
     ("encryption", "encryption"), ("object-lock", "object-lock"), ("publicAccessBlock", "public-access"), ("ownershipControls", "ownership"), ("quota", "quota")]
 
-/// `None` if the query names no setting, or more than one.
 pub fn setting_of(r: base.S3Req) -> Option<str> {
     let out: Option<str> = .None
     for a in r.args {
@@ -83,7 +78,6 @@ priv fn put_setting(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.
     match check(name, body, b, r.token) {
         .Err(f) => refuse(r, f),
         .Ok(doc) => {
-            // There is one kind of ownership, so nothing needs storing.
             if name == "ownership" { return done }
             commit(.SetBucket { name: r.bucket.clone(), setting: name, doc: doc.clone() })
         }
@@ -93,7 +87,6 @@ priv fn put_setting(r: base.S3Req, body: [u8], seen: Vec<base.MetaRsp>) -> base.
 priv fn malformed(why: str) -> base.Fault { fault("MalformedXML", why) }
 priv fn invalid(why: str) -> base.Fault { fault("InvalidArgument", why) }
 
-/// The document to store, or why it is refused.
 pub fn check(name: str, body: [u8], b: base.Bucket, token: str) -> Result<Vec<u8>, base.Fault> {
     if name == "policy" {
         if body.len() > 20480 { return .Err(fault("MalformedPolicy", "A bucket policy has at most 20480 bytes")) }
@@ -116,7 +109,6 @@ pub fn check(name: str, body: [u8], b: base.Bucket, token: str) -> Result<Vec<u8
         _ => .Some(base.s3("NotImplemented")),
     }
     if f is .Some(e) { return .Err(e) }
-    // An empty notification document removes the setting.
     if name == "notification" && n.kids.is_empty() { return .Ok([]) }
     .Ok(n.write())
 }
@@ -131,7 +123,6 @@ priv fn versioning(mut n: Node) -> Option<base.Fault> {
     .None
 }
 
-/// Tags of a bucket or an object: at most `max`, with different keys.
 pub fn tags(n: Node, max: u64) -> Result<Vec<(str, str)>, base.Fault> {
     if n.name != "Tagging" || !n.shaped(["TagSet"], []) { return .Err(malformed("Tagging holds one TagSet")) }
     let .Some(set) = n.kid("TagSet") else { return .Err(malformed("TagSet is missing")) }
@@ -147,7 +138,6 @@ pub fn tags(n: Node, max: u64) -> Result<Vec<(str, str)>, base.Fault> {
     .Ok(out)
 }
 
-/// Lengths count characters, as in S3.
 pub fn tags_fault(all: Vec<(str, str)>, max: u64) -> Option<base.Fault> {
     if all.len() > max { return .Some(fault("InvalidTag", "There can be at most $max tags")) }
     for i in 0..all.len() {
@@ -187,7 +177,6 @@ priv fn cors_rules(n: Node) -> Option<base.Fault> {
     .None
 }
 
-/// Rules without an ID get one, as in S3.
 priv fn number(mut n: Node, tag: str, token: str) -> Option<base.Fault> {
     let ids: Vec<str> = []
     for i in 0..n.kids.len() {
@@ -208,7 +197,6 @@ priv fn number(mut n: Node, tag: str, token: str) -> Option<base.Fault> {
 
 priv fn whole(t: Option<str>) -> u64 { std.num.parse_u64(t ?? "") ?? 0 }
 
-/// Checks a `Filter` of a lifecycle or replication rule. `sizes` allows the object size limits.
 priv fn filter(f: Node, sizes: bool) -> Option<base.Fault> {
     let inner = f.clone()
     if f.kid("And") is .Some(a) {
@@ -304,7 +292,6 @@ pub fn mode_of(s: str) -> Option<base.LockMode> {
     match s { "GOVERNANCE" => .Some(.Governance), "COMPLIANCE" => .Some(.Compliance), _ => .None }
 }
 
-/// The lock a new object gets from the bucket's default. Years are calendar years.
 /// A rule that can't be read locks for as long as it can: too long is repairable, too short isn't.
 pub fn default_lock(b: base.Bucket, wall: u64) -> base.Lock {
     if !b.locks || setting(b, "object-lock").is_none() { return base.NO_LOCK }
@@ -380,10 +367,6 @@ priv fn ownership(n: Node) -> Option<base.Fault> {
     .None
 }
 
-// ---- Cross-origin requests
-
-/// The answer headers for a page from `origin`, or `None` if no rule allows it.
-/// `ask` holds the names in `Access-Control-Request-Headers`; it is empty for a normal request.
 pub fn cors(b: base.Bucket, origin: str, method: str, ask: Vec<str>) -> Option<Vec<(str, str)>> {
     let n = stored(b, "cors") ?? leaf("", "")
     for r in n.kids {
@@ -413,7 +396,6 @@ priv fn list(r: Node, name: str) -> str {
     for k in r.all(name) { out.push(k.text.clone()) }
     std.text.join(out, ", ")
 }
-/// Matches a pattern with at most one `*`.
 priv fn like(pattern: str, s: str) -> bool {
     let parts = pattern.split("*")
     if parts.len() != 2 { return pattern == s }

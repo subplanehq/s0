@@ -1,9 +1,7 @@
-/// Users, commands, forms and preflights, with real signatures where they matter.
 namespace s3
 
 const ROOT_KEYS: (str, str) = ("ROOTACCESSKEY0000000", "rootsecretrootsecretrootsecret00")
 
-/// A server with real users. Only root exists.
 priv fn real_rig() -> Rig {
     let r = Rig { b: fake.Bench.new(), a: S3.new(ME, auth.Directory.empty(), crypt.Ring.none(), 7), id: 0 }
     let .Ok(docs) = auth.first_docs(ROOT_KEYS.0, ROOT_KEYS.1, noise(64, 3)) else { assert false; return r }
@@ -42,7 +40,6 @@ test "a user is made, allowed, and shut out again at once" {
     assert signed(mut r, ann, "GET", "/box/none", [], []).status == 403
     allow_user(mut r, "ann", "\"s3:GetObject\"", "arn:aws:s3:::box/*")
     assert signed(mut r, ann, "GET", "/box/k", [], []).body == [7]
-    // Without the right to list, a missing key looks like a secret one.
     assert signed(mut r, ann, "GET", "/box/none", [], []).status == 403
     assert signed(mut r, ann, "PUT", "/box/j", [], [1]).status == 403
     assert signed(mut r, ann, "PUT", "/box/j", [("x-amz-copy-source", "box/k")], []).status == 403
@@ -74,7 +71,6 @@ test "a request that isn't supported tells strangers nothing, and a read goes on
     for name in ["x-amz-checksum-foo", "x-amz-if-foo", "x-amz-expected-foo", "x-amz-copy-source-foo", "x-amz-server-side-encryption-foo", "x-amz-part-foo"] {
         assert signed(mut r, ROOT_KEYS, "GET", "/box/k", [(name.clone(), "bar")], []).status >= 400
     }
-    // What is refused before anyone signs in is refused to strangers as if they had asked for anything else.
     for x in [("PUT", "/box?policy", "if-none-match"), ("GET", "/box/k?torrent", "x-foo"), ("PUT", "/box/k", "x-amz-foo")] {
         let h = head_of(x.0, x.1, [("host", "localhost"), (x.2.clone(), "*")], .Some(0), false)
         let id = open(mut r, h)
@@ -83,7 +79,6 @@ test "a request that isn't supported tells strangers nothing, and a read goes on
     assert signed(mut r, ROOT_KEYS, "GET", "/box?lifecycle&withUpdatedAt=true", [], []).text().contains("NoSuchLifecycleConfiguration")
     for x in [("GET", "/"), ("PUT", "/box/k")] {
         assert signed(mut r, (ROOT_KEYS.0.clone(), "wrong"), x.0, x.1, odd, []).text().contains("SignatureDoesNotMatch")
-        // Added after signing.
         let h = head_of(x.0, x.1, [("host", "localhost")], .Some(0), false)
         auth.sign(mut h, auth.Keys { access: ROOT_KEYS.0, secret: ROOT_KEYS.1, token: "", aws_region: "us-east-1" }, std.enc.hex_str(std.crypto.sha256([])), r.b.now)
         h.headers.push(("x-amz-foo", "bar"))
@@ -117,7 +112,6 @@ test "users changed by another gateway count here too" {
     let there = std.mem.replace(mut r.a, move here)
     assert api(mut r, ROOT_KEYS, "Action=DeleteAccessKey&UserName=ann&AccessKeyId=${ann.0}").status == 200
     r.a = move there
-    // A write is refused by the leader, a setting after a second at most.
     assert signed(mut r, ann, "PUT", "/box/k", [], [2]).status == 403
     r.b.wait(mut r.a, ME, 1100)
     assert signed(mut r, ann, "GET", "/box?lifecycle", [], []).status == 403
@@ -186,7 +180,6 @@ priv fn form(fields: Vec<(str, str)>, file: Vec<u8>) -> Vec<u8> {
     b
 }
 
-/// A form as the page of a site would send it, signed with `keys`.
 priv fn signed_form(r: Rig, keys: (str, str), fields: Vec<(str, str)>, file: Vec<u8>) -> Vec<u8> {
     let date = "20261223"
     let f = fields.clone()
@@ -213,7 +206,6 @@ test "a browser's form becomes an object" {
     for n in [0u64, 5, 700_000] {
         let file = noise(n, n)
         let body = signed_form(r, ROOT_KEYS, [("key", "up/$${filename}"), ("x-amz-meta-a", "b"), ("success_action_status", "201")], file)
-        // A new gateway: it learns of the users only after the form began.
         let id = open(mut r, head_of("POST", "/box", kind, .Some(body.len()), false))
         let g = finish(mut r, id, body)
         assert g.status == 201 && g.text().contains("<Key>up/cat.png</Key>")

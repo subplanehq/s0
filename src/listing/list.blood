@@ -1,19 +1,15 @@
-/// The four listings of a bucket. They differ in names and markers, and share everything else.
 namespace listing
 
 @derive(Copy, Eq)
 priv enum Form { V1, V2, Versions, Uploads }
 
-/// What the client asked for.
 priv struct Want { prefix: str, delimiter: str, after: Vec<u8>, after_id: str, max: u64, url: bool }
 
-/// A listing stops after this many rounds, with what it has. A bucket full of delete marks can't hold a request forever.
 const ROUNDS: u64 = 50
 
 priv fn wanted(r: base.S3Req, form: Form) -> Result<Want, base.Fault> {
     let max: u64 = 1000
     if r.arg(if form is .Uploads { "max-uploads" } else { "max-keys" }) is .Some(t) && !t.is_empty() {
-        // A number too large for 32 bits is refused, as in S3. Anything above 1000 counts as 1000.
         let n = std.num.parse_u64(t) ?? std.u64.MAX
         if n > 0x7fffffff { return .Err(bucket.fault("InvalidArgument", "The number of results must be 0 to 2147483647")) }
         max = std.num.min(n, 1000)
@@ -44,9 +40,8 @@ priv fn wanted(r: base.S3Req, form: Form) -> Result<Want, base.Fault> {
     .Ok(w)
 }
 
-/// The leader wants to know where a version is, as `ID@POS`. Clients only get to see `ID`, so its place is
-/// looked up first. If the version is gone, everything of the key is listed again: a client that
-/// deletes as it goes sees a version twice then, but never misses one.
+/// The leader finds a version by `ID@POS`, but clients only see `ID`. If it is gone, the whole key is listed again: a client
+/// that deletes as it goes sees a version twice then, but never misses one.
 priv fn placed(id: str, a: base.MetaRsp) -> Option<str> {
     match a {
         .Found { obj, .. } => .Some("$id@${obj.pos}"),
@@ -54,7 +49,6 @@ priv fn placed(id: str, a: base.MetaRsp) -> Option<str> {
         _ => .None,
     }
 }
-/// s0's own IDs hold the position. For others, one behind everything.
 priv fn id_pos(id: str) -> u64 {
     if !id.starts_with("v") { return std.u64.MAX }
     std.num.parse_u64(id[1..]) ?? std.u64.MAX
@@ -80,7 +74,6 @@ priv fn list(r: base.S3Req, form: Form, all_seen: Vec<base.MetaRsp>) -> base.Ste
     for s in seen {
         let .Page { page } = s else { return bucket.refuse(r, base.s3("InternalError")) }
         for x in page.rows { all.rows.push(x.clone()) }
-        // A page may end inside a common prefix, and the next one then names it again.
         for p in page.prefixes { if !all.prefixes.contains(p) { all.prefixes.push(p.clone()) } }
         all.more = page.more
         all.next = page.next.clone()
@@ -96,8 +89,6 @@ priv fn list(r: base.S3Req, form: Form, all_seen: Vec<base.MetaRsp>) -> base.Ste
     show(r, form, w, all)
 }
 
-/// A key as text. With `url`, everything but letters, digits and `-_.~/` is percent-encoded.
-/// Without it, bytes that aren't UTF-8 can't be shown and are replaced.
 priv fn shown(w: Want, k: [u8]) -> str {
     if !w.url { return std.text.from_utf8_lossy(k) }
     let out = std.bytes.Bytes.new()
@@ -118,7 +109,6 @@ priv fn show(r: base.S3Req, form: Form, w: Want, p: base.Page) -> base.Step {
     let max = if form is .Uploads { "MaxUploads" } else { "MaxKeys" }
     x.open("$root ${bucket.XMLNS}")
     x.leaf(if form is .Uploads { "Bucket" } else { "Name" }, r.bucket)
-    // Clients of version 1 decode the names in the answer, but take this one as it is.
     x.leaf("Prefix", if form is .V1 { w.prefix } else { shown(w, std.bytes.of_str(w.prefix)) })
     if !w.delimiter.is_empty() { x.leaf("Delimiter", shown(w, std.bytes.of_str(w.delimiter))) }
     x.leaf(max, "${w.max}")
@@ -127,7 +117,6 @@ priv fn show(r: base.S3Req, form: Form, w: Want, p: base.Page) -> base.Step {
     match form {
         .V1 => {
             x.leaf("Marker", shown(w, w.after))
-            // S3 gives it only with a delimiter: otherwise the last key is the marker. That fails if no key came.
             if p.more && (!w.delimiter.is_empty() || p.rows.is_empty()) { x.leaf("NextMarker", shown(w, p.next)) }
         }
         .V2 => {
@@ -142,7 +131,6 @@ priv fn show(r: base.S3Req, form: Form, w: Want, p: base.Page) -> base.Step {
             x.leaf(id, w.after_id)
             if p.more {
                 x.leaf("NextKeyMarker", shown(w, p.next))
-                // `ID@POS` is for the leader. `@POS` alone comes when it stopped between versions, and goes out as it is.
                 let at = p.next_id.find("@") ?? p.next_id.len()
                 let next = if at == 0 { p.next_id.clone() } else { p.next_id[..at].clone() }
                 if !next.is_empty() { x.leaf("Next$id", next) }

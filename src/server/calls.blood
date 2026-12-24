@@ -1,24 +1,13 @@
-/// Requests to servers outside the cluster: webhooks, another cluster, an old MinIO. An answer may take a minute, so
-/// each call has a thread of its own for that long.
-///
-/// An actor of the store that makes such calls hands them out in `Crew.errands` and gets each result in `Crew.returned`.
-/// Its role must be in `CALLERS`. Every role has its own threads, so that slow webhooks don't hold up anybody else.
 namespace server
 
-/// The roles that call other servers.
 pub const CALLERS: [base.Role; 3] = [.Migrate, .Notify, .Replicate]
-/// Calls that one role has under way at most. The others wait in order.
 pub const AT_ONCE: u64 = 16
 
-/// What to do on a thread that may wait.
 pub enum Ask {
     Call { call: base.HttpCall }
-    /// Signs up to 64 MiB first, which would hold up the store.
     Copy { job: replicate.Job }
 }
-/// One call. `n` is the actor's own number for it.
 pub struct Errand { pub role: base.Role, pub n: u64, pub ask: Ask }
-/// What came of it. After an error the other side may still have done what it was asked.
 pub struct Return { pub role: base.Role, pub n: u64, pub got: Result<base.HttpReply, base.Unreachable> }
 
 pub linear struct Calls { queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore }
@@ -29,7 +18,6 @@ pub fn Calls.new() -> Calls {
     Calls { queues: move queues, back: std.sync.Mutex.new<Vec<Return>>([]), over: std.sync.Semaphore.new(0) }
 }
 
-/// Hands calls to the threads. A call for a role without threads fails at once.
 pub fn Calls.send(c: Calls, move all: Vec<Errand>) {
     for e in move all {
         let at: Option<u64> = .None
@@ -46,32 +34,27 @@ priv fn keep(back: std.sync.Mutex<Vec<Return>>, move r: Return) {
     back.with { mut b => b.append_move(std.mem.take(mut bag)) }
 }
 
-/// The results so far, in the order they came.
 pub fn Calls.take(c: Calls) -> Vec<Return> {
     let got: Vec<Return> = []
     c.back.with { mut b => std.mem.swap(mut b, mut got) }
     got
 }
 
-/// No more calls. Those under way are given up, and `run` ends.
 pub fn Calls.end(c: Calls) {
     for i in 0..c.queues.len() { std.sync.Channel.close(c.queues[i]) }
     std.sync.Semaphore.release(c.over, 1)
 }
 
-/// Makes the calls until `end`. `bell` wakes whoever takes the results.
 pub fn Calls.run(c: Calls, bell: std.sys.Waker) needs { std.tasks.Tasks, base.Outbound } { make_calls(c.queues, c.back, c.over, bell) }
 
-/// Takes the parts one by one, because the arms of a `race` can't share a linear struct.
 priv fn make_calls(queues: Vec<std.sync.Channel<Errand>>, back: std.sync.Mutex<Vec<Return>>, over: std.sync.Semaphore, bell: std.sys.Waker) needs { std.tasks.Tasks, base.Outbound } {
-    // The first arm to end stops the other in the middle of its calls. Else a silent server would hold up a stop for a minute.
+    // The first arm to end stops the others in the middle of their calls. Else a silent server would hold up a stop for a minute.
     race {
         { std.sync.Semaphore.acquire(over, 1) },
         { std.tasks.parallel_for(CALLERS.len() * AT_ONCE) { i => serve(queues[i / AT_ONCE], back, bell) } },
     }
 }
 
-/// One thread.
 priv fn serve(queue: std.sync.Channel<Errand>, back: std.sync.Mutex<Vec<Return>>, bell: std.sys.Waker) needs { base.Outbound } {
     while !std.sync.Channel.is_closed(queue) {
         let e = try { std.sync.Channel.recv(queue)? } catch { _ => return }
