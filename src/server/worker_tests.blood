@@ -16,7 +16,10 @@ priv fn ids(mail: Vec<base.Mail>) -> Vec<u64> { let out: Vec<u64> = []; for m in
 test "every write gets its own answer, urgent ones first" {
     provide { fake.Drives.Memory } {
         let away: Vec<base.Mail> = []
-        let mail = by_class([put(1, .Background, 100), put(2, .Upload, 100), put(3, .Read, 100), put(4, .Upload, 100)])
+        let line = Line.new()
+        line.add([put(1, .Background, 100), put(2, .Upload, 100), put(3, .Read, 100), put(4, .Upload, 100)])
+        let mail = line.take(1000, 100)
+        assert line.is_empty()
         assert ids(mail) == [3, 2, 4, 1]
         write_disk(5, move mail, mut away)
         assert ids(away) == [3, 2, 4, 1]
@@ -29,6 +32,33 @@ test "every write gets its own answer, urgent ones first" {
         read_disk(5, move ask, mut away)
         assert away.len() == 1 && away[0].id == 9 && (away[0].msg is .DiskRsp { r: .Head { .. } })
     }
+}
+
+test "what is urgent overtakes a backlog of uploads, and the least urgent goes on as well" {
+    let line = Line.new()
+    for i in 0..100 { line.add([put(i, .Upload, 1000), put(1000 + i, .Background, 1000)]) }
+    assert ids(line.take(2500, 100)) == [0, 1, 2]
+    line.add([put(500, .Read, 10)])
+    assert ids(line.take(2500, 2)) == [500, 3]
+    let late: Vec<u64> = []
+    for _ in 0..14 { for id in ids(line.take(1, 1)) { if id >= 1000 { late.push(id) } } }
+    assert late == [1000, 1001]
+    let left: u64 = 0
+    while !line.is_empty() { left += line.take(8000, 100).len() }
+    assert left == 200 + 1 - 5 - 14
+}
+
+test "what was given up leaves the line, and nothing else does" {
+    let line = Line.new()
+    line.add([put(1, .Upload, 10), put(2, .Upload, 10), put(3, .Background, 10)])
+    let drop = put(9, .Upload, 0)
+    drop.msg = .DiskReq { r: .Drop { id: base.BlobId { session: 1, seq: 2 }, shard: 0 } }
+    let other = put(10, .Background, 0)
+    other.msg = .DiskReq { r: .Drop { id: base.BlobId { session: 1, seq: 3 }, shard: 1 } }
+    line.add([move drop, move other])
+    // The same shard sent again after that is kept.
+    line.add([put(2, .Upload, 10)])
+    assert ids(line.take(1000, 100)) == [9, 10, 1, 2, 3]
 }
 
 test "more writes than one batch holds are all answered" {

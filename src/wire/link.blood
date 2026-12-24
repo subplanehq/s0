@@ -36,6 +36,7 @@ pub struct Link {
     whole: std.bytes.Bytes
     long: bool
     small: std.VecDeque<Vec<u8>>
+    urgent: std.VecDeque<Vec<u8>>
     large: std.VecDeque<Vec<u8>>
     cut: u64
     passed: u64
@@ -44,7 +45,7 @@ pub struct Link {
 
 priv fn Link.over(move hand: Hand, move tx: std.bytes.Bytes) -> Link {
     Link { rx: std.bytes.Bytes.new(), tx: move tx, mail_max: MAX_FRAME, hand: move hand, keys: [], stage: .Hand, whole: std.bytes.Bytes.new(), long: false,
-        small: std.VecDeque.new(), large: std.VecDeque.new(), cut: 0, passed: 0, queued: 0 }
+        small: std.VecDeque.new(), urgent: std.VecDeque.new(), large: std.VecDeque.new(), cut: 0, passed: 0, queued: 0 }
 }
 /// `eph` is 32 fresh random bytes, never used again.
 pub fn Link.dial(eph: [u8; 32], class: base.Class, mode: Mode) -> Link {
@@ -155,14 +156,16 @@ pub fn Link.refuse(mut l: Link, me: Me, why: str) {
 
 pub fn Link.ping(mut l: Link, n: u64) { if l.stage is .Open { l.push(.Ping, n) } }
 
-pub fn Link.post(mut l: Link, move mail: Vec<u8>) {
+/// What is `urgent` goes before other long mail. Short mail waits for one piece at most anyway.
+pub fn Link.post(mut l: Link, move mail: Vec<u8>, urgent: bool) {
     l.queued += mail.len()
-    if mail.len() <= PIECE { l.small.push_back(move mail) } else { l.large.push_back(move mail) }
+    if mail.len() <= PIECE { l.small.push_back(move mail) } else if urgent { l.urgent.push_back(move mail) } else { l.large.push_back(move mail) }
 }
 
 pub fn Link.fill(mut l: Link) {
     if !(l.stage is .Open) { return }
     while l.tx.len() < AHEAD && l.queued > 0 {
+        if l.cut == 0 && l.urgent.pop_front() is .Some(m) { l.large.push_front(move m) }
         if !l.small.is_empty() && (l.large.is_empty() || l.passed < PIECE) {
             let .Some(m) = l.small.pop_front() else { break }
             l.keys[0].seal.push(.Whole, m, mut l.tx)
