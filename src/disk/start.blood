@@ -32,39 +32,52 @@ priv fn nothing(no: u64, stuck: bool) -> Loaded {
     Loaded { head: SegHead { no, free: true, moved: false }, listed: false, entries: [], end: 0, batch: 0, holes: if stuck { 1 } else { 0 }, again: std.bytes.Bytes.new(), stuck }
 }
 
+/// Reads what a segment holds. If anything looks odd, it is read again until two reads agree, because one
+/// wrong read must not make a good segment look empty.
 pub fn load(site: Site, log: std.os.Fd, g: u64) -> Loaded needs { std.sys.Fs } {
+    let l = load_once(site, log, g)
+    if !l.stuck && l.holes == 0 && (l.listed || l.head.free && l.head.no != 0) { return l }
+    for _ in 0..3 {
+        let m = load_once(site, log, g)
+        let same = m.head == l.head && m.listed == l.listed && m.stuck == l.stuck && m.holes == l.holes && m.entries == l.entries && m.again.view_of() == l.again.view_of()
+        l = move m
+        if same { break }
+    }
+    l
+}
+
+priv fn load_once(site: Site, log: std.os.Fd, g: u64) -> Loaded needs { std.sys.Fs } {
     let at = g * site.segment
-    let a = (try get_at(log, at, base.BLOCK)).ok()
+    let key = site.mark(g)
+    let a = (try get_at(log, at, base.BLOCK * 2)).ok()
     let z = (try get_at(log, at + site.segment - base.BLOCK, base.BLOCK)).ok()
     let stuck = a.is_none() || z.is_none()
-    let front = a ?? std.bytes.Bytes.zeroed(base.BLOCK)
+    let front = a ?? read_some(log, at, base.BLOCK * 2)
     let back = z ?? std.bytes.Bytes.zeroed(base.BLOCK)
-    let head = get_seg(front.view_of(), site.key)
-    let no = if head is .Some(h) { h.no } else { 0 }
-    let holes: u64 = 0
-    // The first block may have been lost. The list and the first record carry the number too.
+    let head = get_seg(front.view_of()[0..base.BLOCK], key)
+    // Three places carry the segment's number, and one of them may have been lost. The highest is right.
+    let has = if head is .Some(h) { h.no } else { 0 }
     let said = std.bytes.load_u64_le(back.view_of(), 16)
-    let tail = get_tail(back.view_of(), said, site.key)
-    if tail.is_some() && said > no { head = .Some(SegHead { no: said, free: false, moved: false }); no = said; holes = 1 }
-    if head is .Some(h) && !h.free && tail.is_some() && said == no {
-        let (n, sum) = tail ?? (0, 0)
+    let tail = get_tail(back.view_of(), said, key)
+    let rec = front.view_of()[base.BLOCK..]
+    let first = if std.bytes.load_u64_le(rec, 8) == key { claimed_no(rec) } else { 0 }
+    let no = std.num.max(has, std.num.max(if tail.is_some() { said } else { 0 }, first))
+    let holes: u64 = 0
+    // If the power went after the records but before the first block, nobody was told about them, and keeping
+    // them does no harm.
+    if no > has { head = .Some(SegHead { no, free: false, moved: false }); if said == no { holes = 1 } }
+    let .Some(h) = head else {
+        // Never used, or nothing in it can be trusted.
+        return nothing(0, stuck || !blank(front.view_of()[0..base.BLOCK]))
+    }
+    if h.free { return nothing(no, false) }
+    if tail is .Some((n, sum)) && said == no && list_bytes(n) <= site.segment {
         let size = list_bytes(n)
-        if size <= site.segment {
-            let b = read_some(log, at + site.segment - size, size - base.BLOCK)
-            if get_list(b.view_of(), n, sum) is .Some(es) {
-                return Loaded { head: h, listed: true, entries: es.clone(), end: site.units(), batch: 0, holes, again: std.bytes.Bytes.new(), stuck: false }
-            }
+        let b = read_some(log, at + site.segment - size, size - base.BLOCK)
+        if get_list(b.view_of(), n, sum) is .Some(es) {
+            return Loaded { head: h, listed: true, entries: es.clone(), end: site.units(), batch: 0, holes, again: std.bytes.Bytes.new(), stuck: false }
         }
     }
-    if tail.is_none() {
-        let b = read_some(log, at + base.BLOCK, base.BLOCK)
-        let first = claimed_no(b.view_of())
-        // Records of a new life of the segment, whose first block is missing. If the power went, nobody was
-        // told about them, and keeping them does no harm.
-        if first > no && std.bytes.load_u64_le(b.view_of(), 8) == site.key { head = .Some(SegHead { no: first, free: false, moved: false }); no = first }
-    }
-    let .Some(h) = head else { return nothing(0, stuck) }
-    if h.free { return nothing(no, false) }
     scan(site, log, g, h, holes)
 }
 
@@ -83,7 +96,7 @@ priv fn scan(site: Site, log: std.os.Fd, g: u64, h: SegHead, holes: u64) -> Load
     let lost = false
     while i < site.units() {
         let from = b.view_of()[i * UNIT..]
-        let .Some(r) = get_rec(from, h.no, i.to_u32(), site.key) else {
+        let .Some(r) = get_rec(from, h.no, i.to_u32(), site.mark(g)) else {
             // Zeros up to the next block are the end of a batch.
             if i % block != 0 && !lost && blank(from[0..UNIT]) { i = up(i, block) } else { lost = true; i += 1 }
             continue
@@ -330,7 +343,7 @@ priv fn write_again(mut w: Writer, mut v: View, log: std.os.Fd, open: Vec<(u32, 
         let at = g.to_u64() * w.site.segment
         let b = l.again.view_of().to_vec()
         // The first block may be the one that is missing.
-        b.copy_from_slice(0, put_seg(l.head, w.site.key), 0, base.BLOCK)
+        b.copy_from_slice(0, put_seg(l.head, w.site.mark(g.to_u64())), 0, base.BLOCK)
         put_at(log, at, b)?
         wrote = true
     }
@@ -346,7 +359,7 @@ priv fn write_again(mut w: Writer, mut v: View, log: std.os.Fd, open: Vec<(u32, 
             w.streams[s] = Stream { seg: .Some(g), fill: l.end, buf: std.bytes.Bytes.new(), entries: l.entries.clone(), batch: l.batch + 1 }
             for e in l.entries { if !(e.kind is .Freed) { v.fresh.push((l.head.no, e.id)) } }
         } else if list_bytes(l.entries.len()) + l.end * UNIT <= w.site.segment {
-            let list = put_list(l.entries, l.head.no, w.site.key)
+            let list = put_list(l.entries, l.head.no, w.site.mark(i))
             put_at(log, (i + 1) * w.site.segment - list.len(), list)?
         }
     }

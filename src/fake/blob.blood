@@ -1,7 +1,7 @@
 /// Whole blobs in memory, answering `BlobReq`. Nothing is coded or spread.
 namespace fake
 
-priv struct Writing { who: base.Addr, id: u64, kind: base.BlobKind, data: Vec<u8> }
+priv struct Writing { who: base.Addr, id: u64, session: u64, kind: base.BlobKind, data: Vec<u8> }
 priv struct Reading { who: base.Addr, id: u64, blob: base.BlobId, at: u64, end: u64, room: u64 }
 
 pub struct Blob {
@@ -19,11 +19,12 @@ pub fn Blob.new(session: u64) -> Blob {
     Blob { session, seq: 0, blobs: Map.new(), writing: [], reading: [], fail_next: 0, window: 1048576 }
 }
 
-priv fn finish(mut b: Blob, kind: base.BlobKind, move data: Vec<u8>) -> base.BlobRsp {
+/// `session` 0 means the stand-in's own.
+priv fn finish(mut b: Blob, session: u64, kind: base.BlobKind, move data: Vec<u8>) -> base.BlobRsp {
     if b.fail_next > 0 { b.fail_next -= 1; return .Failed { fault: .Unprotected } }
     if data.len() > base.BLOB_MAX { return .Failed { fault: .Damaged } }
     b.seq += 1
-    let blob = base.BlobRef { id: base.BlobId { session: b.session, seq: b.seq }, group: 0, code: .C44, unit: coding.unit_for(kind, data.len()), len: data.len() }
+    let blob = base.BlobRef { id: base.BlobId { session: if session == 0 { b.session } else { session }, seq: b.seq }, group: 0, code: .C44, unit: coding.unit_for(kind, data.len()), len: data.len() }
     let crc = coding.crc32(0, data)
     b.blobs.insert(blob.id, move data)
     .Stored { blob, crc }
@@ -53,8 +54,8 @@ impl base.Actor for Blob {
         let w: Option<u64> = .None
         for i in 0..a.writing.len() { if a.writing[i].id == m.id && a.writing[i].who == m.from { w = .Some(i) } }
         match r {
-            .Open { kind, .. } => {
-                a.writing.push(Writing { who: m.from, id: m.id, kind, data: [] })
+            .Open { session, kind, .. } => {
+                a.writing.push(Writing { who: m.from, id: m.id, session, kind, data: [] })
                 out.reply(m.from, m.id, .BlobRsp { r: .Room { bytes: a.window } })
             }
             .Chunk { data } => {
@@ -65,17 +66,17 @@ impl base.Actor for Blob {
             }
             .Close => {
                 if w is .Some(i) {
-                    let kind = a.writing[i].kind
+                    let (session, kind) = (a.writing[i].session, a.writing[i].kind)
                     let data = std.mem.take(mut a.writing[i].data)
                     a.writing.retain { x => x.id != m.id || x.who != m.from }
-                    out.reply(m.from, m.id, .BlobRsp { r: finish(mut a, kind, move data) })
+                    out.reply(m.from, m.id, .BlobRsp { r: finish(mut a, session, kind, move data) })
                 }
             }
             .Cancel => {
                 a.writing.retain { x => x.id != m.id || x.who != m.from }
                 a.reading.retain { x => x.id != m.id || x.who != m.from }
             }
-            .Put { kind, data, .. } => out.reply(m.from, m.id, .BlobRsp { r: finish(mut a, kind, data.clone()) }),
+            .Put { session, kind, data, .. } => out.reply(m.from, m.id, .BlobRsp { r: finish(mut a, session, kind, data.clone()) }),
             .Read { blob, off, len, room } => {
                 a.reading.push(Reading { who: m.from, id: m.id, blob: blob.id, at: off, end: off + len, room })
                 pour(mut a, a.reading.len() - 1, mut out)

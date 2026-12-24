@@ -31,6 +31,8 @@ priv struct Up {
     pieces: Vec<Piece>
     closing: bool
     etag: str
+    /// The ETag to use if the MD5 of the data would tell too much. Otherwise empty.
+    cover: str
     /// A checksum that s0 computes itself, because the client sends none.
     sum: Option<auth.Summer>
     sums: Vec<base.Sum>
@@ -38,7 +40,7 @@ priv struct Up {
     at_ms: u64
 }
 priv fn no_up() -> Up {
-    Up { seal: .None, envelope: [], md5: coding.Md5.new(), plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", sum: .None, sums: [], at_ms: 0 }
+    Up { seal: .None, envelope: [], md5: coding.Md5.new(), plain: 0, announced: .None, total: 0, buf: [], cur: 0, room: 0, sent: 0, crc: 0, pieces: [], closing: false, etag: "", cover: "", sum: .None, sums: [], at_ms: 0 }
 }
 
 priv fn part_number(o: Op) -> u32 fails { base.Fault } {
@@ -68,8 +70,12 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
     if o.r.op is .UploadPart | .UploadPartCopy {
         let _ = part_number(o)?
         let .Some(x) = o.upload else { fail base.s3("InternalError") }
-        if !x.crypt.is_empty() { fail refuse("NotImplemented", "Encrypted multipart uploads aren't supported here.") }
-        for h in o.r.head.headers { if h.0.starts_with("x-amz-server-side-encryption") { fail refuse("InvalidRequest", "The multipart upload was not started with encryption.") } }
+        if x.crypt.is_empty() { for h in o.r.head.headers { if h.0.starts_with("x-amz-server-side-encryption") { fail refuse("InvalidRequest", "The multipart upload was not started with encryption.") } } }
+        if crypt.begin_part(a.ring, x.crypt, o.r.head, part_number(o)?, draw(mut a))? is .Some(s) {
+            u.envelope = s.envelope.clone()
+            u.seal = .Some(s.clone())
+        }
+        if !crypt.plain_etag(x.crypt) { u.cover = cover(mut a) }
         if !x.sums.is_empty() { u.sum = .Some(auth.Summer.new(x.sums[0].kind)) }
     } else {
         let _ = write_cond(o.r.head)?
@@ -79,9 +85,13 @@ priv fn prepare_upload(mut a: S3, mut o: Op, announced: Option<u64>) fails { bas
             u.envelope = s.envelope.clone()
             u.seal = .Some(s.clone())
         }
+        if !crypt.plain_etag(u.envelope) { u.cover = cover(mut a) }
     }
     o.up = move u
 }
+
+/// An ETag that says nothing about the data. It has the form of an MD5, because clients expect that.
+priv fn cover(mut a: S3) -> str { cut(std.enc.hex_str(draw(mut a)), 0, 32) }
 
 /// Adds clean bytes of the client.
 priv fn write(mut o: Op, move clean: Vec<u8>) fails { base.Fault } {
@@ -117,7 +127,7 @@ priv fn close_upload(mut o: Op, move sums: Vec<base.Sum>) fails { base.Fault } {
         s.finish(mut o.up.buf)
         o.up.total += o.up.buf.len() - before
     }
-    o.up.etag = std.enc.hex_str(md5)
+    o.up.etag = if o.up.cover.is_empty() { std.enc.hex_str(md5) } else { o.up.cover.clone() }
     o.up.sums = move sums
     if std.mem.replace(mut o.up.sum, .None) is .Some(k) {
         let own = k.clone().finish()
@@ -243,8 +253,27 @@ priv fn sum_headers(sums: Vec<base.Sum>, parts: u64, mut h: Vec<(str, str)>) {
     }
 }
 
+/// The envelope that says how the new object, or the upload of the new part, is encrypted.
+priv fn sealed_by(o: Op) -> Vec<u8> {
+    if (o.r.op is .UploadPart | .UploadPartCopy) && o.upload is .Some(x) { x.crypt.clone() } else { o.up.envelope.clone() }
+}
+
+/// Says when a lifecycle rule will delete the newest version of the key, if one will.
+priv fn expiry(o: Op, x: base.Object, mut h: Vec<(str, str)>) {
+    if o.settings is .Some(b) && lifecycle.expiration(b, o.r.key, x) is .Some(v) { h.push(("x-amz-expiration", v.clone())) }
+}
+
 priv fn uploaded(mut a: S3, mut o: Op, vid: str, mut out: base.Out) {
-    let h: Vec<(str, str)> = crypt.headers(o.up.envelope)
+    let h: Vec<(str, str)> = crypt.headers(sealed_by(o))
+    if !(o.r.op is .UploadPart | .UploadPartCopy) {
+        let made: Result<base.Object, base.Fault> = try { describe(o, o.at)? }
+        if made is .Ok(x0) {
+            let x = x0.clone()
+            x.size = o.up.plain
+            x.modified_ms = o.up.at_ms
+            expiry(o, x, mut h)
+        }
+    }
     // Parts have no version.
     let versions = if o.settings is .Some(b) { (b.versioning is .On) && !(o.r.op is .UploadPart | .UploadPartCopy) } else { false }
     if versions && !vid.is_empty() { h.push(("x-amz-version-id", vid.clone())) }

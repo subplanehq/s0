@@ -1,0 +1,325 @@
+/// Two models of the rules, searched to the end. They follow the ones in `docs/spikes`: `Commit.tla` of spike 3
+/// for the race between a late commit and cleanup, and `Reclaim.tla` of spike 11 for garbage and checkpoints.
+/// In both, any step may wait as long as the others like, so clocks need no place in them.
+/// The models are apart from the code: `gc_tests.blood` runs the real actor.
+namespace gc
+
+// ---- One key: late commits, and cleanup
+
+@derive(Copy, Eq, Show)
+priv enum Slip {
+    None, CheckWithoutFence, FenceInMemory, PartsNotReferences, DeleteBeforeQuorum, FencedReplyFrees, DuplicateFrees, LosingAbortFrees
+    /// Not mistakes: the search must be able to reach these.
+    FenceBeatsCommit, CommitBeatsFence, PartInObject
+}
+
+/// The requests, and at the same time what a log entry says. Fences come after them.
+priv const PUT: u8 = 1
+/// The same PUT, sent again by the client through another gateway.
+priv const AGAIN: u8 = 2
+priv const DELETE: u8 = 3
+priv const PART: u8 = 4
+priv const COMPLETE: u8 = 5
+priv const ABORT: u8 = 6
+priv const FENCE: u8 = 6
+priv const BLOBS: [u8; 3] = [PUT, AGAIN, PART]
+
+priv fn session_of(r: u8) -> u8 { if r == PUT || r == PART || r == ABORT { 1 } else { 2 } }
+priv fn bit(n: u8) -> u8 { 1u8 << n }
+priv fn has_blob(r: u8) -> bool { r == PUT || r == AGAIN || r == PART }
+
+/// What the log says up to some entry. A blob has the number of its request.
+@derive(Copy, Eq, Hash, Show)
+priv struct Told { obj: u8, part: u8, up: u8, done: u8, fenced: u8, garbage: u8 }
+priv const OPEN: u8 = 0
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Key {
+    s: Told
+    /// Entries that only the leader has. A new leader may drop them.
+    tail: [u8; 2]
+    /// Blobs written, on disk, and found to be needed by nothing.
+    written: u8
+    there: u8
+    doomed: u8
+    /// Requests sent. They may arrive any number of times.
+    sent: u8
+    took: u8
+    losses: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move { Write { r: u8 }, Send { r: u8 }, Arrive { r: u8 }, Confirm, NewLeader, Fence { s: u8 }, Judge { b: u8 }, Free { b: u8 } }
+
+@derive(Copy)
+priv struct Race { slip: Slip }
+
+priv fn junk(t: Told, b: u8) -> Told { if b == 0 { t } else { Told { garbage: t.garbage | bit(b), ..t } } }
+
+priv fn apply(m: Race, t: Told, e: u8) -> Told {
+    if e > FENCE {
+        // The session is refused for good, so what it was told may be forgotten.
+        let forget: u8 = 0
+        for r in 1u8..7 { if session_of(r) == e - FENCE { forget |= bit(r) } }
+        return Told { fenced: t.fenced | bit(e - FENCE), done: t.done & ~forget, ..t }
+    }
+    if t.done & bit(e) != 0 { return if m.slip == .DuplicateFrees && has_blob(e) { junk(t, e) } else { t } }
+    if t.fenced & bit(session_of(e)) != 0 { return if m.slip == .FencedReplyFrees && has_blob(e) { junk(t, e) } else { t } }
+    let n = Told { done: t.done | bit(e), ..t }
+    if e == PUT || e == AGAIN {
+        // One client request takes effect once.
+        if t.done & (bit(PUT) | bit(AGAIN)) != 0 { return junk(n, e) }
+        return Told { obj: e, ..junk(n, t.obj) }
+    }
+    if e == DELETE { return Told { obj: 0, ..junk(n, t.obj) } }
+    if e == PART { return if t.up == OPEN { Told { part: PART, ..n } } else { junk(n, PART) } }
+    if e == COMPLETE {
+        if t.up != OPEN || t.part == 0 { return n }
+        return Told { obj: t.part, part: 0, up: 1, ..junk(n, t.obj) }
+    }
+    if t.up == OPEN { return Told { part: 0, up: 2, ..junk(n, t.part) } }
+    if m.slip == .LosingAbortFrees && t.up == 1 && t.obj == PART { junk(n, PART) } else { n }
+}
+priv fn tentative(m: Race, k: Key) -> Told {
+    let t = k.s
+    for e in k.tail { if e != 0 { t = apply(m, t, e) } }
+    t
+}
+priv fn refs(t: Told) -> u8 { (bit(t.obj) | bit(t.part)) & ~1u8 }
+priv fn append(k: Key, e: u8) -> Option<Key> {
+    if k.tail[0] == 0 { return .Some(Key { tail: [e, 0], ..k }) }
+    if k.tail[1] == 0 { return .Some(Key { tail: [k.tail[0], e], ..k }) }
+    .None
+}
+
+impl verify.Model<Key, Move> for Race {
+    fn init(m: Self, mut out: Vec<Key>) {
+        let _ = m.slip
+        out.push(Key { s: Told { obj: 0, part: 0, up: OPEN, done: 0, fenced: 0, garbage: 0 }, tail: [0, 0], written: 0, there: 0, doomed: 0, sent: 0, took: 0, losses: 0 })
+    }
+    fn actions(_m: Self, _k: Key, mut out: Vec<Move>) {
+        for r in 1u8..7 {
+            if has_blob(r) { out.push(.Write { r }); out.push(.Judge { b: r }); out.push(.Free { b: r }) }
+            out.push(.Send { r })
+            out.push(.Arrive { r })
+        }
+        out.push(.Fence { s: 1 })
+        out.push(.Fence { s: 2 })
+        out.push(.Confirm)
+        out.push(.NewLeader)
+    }
+    fn step(m: Self, k: Key, a: Move) -> Option<Key> {
+        match a {
+            .Write { r } => if k.written & bit(r) != 0 { .None } else { .Some(Key { written: k.written | bit(r), there: k.there | bit(r), ..k }) },
+            .Send { r } => if k.sent & bit(r) != 0 || (has_blob(r) && k.written & bit(r) == 0) { .None } else { .Some(Key { sent: k.sent | bit(r), ..k }) },
+            .Arrive { r } => {
+                let t = tentative(m, k)
+                if k.sent & bit(r) == 0 || apply(m, t, r) == t { return .None }
+                append(k, r)
+            }
+            .Fence { s } => if tentative(m, k).fenced & bit(s) != 0 { .None } else { append(k, FENCE + s) },
+            .Confirm => {
+                if k.tail[0] == 0 { return .None }
+                let s = apply(m, k.s, k.tail[0])
+                let took = if s.obj != k.s.obj || s.part != k.s.part { k.took | refs(s) } else { k.took }
+                .Some(Key { s, took, tail: [k.tail[1], 0], ..k })
+            }
+            .NewLeader => {
+                if k.tail[0] == 0 || k.losses == 2 { return .None }
+                .Some(Key { tail: if k.tail[1] == 0 { [0, 0] } else { [k.tail[0], 0] }, losses: k.losses + 1, ..k })
+            }
+            // Fence first, then look for references.
+            .Judge { b } => {
+                if k.there & bit(b) == 0 || k.doomed & bit(b) != 0 { return .None }
+                let fenced = if m.slip == .FenceInMemory { tentative(m, k).fenced } else { k.s.fenced }
+                if fenced & bit(session_of(b)) == 0 && m.slip != .CheckWithoutFence { return .None }
+                let named = if m.slip == .PartsNotReferences { bit(k.s.obj) } else { refs(k.s) }
+                if named & bit(b) != 0 { return .None }
+                .Some(Key { doomed: k.doomed | bit(b), ..k })
+            }
+            .Free { b } => {
+                let garbage = if m.slip == .DeleteBeforeQuorum { tentative(m, k).garbage } else { k.s.garbage }
+                if k.there & bit(b) == 0 || (k.doomed | garbage) & bit(b) == 0 { return .None }
+                .Some(Key { there: k.there & ~bit(b), ..k })
+            }
+        }
+    }
+    fn check(m: Self, k: Key, mut broken: Vec<verify.FailureId>) {
+        if refs(k.s) & ~k.there != 0 { broken.push(fault("lost")) }
+        for b in BLOBS {
+            let shut = k.s.fenced & bit(session_of(b)) != 0
+            if m.slip == .FenceBeatsCommit && shut && k.sent & bit(b) != 0 && k.took & bit(b) == 0 && k.there & bit(b) == 0 { broken.push(fault("reached")) }
+            if m.slip == .CommitBeatsFence && shut && k.s.obj == b { broken.push(fault("reached")) }
+        }
+        if m.slip == .PartInObject && k.s.obj == PART && k.s.done & bit(ABORT) != 0 { broken.push(fault("reached")) }
+    }
+}
+priv fn fault(move why: str) -> verify.FailureId { verify.FailureId.invariant("cleanup", .Custom(why)) }
+impl verify.Named<Move> for Race { fn action_name(_m: Self, a: Move) -> str { "$a" } }
+
+@derive(Copy, Eq, Hash)
+priv enum Clean { NoGarbage }
+/// The cleaner and the log go on. Clients and gateways may stop for ever.
+@derive(Copy, Eq, Hash)
+priv struct Law { bit: u8 }
+impl verify.Temporal<Key, Move, Clean, Law> for Race {
+    fn holds(_m: Self, _p: Clean, k: Key) -> bool { k.there & ~refs(k.s) == 0 }
+    fn law(_m: Self, a: Move) -> Option<Law> {
+        match a {
+            .Confirm => .Some(Law { bit: 0 }),
+            .Fence { s } => .Some(Law { bit: s }),
+            .Judge { b } => .Some(Law { bit: 2 + b }),
+            .Free { b } => .Some(Law { bit: 8 + b }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, l: Law) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Clean>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.EventuallyAlways { pred: .NoGarbage })
+        for b in 0u8..13 { fair.push(.Weak { law: Law { bit: b } }) }
+    }
+}
+
+priv fn raced(slip: Slip) -> verify.Proof<Move> { verify.spec<Race, Key, Move>(Race { slip }).try_explore(.{ name: "cleanup", max_states: .Some(8_000_000) }).verdict }
+priv fn slips(slip: Slip, move why: str) -> verify.BreakVerdict { verify.breaks("$slip", raced(slip), op: .Some("cleanup"), kind: .Some(.Custom(why))) }
+
+test "model: late and repeated commits against cleanup" { raced(.None).assert_proved() }
+test "model: every planted mistake of cleanup is caught" {
+    verify.assert_all_break([
+        slips(.CheckWithoutFence, "lost"), slips(.FenceInMemory, "lost"), slips(.PartsNotReferences, "lost"), slips(.DeleteBeforeQuorum, "lost"),
+        slips(.FencedReplyFrees, "lost"), slips(.DuplicateFrees, "lost"), slips(.LosingAbortFrees, "lost"),
+    ])
+}
+test "model: the search gets to the hard cases of cleanup" {
+    verify.assert_all_break([slips(.FenceBeatsCommit, "reached"), slips(.CommitBeatsFence, "reached"), slips(.PartInObject, "reached")])
+}
+test "model: all garbage goes in the end, though gateways may stop for ever" {
+    let sp = verify.spec<Race, Key, Move>(Race { slip: .None })
+    sp.liveness(sp.try_explore(.{ name: "cleanup ends", max_states: .Some(8_000_000) }).space, .{ name: "cleanup ends" })
+}
+
+// ---- Garbage, new leaders and checkpoints
+
+@derive(Copy, Eq, Show)
+priv enum Gap { None, SweepBeforeConfirmed, CompactionForgets, DropAnyCheckpoint, IgnoreCheckpoints, SweptThenLeaderLost }
+
+/// The tables, the garbage they name, and the entry up to which they stand. `at` 0 is no checkpoint.
+@derive(Copy, Eq, Hash, Show)
+priv struct Kept { at: u8, recs: u8, dead: u8 }
+
+/// Entry `n` of the log writes blob `n`, or deletes the key if it has no bit in `puts`. Sets are bits.
+@derive(Copy, Eq, Hash, Show)
+priv struct Shelf { len: u8, puts: u8, sure: u8, recs: u8, dead: u8, gone: u8, list: u8, kept: [Kept; 2], leads: u8, restores: u8 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Append { put: bool }, Confirm, Lead, Sweep { b: u8 }, Compact, Checkpoint, Drop { i: u8 }, Free { b: u8 }, Restore { i: u8 } }
+
+@derive(Copy)
+priv struct Yard { gap: Gap }
+
+priv const LONG: u8 = 4
+priv const NONE_KEPT: Kept = Kept { at: 0, recs: 0, dead: 0 }
+priv fn newest(set: u8) -> u8 { let n: u8 = 0; for i in 1u8..7 { if set & bit(i) != 0 { n = i } }; n }
+priv fn live(s: Shelf, recs: u8) -> u8 { bit(newest(recs)) & s.puts }
+/// A new leader has only what is confirmed, and no list.
+priv fn cut(s: Shelf) -> Shelf { let m = bit(s.sure + 1) - 1; Shelf { len: s.sure, puts: s.puts & m, list: 0, ..s } }
+
+impl verify.Model<Shelf, Act> for Yard {
+    fn init(m: Self, mut out: Vec<Shelf>) {
+        let _ = m.gap
+        out.push(Shelf { len: 0, puts: 0, sure: 0, recs: 0, dead: 0, gone: 0, list: 0, kept: [NONE_KEPT, NONE_KEPT], leads: 0, restores: 0 })
+    }
+    fn actions(_m: Self, _s: Shelf, mut out: Vec<Act>) {
+        for x in [Act.Append { put: true }, .Append { put: false }, .Confirm, .Lead, .Compact, .Checkpoint, .Drop { i: 0 }, .Drop { i: 1 }, .Restore { i: 0 }, .Restore { i: 1 }] { out.push(x) }
+        for b in 1u8..LONG + 1 { out.push(.Sweep { b }); out.push(.Free { b }) }
+    }
+    fn step(m: Self, s: Shelf, a: Act) -> Option<Shelf> {
+        match a {
+            .Append { put } => {
+                if s.len == LONG { return .None }
+                let n = s.len + 1
+                .Some(Shelf { len: n, puts: if put { s.puts | bit(n) } else { s.puts }, list: if m.gap == .SweepBeforeConfirmed { s.list | (s.recs & s.puts) } else { s.list }, ..s })
+            }
+            .Confirm => if s.sure == s.len { .None } else { .Some(Shelf { sure: s.sure + 1, recs: s.recs | bit(s.sure + 1), list: s.list | (s.recs & s.puts), ..s }) },
+            .Lead => if s.leads == 2 { .None } else { .Some(Shelf { leads: s.leads + 1, ..cut(s) }) },
+            .Sweep { b } => if s.list & bit(b) == 0 { .None } else { .Some(Shelf { list: s.list & ~bit(b), dead: s.dead | bit(b), ..s }) },
+            .Compact => {
+                let top = bit(newest(s.recs))
+                if s.recs == 0 || s.recs == top { return .None }
+                .Some(Shelf { recs: top, dead: if m.gap == .CompactionForgets { s.dead } else { s.dead | (s.recs & ~top & s.puts) }, ..s })
+            }
+            .Checkpoint => {
+                let i: u64 = if s.kept[0].at == 0 { 0 } else { 1 }
+                if s.sure == 0 || s.kept[i].at != 0 { return .None }
+                let n = s
+                n.kept[i] = Kept { at: s.sure, recs: s.recs, dead: s.dead }
+                .Some(n)
+            }
+            .Drop { i } => {
+                let (x, y) = (s.kept[i.to_u64()], s.kept[1 - i.to_u64()])
+                if x.at == 0 || (y.at != 0 && y.at < x.at && m.gap != .DropAnyCheckpoint) { return .None }
+                .Some(Shelf { kept: [y, NONE_KEPT], ..s })
+            }
+            .Free { b } => {
+                if s.dead & ~s.gone & bit(b) == 0 { return .None }
+                for k in s.kept { if k.at != 0 && live(s, k.recs) & bit(b) != 0 && m.gap != .IgnoreCheckpoints { return .None } }
+                .Some(Shelf { gone: s.gone | bit(b), ..s })
+            }
+            // Everything is lost but a checkpoint and the confirmed entries after it.
+            .Restore { i } => {
+                let k = s.kept[i.to_u64()]
+                if k.at == 0 || s.restores == 1 { return .None }
+                .Some(Shelf { recs: k.recs | ((bit(s.sure + 1) - 1) & ~(bit(k.at + 1) - 1)), dead: k.dead, restores: 1, ..cut(s) })
+            }
+        }
+    }
+    fn check(m: Self, s: Shelf, mut broken: Vec<verify.FailureId>) {
+        if live(s, s.recs) & s.gone != 0 { broken.push(fault("lost")) }
+        if s.recs != 0 && newest(s.recs) != s.sure { broken.push(fault("old_object")) }
+        for k in s.kept { if k.at != 0 && live(s, k.recs) & s.gone != 0 { broken.push(fault("checkpoint_broken")) } }
+        if m.gap == .SweptThenLeaderLost && s.leads > 0 && s.gone != 0 && s.sure >= 3 { broken.push(fault("reached")) }
+    }
+}
+impl verify.Named<Act> for Yard { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+@derive(Copy, Eq, Hash)
+priv enum Swept { AllFreed }
+impl verify.Temporal<Shelf, Act, Swept, Law> for Yard {
+    fn holds(_m: Self, _p: Swept, s: Shelf) -> bool { s.puts & (bit(s.sure + 1) - 1) & ~live(s, s.recs) & ~s.gone == 0 }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Compact => .Some(Law { bit: 0 }),
+            .Confirm => .Some(Law { bit: 1 }),
+            .Drop { .. } => .Some(Law { bit: 2 }),
+            .Free { b } => .Some(Law { bit: 2 + b }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, l: Law) -> u8 { l.bit }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Swept>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.EventuallyAlways { pred: .AllFreed })
+        for b in 0u8..3 + LONG { fair.push(.Weak { law: Law { bit: b } }) }
+    }
+}
+priv fn yard(gap: Gap) -> verify.Explored<Shelf, Act, verify.Exact<Yard, Shelf>> {
+    verify.spec<Yard, Shelf, Act>(Yard { gap }).try_explore(.{ name: "garbage", max_states: .Some(8_000_000) })
+}
+priv fn gaps(gap: Gap, move why: str) -> verify.BreakVerdict { verify.breaks("$gap", yard(gap).verdict, op: .Some("cleanup"), kind: .Some(.Custom(why))) }
+
+test "model: garbage, new leaders, checkpoints and a restore" {
+    let found = yard(.None)
+    found.verdict.assert_proved()
+    verify.spec<Yard, Shelf, Act>(Yard { gap: .None }).liveness(found.space, .{ name: "garbage goes" })
+}
+test "model: every planted mistake about garbage is caught" {
+    verify.assert_all_break([gaps(.SweepBeforeConfirmed, "lost"), gaps(.IgnoreCheckpoints, "checkpoint_broken"), gaps(.SweptThenLeaderLost, "reached")])
+    // These lose nothing, but some garbage stays for ever.
+    for gap in [Gap.CompactionForgets, .DropAnyCheckpoint] {
+        let sp = verify.spec<Yard, Shelf, Act>(Yard { gap })
+        let props: Vec<verify.Property<Swept>> = [verify.Property.EventuallyAlways { pred: Swept.AllFreed }]
+        let fair: Vec<verify.Fairness<Law>> = []
+        for b in 0u8..3 + LONG { fair.push(.Weak { law: Law { bit: b } }) }
+        let v: verify.Proof<Act> = sp.try_liveness_of(yard(gap).space, props, fair, .{ name: "garbage stays" })
+        assert v is .Violated { .. }
+    }
+}

@@ -1,0 +1,91 @@
+/// Which tables are merged, and which delete marks may go: rule 5 of architecture section 6.
+namespace meta
+
+priv struct Small { ref: base.TableRef, rows: Vec<table.Row> }
+
+/// What a reader finds, from the oldest table to the newest.
+priv fn seen_in(all: Vec<Small>) -> std.BTreeMap<Vec<u8>, Vec<u8>> {
+    let out: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new()
+    for k in 0..all.len() { for r in all[all.len() - 1 - k].rows { lay(mut out, r.key, r.dead, r.val) } }
+    out
+}
+priv fn rows_of(all: Vec<Small>, id: base.BlobId) -> Vec<table.Row> {
+    for s in all { if s.ref.blob.id == id { return s.rows.clone() } }
+    []
+}
+
+/// Flushes random rows into tables of a few rows, and merges whenever `choose` wants to. No reader may see a difference.
+priv fn merges_keep(mut t: std.Tape, forgets: bool) -> bool {
+    let tune = Tune { fresh_runs: 2, level_bytes: 3, ..tiny() }
+    let all: Vec<Small> = []
+    let next: u64 = 0
+    for round in 0..12 {
+        // One flush. Every third row is a delete mark.
+        let rows: Vec<table.Row> = []
+        for k in 0..8 { if t.pick(3) == 0 { rows.push(table.Row { key: [1, k.to_u8()], pos: round + 1, dead: t.pick(3) == 0, val: [round.to_u8()] }) } }
+        if rows.is_empty() { continue }
+        next += 1
+        let grown = [small(next, 0, rows)].to_vec()
+        grown.append_move(move all)
+        all = move grown
+        loop {
+            let refs: Vec<base.TableRef> = []
+            for s in all { refs.push(s.ref.clone()) }
+            let .Some(p) = choose(refs, tune) else { break }
+            let before = seen_in(all)
+            let m = table.Merge.new(p.src.len(), p.forget || forgets)
+            for i in 0..p.src.len() {
+                let rs: Vec<table.Row> = []
+                for x in p.src[i] { rs.append_move(rows_of(all, x.blob.id)) }
+                m.feed(i, move rs)
+            }
+            let out: Vec<table.Row> = []
+            loop {
+                match m.pull() {
+                    .Need { src } => m.end(src),
+                    .Keep { row } => out.push(row.clone()),
+                    .Drop { .. } => {}
+                    .Done => break,
+                }
+            }
+            let e = base.Edit { base: 0, flushed: base.LogPos { term: 0, index: 0 }, add: [], drop: [], packs: [], drop_packs: [], checkpoint: NO_BLOB }
+            for s in p.src { for x in s { e.drop.push(x.blob.id) } }
+            let made: Vec<Small> = []
+            let i: u64 = 0
+            while i < out.len() {
+                next += 1
+                let part = out[i..std.num.min(i + 3, out.len())].to_vec()
+                let s = small(next, p.level, part)
+                e.add.push(s.ref.clone())
+                made.push(move s)
+                i += 3
+            }
+            let after: Vec<Small> = []
+            for r in edited(refs, e) {
+                let rs = rows_of(all, r.blob.id)
+                if rs.is_empty() { rs = rows_of(made, r.blob.id) }
+                after.push(Small { ref: r.clone(), rows: move rs })
+            }
+            all = move after
+            let now = seen_in(all)
+            if base.encode(pairs(before)) != base.encode(pairs(now)) { return false }
+            // Tables of one level from 1 on never overlap.
+            for k in 1..all.len() { if all[k].ref.level > 0 && all[k].ref.level == all[k - 1].ref.level && !(std.bytes.cmp(all[k - 1].ref.hi, all[k].ref.lo) is .Less) { return false } }
+        }
+    }
+    true
+}
+priv fn pairs(m: std.BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    m.for_each { k, v => out.push((k.clone(), v.clone())) }
+    out
+}
+priv fn small(n: u64, level: u32, rows: Vec<table.Row>) -> Small {
+    let blob = base.BlobRef { len: rows.len(), id: base.BlobId { session: 1, seq: n }, ..NO_BLOB }
+    Small { ref: base.TableRef { blob, level, lo: rows[0].key.clone(), hi: rows[rows.len() - 1].key.clone(), rows: rows.len(), tag: base.FIRST_TAG }, rows: rows.clone() }
+}
+
+priv fn merging(forgets: bool) -> verify.Proof<()> { verify.check(.{ seed: 3, trials: 2000, name: "merging" }) { mut t => merges_keep(mut t, forgets) } }
+
+test "rule 5: merges change nothing that a reader sees" { merging(false).assert_ok() }
+test "rule 5: a merge that always drops delete marks is noticed" { verify.breaks("forgets delete marks", merging(true), .{}).assert_caught() }
