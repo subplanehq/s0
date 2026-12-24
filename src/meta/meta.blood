@@ -236,13 +236,19 @@ priv fn step_down(mut a: Meta, hint: u32, mut out: base.Out) {
 priv fn request(mut a: Meta, from: base.Addr, id: u64, move r: base.MetaReq, mut out: base.Out) {
     let .Some(term) = a.term else { return fail_to(from, id, .NotLeader { hint: a.hint }, mut out) }
     if a.open.contains((from, id)) { return }
-    if r is .GetBucket { name, quick } && quick && a.s.buckets.get_cloned(name) is .Some(b) {
-        return out.reply(from, id, .MetaRsp { r: .Bucket { bucket: b.clone(), term } })
+    let judged: u64 = 0
+    let q = match move r {
+        .QuickBucket { name } => {
+            if a.s.buckets.get_cloned(name) is .Some(b) { return out.reply(from, id, .MetaRsp { r: .BucketIn { bucket: b.clone(), term } }) }
+            base.MetaReq.GetBucket { name: move name }
+        }
+        .CommitIn { req, docs, change, term: t } => { judged = t; base.MetaReq.Commit { req, docs, change: move change } }
+        other => other,
     }
-    let t = Task { id: new_id(mut a), who: [(from, id)], q: move r }
+    let t = Task { id: new_id(mut a), who: [(from, id)], q: move q }
     let go = true
     match t.q {
-        .Commit { req, change, term: judged, .. } => {
+        .Commit { req, change, .. } => {
             if a.s.fenced(req.session) || a.fencing.contains(req.session) { return fail_to(from, id, .Fenced, mut out) }
             if req.session != 0 {
                 if a.s.earlier(req) is .Some(x) { return out.reply(from, id, .MetaRsp { r: x.clone() }) }

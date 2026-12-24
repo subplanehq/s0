@@ -81,6 +81,7 @@ pub struct S3 {
     drawn: u64
     leader: u32
     voters: Vec<u32>
+    pub level: u32
     session: u64
     opening: bool
     opened_at: u64
@@ -104,7 +105,7 @@ pub struct S3 {
 
 pub fn S3.new(me: base.Addr, move dir: auth.Directory, move ring: crypt.Ring, seed: u64) -> S3 {
     S3 { me, domain: "", dir: move dir, memo: auth.Memo.new(), ring: move ring, pool: std.crypto.HmacSha256.new(std.bytes.of_str("s0 s3 $seed ${me.node} ${me.lane}")), drawn: 0,
-        leader: me.node, voters: [], session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.with_limit(coding.MD5_MANY_LIMIT), checked_at: 0,
+        leader: me.node, voters: [], level: 1, session: 0, opening: false, opened_at: 0, loading: .None, want_docs: 1, last_id: 0, ops: Map.new(), uploads: Map.new(), asks: Map.new(), blobs: Map.new(), calls: Map.new(), md5: coding.Md5Many.with_limit(coding.MD5_MANY_LIMIT), checked_at: 0,
         stats_at: 0, requests: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
 }
 
@@ -214,7 +215,8 @@ priv fn wake(mut a: S3, now: base.Now, mut out: base.Out) {
 
 priv fn with_docs(move q: base.MetaReq, ver: u64) -> base.MetaReq {
     match move q {
-        .Commit { req, change, term, .. } => .Commit { req, docs: ver, change: move change, term },
+        .Commit { req, change, .. } => .Commit { req, docs: ver, change: move change },
+        .CommitIn { req, change, term, .. } => .CommitIn { req, docs: ver, change: move change, term },
         .Lookup { bucket, key, vid, .. } => .Lookup { bucket: move bucket, key: move key, vid: move vid, docs: ver },
         .List { q, .. } => .List { q: move q, docs: ver },
         other => other,
@@ -279,7 +281,8 @@ priv fn commit(mut a: S3, mut o: Op, move c: base.Change) -> base.MetaReq {
     // An answer that holds something random can't be given again, so a client that asks again gets a new upload.
     let once = (c is .StartUpload { .. }) || !o.up.cover.is_empty()
     let change = seal_doc(mut a, move c)
-    .Commit { req: base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }, docs: o.docs, change: move change, term: o.term }
+    let req = base.ReqId { session: o.session, seq, client: if once { (0, 0) } else { client_of(o, o.changes) } }
+    if o.term == 0 { .Commit { req, docs: o.docs, change: move change } } else { .CommitIn { req, docs: o.docs, change: move change, term: o.term } }
 }
 
 priv fn again(mut a: S3, id: u64, from: u32, f: base.Fault, now: base.Now, mut out: base.Out) -> bool {
@@ -491,7 +494,7 @@ priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { ba
 
 priv fn find(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) {
     let qs: Vec<base.MetaReq> = []
-    if about_object(o.r.op) { qs.push(look(o)) } else { qs.push(.GetBucket { name: o.r.bucket.clone(), quick: o.r.op is .PutObject | .DeleteObject }) }
+    if about_object(o.r.op) { qs.push(look(o)) } else { let name = o.r.bucket.clone(); qs.push(if a.level >= 2 && (o.r.op is .PutObject | .DeleteObject) { .QuickBucket { name } } else { .GetBucket { name } }) }
     if o.src is .Some(s) {
         qs.push(.Lookup { bucket: s.bucket.clone(), key: s.key.clone(), vid: s.vid.clone(), docs: o.docs })
         qs.push(.GetBucket { name: s.bucket.clone() })
@@ -758,8 +761,8 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
                 if o.r.op is .GetObject | .HeadObject { return send_object(mut a, mut o, move obj, latest, now, mut out)? }
                 return allowed(mut a, mut o, now, mut out)?
             }
-            if first is .Bucket { .. } {
-                let .Bucket { bucket: b, term } = move first else { return }
+            if first is .Bucket { .. } | .BucketIn { .. } {
+                let (b, term) = match move first { .Bucket { bucket } => (bucket, 0u64), .BucketIn { bucket, term } => (bucket, term), _ => return }
                 o.settings = .Some(move b)
                 o.term = term
                 if o.r.op is .Options { return preflight(mut a, mut o, mut out)? }
@@ -816,7 +819,7 @@ priv fn resume(mut a: S3, mut o: Op, move all: Vec<base.MetaRsp>, now: base.Now,
             let b = bucket_of(all[0])?
             let .Some(q) = std.mem.replace(mut o.held, .None) else { fail base.s3("InternalError") }
             if o.settings != .Some(b) { fail refuse("SlowDown", "The bucket has just changed, try again") }
-            let .Commit { req, docs, change, .. } = move q else { fail base.s3("InternalError") }
+            let .CommitIn { req, docs, change, .. } = move q else { fail base.s3("InternalError") }
             ask(mut a, mut o, .Commit, [base.MetaReq.Commit { req, docs, change: move change }], now, mut out)
         }
         .Confirm => {
@@ -1012,6 +1015,7 @@ impl base.Actor for S3 {
             .MetaRsp { r } => on_answer(mut a, id, from.node, move r, now, mut out),
             .BlobRsp { r } => on_blob(mut a, id, move r, now, mut out),
             .State { s } => {
+                a.level = s.level
                 a.voters = []
                 for v in s.voters { a.voters.push(v.node) }
             }
