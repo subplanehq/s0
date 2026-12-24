@@ -86,6 +86,7 @@ priv fn step(mut a: Control, mut out: base.Out) {
     if ops.is_empty() { ops = layout(mut a) }
     if ops.is_empty() { ops = promise(a) }
     if ops.is_empty() { ops = level(a) }
+    if ops.is_empty() { ops = scrubs(a) }
     propose(mut a, ops, mut out)
 }
 
@@ -269,7 +270,10 @@ priv fn progress(mut a: Control) -> Vec<base.ClusterOp> {
     for n in std.mem.take(mut a.news) {
         for j in a.state.jobs {
             if j.id != n.0 { continue }
-            if n.4 { ops.push(.DropJob { id: j.id }) } else if j.done != n.1 || j.total != n.2 || j.note != n.3 { ops.push(.SetJob { job: base.Job { done: n.1, total: n.2, note: n.3.clone(), ..j.clone() } }) }
+            if n.4 {
+                if j.kind == "scrub" { ops.push(.Setting { name: "scrub-last", value: "${a.now.wall}" }) }
+                ops.push(.DropJob { id: j.id })
+            } else if j.done != n.1 || j.total != n.2 || j.note != n.3 { ops.push(.SetJob { job: base.Job { done: n.1, total: n.2, note: n.3.clone(), ..j.clone() } }) }
         }
     }
     for t in a.state.tokens { if t.until_ms <= a.now.wall || t.left == 0 { ops.push(.DropToken { hash: t.hash.clone() }) } }
@@ -436,6 +440,20 @@ priv fn promise(a: Control) -> Vec<base.ClusterOp> {
     }
     [.SetPromise { m: want }]
 }
+
+// ---- scrubs ----
+
+/// Every shard is read again a while after the last time ended. The clock starts with the cluster.
+priv fn scrubs(a: Control) -> Vec<base.ClusterOp> {
+    let c = a.state
+    let days = std.num.parse_u64(place.setting(c, "scrub-days") ?? "") catch { std.Malformed { .. } => SCRUB_DAYS, std.Overflow { .. } => SCRUB_DAYS }
+    if days == 0 || c.groups.is_empty() || !c.jobs.is_empty() || c.groups.any({ g => !place.settled(g) }) { return [] }
+    let last = std.num.parse_u64(place.setting(c, "scrub-last") ?? "") catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if last == 0 { return [.Setting { name: "scrub-last", value: "${a.now.wall}" }] }
+    if a.now.wall / 86_400_000 < last / 86_400_000 + days { return [] }
+    [scrub_job(a)]
+}
+priv fn scrub_job(a: Control) -> base.ClusterOp { .SetJob { job: base.Job { id: a.at.index + 1, kind: "scrub", target: "", done: 0, total: 0, paused: false, note: "" } } }
 
 // ---- upgrades ----
 

@@ -211,6 +211,50 @@ test "refusals say what to do, and a dry run changes nothing" {
     assert up(t.state()) == 4
 }
 
+/// Runs a command that has to be refused, and checks that nothing changed.
+priv fn refused(mut t: Town, name: str, args: Vec<(str, str)>, why: str) -> bool {
+    let before = t.state()
+    let r = t.run(name, args)
+    let c = t.state()
+    let same = c.nodes == before.nodes && c.disks == before.disks && c.jobs == before.jobs && c.promise == before.promise && c.settings == before.settings
+    if r.status < 400 || !r.json.contains(why) || !same { let _ = dbg("$name: ${r.status} ${r.json}"); return false }
+    true
+}
+test "refusals while something is wrong or going on" {
+    let t = Town.new(13, 4, [], .None)
+    t.wait(3000)
+    grow(mut t, 4, 4)
+    assert refused(mut t, "machine.remove", [("machine", "m2"), ("dead", "true")], "still answers")
+    assert refused(mut t, "machine.replace", [("machine", "m2"), ("with", "m2")], "replace itself")
+    // Full disks: three machines have no room for the data of four.
+    t.used = 700 << 30
+    t.wait(10_000)
+    assert refused(mut t, "machine.remove", [("machine", "m4")], "80% full")
+    t.used = 1 << 30
+    t.wait(10_000)
+    // Two scrubs, and two machines down.
+    assert ok(t.run("scrub.start", []))
+    t.wait(1000)
+    assert refused(mut t, "scrub.start", [], "already running")
+    for j in t.state().jobs { assert ok(t.run("job.cancel", [("job", "${j.id}")])) }
+    let l = t.leader ?? 0
+    let a = (l + 1) % 4
+    let b = (l + 2) % 4
+    let name = t.boxes[a].name.clone()
+    let other = t.boxes[b].name.clone()
+    t.boxes[a].up = false
+    t.wait(15_000)
+    // While it is down the others can still write, or none of this could be confirmed.
+    assert !t.closed()
+    assert refused(mut t, "machine.stop", [("machine", name.clone())], "already down")
+    assert refused(mut t, "machine.stop", [("machine", other.clone())], "$name is down")
+    assert refused(mut t, "machine.remove", [("machine", name.clone())], "use --dead")
+    assert refused(mut t, "machine.remove", [("machine", other.clone())], "$name is down")
+    assert refused(mut t, "machine.replace", [("machine", other.clone()), ("with", name.clone())], "isn't ready")
+    assert refused(mut t, "disk.replace", [("disk", "${t.state().disks[0].id}")], "is down")
+    assert refused(mut t, "upgrade.check", [("release", "1.1.0")], "isn't up")
+}
+
 test "new formats go on a day after the last upgrade, unless held" {
     let t = Town.new(10, 3, [], .None)
     t.wait(3000)
@@ -234,6 +278,47 @@ test "new formats go on a day after the last upgrade, unless held" {
     t.wait(5000)
     let c = t.state()
     assert c.level == 2 && may_run(c, "1.0.0", 1).is_some() && may_run(c, "1.2.0", 2) == .None && may_run(c, "1.3.0", 2).is_some()
+}
+
+priv fn scrubbing(t: Town) -> Option<u64> { for j in t.state().jobs { if j.kind == "scrub" { return .Some(j.id) } }; .None }
+priv const DAY: u64 = 86_400_000
+test "every shard is read again after 30 days" {
+    let t = Town.new(12, 3, [], .None)
+    t.wait(3000)
+    grow(mut t, 3, 3)
+    t.now.wall += 29 * DAY
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    t.now.wall += DAY
+    t.wait(3000)
+    let .Some(id) = scrubbing(t) else { assert false; return }
+    // A new leader goes on where the last one stopped, from the note.
+    let l = t.leader ?? 0
+    let node = t.boxes[l].node
+    t.hand(l, base.Mail { from: base.at(node, .Repair), to: base.at(node, .Control), id: 0, class: .Background, msg: .Control { m: .JobAt { id, done: 7, total: 0, note: "group 7", over: false } } })
+    t.wait(1000)
+    t.any_leader()
+    t.wait(3000)
+    assert t.state().jobs.any({ j => j.id == id && j.done == 7 && j.note == "group 7" })
+    let l = t.leader ?? 0
+    let node = t.boxes[l].node
+    t.hand(l, base.Mail { from: base.at(node, .Repair), to: base.at(node, .Control), id: 0, class: .Background, msg: .Control { m: .JobAt { id, done: 9, total: 9, note: "", over: true } } })
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    t.now.wall += 29 * DAY
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    assert ok(t.run("config.set", [("name", "scrub-days"), ("value", "0")]))
+    t.now.wall += 5 * DAY
+    t.wait(3000)
+    assert scrubbing(t) == .None
+    // Cancelled means until next time.
+    assert ok(t.run("scrub.start", []))
+    t.wait(1000)
+    assert ok(t.run("job.cancel", [("job", "${scrubbing(t) ?? 0}")]))
+    assert ok(t.run("config.set", [("name", "scrub-days"), ("value", "")]))
+    t.wait(3000)
+    assert scrubbing(t) == .None
 }
 
 test "a lost token text is noticed" {

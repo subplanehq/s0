@@ -45,7 +45,7 @@ priv fn with(c: base.Cluster, ops: Vec<base.ClusterOp>) -> base.Cluster {
     x
 }
 
-priv const SETTINGS: [str; 6] = ["promise", "code", "repair-limit", "rebalance-limit", "rebalance-paused", "upgrade-hold"]
+priv const SETTINGS: [str; 7] = ["promise", "code", "scrub-days", "repair-limit", "rebalance-limit", "rebalance-paused", "upgrade-hold"]
 
 priv fn command(mut a: Control, r: base.AdminReq, mut out: base.Out) -> (Vec<base.ClusterOp>, u32, str) {
     let dry = flag(r, "dry-run")
@@ -257,7 +257,7 @@ priv fn wipe(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>, u
 
 priv fn scrub(a: Control, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
     if a.state.jobs.any({ j => j.kind == "scrub" }) { return no(409, "a scrub is already running") }
-    yes(dry, [.SetJob { job: base.Job { id: a.at.index + 1, kind: "scrub", target: "", done: 0, total: a.state.groups.len(), paused: false, note: "" } }], "Every shard is read and compared")
+    yes(dry, [scrub_job(a)], "Every shard is read and compared")
 }
 
 priv fn set(a: Control, name: str, value: str, dry: bool) -> (Vec<base.ClusterOp>, u32, str) {
@@ -268,12 +268,14 @@ priv fn set(a: Control, name: str, value: str, dry: bool) -> (Vec<base.ClusterOp
         "promise" => value is "0" | "1" | "2" | "3",
         "code" => value is "4+4" | "8+4",
         "rebalance-paused" | "upgrade-hold" => value == "1",
+        "scrub-days" => (std.num.parse_u64(value) ?? 9999) <= 365,
         _ => (std.num.parse_u64(value) ?? 0) >= 1_000_000,
     })
     if !good { return no(400, match name {
         "promise" => "promise has to be 0, 1, 2 or 3",
         "code" => "code has to be 4+4 or 8+4",
         "rebalance-paused" | "upgrade-hold" => "$name can only be 1, or empty",
+        "scrub-days" => "scrub-days has to be 0 to 365. 0 turns scrubs off",
         _ => "$name is in bytes per second, and at least 1000000",
     }) }
     let ops: Vec<base.ClusterOp> = [.Setting { name: name.clone(), value: value.clone() }]
@@ -286,7 +288,9 @@ priv fn cancel(a: Control, r: base.AdminReq, dry: bool) -> (Vec<base.ClusterOp>,
     for j in a.state.jobs {
         if "${j.id}" != arg(r, "job") { continue }
         match j.kind {
-            "scrub" | "stop" | "wipe" => return yes(dry, [.DropJob { id: j.id }], "Cancelled"),
+            // Its next turn comes as if it had ended.
+            "scrub" => return yes(dry, [.Setting { name: "scrub-last", value: "${a.now.wall}" }, .DropJob { id: j.id }], "Cancelled"),
+            "stop" | "wipe" => return yes(dry, [.DropJob { id: j.id }], "Cancelled"),
             "remove" => {
                 let .Some(n) = machine(a.state, j.target) else { return no(409, "that machine is already out for good") }
                 return yes(dry, [.SetNode { node: base.Node { state: .Up, ..n.clone() } }, .DropJob { id: j.id }], "${n.name} stays. Data that has moved comes back by and by")
