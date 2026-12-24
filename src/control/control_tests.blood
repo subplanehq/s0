@@ -220,6 +220,53 @@ test "a voter doesn't come in any more once the log wants others" {
     assert changed > 5
 }
 
+/// Three machines that are ready for a higher promise, while `Repair` still looks through what was written before.
+priv fn before_the_rise(seed: u64) -> Town {
+    let t = Town.new(seed, 3, [], .None)
+    t.wait(3000)
+    let secret = t.token(2)
+    t.looking = true
+    for n in ["m2", "m3"] { let _ = t.arrive(n, 3, 1 << 40, secret) }
+    for _ in 0..200 { t.wait(500); if t.state().jobs.any({ j => j.kind == place.RAISE }) { break } }
+    let c = t.state()
+    assert c.promise == 0 && c.voters.len() == 3 && !c.groups.any({ g => !place.settled(g) }) && c.jobs.len() == 1
+    t
+}
+test "the promise waits until everything older keeps it, and new writes keep it first" {
+    let t = before_the_rise(26)
+    // Each is away for a moment, too short to count as down.
+    t.pace = 0
+    for i in 1..3u64 { t.boxes[i].up = false; for _ in 0..100 { t.write() }; t.boxes[i].up = true }
+    assert t.blobs.len() > 20 && t.broken(1, false) == .None
+    t.wait(30_000)
+    assert t.state().promise == 0 && t.run("status", []).json.contains("checking that every object survives 1")
+    // It found everything, but under a map that has changed since.
+    let l = t.leader ?? 0
+    let c = t.state()
+    t.hand(l, local(t.boxes[l].node, .Repair, .Control { m: .JobAt { id: c.jobs[0].id, done: c.map_ver - 1, total: 0, note: "", over: true } }))
+    t.wait(5000)
+    assert t.state().promise == 0
+    t.pace = 1000
+    t.looking = false
+    calm(mut t)
+    assert t.state().promise == 1 && t.state().jobs.is_empty()
+}
+test "a machine that dies while the promise is about to rise stops nothing" {
+    let t = before_the_rise(27)
+    t.boxes[2].up = false
+    t.looking = false
+    for _ in 0..40 { t.wait(500); assert !t.shut() }
+    assert t.state().promise == 0 && up(t.state()) == 2
+    t.restart(2)
+    calm(mut t)
+    assert t.state().promise == 1 && t.state().jobs.is_empty()
+    // And if it never comes back, the job ends too.
+    let t = before_the_rise(28)
+    t.boxes[2].up = false
+    t.wait(1_000_000)
+    assert !t.state().jobs.any({ j => j.kind == place.RAISE }) && t.state().promise == 0 && !t.shut()
+}
+
 test "status says ok only once new machines hold data and the promise is there" {
     let t = Town.new(24, 3, [], .None)
     t.wait(3000)

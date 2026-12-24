@@ -5,6 +5,16 @@ namespace place
 /// In `Group.from`: this shard is nowhere yet and has to be built.
 pub const NOWHERE: u32 = 0xffffffff
 
+/// The job that comes before a higher promise. Its `target` is the new one. New writes keep that one already, and
+/// `Repair` looks whether everything older does. It reports the job over, with `done` the map version it looked under.
+pub const RAISE: str = "promise"
+/// The machine losses that a new write has to survive.
+pub fn writes_survive(c: base.Cluster) -> u32 {
+    let m = c.promise
+    for j in c.jobs { if j.kind == RAISE { m = std.num.max(m, (std.num.parse_u64(j.target) ?? 0).to_u32()) } }
+    m
+}
+
 /// Applies one confirmed change. Every machine does this in the same order, so it must never fail or guess.
 pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
     c.ver += 1
@@ -31,6 +41,8 @@ pub fn apply(mut c: base.Cluster, op: base.ClusterOp) {
         }
         .DropToken { hash } => c.tokens.retain { t => t.hash != hash },
         .SetJob { job } => {
+            // From here on every write keeps the higher promise. The disks refuse those that don't know it yet.
+            if job.kind == RAISE && !c.jobs.any({ j => j.kind == RAISE && j.target == job.target }) { c.map_ver += 1 }
             c.jobs.retain { j => j.id != job.id }
             c.jobs.push(job.clone())
         }
@@ -179,7 +191,7 @@ pub fn log_outlives(c: base.Cluster) -> Option<bool> {
             there.push(ok)
             if ok && !set.contains(d) { off += 1 }
         }
-        if !safe_on(g.code, on, there, c.promise) { continue }
+        if !safe_on(g.code, on, there, writes_survive(c)) { continue }
         if !set.is_empty() && off >= g.code.data() { return .Some(true) }
         some = .Some(false)
     }
