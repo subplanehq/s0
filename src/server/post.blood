@@ -2,14 +2,14 @@
 namespace server
 
 /// One box per seat. A sender appends under a short lock and wakes the owner's poller.
-pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
+pub linear struct Post { pub calls: Calls, boxes: Vec<std.sync.Mutex<Vec<base.Mail>>>, wakers: Vec<std.sys.Waker>, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<u64>, store_open: std.sync.Atomic<bool>, failed: std.sync.Atomic<bool>, refused: std.sync.Atomic<bool>, again: std.sync.Atomic<bool>, ready: std.sync.Atomic<bool>, names: std.sync.Mutex<Vec<str>>, ips: std.sync.Mutex<Vec<(str, Vec<str>)>>, pub seats: Seats }
 
 /// `wakers` has one for each seat, in order.
 pub fn Post.new(move seats: Seats, move wakers: Vec<std.sys.Waker>) -> Post {
     let boxes = Vec.new_linear<std.sync.Mutex<Vec<base.Mail>>>()
     for _ in 0..wakers.len() { boxes.push_linear(std.sync.Mutex.new<Vec<base.Mail>>([])) }
     let gates = seats.gates
-    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), seats: move seats }
+    Post { calls: Calls.new(), boxes: move boxes, wakers: move wakers, stop: std.sync.Atomic.new(false), open: std.sync.Atomic.new(gates), store_open: std.sync.Atomic.new(true), failed: std.sync.Atomic.new(false), refused: std.sync.Atomic.new(false), again: std.sync.Atomic.new(false), ready: std.sync.Atomic.new(false), names: std.sync.Mutex.new<Vec<str>>([]), ips: std.sync.Mutex.new<Vec<(str, Vec<str>)>>([]), seats: move seats }
 }
 
 /// Brings `away` to the other seats, and leaves it empty. One seat's mail to another stays in order.
@@ -113,13 +113,21 @@ pub fn Post.fail_all(p: Post) {
 }
 pub fn Post.has_failed(p: Post) -> bool { p.failed.load(.Acquire) }
 
+/// The settings don't fit the data, so the server ends, and starting it again wouldn't help.
+pub fn Post.refuse(p: Post) {
+    p.refused.store(true, .Release)
+    p.stop_for_good()
+}
+pub fn Post.has_refused(p: Post) -> bool { p.refused.load(.Acquire) }
+
 pub fn Post.close(move p: Post) {
-    let Post { calls, boxes, wakers, stop, open, store_open, failed, again, ready, names, ips, .. } = move p
+    let Post { calls, boxes, wakers, stop, open, store_open, failed, refused, again, ready, names, ips, .. } = move p
     Calls.close(move calls)
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move open)
     let _ = std.sync.Atomic.into_inner(move store_open)
     let _ = std.sync.Atomic.into_inner(move failed)
+    let _ = std.sync.Atomic.into_inner(move refused)
     let _ = std.sync.Atomic.into_inner(move again)
     let _ = std.sync.Atomic.into_inner(move ready)
     let _ = std.sync.Mutex.into_inner(move names)

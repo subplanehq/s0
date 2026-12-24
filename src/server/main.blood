@@ -95,20 +95,20 @@ priv fn sealed_doc(ring: crypt.Ring, d: base.Change) -> base.Change needs { std.
 }
 
 /// The changes that make the root user, and the lines that tell the operator a key that was made up here.
-priv fn root_docs(ring: crypt.Ring) -> Root needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
+priv fn root_docs(ring: crypt.Ring, lost_keys: bool) -> Root needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
     let key = root_key(std.sys.Env.var("MINIO_ROOT_USER"), std.sys.Env.var("MINIO_ROOT_PASSWORD"), std.sys.Random.bytes(32)?)?
     match auth.first_docs(key.access, key.secret, std.sys.Random.bytes(32)?) {
         .Ok(plain) => {
             let docs: Vec<base.Change> = []
             for d in plain { docs.push(sealed_doc(ring, d)?) }
-            Root { docs: move docs, given: !key.made, notice: if key.made { "s0: root access key ${key.access}\ns0: root secret key ${key.secret}\ns0: these are shown only this once" } else { "" } }
+            Root { docs: move docs, given: !key.made, notice: if key.made { "s0: root access key ${key.access}\ns0: root secret key ${key.secret}\ns0: these are shown only this once" } else { "" }, lost_keys }
         }
         .Err(f) => fail BadSetting { why: if f is .S3 { detail, .. } { detail.clone() } else { f.code() } },
     }
 }
 
 priv fn fresh_memory(ring: crypt.Ring) -> MemoryStore needs { std.sys.Host } fails { BadSetting, std.os.Errno } {
-    let root = root_docs(ring)?
+    let root = root_docs(ring, false)?
     if !root.notice.is_empty() { std.sys.Stdio.eprintln(root.notice) }
     let made: Result<MemoryStore, base.Fault> = try MemoryStore.new(0, root.docs, read_clock())
     match move made { .Ok(c) => c, .Err(f) => fail BadSetting { why: "the root key was refused: ${f.code()}" } }
@@ -148,7 +148,8 @@ priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.s
     }
     // Without its log, and after the end of its cluster, this machine lets only the operator in.
     let shut = lost.is_some() || saved.sealed()
-    let root = root_docs(ring)?
+    let root = root_docs(ring, s.lost_keys)?
+    if s.lost_keys { std.sys.Stdio.eprintln("s0: with --lost-keys, secrets that these keys can't open stay unreadable, and users with such a secret can't sign in") }
     if shut {
         std.sys.Stdio.eprintln(if lost.is_some() { LOST } else { "s0: a restore has ended the cluster that this machine knows. It waits for the restored one" })
         if !root.given { std.sys.Stdio.eprintln("s0: until then this key is for commands only:\n${root.notice}") }
@@ -350,7 +351,7 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
     if made is .Err(e) { fail e }
 
     std.tasks.parallel_for(count + 1) { _i => take_seat(jobs, post, s.listen) }
-    if post.has_failed() { .Some(1) } else if post.wants_restart() { .None } else { .Some(0) }
+    if post.has_failed() { .Some(1) } else if post.has_refused() { .Some(2) } else if post.wants_restart() { .None } else { .Some(0) }
 }
 
 /// Each seat opens its poller in order, so the wakers are in order too.

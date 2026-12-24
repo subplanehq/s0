@@ -9,7 +9,7 @@
 - Treat encryption in s0 as a preview, like the rest of s0. Don't count on it to meet a legal or contractual duty.
 - If the data must be unreadable on a lost disk, also use the operating system's disk encryption, such as LUKS. The two work together.
 - Clients that need certainty today can encrypt before they upload.
-- A mistake in this code could also make data unreadable. So encryption is off unless a request, a bucket or the operator asks for it.
+- A mistake in this code could also make data unreadable. So objects aren't encrypted unless a request, a bucket or the operator asks for it. Users' secret keys are sealed as soon as the server has a key file, and the [installers](../deploy/README.md#the-encryption-key) make one.
 - This changes only when an outside audit of Blood's AES-GCM, HKDF and SHA-256, and of `src/crypt`, is done and its findings are fixed.
 
 What we did check: published test vectors pass, and [a separate reader](encryption/read_object.py) built on Python's `cryptography` package reads s0's format. That shows the results are right. It doesn't show that no key leaks through timing or memory.
@@ -27,6 +27,10 @@ What we did check: published test vectors pass, and [a separate reader](encrypti
 
 ## Turning it on
 
+**The installers do this for you.** Each new install gets a key file, unless you decline it. It seals users' secret keys, and objects only when you ask. Where the file is, how a machine that joins gets its copy, and how to go without: [the encryption key](../deploy/README.md#the-encryption-key) in the install guide.
+
+Without an installer:
+
 ```sh
 umask 077
 printf 's0-keys 1\ns0 1 raw %s\n' "$(openssl rand -base64 32)" > /etc/s0/keys
@@ -39,11 +43,18 @@ s0 server --data /mnt/disk1 --keys /etc/s0/keys
 |---|---|
 | `--keys FILE` | Loads the server's keys. A full path. s0 refuses a file that other users can read |
 | `--encrypt-all` | Encrypts every new object with the key `s0`, unless the request or the bucket asks for another kind. Needs `--keys` |
+| `--lost-keys` | Starts although the key file that sealed the stored secrets is gone. See [below](#if-the-key-file-is-lost) |
 | `--customer-keys-over-http` | Accepts customer keys without TLS. Only for a private network |
 | `--block-customer-keys` | Refuses customer keys unless the bucket's setting allows them |
 | `VAULT_ADDR`, `VAULT_TOKEN` | In the environment, for keys that Vault wrapped. The address must be `https://`, unless Vault runs on the same machine |
 
 At the start s0 prints the name, version and a short print of each key, never the key. All keys load, or s0 doesn't start.
+
+**A missing or wrong key file stops s0.** At each start, every machine compares its keys with the stored secrets: users' secret keys, settings, and the targets of events. If one was sealed with a key that this machine doesn't have, s0 prints which key and version, and ends with status 2. It also never stores the root key from the environment over one that it can't open, so a start without `--keys` doesn't leave it on the disks as plain text.
+
+- The comparison needs the metadata. A machine that can't reach it within 3 seconds opens its port, and compares as soon as it can.
+- Expired and damaged secrets don't count, and neither do encrypted objects: s0 answers 503 for an object whose key is missing.
+- A cluster that has stored nothing sealed still starts without keys.
 
 ## Three kinds of keys
 
@@ -72,10 +83,22 @@ payroll 1 vault my-transit-key vault:v1:...
 
 **Back it up away from the cluster.** Without a key, what it encrypted is gone for good, and no copy of the disks helps. A restore after losing all metadata needs the file too.
 
-**To replace a key:**
+### If the key file is lost
+
+Users' secret keys, and all encrypted objects, are gone for good. Objects that weren't encrypted are fine. To get them out:
+
+1. Make a new key file, and give the same one to every machine.
+2. Stop all machines. Start them with `--keys` and the new file, `--lost-keys`, and a root key in `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`.
+3. Sign in with that root key, and copy the objects to a new cluster.
+
+Other users can't sign in, and managing users may fail. Nothing that can't be opened is deleted, except the root key, which the new one replaces. If the file turns up again, start all machines with it and `--lost-keys` once more, with the root key set. From the next start on, the option isn't needed.
+
+### Replacing a key
+
+
 1. Add version 2 with the word `next` at the end, on every machine, and restart each. They can now read version 2 but don't write it.
 2. Remove `next` on every machine.
-3. Keep version 1. Objects written with it still need it. A job that wraps old objects' keys again doesn't exist yet. The format allows it without rewriting any data.
+3. Keep version 1. Objects and secrets stored with it still need it, and without it s0 may not start. A job that wraps old objects' keys again doesn't exist yet. The format allows it without rewriting any data.
 
 Each key's print in the start-up lines is the same on every machine that has the same key.
 
@@ -157,5 +180,6 @@ On 2026-12-24:
 
 - **Tested:** random ranges, sizes and piece lengths, for objects and parts. Flipped bits, swapped chunks and parts, cut bodies, changed envelopes, wrong and missing keys, contradicting headers, bad key files. The random tests each come with a planted mistake that they catch. They are evidence, not proof.
 - **Tried on a real server, on one machine:** the steps on this page. With Vault 1.18.3, a key wrapped in Vault loads, objects stay readable while Vault is down, and a start without Vault fails with a clear message. With one data folder, replacing a key in the three steps keeps old objects readable. An encrypted object isn't found on the disk by searching for its contents, while a plain one is.
+- **Starts with a missing or wrong key file,** on one machine and on three processes on one machine: refused each time, with and without the root key in the environment, while the other two went on. The root key was never on the disks as plain text. `--lost-keys` with a new root key read an unencrypted object.
 - **The S3 suite's required encryption tests** pass, according to the [list of known failures](../tests/s3/known-failures.txt), which has none of them.
 - **Not tested:** OpenBao, Vault over TLS, and expired Vault tokens. Timing leaks. Whether keys stay in memory after use: s0 wipes a body's key once an upload is complete, but copies elsewhere may remain.

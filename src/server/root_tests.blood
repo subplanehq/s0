@@ -1,0 +1,133 @@
+/// The root user and the check of the encryption keys, against `fake.Meta`.
+namespace server
+
+const RIGHT: str = "s0-keys 1\ns0 1 raw AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n"
+const WRONG: str = "s0-keys 1\ns0 1 raw AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\n"
+const LATER: str = "s0-keys 1\ns0 1 raw AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\ns0 2 raw AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\n"
+const DICE: [u8; 32] = [5; 32]
+
+priv layer Offline: base.Outbound { fn call(c: base.HttpCall) -> base.HttpReply fails { base.Unreachable } { let _ = c.head.method; fail base.Unreachable { why: "offline" } } }
+priv fn ring_from(text: str) -> crypt.Ring {
+    if text.is_empty() { return crypt.Ring.none() }
+    provide { Offline } { try { crypt.load(text, .None)? } catch { _ => crypt.Ring.none() } }
+}
+
+/// What `main` makes from the environment. `secret` is empty if the operator gave none.
+priv fn root_of(ring: crypt.Ring, secret: str, lost_keys: bool) -> Root {
+    let docs: Vec<base.Change> = []
+    for c in auth.first_docs("rootuser", if secret.is_empty() { "made-up-secret" } else { secret }, DICE).ok() ?? [] {
+        let .PutDoc { space, name, body, if_ver } = c else { continue }
+        let body = if space == "user" { body.clone() } else { crypt.seal_doc(ring, space, name, body, DICE) }
+        docs.push(.PutDoc { space: space.clone(), name: name.clone(), body: move body, if_ver })
+    }
+    Root { docs: move docs, given: !secret.is_empty(), notice: "", lost_keys }
+}
+
+/// One start of a machine, 1 s long. If it `leads`, `Meta` is here. Otherwise machine 2 leads, and 1 only knows that.
+priv fn begin_on(mut m: fake.Meta, keys: str, secret: str, term: u64, leads: bool, lost_keys: bool) -> RootMaker {
+    let ring = ring_from(keys)
+    let a = RootMaker.new(0, root_of(ring, secret, lost_keys), ring)
+    let todo: Vec<base.Mail> = []
+    let now = base.Now { mono: 1_000_000, wall: 1_798_000_000_000 }
+    if leads { a.led(term, mut todo) }
+    for _ in 0..100 {
+        now.mono += 10_000
+        a.on_time(now, [0, 1, 2], mut todo)
+        while !todo.is_empty() {
+            let batch = std.mem.take(mut todo)
+            for x in batch {
+                let .MetaReq { r } = x.msg else { continue }
+                let rsp: base.MetaRsp = if x.to.node == (if leads { 0 } else { 2 }) { m.answer(now, r.clone()) } else { .Failed { fault: .NotLeader { hint: if x.to.node == 1 { 2 } else { base.NO_NODE } } } }
+                let out = base.Out.new(a.me)
+                a.answer(now, x.id, rsp, mut out)
+                todo.append_move(move out.mail)
+            }
+        }
+    }
+    a
+}
+
+priv fn stored(mut m: fake.Meta, space: str, name: str) -> Vec<u8> {
+    let now = base.Now { mono: 9_000_000, wall: 1_798_000_000_000 }
+    if m.answer(now, .GetDoc { space: space.clone(), name: name.clone() }) is .Docs { docs, .. } && !docs.is_empty() { docs[0].body.clone() } else { [] }
+}
+priv fn root_doc(mut m: fake.Meta) -> Vec<u8> { stored(mut m, "key", auth.ROOT) }
+
+test "a start with a missing or wrong key is refused, and leaves the sealed root key alone" {
+    for leads in [true, false] {
+        for keys in ["", WRONG] {
+            for secret in ["", "second-secret"] {
+                let m = fake.Meta.new()
+                let first = begin_on(mut m, RIGHT, "first-secret", 1, true, false)
+                assert first.done && first.checked && !first.refused
+                let before = root_doc(mut m)
+                assert before[0..3] == b"s0S"
+                let a = begin_on(mut m, keys, secret, 2, leads, false)
+                assert a.refused && !a.checked
+                assert root_doc(mut m) == before
+                let said = a.take_notice()
+                assert said.contains("--keys") && !said.contains("secret-") && !said.contains("second-secret")
+                // With the right file, all is well again.
+                let b = begin_on(mut m, RIGHT, secret, 3, leads, false)
+                assert b.checked && !b.refused
+            }
+        }
+    }
+}
+
+test "the check stops a machine for one user's key, also if the root key is plain" {
+    let m = fake.Meta.new()
+    let _ = begin_on(mut m, "", "first-secret", 1, true, false)
+    let now = base.Now { mono: 1, wall: 1 }
+    let body = crypt.seal_doc(ring_from(RIGHT), "key", "ANNA", b"whatever", DICE)
+    let _ = m.answer(now, .Commit { req: base.ReqId { session: 0, seq: 99, client: (0, 0) }, docs: 0, change: .PutDoc { space: "key", name: "ANNA", body: move body, if_ver: .None } })
+    assert begin_on(mut m, "", "", 2, true, false).refused
+    assert begin_on(mut m, RIGHT, "", 3, true, false).checked
+}
+
+test "starts that are fine: no keys at all, keys that came later, a new version, a new root key" {
+    let m = fake.Meta.new()
+    assert begin_on(mut m, "", "first-secret", 1, true, false).checked
+    assert begin_on(mut m, "", "", 2, true, false).checked
+    let plain = root_doc(mut m)
+    assert plain[0..3] != b"s0S"
+    assert begin_on(mut m, RIGHT, "", 3, false, false).checked
+    assert root_doc(mut m) == plain
+    // Given again, the root key is sealed now, and can still be changed.
+    assert begin_on(mut m, RIGHT, "first-secret", 4, true, false).checked
+    let one = root_doc(mut m)
+    assert one[0..3] == b"s0S"
+    assert begin_on(mut m, LATER, "second-secret", 5, true, false).checked
+    assert root_doc(mut m) != one
+    assert begin_on(mut m, RIGHT, "", 6, true, false).refused
+}
+
+test "with --lost-keys, a new root key gets in" {
+    let m = fake.Meta.new()
+    let _ = begin_on(mut m, RIGHT, "first-secret", 1, true, false)
+    let a = begin_on(mut m, WRONG, "second-secret", 2, true, true)
+    assert a.checked && !a.refused
+    assert crypt.open_doc(ring_from(WRONG), "key", auth.ROOT, root_doc(mut m)) is .Ok(_)
+}
+
+test "keys that change while a machine runs don't stop it, and it doesn't replace the root key" {
+    let m = fake.Meta.new()
+    let _ = begin_on(mut m, "", "first-secret", 1, true, false)
+    let a = begin_on(mut m, "", "first-secret", 2, true, false)
+    assert a.checked
+    // Another machine seals it, and then this one leads again.
+    let _ = begin_on(mut m, RIGHT, "first-secret", 3, true, false)
+    let before = root_doc(mut m)
+    let todo: Vec<base.Mail> = []
+    a.led(4, mut todo)
+    let now = base.Now { mono: 5_000_000, wall: 1_798_000_000_000 }
+    while !todo.is_empty() {
+        for x in std.mem.take(mut todo) {
+            let .MetaReq { r } = x.msg else { continue }
+            let out = base.Out.new(a.me)
+            a.answer(now, x.id, m.answer(now, r.clone()), mut out)
+            todo.append_move(move out.mail)
+        }
+    }
+    assert !a.refused && root_doc(mut m) == before && a.take_notice().contains("isn't used")
+}
