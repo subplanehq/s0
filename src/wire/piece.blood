@@ -1,10 +1,7 @@
-/// Pieces: how bytes travel once both sides have keys. Pure.
-///
 /// A piece is its length (u32), then AES-256-GCM over the body and one byte that says what it is.
 /// The nonce counts pieces, so a lost, repeated, swapped or changed one ends the connection.
 namespace wire
 
-/// Largest body of a piece. Other mail waits for at most one of these.
 pub const PIECE: u64 = 65536
 /// Both sides change keys after this many pieces, well within what AES-GCM allows (2^24.5 full TLS records).
 pub const REKEY: u64 = 4194304
@@ -12,17 +9,12 @@ priv const TAG: u64 = 16
 
 @derive(Copy, Eq, Show)
 pub enum Kind {
-    /// A whole mail.
     Whole
-    /// Part of a long mail, with more to follow.
     Part
-    /// The end of a long mail.
     Last
-    /// The answer carries the same number.
     Ping
     Pong
     Welcome
-    /// With the reason, as text.
     Refused
 }
 priv fn kind_byte(k: Kind) -> u8 { match k { .Whole => 1, .Part => 2, .Last => 3, .Ping => 4, .Pong => 5, .Welcome => 6, .Refused => 7 } }
@@ -30,7 +22,6 @@ priv fn kind_of(b: u8) -> Option<Kind> {
     match b { 1 => .Some(.Whole), 2 => .Some(.Part), 3 => .Some(.Last), 4 => .Some(.Ping), 5 => .Some(.Pong), 6 => .Some(.Welcome), 7 => .Some(.Refused), _ => .None }
 }
 
-/// One direction: its secret, the key made from it, and how many pieces went by.
 priv struct Way { secret: [u8; 32], key: std.crypto.AesGcmKey, count: u64, rekey: u64 }
 pub struct Sealer { priv way: Way }
 pub struct Opener { priv way: Way }
@@ -42,7 +33,6 @@ priv fn aes(secret: [u8; 32]) -> std.crypto.AesGcmKey {
     k
 }
 priv fn Way.new(secret: [u8; 32]) -> Way { Way { secret, key: aes(secret), count: 0, rekey: REKEY } }
-/// The nonce of the next piece. Old keys are forgotten on the way.
 priv fn Way.next(mut w: Way) -> [u8; 12] {
     if w.count > 0 && w.count % w.rekey == 0 {
         w.secret = expand(w.secret, "next", "")
@@ -76,8 +66,6 @@ pub fn Sealer.push(mut s: Sealer, kind: Kind, body: [u8], mut tx: std.bytes.Byte
     assert done.is_ok()
 }
 
-/// Adds the body of the first whole piece in `rx[at..]` to `into`. Returns what it is and where the next one
-/// starts, or `None` if more bytes are needed.
 pub fn Opener.pull(mut o: Opener, rx: [u8], at: u64, mut into: std.bytes.Bytes) -> Option<(Kind, u64)> fails { Bad } {
     if rx.len - at < 4 { return .None }
     let n = std.bytes.load_u32_le(rx, at).to_u64()

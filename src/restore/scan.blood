@@ -1,17 +1,13 @@
-/// What the disks hold: first a list, then the newest checkpoint, then the log after it.
 namespace restore
 
-/// Shards asked for at a time, and pieces of the log read at a time.
 priv const PAGE: u32 = 4096
 priv const AT_ONCE: u64 = 8
-/// All that the leader writes for itself comes after this. Uploads come before.
 priv const FROM: base.BlobId = base.BlobId { session: base.LEADER_SESSION, seq: 0 }
 
 priv struct Scan { id: u32, node: u32, fenced: bool, after: base.BlobId, done: bool, lost: bool, ask: u64, first: u64, sent: u64 }
 
 priv struct Seen { blob: base.BlobRef, kind: base.BlobKind, owner: Vec<u8>, at: Vec<Place> }
 
-/// Whether enough different shards of it were found.
 priv fn Seen.enough(s: Seen) -> bool {
     let n: Set<u8> = Set.new()
     for p in s.at { let _ = n.insert(p.shard) }
@@ -19,7 +15,6 @@ priv fn Seen.enough(s: Seen) -> bool {
 }
 priv fn there(blobs: Map<base.BlobId, Seen>, id: base.BlobId) -> bool { if blobs.get_view(id) is .Some(s) { s.enough() } else { false } }
 
-/// A disk that may hold something. One that is out can often still be read.
 priv fn worth(r: Restore, d: base.Disk) -> bool { !(d.state is .Empty) && !r.gone.contains(d.node) }
 
 priv fn start_scan(mut r: Restore, mut out: base.Out) {
@@ -101,13 +96,11 @@ priv fn scanned(mut r: Restore, mut out: base.Out) {
     if r.scans.any({ s => !s.done && !s.lost }) { return }
     enter(mut r, .Checkpoint)
     for s in r.blobs.values_view() { if (s.kind is .Checkpoint) && s.enough() { r.todo.push(s.blob.id) } }
-    // Numbers rise with the term, and within it. The newest one is read first, so it is last in the list.
     r.todo.sort()
     if r.flaw == .OldCheckpoint { r.todo.reverse() }
     settle(mut r, mut out)
 }
 
-/// Takes what was read, and starts reading the next.
 priv fn settle(mut r: Restore, mut out: base.Out) {
     loop {
         if !(r.phase is .Checkpoint | .Pieces) { return }
@@ -137,7 +130,6 @@ priv fn settle(mut r: Restore, mut out: base.Out) {
         }
         if !news && r.fetches.is_empty() {
             if r.phase is .Pieces { conclude(mut r, mut out); return }
-            // Nothing was flushed yet, so the log begins at its beginning.
             enter(mut r, .Pieces)
             list_pieces(mut r)
             continue

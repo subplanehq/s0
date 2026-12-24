@@ -1,4 +1,3 @@
-/// The leader: sends its log, counts who has it, and confirms.
 namespace raft
 
 priv fn lead(mut r: Raft, mut out: base.Out) {
@@ -30,14 +29,12 @@ priv fn look_ahead(r: Raft, mut out: base.Out) {
     if !entries.is_empty() { out.send(base.at(r.me.node, .Control), 0, .Read, .LogEv { e: .Ahead { term: r.hard.term, entries: move entries } }) }
 }
 
-/// Puts `op` at the end of the leader's log, and returns the entry for the disk.
 priv fn append(mut r: Raft, move op: base.Op) -> base.Entry {
     let e = base.Entry { pos: base.LogPos { term: r.hard.term, index: r.log.last().index + 1 }, tag: base.FIRST_TAG, op: move op }
     r.log.push(e.clone())
     e
 }
 
-/// Asks everyone whether this is still the leader. Whatever else is sent from now on asks it too.
 priv fn next_round(mut r: Raft, mut out: base.Out) {
     r.round += 1
     for i in 0..r.peers.len() { send_log(mut r, i, true, mut out) }
@@ -47,13 +44,11 @@ priv fn send_all(mut r: Raft, mut out: base.Out) { for i in 0..r.peers.len() { s
 
 priv fn install(r: Raft, to: base.Voter, mut out: base.Out) -> bool {
     let .Some(checkpoint) = r.checkpoint else { return false }
-    // A freed one helps nobody.
     if gone(r) { return false }
     to_voter(r, to, .Install { term: r.hard.term, checkpoint, at: r.log.start, voters: r.first_voters.clone() ?? [], round: r.round }, mut out)
     true
 }
 
-/// Sends voter `i` what it lacks, as far as the window allows. With `beat`, sends something in any case.
 priv fn send_log(mut r: Raft, i: u64, beat: bool, mut out: base.Out) {
     let to = r.peers[i].voter
     if r.peers[i].next <= r.log.start.index {
@@ -73,7 +68,6 @@ priv fn send_log(mut r: Raft, i: u64, beat: bool, mut out: base.Out) {
         let prev = base.LogPos { term: r.log.term_at(from) ?? 0, index: from }
         to_voter(r, to, .Append { term: r.hard.term, prev, entries: r.log.some(from, upto), commit: r.commit, round: r.round }, mut out)
         sent = true
-        // Lost mail shows when the next `Append` doesn't fit.
         if r.peers[i].probing { return }
         r.peers[i].next = upto + 1
         if upto >= end { return }
@@ -97,7 +91,6 @@ priv fn on_append_rsp(mut r: Raft, from: base.Voter, term: u64, ok: bool, told: 
         if upto + 1 >= r.peers[i].next { r.peers[i].probing = false; r.peers[i].next = upto + 1 }
         send_log(mut r, i, false, mut out)
     } else if told == 0 && r.log.start.index > 0 && (gone(r) || r.peers[i].have > 0) {
-        // It has the log, but its checkpoint was freed.
         let _ = install(r, r.peers[i].voter, mut out)
     } else {
         // It may have lost what it once confirmed, so this can go below `have`.
@@ -113,7 +106,6 @@ priv fn on_append_rsp(mut r: Raft, from: base.Voter, term: u64, ok: bool, told: 
     if r.target.is_some() { step_voters(mut r, mut out) }
 }
 
-/// Answers the readers whose round a majority has answered.
 priv fn read(mut r: Raft, mut out: base.Out) {
     let done = most_reach(r, r.round) { p => p.round }
     if done <= r.read_round { return }
@@ -127,12 +119,10 @@ priv fn read(mut r: Raft, mut out: base.Out) {
     }
     if !r.waits.is_empty() && r.read_round == r.round {
         next_round(mut r, mut out)
-        // Alone, it is its own majority.
         read(mut r, mut out)
     }
 }
 
-/// Confirms what a majority has synced and the blob store holds.
 priv fn advance(mut r: Raft, mut out: base.Out) {
     if r.part != .Leader { return }
     let mine = if r.flaw == .AckEarly { r.log.last().index } else { r.durable }
@@ -144,11 +134,9 @@ priv fn advance(mut r: Raft, mut out: base.Out) {
     if !r.led && r.commit >= r.own {
         r.led = true
         tell(mut out, .Led { term: r.hard.term })
-        // From here on the log itself says who the voters are.
         if r.log.voters(r.log.last().index).is_none() && r.first_voters is .Some(v) { write_voters(mut r, v.clone(), mut out) }
     }
     if r.log.voters(r.commit) is .Some((_, v)) && !has(v, r.me.id) && may_change(r) && r.led {
-        // Removed. The others learn that it is confirmed, then one of them takes over.
         next_round(mut r, mut out)
         hand_over(mut r, mut out)
         step_down(mut r, mut out)
@@ -158,7 +146,6 @@ priv fn advance(mut r: Raft, mut out: base.Out) {
     if r.trim.is_some() { try_trim(mut r, mut out) }
 }
 
-/// Asks the voter with the longest log to stand for election now.
 priv fn hand_over(mut r: Raft, mut out: base.Out) {
     r.handing = true
     let all = voters(r) ?? []
@@ -172,7 +159,6 @@ priv fn hand_over(mut r: Raft, mut out: base.Out) {
     if best is .Some(b) { to_voter(r, r.peers[b].voter, .LeadNow { term: r.hard.term }, mut out) }
 }
 
-/// Without a checkpoint `Meta` can't work here. The lead goes to a voter that has everything confirmed.
 priv fn hand_over_gone(mut r: Raft, mut out: base.Out) {
     if r.part != .Leader || !r.led || !gone(r) { return }
     let all = voters(r) ?? []

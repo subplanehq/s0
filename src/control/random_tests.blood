@@ -2,7 +2,6 @@ namespace control
 
 priv fn quiet(c: base.Cluster) -> bool { c.jobs.is_empty() && !c.groups.any({ g => !place.settled(g) }) && !c.nodes.any({ n => n.state is .Down }) }
 
-/// Who is there, for the story of a failure.
 priv fn brief(c: base.Cluster) -> str {
     let out = ""
     for n in c.nodes { out.push("n${n.id}:${n.name}:${match n.state { .Up => "up", .Down => "down", .Leaving => "leaving", .Waiting => "waiting" }} ") }
@@ -14,13 +13,10 @@ priv fn brief(c: base.Cluster) -> str {
     out
 }
 
-/// One random life of a cluster: machines join, die, return and leave, disks fail, leaders change, and mail between
-/// machines is lost and repeated. Returns the first broken promise.
 priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
     let t = Town.new(seed, 3, [], flaw)
     t.lose = 12
     t.wait(3000)
-    // A machine or disk that is out for good leaves a gap until its shards are rebuilt.
     let gap = false
     let story = ""
     for n in 0..steps {
@@ -64,7 +60,6 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
                 if !mine.is_empty() { let d = mine[t.roll(mine.len())]; t.dead.push(d); t.lose_disk(d); gap = true; t.wait(5000); if t.roll(2) == 0 { t.swap(i, d) } }
             },
             10 => {
-                // Sometimes everything stands still for up to a minute.
                 if t.roll(2) == 0 { let us = t.roll(60) * SECOND; t.now.mono += us; t.now.wall += us / 1000 }
                 if t.leader.is_some() { t.any_leader() }
                 if calm && t.voters.len() > 1 && t.leader != .Some(i) { for v in t.voters.clone() { if v.node == t.boxes[i].node { t.boxes[i].ctl.log_lost(v) } } }
@@ -76,7 +71,6 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
             t.wait(1000)
             let m = t.state().promise
             if t.broken(m, gap) is .Some(why) { return .Some("step $n: $why, with gap $gap. $story | now ${brief(t.state())}") }
-            // It takes a moment until a dead disk is noticed.
             let now = t.state()
             if gap && quiet(now) && !now.groups.any({ g => g.disks.any({ d => t.dead.contains(d) }) }) { gap = false }
             if !gap && t.closed() { return .Some("step $n: no group takes writes. $story | now ${brief(now)}") }
@@ -84,21 +78,17 @@ priv fn life(seed: u64, steps: u64, flaw: Flaw) -> Option<str> {
         if t.voter_late { return .Some("step $n: a voter came in that the log didn't want any more. $story") }
         if t.voters_reused { return .Some("a voter number was used twice") }
     }
-    // Once everyone is back and mail arrives, everything ends well.
     t.lose = 0
     t.pace = 1000
     t.slow = 0
     for _ in 0..100 {
-        // Also a machine that is only now stopping for an upgrade.
         for i in 0..t.boxes.len() { if !t.boxes[i].up { t.restart(i) } }
         t.wait(5000)
         let c = t.state()
-        // A failed disk whose shards have nowhere to go waits for its replacement.
         for d in c.disks { if d.state is .Out { for i in 0..t.boxes.len() { if t.boxes[i].node == d.node { t.swap(i, d.id) } } } }
         if quiet(c) && t.leader.is_some() && !c.disks.any({ d => d.state is .Out }) {
             t.wait(20_000)
             let x = t.state()
-            // Somebody may have joined just now.
             if !quiet(x) || (x.nodes.len() >= 3 && x.nodes.any({ n => n.state is .Waiting })) { continue }
             if x.nodes.len() >= 3 && x.voters.len() != place.voters_of(x.promise).to_u64() { return .Some("${x.voters.len()} voters for a promise of ${x.promise}") }
             if x.nodes.len() >= 3 && x.promise == 0 { return .Some("the promise never rose. $story | now ${brief(x)} short ${t.boxes[t.leader ?? 0].ctl.last.short} stuck ${t.boxes[t.leader ?? 0].ctl.last.stuck} want ${t.boxes[t.leader ?? 0].ctl.last.promise} settings ${x.settings.len()}") }
@@ -117,10 +107,8 @@ pub fn lives(first: u64, count: u64, flaw: Flaw) -> Option<str> {
     for s in first..first + count { if life(s, 25, flaw) is .Some(why) { return .Some("seed $s: $why") } }
     .None
 }
-/// In parts, because each test has a time limit.
 priv fn all_well(first: u64) needs { std.sys.Stdio } {
     let why = lives(first, 10, .None) ?? ""
-    // `assert` cuts long texts.
     if why != "" { std.sys.Stdio.eprintln(why) }
     assert why == ""
 }
@@ -132,7 +120,6 @@ test "mistake: the promise rises early" { assert lives(100, 40, .RaiseEarly).is_
 test "mistake: a machine is dropped while its data is leaving" { assert lives(100, 40, .DropEarly).is_some() }
 test "mistake: a voter number is used twice" { assert lives(100, 40, .SameVoter).is_some() }
 
-/// Two machines of four are removed in the same moment. Only one may go.
 priv fn both_at_once(flaw: Flaw) -> u64 {
     let t = Town.new(3, 3, [], flaw)
     t.wait(3000)

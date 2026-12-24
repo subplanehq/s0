@@ -1,22 +1,18 @@
-/// Pure rules: what the restored log is, whether something may be missing from it, and what follows it.
 namespace restore
 
 /// Each generation has its own terms, so no two restores and no old leader ever share one.
 /// Blob IDs hold terms of 40 bits, which leaves 12 for the generation.
 pub const TERM_BITS: u32 = 28
 pub const GENERATIONS: u64 = 1 << 12
-/// The restore's own term. The leaders after it count on from there.
 pub fn first_term(generation: u64) -> u64
     requires generation < GENERATIONS
     ensures { r => r < 1 << 40 }
 { generation << TERM_BITS }
 
-/// No disk takes a write under an older map than this, once a restore has begun to read. See `Restored` in `place.apply`.
 pub fn first_map(generation: u64) -> u64
     requires generation < GENERATIONS
 { generation << 32 }
 
-/// The first voter of a new generation. Its number is higher than any before.
 pub fn first_voter(generation: u64, old: Vec<base.Voter>) -> u32
     requires generation < GENERATIONS
 {
@@ -25,7 +21,6 @@ pub fn first_voter(generation: u64, old: Vec<base.Voter>) -> u32
     n
 }
 
-/// Applies the entries that change cluster state, as `Control` does.
 pub fn replay(mut c: base.Cluster, entries: Vec<base.Entry>) {
     for e in entries {
         match e.op {
@@ -39,7 +34,6 @@ pub fn replay(mut c: base.Cluster, entries: Vec<base.Entry>) {
     }
 }
 
-/// Whether every table and pack that the checkpoint names is there.
 pub fn whole(c: base.Checkpoint, there: base.BlobId -> bool from {}) -> bool {
     for t in c.tables { if !there(t.blob.id) { return false } }
     for p in c.packs { if !there(p.blob.id) { return false } }
@@ -82,14 +76,12 @@ pub fn hidden(c: base.Cluster, voters: Vec<base.Voter>, unread: Vec<u32>, partly
     for g in c.groups {
         if g.from.len() != g.disks.len() { return true }
         let logs = place.avoids(voters, g)
-        // While shards move, there are also pieces from before.
         let was = place.avoids(voters, base.Group { disks: g.from.clone(), ..g.clone() })
         logs.retain { d => was.contains(d) }
         let nodes: Set<u32> = Set.new()
         let shards: u64 = 0
         let only_logs = true
         for i in 0..g.disks.len() {
-            // A shard that moves is in either place.
             let hole = false
             for d in [g.disks[i], g.from[i]] {
                 if d != place.NOWHERE && !lost.contains(d) && homes.contains(d) { continue }
@@ -106,8 +98,6 @@ pub fn hidden(c: base.Cluster, voters: Vec<base.Voter>, unread: Vec<u32>, partly
     false
 }
 
-/// The disks of this machine that the new voter uses. Those of an old voter here, if they were read.
-/// Otherwise the first ones that were, an SSD for the log if there is one.
 pub fn seat(c: base.Cluster, node: u32, id: u32, unread: Vec<u32>) -> Option<base.Voter> {
     let mine: Vec<base.Disk> = []
     for d in c.disks { if d.node == node && (d.state is .Up) && !unread.contains(d.id) { mine.push(d.clone()) } }
@@ -125,15 +115,13 @@ pub fn seat(c: base.Cluster, node: u32, id: u32, unread: Vec<u32>) -> Option<bas
 /// While a job of this kind is in the cluster state, `Gc` frees nothing. `Control` drops it when every machine is back.
 pub const JOB: str = "restore"
 
-/// What follows the old log: the new generation, a job that keeps `Gc` still, and the only voter. The voter comes last. Until that entry is
-/// safe, neither a new voter nor another restore counts any of this.
+/// The voter comes last. Until that entry is safe, neither a new voter nor another restore counts any of this.
 pub fn opening(last: base.LogPos, generation: u64, jobs: Vec<base.Job>, me: base.Voter) -> Vec<base.Entry>
     requires generation < GENERATIONS && last.term < first_term(generation)
     ensures { r => r.len() == 3 }
 {
     let id: u64 = 1
     for j in jobs { id = std.num.max(id, j.id.saturating_add(1)) }
-    // One that an earlier restore left behind goes on as this one's.
     for j in jobs { if j.kind == JOB { id = j.id } }
     let ops: Vec<base.Op> = [
         .Cluster { op: .Restored { generation } },
@@ -145,8 +133,6 @@ pub fn opening(last: base.LogPos, generation: u64, jobs: Vec<base.Job>, me: base
     out
 }
 
-/// The whole log as one leader's chain of pieces, each of about `max` bytes. It starts where the checkpoint
-/// ends, as a new leader's does. Half a chain counts for nothing.
 pub fn chain(at: base.LogPos, term: u64, entries: Vec<base.Entry>, max: u64) -> Vec<base.Piece>
     requires max > 0
 {

@@ -1,63 +1,34 @@
-/// Brings the metadata back from checkpoints and log pieces in the blob store, after a majority of the voters'
-/// log disks is lost. An `Actor` that lives as long as one restore. The rules are in README.md.
-///
-/// ```text
-/// seal ─► scan ─► checkpoint ─► pieces ─► (again, if they name other voters or disks)
-///                                  └────► write ─► check ─► save ─► done
-/// ```
-/// A dry run does the reading only, and changes nothing anywhere.
-///
-/// This file: the state, the mail and the way through the phases. `scan.blood`: what is on the disks.
-/// `fetch.blood`: reading a blob. `rules.blood`: what it means. `open.blood`: the next generation.
-/// `seal.blood`: the other side, on the old voters' machines.
 namespace restore
 
-// Times in microseconds.
 priv const AGAIN: u64 = 1_000_000
-/// A disk that is silent for this long isn't waited for.
 priv const GIVE_UP: u64 = 10_000_000
-/// How often everything is read again, if something seems to be missing or more was found.
 priv const LOOKS: u64 = 3
-/// The same for a dry run, if blobs went away meanwhile. Beside a working cluster, cleanup does that.
 priv const LOOKS_BESIDE: u64 = 12
 priv const ROUNDS_MAX: u64 = 100
 priv const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
 
 @derive(Copy, Eq, Show)
 pub enum Phase {
-    /// A majority of the old voters' machines has to give up the old cluster.
     Seal
-    /// Asks every disk what it holds. From here on it refuses writes of the old cluster.
     Scan
     Checkpoint
     Pieces
-    /// The restored log goes back into the blob store, as the first pieces of the next generation.
     Write
-    /// Has another restore come in between?
     Check
-    /// The log goes to this machine's own log disk.
     Save
     Done
     Failed
 }
 
-/// Planted mistakes, for tests only. Each switches one rule off.
 @derive(Copy, Eq, Show)
 pub enum Flaw {
     None
-    /// Reads without sealing anyone.
     NoSeal
-    /// The disks go on taking writes of the old cluster.
     NoFence
-    /// Doesn't ask the old voters a second time.
     NoCheck
-    /// Takes the oldest checkpoint, and says nothing.
     OldCheckpoint
-    /// Forgets the log after the checkpoint.
     NoPieces
-    /// Doesn't seal the voters that only the log names.
     FirstVoters
-    /// Takes what it finds, however many disks are missing.
     NeverUnsure
 }
 
@@ -67,58 +38,45 @@ pub struct Restore {
     /// Machines that the operator says will never come back. Nobody waits for them. If one does come back with its
     /// log, the old cluster might go on there, so wipe it first.
     pub gone: Vec<u32>
-    /// The operator accepts that something may be missing.
     pub accept: bool
     pub flaw: Flaw
     pub phase: Phase
     pub why: str
-    /// What this machine knew when it began, and the newest that was found since.
     known: base.Cluster
     state: base.Cluster
-    /// The one that is about to begin.
     pub generation: u64
     now: base.Now
     begun: u64
-    /// Names this restore. The number of its mail is this and the round.
     name: u64
     round: u64
     looks: u64
     sealed: Vec<u32>
     sent: u64
-    /// It once had a majority under this number.
     won: bool
     desk: Desk
 
-    // What is on the disks
     scans: Vec<Scan>
     blobs: Map<base.BlobId, Seen>
     fetches: Vec<Fetch>
     todo: Vec<base.BlobId>
-    /// Blobs of the log that enough disks hold, and that still can't be read.
     damaged: Vec<base.BlobId>
 
-    // What it means
     checkpoint: Option<base.BlobRef>
     at: base.LogPos
-    /// The cluster state in the checkpoint.
     was: base.Cluster
-    /// A newer checkpoint than the chosen one was found, but not all it names. Where it ended.
     passed: Option<base.LogPos>
     pieces: Vec<base.Piece>
     pub entries: Vec<base.Entry>
     pub doubts: Vec<str>
 
-    // The next generation
     after: base.Cluster
     puts: Vec<Put>
     saves: Vec<base.WalReq>
-    /// When something last got ahead.
     moved: u64
     pub voter: Option<base.Voter>
     told: u64
 }
 
-/// `state` is the newest cluster state this machine has. It says where the disks and the old voters are.
 /// Set `gone` and `accept` before the first call. If it isn't a dry run, `Role.Wal` on this machine must be a
 /// log that was just opened in empty folders, and no Raft may run on it before `Restore.finished`.
 pub fn Restore.new(me: base.Addr, state: base.Cluster, dry: bool) -> Restore {
@@ -130,10 +88,8 @@ pub fn Restore.new(me: base.Addr, state: base.Cluster, dry: bool) -> Restore {
     }
 }
 
-/// The cluster state to start with, once everything is in place. The new Raft log is on this machine's log disk then.
 pub fn Restore.finished(r: Restore) -> Option<base.Cluster> { if (r.phase is .Done) && !r.dry { .Some(r.after.clone()) } else { .None } }
 pub fn Restore.over(r: Restore) -> bool { r.phase is .Done | .Failed }
-/// The last entry that was found. In a dry run, compare it with what was confirmed before it began.
 pub fn Restore.end(r: Restore) -> base.LogPos { end_of(r.at, r.entries) }
 
 priv fn give_up(mut r: Restore, why: str) {
@@ -159,11 +115,8 @@ priv fn begin(mut r: Restore, now: base.Now, mut out: base.Out) {
     if r.dry || r.flaw == .NoSeal { look(mut r, mut out) } else { seal(mut r, .Seal, mut out) }
 }
 
-// ---- Sealing, and asking again
-
 priv fn old_voters(r: Restore) -> Vec<base.Voter> { if r.flaw == .FirstVoters { r.known.voters.clone() } else { r.state.voters.clone() } }
 
-/// Who has to agree. The old voters' machines, as far as they still exist.
 priv fn asked_of(r: Restore) -> Vec<u32> {
     let voters: Vec<u32> = []
     for v in old_voters(r) { voters.push(v.node) }
@@ -172,7 +125,6 @@ priv fn asked_of(r: Restore) -> Vec<u32> {
     judges(voters, machines, r.gone)
 }
 
-/// Asks every old voter's machine, under a new round number, so that no late answer counts for it.
 priv fn seal(mut r: Restore, p: Phase, mut out: base.Out) {
     if r.generation >= GENERATIONS || r.round >= ROUNDS_MAX { give_up(mut r, "no agreement with the old voters' machines"); return }
     enter(mut r, p)
@@ -205,15 +157,12 @@ priv fn on_seal(mut r: Restore, node: u32, id: u64, up_to: Option<u64>, mut out:
     if r.phase is .Seal { look(mut r, mut out) } else { save(mut r, mut out) }
 }
 
-// ---- Reading
-
 priv fn look(mut r: Restore, mut out: base.Out) {
     enter(mut r, .Scan)
     r.looks += 1
     start_scan(mut r, mut out)
 }
 
-/// Everything that could be read is here. Is it enough, and all?
 priv fn conclude(mut r: Restore, mut out: base.Out) {
     r.entries = if r.flaw == .NoPieces { [] } else { raft.join(r.at, r.pieces) }
     let c = r.was.clone()
@@ -224,7 +173,6 @@ priv fn conclude(mut r: Restore, mut out: base.Out) {
     r.doubts = if r.flaw == .NeverUnsure || r.flaw == .OldCheckpoint { [] } else { doubts_of(r) }
     if !r.dry && !(r.flaw is .NoSeal) {
         if r.after.generation >= r.generation {
-            // Someone else restored this cluster. It goes on from there, under a number of its own.
             r.generation = r.after.generation + 1
             r.won = false
             seal(mut r, .Seal, mut out)
@@ -242,12 +190,10 @@ priv fn conclude(mut r: Restore, mut out: base.Out) {
     open(mut r, mut out)
 }
 
-/// Whether a piece goes on after the end of the log that was found, as far as one can tell.
 priv fn beyond(s: Seen, end: base.LogPos) -> bool {
     try { let p = base.decode<raft.Span>(s.owner)?.last; (p.term, p.index) > (end.term, end.index) } catch { std.Malformed { .. } => true }
 }
 
-/// Why something confirmed might be missing. Empty if that can't be.
 priv fn doubts_of(r: Restore) -> Vec<str> {
     let out: Vec<str> = []
     let end = r.end()
@@ -259,18 +205,14 @@ priv fn doubts_of(r: Restore) -> Vec<str> {
     // Each set of voters by itself, because `place.avoids` may name other disks for both together.
     if hidden(r.after, r.after.voters, unread, partly) || hidden(r.after, r.known.voters, unread, partly) || hidden(r.known, r.known.voters, unread, partly) { out.push("too many disks didn't answer to be sure that no part of the log is only there") }
     if (r.after.generation, r.after.ver) < (r.known.generation, r.known.ver) { out.push("this machine knows newer cluster state than what was found") }
-    // What other pieces hold as well isn't missing.
     let broken: u64 = 0
     for id in r.damaged { if r.blobs.get_view(id) is .Some(s) && (!(s.kind is .Piece) || beyond(s, end)) { broken += 1 } }
     if broken > 0 { out.push("$broken blobs of the log can't be read") }
     if r.passed is .Some(p) {
-        // Older checkpoints do as well, but only if the log reaches from there without a gap.
         if end.index < p.index || r.pieces.any({ x => x.prev.index > end.index }) { out.push("the newest checkpoint names tables that are gone") }
     }
     out
 }
-
-// ---- Mail
 
 impl base.Actor for Restore {
     fn on_mail(mut a: Restore, now: base.Now, move m: base.Mail, mut out: base.Out) {
@@ -306,13 +248,10 @@ impl base.Actor for Restore {
     }
 }
 
-// ---- For people and programs
-
 @derive(std.Json)
 priv struct Words {
     phase: str
     dry_run: bool
-    /// Every confirmed change is there. Only right once the phase is `done` or `failed`.
     complete: bool
     doubts: Vec<str>
     why: str
@@ -320,7 +259,6 @@ priv struct Words {
     checkpoint_index: u64
     log_index: u64
     log_entries: u64
-    /// The leader's clock at the newest change that was found, or 0.
     newest_change_ms: u64
     disks_read: u64
     disks_missing: Vec<u32>
@@ -332,7 +270,6 @@ priv fn word(p: Phase) -> str {
     match p { .Seal => "seal", .Scan => "scan", .Checkpoint => "checkpoint", .Pieces => "pieces", .Write => "write", .Check => "check", .Save => "save", .Done => "done", .Failed => "failed" }
 }
 
-/// As JSON, at any time.
 pub fn Restore.report(r: Restore) -> str {
     let newest: u64 = 0
     for e in r.entries { if e.op is .Apply { at_ms, .. } { newest = std.num.max(newest, at_ms) } }

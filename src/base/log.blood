@@ -1,22 +1,16 @@
-/// The Raft log: what goes in it, and how the parts around it talk.
 namespace base
 
-/// One log entry's content. Every voter applies it the same way, without looking at tables.
 @derive(std.Draw, bind.Pack)
 pub enum Op {
-    /// A new leader's first entry.
     Noop
     Session { n: u64, node: u32, lane: u32 }
     Fence { n: u64 }
     Edit { e: Edit }
     Cluster { op: ClusterOp }
-    /// One voter added or removed at a time.
     Voters { voters: Vec<Voter> }
     Freed { blobs: Vec<BlobId> }
-    /// What `Meta` on the leader made of a request or of its own work: rows and records, not the request.
-    /// So every voter does the same with it, whatever its release and without its tables. `at_ms` is
-    /// the leader's clock. `pos` rises with each, and orders versions. `answer` is a `MetaRsp`,
-    /// remembered for retries unless `req.session` is 0. `effects` are `meta.Effect`s, none for a refusal.
+    /// Rows and records, not the request, so every voter does the same whatever its release. `pos` orders versions.
+    /// `answer` is a `MetaRsp`, remembered for retries unless `req.session` is 0. `effects` are `meta.Effect`s.
     /// Both are encoded: with their types spelled out, `std.Draw` for `Msg` no longer compiles.
     Apply { req: ReqId, pos: u64, at_ms: u64, answer: Vec<u8>, effects: Vec<u8> }
 }
@@ -24,7 +18,6 @@ pub enum Op {
 @derive(std.Draw, bind.Pack)
 pub struct Entry { pub pos: LogPos, pub tag: Tag, pub op: Op }
 
-/// A sorted table. `lo` and `hi` are its own key bounds, both included.
 @derive(Eq, std.Draw, bind.Pack)
 pub struct TableRef { pub blob: BlobRef, pub level: u32, pub lo: Vec<u8>, pub hi: Vec<u8>, pub rows: u64, pub tag: Tag }
 
@@ -35,13 +28,11 @@ pub struct PackRef { pub blob: BlobRef, pub live: u64, pub total: u64 }
 @derive(std.Draw, bind.Pack)
 pub struct Edit {
     pub base: u64
-    /// Recent writes up to here are now in tables. Unchanged by a merge.
     pub flushed: LogPos
     pub add: Vec<TableRef>
     pub drop: Vec<BlobId>
     pub packs: Vec<PackRef>
     pub drop_packs: Vec<BlobId>
-    /// A blob that holds a whole `Checkpoint` as of `flushed`.
     pub checkpoint: BlobRef
 }
 
@@ -52,43 +43,34 @@ pub struct Checkpoint {
     pub tag: Tag
     pub tables: Vec<TableRef>
     pub packs: Vec<PackRef>
-    /// Encoded by `meta`: buckets, documents, sessions and retry records, as of `at`.
     pub rest: Vec<u8>
     pub cluster: Cluster
-    /// Older checkpoints that are still kept, oldest first.
     pub kept: Vec<BlobRef>
 }
 
-/// `Meta` and `Control` send these to `Role.Log` on their own machine.
 @derive(std.Draw, bind.Pack)
 pub enum LogReq {
     /// Appends at once, in this order. No answer: watch `Committed`, or `Lost`.
     Propose { ops: Vec<Op> }
     /// Do I still lead? Answers `ReadOk` with this `id`, from a round begun after this mail came.
     Confirm
-    /// The log before `at` is no longer needed, because `checkpoint` holds it.
     Trim { at: LogPos, checkpoint: BlobRef }
-    /// Hands leadership over before a planned stop.
     Handoff
-    /// Replaces the voters. The log takes the steps one at a time. None: it takes no more steps towards the last set.
-    /// `Control` says that before it proposes another choice, so no voter comes in that the log no longer wants.
+    /// None: the log takes no more steps towards the last set. Say that before proposing another choice, so no
+    /// voter comes in that the log no longer wants.
     SetVoters { voters: Vec<Voter> }
-    /// The checkpoint that this log begins with no longer exists. `Meta` or `Control` says so again while that lasts.
-    /// The log gets a newer one from the leader, which comes with a new `Start`, and doesn't keep the lead without
-    /// one. If the log has moved on already, `Control` alone gets a new `Start`.
+    /// The checkpoint that this log begins with no longer exists. Said again while that lasts.
     Gone { checkpoint: BlobRef }
 }
 
-/// `Role.Log` sends these to `Meta` and `Control` on its own machine, in log order.
 @derive(std.Draw, bind.Pack)
 pub enum LogEv {
-    /// First of all after a start: begin from here. `None` is an empty cluster. Entries follow as `Committed`.
-    /// Also sent to a voter that fell too far behind.
+    /// First of all after a start, and to a voter that fell too far behind. `None` is an empty cluster.
     Start { checkpoint: Option<BlobRef>, at: LogPos }
     /// Leads, and its own first entry is confirmed. Everything before it has been sent as `Committed`.
     /// Only now may anyone serve, judge or clean up.
     Led { term: u64 }
-    /// No longer leads. What was proposed and not confirmed is unknown.
+    /// What was proposed and not confirmed is unknown.
     Lost { term: u64, hint: u32 }
     /// A voter majority has it, and its log piece is safe in the blob store.
     /// `Control` gets only the entries with `Cluster` and `Voters`.
@@ -96,23 +78,19 @@ pub enum LogEv {
     /// `clock` is the lowest clock of a majority, in milliseconds. Only this one may end a lock.
     ReadOk { clock: u64 }
     ReadFailed { hint: u32 }
-    /// Only for `Control`, when this machine is elected and before its first log piece. The entries with
-    /// `Cluster` and `Voters` that its log holds and that aren't sent as `Committed` yet. They may still be lost.
+    /// Only for `Control`, before a new leader's first log piece: the `Cluster` and `Voters` entries that aren't sent
+    /// as `Committed` yet. They may still be lost.
     Ahead { term: u64, entries: Vec<Entry> }
-    /// Only for `Control`: `voter` here is silent for good, and another one has to take its place. A write to `disk`
-    /// failed, so that one is out, also if it still answers in other ways. None: no disk is at fault.
+    /// Only for `Control`: `voter` is silent for good. `disk` is out even if it still answers, `None` if none is at fault.
     Broken { voter: u32, disk: Option<u32>, why: str }
 }
 
-/// Between the `Log` roles of voters.
 @derive(std.Draw, bind.Pack)
 pub enum RaftMsg {
     Vote { term: u64, last: LogPos, pre: bool }
     VoteRsp { term: u64, pre: bool, yes: bool }
     Append { term: u64, prev: LogPos, entries: Vec<Entry>, commit: u64, round: u64 }
-    /// `wall` is the voter's clock, in milliseconds.
     AppendRsp { term: u64, ok: bool, upto: u64, round: u64, doubt: bool, wall: u64 }
-    /// For a voter whose log ends before the leader's begins.
     Install { term: u64, checkpoint: BlobRef, at: LogPos, voters: Vec<Voter>, round: u64 }
     LeadNow { term: u64 }
 }
@@ -130,7 +108,6 @@ pub struct Hard { pub term: u64, pub vote: u32 }
 @derive(Copy, Eq, Show, std.Draw, bind.Pack)
 pub struct Note { pub hard: Hard, pub last: LogPos, pub doubt: bool }
 
-/// Sent to `Role.Wal` on the same machine.
 @derive(std.Draw, bind.Pack)
 pub enum WalReq {
     /// Cuts the log after `cut` if set, appends, syncs the log, then syncs the note. Then answers `Saved`.
@@ -142,11 +119,9 @@ pub enum WalReq {
 @derive(std.Draw, bind.Pack)
 pub enum WalRsp {
     Saved { last: LogPos }
-    /// The log's disk failed a write or sync, now or earlier. Nothing is written any more.
     Broken { why: str }
-    /// The same, but it was the note's disk.
     NoteBroken { why: str }
-    /// Nothing is written any more either, but no disk is at fault: it is full, there is no log, or a request was wrong.
+    /// No disk is at fault: it is full, there is no log, or a request was wrong.
     Stopped { why: str }
 }
 
@@ -157,7 +132,6 @@ pub struct Found {
     pub start: LogPos
     pub checkpoint: Option<BlobRef>
     pub entries: Vec<Entry>
-    /// The log doesn't match the note, an entry was damaged, or the note says so itself.
     pub doubt: bool
     /// What the note says this voter confirmed last. Doubt ends only once the log holds the leader's own
     /// entry, and, if `noted.term` is that leader's term, reaches `noted.index`.
