@@ -197,19 +197,27 @@ test "searching a block agrees with walking it, and the test notices a wrong mar
     verify.breaks("nothing behind a mark", searches(true), .{}).assert_caught()
 }
 
-test "blocks stay inside a cell, and the size is known before finishing" {
+test "blocks stay inside a cell, the size is known before finishing, and pieces taken early are the same bytes" {
     verify.property(seed: 21, trials: 60) { mut t =>
-        let b = Builder.new()
+        let (b, taken) = (Builder.new(), Builder.new())
+        let parts: Vec<u8> = []
+        let piece = t.uint_span(1, 70000)
         let top = t.uint_span(1, 6000)
         let big: u64 = 0
         for i in 0..t.uint_span(1, 400) {
             let val: Vec<u8> = []
             for _ in 0..t.uint_span(0, top) { val.push(7) }
             if val.len() + 40 > CELL / 4 { big += 1 }
-            add(mut b, Row { key: [(i / 256).to_u8(), (i % 256).to_u8()], pos: i, dead: false, val: move val })
+            let row = Row { key: [(i / 256).to_u8(), (i % 256).to_u8()], pos: i, dead: false, val: move val }
+            add(mut taken, row)
+            add(mut b, row)
+            if taken.size() != b.size() { return false }
+            while taken.take(piece) is .Some(d) { parts.push_bytes(d) }
         }
         let said = b.size()
         let made = b.finish()
+        parts.push_bytes(taken.finish())
+        if made != parts { return false }
         let x = open(made) ?? open(Builder.new().finish()) ?? { return false }
         let across: u64 = 0
         let next = HEAD
@@ -427,22 +435,28 @@ test "one write in two sources is kept once and never given up" {
     assert kept.len() == 1 && kept[0].pos == 5 && dropped.len() == 1 && dropped[0].pos == 3
 }
 
-test "bodies in a pack stay in one shard, never overlap, and read back" {
+test "bodies in a pack stay in one shard, never overlap, and read back, also when it was taken in pieces" {
     verify.property(seed: 51, trials: 40) { mut t =>
-        let b = PackBuilder.new()
+        let (b, taken) = (PackBuilder.new(), PackBuilder.new())
+        let parts: Vec<u8> = []
+        let piece = t.uint_span(1, 70000)
         let put: Vec<(u64, u64, u32, u8)> = []
         let end: u64 = 0
         let total: u64 = 0
         for i in 0..t.uint_span(1, 60) {
             let n = t.uint_span(0, base.INLINE_MAX)
             let (at, crc) = b.add(Vec.filled(n, i.to_u8()))
+            if taken.add(Vec.filled(n, i.to_u8())) != (at, crc) || taken.size() != b.size() { return false }
+            while taken.take(piece) is .Some(d) { parts.push_bytes(d) }
             if at < end { return false }
             end = at + n
             total += n
             put.push((at, n, crc, i.to_u8()))
         }
         if b.total() != total || b.size() != end { return false }
+        parts.push_bytes(taken.finish())
         let p = b.finish()
+        if p != parts { return false }
         let r = base.BlobRef { id: base.BlobId { session: 1, seq: 1 }, group: 0, code: .C84, unit: coding.unit_for(.Pack, p.len()), len: p.len() }
         for x in put {
             let body = p.slice(x.0, x.0 + x.1)

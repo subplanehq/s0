@@ -20,7 +20,9 @@ const BLOCK_HEAD: u64 = 8
 const INDEX_HEAD: u64 = 20
 
 pub struct Builder {
+    /// What `take` hasn't given away. All other places count from the beginning of the table.
     out: std.bytes.Bytes
+    gone: u64
     start: u64
     count: u64
     last: Vec<u8>
@@ -34,7 +36,7 @@ pub struct Builder {
 pub fn Builder.new() -> Builder {
     let out = std.bytes.Bytes.new()
     out.push_u64_le(MAGIC)
-    Builder { out: move out, start: HEAD, count: 0, last: [], last_pos: 0, lo: [], rows: 0, blocks: 0, ends: std.bytes.Bytes.new(), hashes: [] }
+    Builder { out: move out, gone: 0, start: HEAD, count: 0, last: [], last_pos: 0, lo: [], rows: 0, blocks: 0, ends: std.bytes.Bytes.new(), hashes: [] }
 }
 
 pub fn Builder.add(mut b: Builder, key: [u8], pos: u64, dead: bool, val: [u8])
@@ -46,19 +48,19 @@ pub fn Builder.add(mut b: Builder, key: [u8], pos: u64, dead: bool, val: [u8])
     let shared = if b.count == 0 { 0 } else { same }
     if b.count > 0 {
         let tail = bind.varint_len(pos) + bind.varint_len(val.len() * 2) + key.len() + val.len()
-        let end = b.out.len() + tail - shared + bind.varint_len(shared) + bind.varint_len(key.len() - shared)
+        let end = b.end() + tail - shared + bind.varint_len(shared) + bind.varint_len(key.len() - shared)
         if (end - 1) / CELL != b.start / CELL {
             let need = BLOCK_HEAD + 1 + bind.varint_len(key.len()) + tail
-            let at = b.out.len()
+            let at = b.end()
             let next = (at / CELL + 1) * CELL
             let crosses = (at + need - 1) / CELL != at / CELL
-            if at % CELL != 0 && crosses && need <= CELL / 4 { b.out.resize(next, 0) }
+            if at % CELL != 0 && crosses && need <= CELL / 4 { b.out.resize(next - b.gone, 0) }
             close(mut b)
             shared = 0
         }
     }
     if b.count == 0 {
-        b.start = b.out.len()
+        b.start = b.end()
         b.out.push_u64_le(0)
     }
     push_row(mut b.out, shared, key, pos, dead, val)
@@ -84,25 +86,48 @@ pub fn push_row(mut out: std.bytes.Bytes, shared: u64, key: [u8], pos: u64, dead
 }
 
 priv fn close(mut b: Builder) {
-    b.out.put_u32_le(b.start + 4, b.count.to_u32())
-    let sum = std.hash.crc32c(b.out.view_range(b.start + 4, b.out.len()))
-    b.out.put_u32_le(b.start, sum)
-    push_varint(mut b.ends, b.out.len() - b.start)
+    let at = b.start - b.gone
+    b.out.put_u32_le(at + 4, b.count.to_u32())
+    let sum = std.hash.crc32c(b.out.view_range(at + 4, b.out.len()))
+    b.out.put_u32_le(at, sum)
+    push_varint(mut b.ends, b.end() - b.start)
     push_varint(mut b.ends, b.last.len())
     b.ends.push_bytes(b.last)
     b.blocks += 1
     b.count = 0
 }
 
+priv fn Builder.end(b: Builder) -> u64 { b.gone + b.out.len() }
+/// The next `n` bytes, once they are final. `finish` gives what is left after all that was taken.
+pub fn Builder.take(mut b: Builder, n: u64) -> Option<Vec<u8>>
+    ensures { r => match r { .Some(d) => d.len() == n, .None => true } }
+{
+    let ready = if b.count > 0 { b.start - b.gone } else { b.out.len() }
+    if ready < n { return .None }
+    b.gone += n
+    .Some(cut_front(mut b.out, n))
+}
+priv fn cut_front(mut out: std.bytes.Bytes, n: u64) -> Vec<u8>
+    requires n <= out.len()
+    ensures { r => r.len() == n }
+{
+    let rest = std.bytes.Bytes.new()
+    rest.reserve(n + CELL)
+    rest.push_bytes(out.view_range(n, out.len()))
+    let front = std.bytes.Bytes.into_vec(std.mem.replace(mut out, move rest))
+    front.truncate(n)
+    front
+}
+
 pub fn Builder.size(b: Builder) -> u64 {
-    b.out.len() + INDEX_HEAD + filter_len(b.hashes.len()) + b.ends.len() + b.last.len() + 16 + FOOTER
+    b.end() + INDEX_HEAD + filter_len(b.hashes.len()) + b.ends.len() + b.last.len() + 16 + FOOTER
 }
 pub fn Builder.rows(b: Builder) -> u64 { b.rows }
 pub fn Builder.lo(b: Builder) -> Vec<u8> { b.lo.clone() }
 pub fn Builder.hi(b: Builder) -> Vec<u8> { b.last.clone() }
 
 pub fn Builder.finish(move b: Builder) -> Vec<u8>
-    ensures { t => t.len() >= HEAD + INDEX_HEAD + FOOTER && t.len() <= TABLE_MAX }
+    ensures { t => t.len() >= INDEX_HEAD + FOOTER && t.len() <= TABLE_MAX }
 {
     if b.count > 0 { close(mut b) }
     let at = b.out.len()
@@ -116,7 +141,7 @@ pub fn Builder.finish(move b: Builder) -> Vec<u8>
     let sum = std.hash.crc32c(b.out.view_range(at + 4, b.out.len()))
     b.out.put_u32_le(at, sum)
     let foot = std.bytes.Bytes.new()
-    foot.push_u64_le(at)
+    foot.push_u64_le(b.gone + at)
     foot.push_u64_le(b.out.len() - at)
     foot.push_u32_le(0)
     foot.push_u32_le(0)
