@@ -28,15 +28,18 @@ pub fn run_command(args: Vec<str>) -> u8 needs { base.Outbound, std.sys.Stdio, s
     try {
         if args[0] == "health" { return health(args)? }
         let o = read_order(args)?
-        let v = send(o)?
-        if o.json { return if say("${v.encode()}\n") { exit_of(o, v) } else { FAILED } }
+        let (status, v) = send(o)?
+        let exit = if status == 202 { TROUBLE } else if status != 200 { FAILED } else { exit_of(o, v) }
+        if o.json { return if say("${v.encode()}\n") { exit } else { FAILED } }
         let out = show(o.name, v, wall())
         // Setting a target replaces all of it, so a token that was there before is gone.
         if o.name == "target.set" && !o.args.any({ x => x.0 == "kind" && x.1 == "s3" }) && setting("S0_TARGET_TOKEN").is_none() { out.push("It has no token, because S0_TARGET_TOKEN isn't set.\n") }
         if o.name == "target.drop" && o.dry { out.push("Events that still wait for it would be lost. `s0 target list` shows how many.\n") }
         if o.held { out.push("\nNothing has changed yet. To do it, run the same command with --yes.\n") }
         else if o.dry { out.push("\nNothing has changed, because of --dry-run.\n") }
-        if say(out) { exit_of(o, v) } else { FAILED }
+        if status == 202 { out.push("\nIt still runs. The same command shows how it goes on.\n") }
+        else if status != 200 { out.push("\nIt can't go on like this.\n") }
+        if say(out) { exit } else { FAILED }
     } catch {
         Misuse { why } => { std.sys.Stdio.eprintln("s0: $why"); MISUSED }
         Trouble { why } => { std.sys.Stdio.eprintln("s0: $why"); FAILED }
@@ -90,7 +93,7 @@ priv fn keys() -> auth.Keys needs { std.sys.Env } fails { Misuse } {
 
 // ---- asking
 
-priv fn send(o: Order) -> std.json.Value needs { base.Outbound, std.sys.Env, std.sys.Clock } fails { Misuse, Trouble } {
+priv fn send(o: Order) -> (u32, std.json.Value) needs { base.Outbound, std.sys.Env, std.sys.Clock } fails { Misuse, Trouble } {
     let p = read_url(o.server ?? setting("S0_SERVER") ?? "http://127.0.0.1:9000")?
     let k = keys()?
     if p.scheme == "http" && !o.plain && !is_here(p.host) { fail Misuse { why: "${p.host} is another machine, and without TLS others could read the answers, tokens too. Use https, or add --plain-http on a private network" } }
@@ -107,10 +110,15 @@ priv fn send(o: Order) -> std.json.Value needs { base.Outbound, std.sys.Env, std
     auth.sign(mut head, k, std.enc.hex_str(std.crypto.sha256(body)), base.Now { mono: 0, wall: wall() })
     let url = "${p.scheme}://${p.host}"
     let r = try { base.Outbound.call(base.HttpCall { url: "$url${head.path}", head, body, timeout_ms: 60_000 })? } catch {
-        base.Unreachable { why } => fail Trouble { why: if o.changes && !o.dry { "no answer from $url: ${clean(why)}. The command may still have been carried out. Look at `s0 status` and `s0 job list` before you repeat it" } else { "no answer from $url: ${clean(why)}" } }
+        base.Unreachable { why } => fail Trouble { why: if o.changes && !o.dry && !why.starts_with("connect: ") { "no answer from $url: ${clean(why)}. The command may still have been carried out. Look at `s0 status` and `s0 job list` before you repeat it" } else { "no answer from $url: ${clean(why)}" } }
     }
     let said = std.text.from_utf8_lossy(r.body)
-    if r.status == 200 { return std.json.decode_value_bytes(r.body, 16) ?? (fail Trouble { why: "$url gave an answer that isn't JSON. Is it s0?" }) }
+    if r.status == 200 { return (200, std.json.decode_value_bytes(r.body, 16) ?? (fail Trouble { why: "$url gave an answer that isn't JSON. Is it s0?" })) }
+    // A restore answers with its report too while it runs (202), and when it can't go on (409).
+    if r.status == 202 || r.status == 409 {
+        let v = std.json.decode_value_bytes(r.body, 16) ?? std.json.Value.Null
+        if v.get_view("phase").is_some() { return (r.status, move v) }
+    }
     fail Trouble { why: refusal(o, r.status, said) }
 }
 
