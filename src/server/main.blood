@@ -9,7 +9,10 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
         std.sys.Stdio.eprintln("s0 $RELEASE")
         return 0
     }
-    if args.is_empty() || args[0] != "server" || args.contains("--help") {
+    if args.is_empty() || args[0] != "server" {
+        return provide { http.DnsLookup, http.ClientFetch(cli.DIRECT), cli.Outbound.Direct } { cli.run_command(args) }
+    }
+    if args.contains("--help") {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -22,15 +25,15 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
                 let c = fresh_memory()?
                 c.life.day_ms = s.day_ms
                 std.sys.Stdio.eprintln("s0 $RELEASE: everything is in memory and is lost when the server stops")
-                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { gates: s.gates, blobs_at_gates: false, disks: [] }, .Memory { c: move c }, .None, ring)? }
+                provide { fake.Drives.Memory, LogStore.None } { run_all(s, Seats { node: 0, gates: s.gates, blobs_at_gates: false, disks: [], linked: false }, .Memory { c: move c }, .None, ring)? ?? 0 }
             } else {
                 let locks = lock_all(s.data)?
                 defer unlock_all(move locks)
-                let (m, w, drives) = open_machine(s)?
-                m.store.life.day_ms = s.day_ms
-                let seats = Seats { gates: s.gates, blobs_at_gates: true, disks: m.disks.clone() }
-                let state = m.state.clone()
-                provide { disk.Drives.Live(move drives), wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move m.store, dirs: s.data.clone() }, .Some(state), ring)? }
+                if s.name.is_empty() { s.name = host_name() }
+                let code: Option<u8> = .None
+                // Each round is a whole life of the server. There is another one when this machine gets a new part to play.
+                while code.is_none() { code = live_on_disks(s, ring)? }
+                code ?? 1
             }
         }
     } catch {
@@ -85,61 +88,134 @@ priv fn fresh_memory() -> MemoryStore needs { std.sys.Host } fails { BadSetting,
     match move made { .Ok(c) => c, .Err(f) => fail BadSetting { why: "the root key was refused: ${f.code()}" } }
 }
 
-/// What the data folders of this machine turned into.
-priv struct Machine { store: DiskStore<meta.Meta>, state: base.Cluster, disks: Vec<u32> }
+/// What the system calls this machine.
+priv fn host_name() -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/etc/hostname")? } catch { _ => "" }
+    if text.trim().is_empty() { "s0" } else { text.trim().clone() }
+}
 
-/// Reads the folders, makes a cluster if they are blank, and opens the log.
-priv fn open_machine(s: Settings) -> (Machine, wal.Wal, Vec<disk.Disk>) needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+priv fn seed_of_life() -> u64 needs { std.sys.Random } fails { std.os.Errno } { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) }
+
+/// Reads the folders, creates or joins a cluster if they are blank, and runs until the server stops.
+/// `None` if everything should start again.
+priv fn live_on_disks(s: Settings, ring: crypt.Ring) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
+    let start = begin(s)?
+    let .Again { node, seed, disks, saved, vote } = start else { fail BadSetting { why: "the data folders changed while s0 started" } }
+    if control.may_run(saved.state, RELEASE, control.LEVEL) is .Some(why) { fail BadSetting { why } }
+    if vote is .Some(v) && v.blank { become_voter(s.data, v)? }
+    let drives = open_drives(s, disks)?
+    make_ready(s.data)?
+
+    let c = control.Control.resume(base.at(node, .Control), saved.state.clone(), saved.at, seed_of_life()?)
+    c.mix(std.sys.Random.bytes(32)?)
+    c.lanes = s.gates.to_u32()
+    c.release = RELEASE
+    // Also after a first start that ended before the cluster was confirmed.
+    if saved.state.id.is_empty() {
+        let (id, known) = founders(s)?
+        let (ops, _) = control.found(id, describe(s, seed), known)
+        let others: Vec<str> = []
+        for m in s.bootstrap { if m.0 != s.name { others.push(m.0.clone()) } }
+        c.create(move ops, move others)
+    }
+    let seats = Seats { node, gates: s.gates, blobs_at_gates: true, disks: disks.clone(), linked: !s.internal.is_empty() }
+    let m = meta.Meta.new(base.at(node, .Meta), seed_of_life()?)
+    let cluster: Option<(base.Cluster, Links)> = .Some((saved.state.clone(), Links { seed: seed.clone(), secret: if s.bootstrap.is_empty() { [] } else { list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? } }))
+    provide { disk.Drives.Live(move drives) } {
+        if vote is .Some(v) {
+            let (w, found) = wal.open(std.path.join(s.data[v.log], "log"), std.path.join(s.data[v.note], "note"))?
+            let r = raft.Raft.new(v.voter, found, saved.state, seed_of_life()?)
+            let store = DiskStore.new(move m, .Some(move r), move c, root_docs()?, seed_of_life()?)
+            store.life.day_ms = s.day_ms
+            provide { wal.LogStore.Live(move w) } { run_all(s, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
+        } else {
+            let store = DiskStore.new(move m, .None, move c, root_docs()?, seed_of_life()?)
+            store.life.day_ms = s.day_ms
+            provide { LogStore.None } { run_all(s, seats, .Disks { c: move store, dirs: s.data.clone() }, cluster, ring)? }
+        }
+    }
+}
+
+/// The cluster ID and the disks of a cluster that this machine is about to create.
+priv fn founders(s: Settings) -> (Vec<u8>, Vec<base.Disk>) needs { std.sys.Fs, disk.Volume } fails { BadSetting, std.sys.IoError } {
+    let id: Vec<u8> = []
+    let out: Vec<base.Disk> = []
+    // In the order of their numbers, whatever the order of the options.
+    for n in 1..=s.data.len() {
+        for d in s.data {
+            let .Some(x) = look(d)?.label else { fail BadSetting { why: "$d has lost its label" } }
+            if x.disk.to_u64() != n { continue }
+            id = x.cluster.clone()
+            out.push(base.Disk { id: 0, node: 0, path: d.clone(), serial: x.serial.clone(), size: room_for(s, d)?.0, ssd: true, state: .Up })
+        }
+    }
+    (move id, move out)
+}
+
+/// Decides what the folders are. Afterwards they belong to a cluster, or to one that is about to be created.
+priv fn begin(s: Settings) -> Start needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError, std.os.Errno } {
     let looks: Vec<Look> = []
     for d in s.data { looks.push(look(d)?) }
     let start = judge(looks)?
-    let id = std.sys.Random.bytes(16)?
-    let (node, disks, log, note, saved): (u32, Vec<u32>, u64, u64, Saved) = match start {
-        .Fresh => {
-            let (_, voter) = found_cluster(id, 0, s.data)
-            let first = settle_in(looks, id, 0, voter)?
-            let all: Vec<u32> = []
-            for i in 0..s.data.len() { all.push((i + 1).to_u32()) }
-            (0, move all, voter.log_disk.to_u64() - 1, voter.note_disk.to_u64() - 1, move first)
-        }
-        .Again { node, disks, log, note, saved } => (node, disks.clone(), log, note, saved.clone()),
+    let .Fresh { joining } = start else { return start }
+    let (id, seed) = identity(looks, std.sys.Random.bytes(48)?)
+    if s.join.is_empty() && (s.bootstrap.is_empty() || s.bootstrap[0].0 == s.name) {
+        if joining { fail BadSetting { why: "this machine was about to join a cluster. Start it with --join again, or empty its data folders" } }
+        let disks = settle_in(looks, id, seed.clone(), 0, std.sys.Random.bytes(8 * looks.len())?)?
+        let (_, voter) = control.found(id, describe(s, seed), disks)
+        let state = base.Cluster.empty()
+        state.voters = [voter]
+        for d in s.data { put_state(d, Saved { at: NOWHERE, state: state.clone() })? }
+        let place = Vote { voter, log: voter.log_disk.to_u64() - 1, note: voter.note_disk.to_u64() - 1, blank: true }
+        let disks: Vec<u32> = []
+        for i in 0..s.data.len() { disks.push((i + 1).to_u32()) }
+        return .Again { node: 0, seed, disks, saved: Saved { at: NOWHERE, state: move state }, vote: .Some(place) }
     }
-    let me: Option<base.Voter> = .None
-    for v in saved.state.voters { if v.node == node { me = .Some(v) } }
-    let .Some(voter) = me else { fail BadSetting { why: "this machine isn't a voter, and that doesn't work yet" } }
+    let (cluster, door, secret): (Vec<u8>, wire.Door, Vec<u8>) = if s.join.is_empty() {
+        ([], wire.Door { hosts: [s.bootstrap[0].1.clone()], keys: [], secret: list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? }, [])
+    } else {
+        let t = try { control.read_ticket(s.join)? } catch { std.Malformed { .. } => fail BadSetting { why: "the join token is incomplete. Copy all of it" } }
+        (t.cluster.clone(), wire.Door { hosts: t.hosts.clone(), keys: t.keys.clone(), secret: [] }, t.secret.clone())
+    }
+    let disks = settle_in(looks, cluster, seed.clone(), base.NO_NODE, std.sys.Random.bytes(8 * looks.len())?)?
+    for i in 0..disks.len() { disks[i].size = room_for(s, disks[i].path)?.0 }
+    let (node, state) = ask_in(s, door, secret, seed, disks)?
+    belong(s.data, node, Saved { at: NOWHERE, state: state.clone() })?
+    let ids: Vec<u32> = []
+    for d in s.data { if look(d)?.label is .Some(x) { ids.push(x.disk) } }
+    let vote: Option<Vote> = .None
+    if control.voter_on(state, node) is .Some(v) {
+        let log: Option<u64> = .None
+        let note: Option<u64> = .None
+        for i in 0..ids.len() { if ids[i] == v.log_disk { log = .Some(i) }; if ids[i] == v.note_disk { note = .Some(i) } }
+        if log is .Some(l) && note is .Some(n) { vote = .Some(Vote { voter: v, log: l, note: n, blank: true }) }
+    }
+    .Again { node, seed, disks: ids, saved: Saved { at: NOWHERE, state: move state }, vote }
+}
+
+/// How many bytes s0 may use in this folder, and whether others share the file system. Those share its space evenly.
+priv fn room_for(s: Settings, dir: str) -> (u64, bool) needs { std.sys.Fs, disk.Volume } fails { BadSetting, std.sys.IoError } {
+    let room: u64 = 0
+    let sharing: u64 = 0
+    let dev = std.sys.Fs.stat(dir)?.dev
+    for d in s.data { if std.sys.Fs.stat(d)?.dev == dev { sharing += 1; room += size_of_shards(d)? } }
+    let .Some(free) = disk.free_in(dir) else { fail BadSetting { why: "can't find out how big the disk under $dir is" } }
+    ((room + free) / 100 * 98 / sharing, sharing > 1)
+}
+
+priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Host, disk.Volume } fails { BadSetting, std.sys.IoError } {
     let drives: Vec<disk.Disk> = []
     for i in 0..disks.len() {
-        // Folders on one file system share its space evenly.
-        let room: u64 = 0
-        let sharing: u64 = 0
-        let dev = std.sys.Fs.stat(s.data[i])?.dev
-        for d in s.data { if std.sys.Fs.stat(d)?.dev == dev { sharing += 1; room += size_of_shards(d)? } }
         let dir = std.path.join(s.data[i], "shards")
-        let d = try {
-            if sharing == 1 { disk.open(dir, disks[i])? } else {
-                let .Some(free) = disk.free_in(dir) else { fail BadSetting { why: "can't find out how big the disk under $dir is" } }
-                disk.open_with(dir, disks[i], disk.Config.for_size((room + free) / 100 * 98 / sharing))?
-            }
-        } catch { disk.NotOurs { why } => fail BadSetting { why }, _ => ? }
+        let (size, shared) = room_for(s, s.data[i])?
+        let d = try { if shared { disk.open_with(dir, disks[i], disk.Config.for_size(size))? } else { disk.open(dir, disks[i])? } } catch { disk.NotOurs { why } => fail BadSetting { why }, _ => ? }
         drives.push(move d)
     }
-    make_ready(s.data)?
-    let (w, found) = wal.open(std.path.join(s.data[log], "log"), std.path.join(s.data[note], "note"))?
-    // Also after a first start that ended before the cluster was confirmed. The label kept its ID.
-    let plan: Vec<base.ClusterOp> = []
-    if saved.state.id.is_empty() {
-        let again = look(s.data[0])?
-        if again.label is .Some(l) { id = l.cluster.clone() }
-        let paths: Vec<str> = []
-        for i in 0..disks.len() { for j in 0..disks.len() { if disks[j].to_u64() == i + 1 { paths.push(s.data[j].clone()) } } }
-        let (ops, _) = found_cluster(id, node, paths)
-        plan = move ops
-    }
-    let r = raft.Raft.new(voter, found, saved.state, std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0))
-    let state = saved.state.clone()
-    let steward = Steward.new(node, s.gates.to_u32(), disks, move plan, root_docs()?, move saved)
-    (Machine { store: DiskStore.new(meta.Meta.new(base.at(node, .Meta), std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)), move r, move steward), state: move state, disks: move disks }, move w, move drives)
+    drives
 }
+
+/// What the links to other machines need.
+priv struct Links { seed: Vec<u8>, secret: Vec<u8> }
 
 priv fn size_of_shards(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let shards = std.path.join(dir, "shards")
@@ -154,11 +230,13 @@ priv enum Seat {
     Memory { seat: u64, poll: std.sys.Poller, c: MemoryStore }
     Disks { seat: u64, poll: std.sys.Poller, c: DiskStore<meta.Meta>, dirs: Vec<str> }
     Worker { seat: u64, poll: std.sys.Poller, work: Work }
+    Links { seat: u64, poll: std.sys.Poller, w: wire.Wire }
+    Watch { seat: u64, poll: std.sys.Poller, o: observe.Observe, trail: Vec<observe.Trail> }
 }
 priv enum Store { Memory { c: MemoryStore }, Disks { c: DiskStore<meta.Meta>, dirs: Vec<str> } }
 
-/// Runs until the operator stops the server. Answers the exit status.
-fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Cluster>, ring: crypt.Ring) -> u8 needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore } fails { std.sys.IoError } {
+/// Runs until the operator stops the server. Answers the exit status, or `None` if everything should start again.
+fn run_all(s: Settings, seats: Seats, move store: Store, cluster: Option<(base.Cluster, Links)>, ring: crypt.Ring) -> Option<u8> needs { std.sys.Host, std.tasks.Tasks, web.Peers, base.Drives, base.LogStore } fails { std.sys.IoError } {
     // Before the threads, so that they inherit the blocked signals. The store's poller watches for them.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -169,10 +247,9 @@ fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Clus
     let made: Result<(), std.sys.IoError> = try {
         for i in 0..s.gates {
             let poll = open_poll(mut wakers)?
-            let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
+            let w = try { web.Web.new(web.Config { lane: i.to_u32(), addr: s.listen, reuse_port: true, proxies: s.proxies.clone() })? } catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "web settings") }
             let seed = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail std.sys.io(.Invalid, "random numbers") }
-            web.Web.start(mut w, mut poll)?
-            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(0, i.to_u32(), s.domain, seed, ring.clone(), state) })
+            let _ = jobs.try_send(.Gate { seat: i, poll: move poll, w: move w, c: Gateway.new(seats.node, i.to_u32(), s.domain, seed, ring.clone(), if cluster is .Some(x) { .Some(x.0.clone()) } else { .None }) })
         }
         let poll = open_poll(mut wakers)?
         if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register(mut poll, fd.raw_fd(), SIGNALS, std.sys.Interest.of(.Readable).with(.Edge))? }
@@ -184,17 +261,26 @@ fn run_all(s: Settings, seats: Seats, move store: Store, state: Option<base.Clus
             let _ = jobs.try_send(.Worker { seat: seats.log(), poll: open_poll(mut wakers)?, work: .Log })
             for i in 0..seats.disks.len() {
                 let _ = jobs.try_send(.Worker { seat: seats.writer(i), poll: open_poll(mut wakers)?, work: .Write { disk: seats.disks[i] } })
-                let _ = jobs.try_send(.Worker { seat: seats.reader(i), poll: open_poll(mut wakers)?, work: .Read { disk: seats.disks[i] } })
+                for j in 0..READERS { let _ = jobs.try_send(.Worker { seat: seats.reader(i, j), poll: open_poll(mut wakers)?, work: .Read { disk: seats.disks[i] } }) }
             }
         }
+        if cluster is .Some(x) && seats.links() is .Some(seat) {
+            let poll = open_poll(mut wakers)?
+            let w = wire.Wire.new(wire.Config { listen: s.internal.clone(), trusted: false, seed: fixed(x.1.seed), release: RELEASE, level: control.LEVEL, door: wire.Door { hosts: [], keys: [], secret: x.1.secret.clone() } }, x.0)
+            w.start(mut poll)?
+            let _ = jobs.try_send(.Links { seat, poll: move poll, w: move w })
+        }
+        let trail: Vec<observe.Trail> = []
+        if !s.memory { trail.push(observe.Trail.open(std.path.join(s.data[0], "audit"), observe.TRAIL_BYTES, observe.TRAIL_FILES)?) }
+        let o = observe.Observe.new(base.at(seats.node, .Observe), observe.Config { release: RELEASE, token: std.sys.Env.var("S0_METRICS_TOKEN") ?? "", memory: s.memory })
+        let _ = jobs.try_send(.Watch { seat: seats.watch(), poll: open_poll(mut wakers)?, o: move o, trail: move trail })
     }
     let post = Post.new(seats.clone(), move wakers)
     defer Post.close(move post)
     if made is .Err(e) { fail e }
 
-    std.sys.Stdio.eprintln("s0 $RELEASE: listening on http://${s.listen.text()} with ${s.gates} gateway threads")
-    std.tasks.parallel_for(count) { _i => take_seat(jobs, post) }
-    if post.has_failed() { 1 } else { 0 }
+    std.tasks.parallel_for(count) { _i => take_seat(jobs, post, s.listen) }
+    if post.has_failed() { .Some(1) } else if post.wants_restart() { .None } else { .Some(0) }
 }
 
 /// Each seat opens its poller in order, so the wakers are in order too.
@@ -205,11 +291,11 @@ priv fn open_poll(mut wakers: Vec<std.sys.Waker>) -> std.sys.Poller needs { std.
 }
 
 /// Runs one thread. If its loop breaks, the whole server stops: half a server would only look alive.
-priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, web.Peers, base.Drives, base.LogStore } {
+priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random, web.Peers, base.Drives, base.LogStore } {
     let .Ok(s) = jobs.try_recv() else { return }
     match move s {
         .Gate { seat, poll, w, c } => {
-            try { run_gateway(p, seat, mut poll, mut w, mut c)? } catch { e => { std.sys.Stdio.eprintln("s0: gateway thread $seat broke: $e"); p.fail_all() } }
+            try { run_gateway(p, seat, mut poll, mut w, mut c, addr)? } catch { e => { std.sys.Stdio.eprintln("s0: gateway thread $seat broke: $e"); p.fail_all() } }
             p.gate_closed()
         }
         .Memory { seat, poll, c } => {
@@ -222,6 +308,12 @@ priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post) needs { std.sys.Net, st
         }
         .Worker { seat, poll, work } => {
             try { run_worker(p, seat, mut poll, work)? } catch { e => { std.sys.Stdio.eprintln("s0: disk thread $seat broke: $e"); p.fail_all() } }
+        }
+        .Watch { seat, poll, o, trail } => {
+            try { run_watch(p, seat, mut poll, move o, move trail)? } catch { e => { std.sys.Stdio.eprintln("s0: the thread for counters broke: $e"); p.fail_all() } }
+        }
+        .Links { seat, poll, w } => {
+            try { run_links(p, seat, mut poll, move w)? } catch { e => { std.sys.Stdio.eprintln("s0: the thread for other machines broke: $e"); p.fail_all() } }
         }
     }
 }
