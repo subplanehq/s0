@@ -7,6 +7,7 @@
     tests/run.py security           attacks that worked on other servers
     tests/run.py clients            aws, mc, rclone, restic, s3cmd
     tests/run.py --data             the same with the data on disk
+    tests/run.py --cluster          the same against a cluster of three processes
     tests/run.py s3 --accept        makes the failures of this run the known ones
 """
 import argparse, base64, collections, json, os, pathlib, re, shutil, subprocess, sys, time, venv
@@ -58,21 +59,21 @@ def ceph_suite():
 class Servers:
     """Starts servers with the options a part needs, in memory or on fresh data folders."""
 
-    def __init__(self, binary, out, on_disk):
-        self.binary, self.out, self.on_disk = binary, out, on_disk
+    def __init__(self, binary, out, on_disk, cluster):
+        self.binary, self.out, self.on_disk, self.cluster = binary, out, on_disk, cluster
         self.keys = out / "keys"
         lines = [f"{name} 1 raw {base64.b64encode(os.urandom(32)).decode()}" for name in ("s0", "testkey-1", "testkey-2")]
         self.keys.touch(mode=0o600)
         self.keys.write_text("\n".join(["s0-keys 1", *lines, ""]))
 
     def start(self, name, *options):
-        from server import Server
-        where = ["--memory"]
-        if self.on_disk:
-            folder = self.out / f"{name}-data"
+        from server import Cluster, Server
+        log, folder = self.out / f"{name}-server.log", self.out / f"{name}-data"
+        if self.on_disk or self.cluster:
             folder.mkdir()
-            where = ["--data", str(folder)]
-        return Server(self.binary, self.out / f"{name}-server.log", [*where, *options])
+        if self.cluster:
+            return Cluster(self.binary, log, folder, options)
+        return Server(self.binary, log, [*(["--data", str(folder)] if self.on_disk else ["--memory"]), *options])
 
 
 def ceph_config(server, main, alt, tenant):
@@ -193,6 +194,7 @@ def main():
     p.add_argument("parts", nargs="*", metavar="PART", help="s3, security or clients. All of them by default")
     p.add_argument("-k", default="", metavar="TEXT", help="only tests with this in their name")
     p.add_argument("--data", action="store_true", help="keep the data on disk, in the --out folder, instead of in memory")
+    p.add_argument("--cluster", action="store_true", help="use three servers that form a cluster, with the data in the --out folder")
     p.add_argument("--binary", help="test this s0 instead of building one")
     p.add_argument("--accept", action="store_true", help="write the failures of the s3 part to known-failures.txt")
     p.add_argument("--out", default=str(CACHE / "last"), help="folder for logs, emptied first")
@@ -208,7 +210,7 @@ def main():
     out = pathlib.Path(a.out)
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    servers = Servers(binary, out, a.data)
+    servers = Servers(binary, out, a.data, a.cluster)
     fine = True
     for part in a.parts or PARTS:
         started = time.time()

@@ -6,6 +6,7 @@ They start a real `s0 server --memory` on this machine and use it as clients do.
 tests/run.py                   # everything
 tests/run.py s3 -k versioning  # only tests or areas with this in their name
 tests/run.py --data               # with the data on disk instead of in memory
+tests/run.py --cluster            # against three processes that form a cluster on this machine
 tests/run.py --help
 ```
 
