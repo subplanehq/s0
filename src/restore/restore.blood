@@ -1,5 +1,338 @@
-/// Brings the metadata back from checkpoints and log pieces in the blob store.
+/// Brings the metadata back from checkpoints and log pieces in the blob store, after a majority of the voters'
+/// log disks is lost. An `Actor` that lives as long as one restore. The rules are in README.md.
+///
+/// ```text
+/// seal ─► scan ─► checkpoint ─► pieces ─► (again, if they name other voters or disks)
+///                                  └────► write ─► check ─► save ─► done
+/// ```
+/// A dry run does the reading only, and changes nothing anywhere.
+///
+/// This file: the state, the mail and the way through the phases. `scan.blood`: what is on the disks.
+/// `fetch.blood`: reading a blob. `rules.blood`: what it means. `open.blood`: the next generation.
+/// `seal.blood`: the other side, on the old voters' machines.
 namespace restore
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+// Times in microseconds.
+priv const AGAIN: u64 = 1_000_000
+/// A disk that is silent for this long isn't waited for.
+priv const GIVE_UP: u64 = 10_000_000
+/// How often everything is read again, if something seems to be missing or more was found.
+priv const LOOKS: u64 = 3
+priv const ROUNDS_MAX: u64 = 100
+priv const NIL: base.LogPos = base.LogPos { term: 0, index: 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// A majority of the old voters' machines has to give up the old cluster.
+    Seal
+    /// Asks every disk what it holds. From here on it refuses writes of the old cluster.
+    Scan
+    Checkpoint
+    Pieces
+    /// The restored log goes back into the blob store, as the first pieces of the next generation.
+    Write
+    /// Has another restore come in between?
+    Check
+    /// The log goes to this machine's own log disk.
+    Save
+    Done
+    Failed
+}
+
+/// Planted mistakes, for tests only. Each switches one rule off.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Reads without sealing anyone.
+    NoSeal
+    /// The disks go on taking writes of the old cluster.
+    NoFence
+    /// Doesn't ask the old voters a second time.
+    NoCheck
+    /// Takes the oldest checkpoint, and says nothing.
+    OldCheckpoint
+    /// Forgets the log after the checkpoint.
+    NoPieces
+    /// Doesn't seal the voters that only the log names.
+    FirstVoters
+    /// Takes what it finds, however many disks are missing.
+    NeverUnsure
+}
+
+pub struct Restore {
+    pub me: base.Addr
+    pub dry: bool
+    /// Machines that the operator says will never come back. They count as sealed.
+    pub gone: Vec<u32>
+    /// The operator accepts that something may be missing.
+    pub accept: bool
+    pub flaw: Flaw
+    pub phase: Phase
+    pub why: str
+    /// What this machine knew when it began, and the newest that was found since.
+    known: base.Cluster
+    state: base.Cluster
+    /// The one that is about to begin.
+    pub generation: u64
+    now: base.Now
+    begun: u64
+    /// Names this restore. The number of its mail is this and the round.
+    name: u64
+    round: u64
+    looks: u64
+    sealed: Vec<u32>
+    sent: u64
+    /// It once had a majority under this number.
+    won: bool
+    desk: Desk
+
+    // What is on the disks
+    scans: Vec<Scan>
+    blobs: Map<base.BlobId, Seen>
+    fetches: Vec<Fetch>
+    todo: Vec<base.BlobId>
+    /// Blobs of the log that enough disks hold, and that still can't be read.
+    damaged: u64
+
+    // What it means
+    checkpoint: Option<base.BlobRef>
+    at: base.LogPos
+    /// The cluster state in the checkpoint.
+    was: base.Cluster
+    /// A newer checkpoint than the chosen one was found, but not all it names. Where it ended.
+    passed: Option<base.LogPos>
+    pieces: Vec<base.Piece>
+    pub entries: Vec<base.Entry>
+    pub doubts: Vec<str>
+
+    // The next generation
+    after: base.Cluster
+    puts: Vec<Put>
+    saves: Vec<base.WalReq>
+    /// When something last got ahead.
+    moved: u64
+    pub voter: Option<base.Voter>
+    told: u64
+}
+
+/// `state` is the newest cluster state this machine has. It says where the disks and the old voters are.
+/// Set `gone` and `accept` before the first call. If it isn't a dry run, `Role.Wal` on this machine must be a
+/// log that was just opened in empty folders, and no Raft may run on it before `Restore.finished`.
+pub fn Restore.new(me: base.Addr, state: base.Cluster, dry: bool) -> Restore {
+    Restore {
+        me, dry, gone: [], accept: false, flaw: .None, phase: .Seal, why: "", known: state.clone(), state: state.clone(), generation: state.generation + 1,
+        now: base.Now { mono: 0, wall: 0 }, begun: 0, name: 0, round: 0, looks: 0, sealed: [], sent: 0, won: false, desk: Desk { last: 0, now: 0, nodes: Map.new() },
+        scans: [], blobs: Map.new(), fetches: [], todo: [], damaged: 0, checkpoint: .None, at: NIL, was: base.Cluster.empty(), passed: .None, pieces: [], entries: [], doubts: [],
+        after: base.Cluster.empty(), puts: [], saves: [], moved: 0, voter: .None, told: 0,
+    }
+}
+
+/// The cluster state to start with, once everything is in place. The new Raft log is on this machine's log disk then.
+pub fn Restore.finished(r: Restore) -> Option<base.Cluster> { if (r.phase is .Done) && !r.dry { .Some(r.after.clone()) } else { .None } }
+pub fn Restore.over(r: Restore) -> bool { r.phase is .Done | .Failed }
+/// The last entry that was found. In a dry run, compare it with what was confirmed before it began.
+pub fn Restore.end(r: Restore) -> base.LogPos { end_of(r.at, r.entries) }
+
+priv fn give_up(mut r: Restore, why: str) {
+    if r.over() { return }
+    r.phase = .Failed
+    r.why = why.clone()
+    r.fetches = []
+    r.puts = []
+}
+
+priv fn enter(mut r: Restore, p: Phase) { r.phase = p; r.moved = r.now.mono }
+
+priv fn begin(mut r: Restore, now: base.Now, mut out: base.Out) {
+    r.now = now
+    r.desk.now = now.mono
+    if r.name != 0 { return }
+    r.begun = now.mono
+    // Unlike any number of an earlier try, whose answers may still be on their way.
+    r.name = (std.hash.mix64(now.wall ^ (now.mono << 24) ^ (r.me.node.to_u64() << 56)) >> 8) | 1
+    r.desk.last = r.name
+    if r.known.voters.is_empty() || r.known.groups.is_empty() { give_up(mut r, "this machine knows of no cluster that has stored anything"); return }
+    if r.known.nodes.find_index({ n => n.id == r.me.node }).is_none() { give_up(mut r, "this machine isn't part of the cluster"); return }
+    if r.dry || r.flaw == .NoSeal { look(mut r, mut out) } else { seal(mut r, .Seal, mut out) }
+}
+
+// ---- Sealing, and asking again
+
+priv fn old_voters(r: Restore) -> Vec<base.Voter> { if r.flaw == .FirstVoters { r.known.voters.clone() } else { r.state.voters.clone() } }
+
+/// Asks every old voter's machine, under a new round number, so that no late answer counts for it.
+priv fn seal(mut r: Restore, p: Phase, mut out: base.Out) {
+    if r.generation >= GENERATIONS || r.round >= ROUNDS_MAX { give_up(mut r, "no agreement with the old voters' machines"); return }
+    enter(mut r, p)
+    r.round += 1
+    r.sealed = []
+    ask_seals(mut r, mut out)
+}
+priv fn ask_seals(mut r: Restore, mut out: base.Out) {
+    r.sent = r.now.mono
+    let asked: Set<u32> = Set.new()
+    for v in old_voters(r) {
+        if r.gone.contains(v.node) || r.sealed.contains(v.node) || !asked.insert(v.node) { continue }
+        out.send(base.at(v.node, .Control), (r.name << ROUNDS) | r.round, .Read, .Control { m: .Seal { generation: r.generation - 1 } })
+    }
+}
+
+priv fn on_seal(mut r: Restore, node: u32, id: u64, up_to: Option<u64>, mut out: base.Out) {
+    if id != (r.name << ROUNDS) | r.round || !(r.phase is .Seal | .Check) { return }
+    if up_to != .Some(r.generation - 1) {
+        // Whoever had a majority gives way. Otherwise two restores could outbid each other for ever.
+        if r.won { give_up(mut r, "another restore has taken over"); return }
+        r.generation = std.num.max(r.generation, up_to ?? 0) + 1
+        if up_to is .Some(g) { r.generation = std.num.max(r.generation, g.saturating_add(2)) }
+        seal(mut r, .Seal, mut out)
+        return
+    }
+    if !r.sealed.contains(node) { r.sealed.push(node) }
+    if !is_most(old_voters(r), r.sealed, r.gone) { return }
+    r.won = true
+    if r.phase is .Seal { look(mut r, mut out) } else { save(mut r, mut out) }
+}
+
+// ---- Reading
+
+priv fn look(mut r: Restore, mut out: base.Out) {
+    enter(mut r, .Scan)
+    r.looks += 1
+    start_scan(mut r, mut out)
+}
+
+/// Everything that could be read is here. Is it enough, and all?
+priv fn conclude(mut r: Restore, mut out: base.Out) {
+    r.entries = if r.flaw == .NoPieces { [] } else { raft.join(r.at, r.pieces) }
+    let c = r.was.clone()
+    replay(mut c, r.entries)
+    let newer = (c.generation, c.ver) > (r.state.generation, r.state.ver)
+    if newer { r.state = c.clone() }
+    r.after = move c
+    r.doubts = if r.flaw == .NeverUnsure || r.flaw == .OldCheckpoint { [] } else { doubts_of(r) }
+    if !r.dry && !(r.flaw is .NoSeal) {
+        if r.after.generation >= r.generation {
+            // Someone else restored this cluster. It goes on from there, under a number of its own.
+            r.generation = r.after.generation + 1
+            r.won = false
+            seal(mut r, .Seal, mut out)
+            return
+        }
+        // The log may name voters that this machine had never heard of. They could go on without the others.
+        if r.flaw != .FirstVoters && !is_most(r.state.voters, r.sealed, r.gone) { seal(mut r, .Seal, mut out); return }
+    }
+    let unseen = newer && r.state.disks.any({ d => worth(r, d) && r.scans.find_index({ s => s.id == d.id }).is_none() })
+    if r.looks < ROUNDS_MAX && (unseen || (!r.doubts.is_empty() && r.looks < LOOKS)) { look(mut r, mut out); return }
+    if r.checkpoint.is_none() && r.entries.is_empty() { give_up(mut r, "no checkpoint and no log was found"); return }
+    if r.dry { enter(mut r, .Done); return }
+    if !r.doubts.is_empty() && !r.accept { give_up(mut r, "something confirmed may be missing"); return }
+    open(mut r, mut out)
+}
+
+/// Why something confirmed might be missing. Empty if that can't be.
+priv fn doubts_of(r: Restore) -> Vec<str> {
+    let out: Vec<str> = []
+    let end = r.end()
+    let unread: Vec<u32> = []
+    for s in r.scans { if s.lost { unread.push(s.id) } }
+    for d in r.state.disks { if (!(d.state is .Empty)) && r.gone.contains(d.node) { unread.push(d.id) } }
+    let voters = r.after.voters.clone()
+    voters.append_copy(r.known.voters)
+    let partly = false
+    for s in r.blobs.values_view() {
+        if !(s.kind is .Piece) || there(r.blobs, s.blob.id) { continue }
+        partly = partly || try { let p = base.decode<raft.Span>(s.owner)?.last; (p.term, p.index) > (end.term, end.index) } catch { std.Malformed { .. } => true }
+    }
+    if hidden(r.after, voters, unread, partly) || hidden(r.known, voters, unread, partly) { out.push("too many disks didn't answer to be sure that no part of the log is only there") }
+    if (r.after.generation, r.after.ver) < (r.known.generation, r.known.ver) { out.push("this machine knows newer cluster state than what was found") }
+    if r.damaged > 0 { out.push("${r.damaged} blobs of the log are damaged beyond repair") }
+    if r.passed is .Some(p) {
+        // Older checkpoints do as well, but only if the log reaches from there without a gap.
+        if end.index < p.index || r.pieces.any({ x => x.prev.index > end.index }) { out.push("the newest checkpoint names tables that are gone") }
+    }
+    out
+}
+
+// ---- Mail
+
+impl base.Actor for Restore {
+    fn on_mail(mut a: Restore, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        begin(mut a, now, mut out)
+        if a.over() { return }
+        let (from, id) = (m.from, m.id)
+        match move m.msg {
+            .Control { m: x } => match x {
+                .Sealed { generation, .. } => on_seal(mut a, from.node, id, .Some(generation), mut out),
+                .Refused { .. } => on_seal(mut a, from.node, id, .None, mut out),
+                _ => {}
+            },
+            .DiskRsp { r } => on_disk(mut a, id, from.lane, r, mut out),
+            .BlobRsp { r } => on_stored(mut a, id, r, mut out),
+            .WalRsp { r } => on_saved(mut a, id, r, mut out),
+            _ => {}
+        }
+    }
+
+    fn on_time(mut a: Restore, now: base.Now, mut out: base.Out) {
+        begin(mut a, now, mut out)
+        match a.phase {
+            .Seal | .Check => if now.mono - a.sent > AGAIN { ask_seals(mut a, mut out) },
+            .Scan => scan_time(mut a, mut out),
+            .Checkpoint | .Pieces => {
+                for f in mut a.fetches { fetch_time(mut f, mut a.desk, mut out) }
+                settle(mut a, mut out)
+            }
+            .Write => write_time(mut a, mut out),
+            .Done => tell_all(mut a, mut out),
+            .Save | .Failed => {}
+        }
+    }
+}
+
+// ---- For people and programs
+
+@derive(std.Json)
+priv struct Words {
+    phase: str
+    dry_run: bool
+    /// Every confirmed change is there. Only right once the phase is `done` or `failed`.
+    complete: bool
+    doubts: Vec<str>
+    why: str
+    generation: u64
+    checkpoint_index: u64
+    log_index: u64
+    log_entries: u64
+    /// The leader's clock at the newest change that was found, or 0.
+    newest_change_ms: u64
+    disks_read: u64
+    disks_missing: Vec<u32>
+    waiting_for: Vec<str>
+    seconds: u64
+}
+
+priv fn word(p: Phase) -> str {
+    match p { .Seal => "seal", .Scan => "scan", .Checkpoint => "checkpoint", .Pieces => "pieces", .Write => "write", .Check => "check", .Save => "save", .Done => "done", .Failed => "failed" }
+}
+
+/// As JSON, at any time.
+pub fn Restore.report(r: Restore) -> str {
+    let newest: u64 = 0
+    for e in r.entries { if e.op is .Apply { at_ms, .. } { newest = std.num.max(newest, at_ms) } }
+    let missing: Vec<u32> = []
+    let read: u64 = 0
+    for s in r.scans { if s.lost { missing.push(s.id) } else if s.done { read += 1 } }
+    let wait: Vec<str> = []
+    if r.phase is .Seal | .Check {
+        for v in old_voters(r) {
+            if r.sealed.contains(v.node) || r.gone.contains(v.node) { continue }
+            for n in r.state.nodes { if n.id == v.node { wait.push(n.name.clone()) } }
+        }
+    }
+    let read_all = r.phase is .Write | .Check | .Save | .Done | .Failed
+    std.json.encode(Words {
+        phase: word(r.phase), dry_run: r.dry, complete: read_all && r.doubts.is_empty() && !(r.entries.is_empty() && r.checkpoint.is_none()), doubts: r.doubts.clone(), why: r.why.clone(),
+        generation: r.generation, checkpoint_index: r.at.index, log_index: r.end().index, log_entries: r.entries.len(), newest_change_ms: newest,
+        disks_read: read, disks_missing: missing, waiting_for: wait, seconds: (r.now.mono - r.begun) / 1_000_000,
+    })
+}
