@@ -1,4 +1,4 @@
-# s0
+<h1><img src="logo/logo.svg" alt="s0" height="120"></h1>
 
 An S3-compatible object store in one binary, written in [Blood](https://github.com/anomalyco/blood). It runs on one machine, or on three or more as a cluster, and needs no other services.
 
