@@ -296,6 +296,24 @@ test "while the other side is down everything is kept, and later it all arrives"
     assert held(mut w.near) == 0 && versions(mut w.far, "copy").len() == 30
 }
 
+test "one object that the other side refuses doesn't stop the others" {
+    let w = world(ALL, false)
+    for i in 0..60 { let _ = w.near.put("box", "k$i", [], bytes("$i")) }
+    let (refused, rounds) = (0u64, 0u64)
+    while versions(mut w.far, "copy").len() < 59 && rounds < 400 {
+        rounds += 1
+        w.wait(300)
+        for j in std.mem.take(mut w.open) {
+            if j.want.key != bytes("k3") || j.want.method != "PUT" { w.run(j); continue }
+            refused += 1
+            w.finish(notify.Done { n: j.n, reply: .Some(base.HttpReply { status: 400, headers: [], body: bytes("<Error><Code>MetadataTooLarge</Code></Error>") }), why: "" })
+        }
+    }
+    assert rounds < 60 && refused < 8 && w.a.trouble.contains("MetadataTooLarge")
+    w.settle()
+    assert w.far.get("copy", "k3").status == 200 && held(mut w.near) == 0
+}
+
 test "somebody else's object at the other side: replaced, and kept as an old version" {
     let w = world(ALL, false)
     let _ = w.far.put("copy", "k", [], bytes("theirs"))

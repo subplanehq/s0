@@ -55,7 +55,7 @@ pub fn work(j: Job) -> notify.Done needs { base.Outbound } {
 
 priv struct Lane { name: str, target: Option<notify.Target>, wait: notify.Line, busy: u64, fails: u32, due: u64 }
 /// The changes of one key for one destination, oldest first.
-priv struct Chain { name: str, lane: str, to: str, line: notify.Line, due: u64, busy: bool }
+priv struct Chain { name: str, lane: str, to: str, line: notify.Line, due: u64, fails: u32, busy: bool }
 
 @derive(Copy, Eq, Show)
 priv enum Stage {
@@ -211,7 +211,7 @@ priv fn queue_up(mut a: Replicate, events: Vec<base.Event>, buckets: Vec<(str, O
             let line = notify.Line.new()
             line.push(e.seq)
             a.names.insert(name.clone(), c)
-            a.chains.insert(c, Chain { name, lane: d.0.clone(), to: d.1.clone(), line: move line, due: 0, busy: false })
+            a.chains.insert(c, Chain { name, lane: d.0.clone(), to: d.1.clone(), line: move line, due: 0, fails: 0, busy: false })
             a.lanes[i].wait.push(c)
         }
         if n > 0 { a.feed.hold(e.seq, n); a.events.insert(e.seq, e.clone()) }
@@ -319,8 +319,12 @@ priv fn conclude(mut a: Replicate, n: u64, move k: Task, end: End, mut out: base
     let left = false
     if a.chains.remove(k.chain) is .Some(x) {
         x.busy = false
-        if done { let _ = x.line.take() }
-        if end is .Failed { unknown: true, .. } { x.due = a.now.mono + SETTLE }
+        if done { let _ = x.line.take(); x.fails = 0 }
+        // Something that is always refused must not slow the others down for ever.
+        if end is .Failed { unknown, .. } {
+            x.fails = std.num.min(x.fails + 1, 1000)
+            x.due = a.now.mono + if unknown { SETTLE } else { notify.backoff(x.fails) }
+        }
         left = x.line.len() > 0
         if left { a.chains.insert(k.chain, move x) } else { let _ = a.names.remove(x.name) }
     }
@@ -522,6 +526,8 @@ priv fn with_copy(mut a: Replicate, n: u64, mut k: Task, s: Option<Seen>, mut ou
 priv fn object_headers(a: Replicate, k: Task) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = []
     for x in k.obj.headers { if x.0 != MARK { h.push(x.clone()) } }
+    // What S3 says of objects without a type. Otherwise the HTTP client makes one up.
+    if !h.any({ x => x.0 == "content-type" }) { h.push(("content-type", "binary/octet-stream")) }
     h.push((MARK, Mark { origin: k.origin.clone(), pos: rank(a.generation, k.obj.pos), place: place(k.to, k.e.key), vid: k.obj.vid.clone() }.text()))
     if !k.obj.tags.is_empty() {
         let t = ""
