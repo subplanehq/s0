@@ -713,7 +713,12 @@ func (w *Work) versions(b string) (out []Version) {
 		if key != "" {
 			q["key-marker"], q["version-id-marker"] = key, id
 		}
-		a := w.try(w.machine(), w.root, &o, Call{Method: "GET", Path: "/" + b, Query: q})
+		var a Answer
+		for i := 0; i < 20 && o.Out != Ok; i++ {
+			time.Sleep(time.Duration(min(i, 1)) * 500 * time.Millisecond)
+			o = Op{}
+			a = w.try(w.machine(), w.root, &o, Call{Method: "GET", Path: "/" + b, Query: q})
+		}
 		if o.Out != Ok {
 			w.fail("the list of versions got no answer: %s", o.Why)
 			return

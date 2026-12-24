@@ -53,6 +53,7 @@ priv struct Sweep {
     level: u32
     next: Option<u32>
     left: Set<u32>
+    stranded: bool
     lost: Map<base.BlobId, Lost>
     named: Option<Vec<(base.BlobId, Vec<u8>)>>
     asked: u64
@@ -187,7 +188,7 @@ priv fn place_in(note: str) -> base.BlobId {
 }
 
 priv fn sweep_new(mut a: Repair, aim: Aim, after: base.BlobId, now: base.Now, mut out: base.Out) -> Sweep {
-    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], heads: [], dry: 0, room: 0, walked: false, level: 0, next: .None, left: Set.new(), lost: Map.new(), named: .Some([]), asked: 0, asked_at: 0, todo: [], lines: Map.new(), waiting: 0, again: [], later: [], many: false, open: Map.new(),
+    let s = Sweep { aim, ver: a.state.map_ver, sealing: 0, silent: [], deaf: false, lists: [], heads: [], dry: 0, room: 0, walked: false, level: 0, next: .None, left: Set.new(), stranded: false, lost: Map.new(), named: .Some([]), asked: 0, asked_at: 0, todo: [], lines: Map.new(), waiting: 0, again: [], later: [], many: false, open: Map.new(),
         stray: Map.new(), tossing: 0 }
     let disks: Vec<u32> = []
     for d in a.state.disks { if readable(a, d.id) { disks.push(d.id) } }
@@ -396,7 +397,7 @@ priv fn on_named(mut a: Repair, id: u64, r: base.MetaRsp, now: base.Now, mut out
 priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
     l.done = []
     l.done_ver = s.ver
-    let undone = !s.left.is_empty() || !s.silent.is_empty()
+    let undone = !s.left.is_empty() || s.stranded || !s.silent.is_empty()
     for g in a.state.groups { if !place.settled(g) && complete(a, s, g) { l.done.push(g.id) } }
     l.said_at = 0
     if s.named is .Some(n) { l.beyond = n.clone() }
@@ -408,7 +409,7 @@ priv fn conclude(a: Repair, mut l: Lead, s: Sweep, now: base.Now) {
 
 priv fn complete(a: Repair, s: Sweep, g: base.Group) -> bool {
     if s.left.contains(g.id) { return false }
-    for d in g.disks { if !usable(a, d) || s.silent.contains(d) { return false } }
+    for i in 0..g.disks.len() { if (!usable(a, g.disks[i]) && !stranded(a, g, i)) || s.silent.contains(g.disks[i]) { return false } }
     let hosts: Vec<u32> = []
     let places: u64 = 0
     for d in g.from {
@@ -419,6 +420,12 @@ priv fn complete(a: Repair, s: Sweep, g: base.Group) -> bool {
     }
     // A blob whose shards are all on machines that are away isn't in any list. Up to the promise, that can't be.
     if a.state.promise == 0 { places <= if g.code.total() > g.code.data() { 1 } else { 0 } } else { hosts.len() <= a.state.promise.to_u64() }
+}
+/// A shard that isn't on its way, on a disk that is away. If it held up the others in its group, those would keep both
+/// their old and new disks, and on a small cluster nothing would be left for the lost one.
+priv fn stranded(a: Repair, g: base.Group, i: u64) -> bool {
+    let (d, from) = (g.disks[i], g.from[i])
+    !usable(a, d) && (from == d || !(usable(a, from) || may_return(a, from) || may_return(a, d)))
 }
 priv fn may_return(a: Repair, disk: u32) -> bool {
     if usable(a, disk) { return false }
@@ -543,6 +550,7 @@ priv fn judge(mut a: Repair, mut s: Sweep, held: Vec<(u32, base.Held)>) {
     for i in 0..n {
         if spots[i].0.is_some() { continue }
         let disk = g.disks[i]
+        if stranded(a, g, i) && !s.silent.contains(disk) { s.stranded = true; continue }
         if !usable(a, disk) || s.silent.contains(disk) { s.left.insert(g.id); continue }
         let from = spots[i].1
         if from.is_none() && have < k {

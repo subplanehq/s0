@@ -255,6 +255,28 @@ test "a client that doesn't read gets no more than a window" {
     assert sent == AHEAD_MAX
 }
 
+test "a slow reader goes on to the next blob while others begin to read" {
+    let r = rig_with_bucket(false)
+    let part: u64 = 5 << 20
+    let up = call(mut r, "POST", "/box/k?uploads", [], []).text()
+    let from = (std.text.find(up, "<UploadId>") ?? 0) + 10
+    let id = cut(up, from, std.text.find(up, "</UploadId>") ?? 0)
+    let doc = "<CompleteMultipartUpload>"
+    for i in 1u64..3 {
+        let g = call(mut r, "PUT", "/box/k?partNumber=$i&uploadId=$id", [], noise(part, i))
+        doc.push("<Part><PartNumber>$i</PartNumber><ETag>${g.header("etag")}</ETag></Part>")
+    }
+    doc.push("</CompleteMultipartUpload>")
+    assert call(mut r, "POST", "/box/k?uploadId=$id", [], std.bytes.of_str(doc)).status == 200
+    let slow = open(mut r, head_of("GET", "/box/k", [], .Some(0), true))
+    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: part - AHEAD_MAX } })
+    for _ in 0..2 { let _ = open(mut r, head_of("GET", "/box/k", [], .Some(0), true)) }
+    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: 1 << 20 } })
+    let sent: u64 = 0
+    for m in r.b.taken(.Http) { if m is .HttpAct { a: .Answer { length, .. } } && length is .Some(n) && n == 2 * part { sent += 1 } }
+    assert sent == 3 && r.a.ops.len() == 3
+}
+
 test "new work moves to a new session long before the old one ends, and a running upload keeps its own" {
     let r = rig_with_bucket(false)
     let old = r.a.session
