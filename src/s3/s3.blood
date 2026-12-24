@@ -468,7 +468,7 @@ priv fn start(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { ba
                 if raw(o).length is .Some(n) && n > SMALL { fail refuse("RequestEntityTooLarge", "The form is too long") }
                 if !o.ended {
                     o.stage = .Body
-                    return take_more(a, mut o, 0, mut out)
+                    return take_more(a, mut o, mut out)
                 }
                 o.whole = true
             }
@@ -546,7 +546,7 @@ priv fn allowed(mut a: S3, mut o: Op, now: base.Now, mut out: base.Out) fails { 
             o.check = .Some(auth.Body.new(a.dir, raw(o), o.r.who)?)
             if o.r.head.length is .Some(n) && n > 2 * body_max(o.r.op) { fail too_big(o.r.op) }
             o.stage = .Body
-            take_more(a, mut o, 0, mut out)
+            take_more(a, mut o, mut out)
         }
     }
 }
@@ -568,9 +568,15 @@ priv fn ahead(a: S3) -> u64
     std.num.max(AHEAD / std.num.max(a.blobs.len(), 1) / AHEAD_MIN * AHEAD_MIN, AHEAD_MIN)
 }
 
-priv fn take_more(a: S3, mut o: Op, waiting: u64, mut out: base.Out) {
+/// What goes on to the blob store as it gives room. The beginning of a small body, which waits for the rest, doesn't
+/// count: it has to come whatever the windows are by now, or nobody would ever ask for it.
+priv fn going_on(o: Op) -> u64 { if o.up.cur != 0 { o.up.buf.len() } else { 0 } }
+
+priv fn take_more(a: S3, mut o: Op, mut out: base.Out)
+    ensures { _ => o.ended || o.up.cur != 0 || o.granted > o.got }
+{
     if o.ended { return }
-    let busy = o.granted - o.got + waiting
+    let busy = o.granted - o.got + going_on(o)
     let window = window(a)
     if busy >= window { return }
     if window < WINDOW && o.up.cur != 0 {
@@ -603,7 +609,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
         .Body => {
             if is_api(o.r.op) { o.body.push_bytes(data) } else { feed(mut o, move data)? }
             if o.body.len() > body_max(o.r.op) { fail too_big(o.r.op) }
-            take_more(a, mut o, 0, mut out)
+            take_more(a, mut o, mut out)
         }
         .Form => open_file(mut a, mut o, data, now, mut out)?,
         .Upload => {
@@ -611,7 +617,7 @@ priv fn on_body(mut a: S3, mut o: Op, move data: Vec<u8>, now: base.Now, mut out
             let clean = std.mem.take(mut o.body)
             write(mut a, mut o, move clean)?
             pump(mut a, mut o, now, mut out)?
-            take_more(a, mut o, o.up.buf.len(), mut out)
+            take_more(a, mut o, mut out)
         }
         _ => {}
     }
@@ -934,7 +940,7 @@ priv fn blob_said(mut a: S3, mut o: Op, id: u64, move r: base.BlobRsp, now: base
         .Room { bytes } => {
             if o.up.cur == id { o.up.room += bytes }
             pump(mut a, mut o, now, mut out)?
-            if o.stage == Stage.Upload { take_more(a, mut o, o.up.buf.len(), mut out) }
+            if o.stage == Stage.Upload { take_more(a, mut o, mut out) }
             if o.stage == Stage.Copy {
                 fetch_next(mut a, mut o, now, mut out)?
                 allow_more(a, mut o, now, mut out)
