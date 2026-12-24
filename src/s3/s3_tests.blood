@@ -248,34 +248,30 @@ test "uploads that run at once get their own ETags, and broken ones leave no pla
 
 test "a client that doesn't read gets no more than a window" {
     let r = rig_with_bucket(false)
-    assert call(mut r, "PUT", "/box/k", [], noise(5_000_000, 1)).status == 200
+    assert call(mut r, "PUT", "/box/k", [], noise(AHEAD + 1_000_000, 1)).status == 200
     let _ = open(mut r, head_of("GET", "/box/k", [], .Some(0), true))
     let sent: u64 = 0
     for m in r.b.taken(.Http) { if m is .HttpAct { a: .Answer { body, .. } } { sent += body.len() } else if m is .HttpAct { a: .Body { data, .. } } { sent += data.len() } }
-    assert sent == AHEAD_MAX
+    assert sent == AHEAD
 }
 
-test "a slow download goes on to its next part when others have started since" {
+test "a slow download goes on to its next part when another has started since" {
     let r = rig_with_bucket(false)
     let up = between(call(mut r, "POST", "/box/big?uploads", [], []).text(), "<UploadId>", "</UploadId>")
-    let part = noise(AHEAD_MAX + 2_000_000, 1)
+    let part = noise(AHEAD + 2_000_000, 1)
     let list = "<CompleteMultipartUpload>"
     for i in 1..3 { list.push("<Part><PartNumber>$i</PartNumber><ETag>${call(mut r, "PUT", "/box/big?partNumber=$i&uploadId=$up", [], part).header("etag")}</ETag></Part>") }
     list.push("</CompleteMultipartUpload>")
     assert call(mut r, "POST", "/box/big?uploadId=$up", [], std.bytes.of_str(list)).status == 200
     let slow = open(mut r, head_of("GET", "/box/big", [], .Some(0), true))
     r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: 2_000_000 } })
-    let others: Vec<u64> = []
-    // One more, and the share of each gets smaller.
-    for i in 0..AHEAD / AHEAD_MAX {
-        others.push(open(mut r, head_of("PUT", "/box/k$i", [], .Some(5_000_000), true)))
-        r.b.send(mut r.a, ME, WEB, others[i], .HttpEv { e: .Body { data: noise(100_000, 1) } })
-    }
-    assert r.a.blobs.len() == others.len()
+    let other = open(mut r, head_of("PUT", "/box/k", [], .Some(5_000_000), true))
+    r.b.send(mut r.a, ME, WEB, other, .HttpEv { e: .Body { data: noise(100_000, 1) } })
+    assert r.a.blobs.len() == 1
     r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: 100_000 } })
-    assert r.a.blobs.len() == others.len() + 1
-    for id in others { r.b.send(mut r.a, ME, WEB, id, .HttpEv { e: .Gone }) }
-    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: AHEAD_MAX - 100_000 } })
+    assert r.a.blobs.len() == 2
+    r.b.send(mut r.a, ME, WEB, other, .HttpEv { e: .Gone })
+    r.b.send(mut r.a, ME, WEB, slow, .HttpEv { e: .Sent { bytes: AHEAD - 100_000 } })
     assert finish(mut r, slow, []).done
 }
 
