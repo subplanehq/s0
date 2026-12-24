@@ -1,0 +1,75 @@
+namespace meta
+
+/// The same with a plain list. `slip` is a planted mistake: the packed form ends one answer early.
+priv fn like_a_list(mut t: std.Tape, slip: bool) -> bool {
+    let a = Answers.new()
+    if t.bool() { a.mask = 3 }
+    let all: Vec<Seen> = []
+    let gone: u64 = 0
+    for _ in 0..t.pick(700) {
+        if gone < all.len() && t.pick(10) < 3 {
+            if a.pop() != .Some(all[gone].clone()) { return false }
+            gone += 1
+            continue
+        }
+        let x: Seen = t.draw<Seen>()
+        if t.pick(4) > 0 && all.len() > gone {
+            x = all[all.len() - 1].clone()
+            x.seq = x.seq.wrapping_add(t.pick(4))
+            x.at_ms = x.at_ms.wrapping_add(t.pick(6)).wrapping_sub(2)
+            x.who = Asked { a: x.session, b: x.seq, client: false }
+            if x.answer.len() > 1 { x.answer[t.pick(x.answer.len())] = t.pick(256).to_u8() }
+            if t.bool() { x.answer.push(1) }
+        } else if t.bool() && all.len() > gone { x.who = all[gone + t.pick(all.len() - gone)].who }
+        a.push(x.clone())
+        all.push(move x)
+    }
+    if a.newest != all.len() || a.forgot != gone { return false }
+    let bytes: u64 = 0
+    for i in gone..all.len() { bytes += all[i].answer.len() + SEEN_COST }
+    if a.bytes != bytes { return false }
+    for i in 0..all.len() {
+        let newest: Option<Seen> = .None
+        for k in gone..all.len() { if all[k].who == all[i].who { newest = .Some(all[k].clone()) } }
+        if a.find(all[i].who) != newest { return false }
+    }
+    let upto = t.pick(all.len() + 1)
+    let Ok(b) = try Answers.load(a.packed(if slip && upto > 0 { upto - 1 } else { upto })) else { return false }
+    for i in gone..upto { if b.pop() != .Some(all[i].clone()) { return false } }
+    b.pop().is_none() && b.bytes == 0 && b.by.len() == 0
+}
+priv fn as_list(slip: bool) -> verify.Proof<()> { verify.check(.{ name: "answers", seed: 71, trials: 400 }) { mut t => like_a_list(mut t, slip) } }
+
+test "packed answers are the same as a list of them, and the test notices a missing one" {
+    as_list(false).assert_ok()
+    verify.breaks("one too few", as_list(true), .{}).assert_caught()
+}
+
+test "damaged packed answers never trap" {
+    verify.property(seed: 72, trials: 2000) { mut t =>
+        let a = Answers.new()
+        for _ in 0..1 + t.pick(20) { a.push(t.draw<Seen>()) }
+        let d = a.packed(a.newest)
+        for _ in 0..1 + t.pick(4) { d[t.pick(d.len())] = t.pick(256).to_u8() }
+        d.truncate(t.pick(d.len() + 1))
+        let _ = try Answers.load(d)
+        true
+    }
+}
+
+test "a checkpoint with the answers of format 1 is still read" {
+    let s = State.new()
+    for i in 0..600 { s.answers.push(Seen { who: Asked { a: 7, b: i, client: i % 3 == 0 }, session: 7, seq: i, at_ms: 1000 + i, answer: [1, 2, (i % 256).to_u8()] }) }
+    s.floors.insert(5, 9)
+    let e = base.Edit { base: 0, flushed: base.LogPos { term: 1, index: 1 }, add: [], drop: [], packs: [], drop_packs: [], checkpoint: NO_BLOB }
+    let c = s.sum(e)
+    let want = print_of(State.load(c, NO_BLOB)?)
+    let r = s.rest()
+    r.format = 1
+    r.floors = [(5, 9)]
+    let left = s.answers.clone()
+    while left.pop() is .Some(x) { r.seen.push(move x) }
+    let old = State.load(base.Checkpoint { rest: base.encode(r), ..c }, NO_BLOB)?
+    assert old.answers.newest == 600 && old.floors.get_cloned(5) == .Some(9)
+    assert print_of(old) == want
+}

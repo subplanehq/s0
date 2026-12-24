@@ -1,0 +1,215 @@
+/// What was answered to the newest changes, for clients that ask again. Under load that is 160,000 answers, and every
+/// checkpoint has them. So each is kept as its difference from the one before, mostly about 10 bytes.
+namespace meta
+
+const RUN: u64 = 256
+
+/// Its first answer is spelled out, so a chunk can be read on its own.
+priv struct Chunk { first: u64, n: u64, data: Vec<u8> }
+
+pub struct Answers {
+    chunks: Vec<Chunk>
+    /// By `Asked`, hashed, the number of its newest answer.
+    by: Map<u64, u64>
+    /// Those that share their hash with another request.
+    clash: Vec<(Asked, u64)>
+    mask: u64
+    last: Seen
+    oldest: Option<Seen>
+    /// Where in the first chunk the one after `oldest` begins.
+    at: u64
+    /// The numbers of the newest answer, and of the one before `oldest`.
+    pub newest: u64
+    pub forgot: u64
+    pub bytes: u64
+}
+
+priv fn blank() -> Seen { Seen { who: Asked { a: 0, b: 0, client: false }, session: 0, seq: 0, at_ms: 0, answer: [] } }
+
+pub fn Answers.new() -> Answers {
+    Answers { chunks: [], by: Map.new(), clash: [], mask: std.u64.MAX, last: blank(), oldest: .None, at: 0, newest: 0, forgot: 0, bytes: 0 }
+}
+
+priv fn hashed(a: Answers, w: Asked) -> u64 {
+    std.hash.mix64(w.a ^ std.hash.mix64(w.b ^ std.hash.mix64(if w.client { 1 } else { 2 }))) & a.mask
+}
+priv fn cost(x: Seen) -> u64 { x.answer.len() + SEEN_COST }
+
+pub fn Answers.oldest(a: Answers) -> Option<view Seen> { if a.oldest is .Some(x) { .Some(x) } else { .None } }
+
+pub fn Answers.push(mut a: Answers, move x: Seen) {
+    a.newest += 1
+    if a.chunks.is_empty() || a.chunks[a.chunks.len() - 1].n >= RUN {
+        a.chunks.push(Chunk { first: a.newest, n: 0, data: [] })
+        a.last = blank()
+    }
+    let i = a.chunks.len() - 1
+    put_seen(mut a.chunks[i].data, a.last, x)
+    a.chunks[i].n += 1
+    a.bytes += cost(x)
+    let h = hashed(a, x.who)
+    let other = if a.by.get_cloned(h) is .Some(n) { if a.number(n) is .Some(y) { y.who != x.who } else { false } } else { false }
+    if !a.clash.is_empty() { a.clash.retain { c => c.0 != x.who } }
+    if other { a.clash.push((x.who, a.newest)) } else { a.by.insert(h, a.newest) }
+    if a.oldest.is_none() {
+        a.at = a.chunks[0].data.len()
+        a.oldest = .Some(x.clone())
+    }
+    a.last = move x
+}
+
+pub fn Answers.pop(mut a: Answers) -> Option<Seen> {
+    let .Some(x) = std.mem.replace(mut a.oldest, .None) else { return .None }
+    a.forgot += 1
+    a.bytes -= cost(x)
+    let h = hashed(a, x.who)
+    if a.by.get_cloned(h) == .Some(a.forgot) { let _ = a.by.remove(h) }
+    if !a.clash.is_empty() { let gone = a.forgot; a.clash.retain { c => c.1 != gone } }
+    let from = x.clone()
+    if a.forgot + 1 == a.chunks[0].first + a.chunks[0].n {
+        a.chunks.drop_front(1)
+        a.at = 0
+        from = blank()
+    }
+    if a.chunks.is_empty() { return .Some(move x) }
+    a.oldest = try { .Some(get_seen(a.chunks[0].data, mut a.at, from)?) } catch { std.Malformed { .. } => .None }
+    .Some(move x)
+}
+
+pub fn Answers.find(a: Answers, w: Asked) -> Option<Seen> {
+    for c in a.clash { if c.0 == w { return a.number(c.1) } }
+    let .Some(x) = a.number(a.by.get_cloned(hashed(a, w))?) else { return .None }
+    if x.who == w { .Some(move x) } else { .None }
+}
+
+priv fn Answers.number(a: Answers, n: u64) -> Option<Seen> {
+    if n <= a.forgot || n > a.newest { return .None }
+    let lo: u64 = 0
+    let hi = a.chunks.len() - 1
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if a.chunks[mid].first <= n { lo = mid } else { hi = mid - 1 }
+    }
+    let at: u64 = 0
+    let x = blank()
+    for _ in a.chunks[lo].first..n + 1 { x = try { get_seen(a.chunks[lo].data, mut at, x)? } catch { std.Malformed { .. } => return .None } }
+    .Some(move x)
+}
+
+/// All up to number `upto` that are still here.
+pub fn Answers.packed(a: Answers, upto: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if a.chunks.is_empty() || a.chunks[0].first > upto { return out }
+    out.push_u64_le(a.forgot + 1 - a.chunks[0].first)
+    for c in a.chunks {
+        if c.first > upto { break }
+        let n = std.num.min(c.n, upto + 1 - c.first)
+        let end = c.data.len()
+        if n < c.n {
+            end = 0
+            let x = blank()
+            for _ in 0..n { x = try { get_seen(c.data, mut end, x)? } catch { std.Malformed { .. } => break } }
+        }
+        out.push_u32_le(n.to_u32())
+        out.push_u32_le(end.to_u32())
+        out.push_bytes(c.data.view_of()[0..end])
+    }
+    out
+}
+
+pub fn Answers.load(d: [u8]) -> Answers fails { std.Malformed } {
+    let a = Answers.new()
+    if d.is_empty() { return a }
+    if d.len() < 8 { fail std.Malformed { at: 0 } }
+    let skip = std.bytes.load_u64_le(d, 0)
+    let at: u64 = 8
+    while at < d.len() {
+        if d.len() - at < 8 { fail std.Malformed { at } }
+        let n = std.bytes.load_u32_le(d, at)
+        let len = std.bytes.load_u32_le(d, at + 4).to_u64()
+        at += 8
+        if len > d.len() - at { fail std.Malformed { at } }
+        let from: u64 = 0
+        let x = blank()
+        for _ in 0..n {
+            x = get_seen(d[at..at + len], mut from, x)?
+            if skip > 0 { skip -= 1 } else { a.push(x.clone()) }
+        }
+        if from != len { fail std.Malformed { at } }
+        at += len
+    }
+    a
+}
+
+priv fn put_num(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 128 { out.push((left & 127 | 128).to_u8()); left >>= 7 }
+    out.push(left.to_u8())
+}
+priv fn get_num(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let n: u64 = 0
+    for i in 0..10 {
+        if at >= d.len() { fail std.Malformed { at } }
+        let b = d[at].to_u64()
+        at += 1
+        if i == 9 && b > 1 { fail std.Malformed { at } }
+        n |= (b & 127) << (i * 7)
+        if b < 128 { return n }
+    }
+    fail std.Malformed { at }
+}
+/// Small for a small step either way.
+priv fn put_step(mut out: Vec<u8>, from: u64, to: u64) {
+    let d = to.wrapping_sub(from)
+    put_num(mut out, if d >> 63 == 0 { d << 1 } else { ~d << 1 | 1 })
+}
+priv fn get_step(d: [u8], mut at: u64, from: u64) -> u64 fails { std.Malformed } {
+    let n = get_num(d, mut at)?
+    from.wrapping_add(if n & 1 == 0 { n >> 1 } else { ~(n >> 1) })
+}
+
+priv fn put_seen(mut out: Vec<u8>, before: Seen, x: Seen) {
+    let own = !x.who.client && x.who.a == x.session && x.who.b == x.seq
+    out.push(if own { 0 } else if x.who.client { 1 } else { 2 })
+    if !own { out.push_u64_le(x.who.a); out.push_u64_le(x.who.b) }
+    put_step(mut out, before.session, x.session)
+    put_step(mut out, before.seq, x.seq)
+    put_step(mut out, before.at_ms, x.at_ms)
+    let (n, m) = (x.answer.len(), before.answer.len())
+    let most = std.num.min(n, m)
+    let front: u64 = 0
+    while front < most && x.answer[front] == before.answer[front] { front += 1 }
+    let back: u64 = 0
+    while back < most - front && x.answer[n - 1 - back] == before.answer[m - 1 - back] { back += 1 }
+    put_num(mut out, front)
+    put_num(mut out, back)
+    put_num(mut out, n - front - back)
+    out.push_bytes(x.answer.view_of()[front..n - back])
+}
+priv fn get_seen(d: [u8], mut at: u64, before: Seen) -> Seen fails { std.Malformed } {
+    if at >= d.len() || d[at] > 2 { fail std.Malformed { at } }
+    let kind = d[at]
+    at += 1
+    let who = Asked { a: 0, b: 0, client: kind == 1 }
+    if kind > 0 {
+        if d.len() - at < 16 { fail std.Malformed { at } }
+        who.a = std.bytes.load_u64_le(d, at)
+        who.b = std.bytes.load_u64_le(d, at + 8)
+        at += 16
+    }
+    let session = get_step(d, mut at, before.session)?
+    let seq = get_step(d, mut at, before.seq)?
+    let at_ms = get_step(d, mut at, before.at_ms)?
+    if kind == 0 { who.a = session; who.b = seq }
+    let front = get_num(d, mut at)?
+    let back = get_num(d, mut at)?
+    let new = get_num(d, mut at)?
+    let m = before.answer.len()
+    if front > m || back > m - front || new > d.len() - at { fail std.Malformed { at } }
+    let answer = Vec.with_capacity<u8>(front + new + back)
+    answer.push_bytes(before.answer.view_of()[0..front])
+    answer.push_bytes(d[at..at + new])
+    answer.push_bytes(before.answer.view_of()[m - back..m])
+    at += new
+    Seen { who, session, seq, at_ms, answer: move answer }
+}
