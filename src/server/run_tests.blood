@@ -38,3 +38,19 @@ test "pieces of uploads wait, take turns by size, and stay in order" {
     }
 }
 priv fn size_of(m: base.Mail) -> u64 { if m.msg is .HttpEv { e } { match e { .Body { data } => data.len(), .Sent { bytes } => bytes, _ => 0 } } else { 0 } }
+
+test "a worker ends although its last mail and the end of the store came with one wake" {
+    provide { std.sys.Poll.Live, fake.Drives.Memory, LogStore.None } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll)?
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        let wakers = Vec.new_linear<std.sys.Waker>()
+        wakers.push_linear(move waker)
+        let post = Post.new(Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1], linked: false }, move wakers)
+        defer Post.close(move post)
+        post.put(0, base.Mail { from: base.at(0, .Blob), to: base.at_lane(0, .Disk, 1), id: 1, class: .Read, msg: .DiskReq { r: .Stat } })
+        post.store_closed()
+        run_worker(post, 0, mut poll, .Read { disk: 1 })?
+        assert !post.is_store_open()
+    }
+}

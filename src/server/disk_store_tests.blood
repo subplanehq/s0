@@ -33,8 +33,8 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
         let (_, voter) = control.found(ID, PERSON, disks)
         let state = base.Cluster.empty()
         state.voters = [voter]
-        for d in DATA { put_state(d, Saved { at: NOWHERE, state: state.clone() })? }
-        become_voter(paths, Vote { voter, log: 0, note: 1, blank: true })?
+        for d in DATA { put_state(d, Saved.of(state))? }
+        become_voter(paths, Vote { voter, log: 0, note: 1, blank: true, lost: false })?
         fill()?
         make_ready(paths)?
         looks = []
@@ -46,7 +46,7 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
     let (w, found) = wal.open("/a/log", "/b/note")?
     let noise: Vec<u8> = ID.to_vec()
     noise.push_bytes(ID)
-    let gate = Gateway.new(0, 0, "", noise, crypt.Ring.none(), .Some(saved.state.clone()))
+    let gate = Gateway.new(0, 0, "", noise, crypt.Ring.none(), .Some(saved.state.clone()), .None)
     let r = raft.Raft.new(v.voter, found, saved.state, 5)
     let c = control.Control.resume(base.at(0, .Control), saved.state.clone(), saved.at, 6)
     if saved.state.id.is_empty() {
@@ -55,7 +55,7 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
         let (ops, _) = control.found(ID, PERSON, disks)
         c.create(move ops, [])
     }
-    let store = DiskStore.new(Probe { todo: todo.clone(), seen: [], term: 0, state: 0, pieces: 0 }, .Some(move r), move c, Root { docs: [], given: false, notice: "" }, crypt.Ring.none(), [3; 32])
+    let store = DiskStore.new(Probe { todo: todo.clone(), seen: [], term: 0, state: 0, pieces: 0 }, .Some(move r), move c, Root { docs: [], given: false, notice: "" }, crypt.Ring.none(), [3; 32], saved, .None)
     let seats = Seats { node: 0, gates: 1, blobs_at_gates: true, disks: [1, 2], linked: false }
     let post: Vec<Vec<base.Mail>> = []
     for _ in 0..seats.count() { post.push([]) }
@@ -69,7 +69,7 @@ priv fn live(todo: Vec<u64>, ms: u64) -> Probe needs { std.sys.Fs, base.Drives }
         for _ in 0..8 {
             settle(mut gate, now, mut post[0], mut away)
             settle(mut store, now, mut post[1], mut away)
-            if Crew.news(mut store) is .Some(s) { for d in DATA { put_state(d, s)? } }
+            if Crew.news(mut store) is .Some(s) { for d in DATA { put_state(d, s)? }; Crew.kept(mut store) }
             let mail = by_class(std.mem.take(mut post[2]))
             for m in move mail { if m.msg is .WalReq { r } { for a in w.save([r.clone()]) { answer_mail(m, .WalRsp { r: a.clone() }, mut away) } } }
             for i in 0..2 {
@@ -95,7 +95,7 @@ test "a cluster of one machine is made once, and confirmed entries survive every
         assert a.term > 0 && a.seen == [11, 12] && a.state == 1
         // The log heard of the groups too: from then on nothing is confirmed before its piece is in the blob store.
         assert a.pieces > 0
-        let s = look("/b")?.state ?? Saved { at: NOWHERE, state: base.Cluster.empty() }
+        let s = look("/b")?.state ?? Saved.of(base.Cluster.empty())
         assert s.state.id == ID.to_vec() && s.state.disks.len() == 2 && s.state.map_ver == 1
         let b = live([13], 500)?
         assert b.term > a.term && b.seen == [11, 12, 13] && b.state == 1
@@ -103,7 +103,7 @@ test "a cluster of one machine is made once, and confirmed entries survive every
         let c = live([], 500)?
         assert c.seen == [11, 12, 13]
         // No restart made it again or changed it.
-        assert (look("/a")?.state ?? Saved { at: NOWHERE, state: base.Cluster.empty() }).state == s.state
+        assert (look("/a")?.state ?? Saved.of(base.Cluster.empty())).state == s.state
     }
 }
 
@@ -113,7 +113,7 @@ test "a first start that is cut off early is finished by the next one" {
             let _ = live([1], ms)?
             let b = live([2], 500)?
             assert b.seen.len() > 0 && b.seen[b.seen.len() - 1] == 2
-            assert (look("/a")?.state ?? Saved { at: NOWHERE, state: base.Cluster.empty() }).state.map_ver == 1
+            assert (look("/a")?.state ?? Saved.of(base.Cluster.empty())).state.map_ver == 1
         }
     }
 }

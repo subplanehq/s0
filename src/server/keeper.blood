@@ -1,0 +1,31 @@
+/// Lets the operator in on a machine whose metadata can't be reached: its log is lost, or a restore has ended its cluster.
+/// It knows only the root key that this machine was started with. Every question about buckets and objects is refused,
+/// so that nobody is told that an object doesn't exist.
+namespace server
+
+pub struct Keeper { docs: Vec<base.Doc> }
+
+/// `first` are the changes from `auth.first_docs`.
+pub fn Keeper.new(first: Vec<base.Change>) -> Keeper {
+    let docs: Vec<base.Doc> = []
+    for c in first { if c is .PutDoc { space, name, body, .. } { docs.push(base.Doc { space: space.clone(), name: name.clone(), ver: 1, body: body.clone() }) } }
+    Keeper { docs: move docs }
+}
+
+/// Takes the place of `Meta` for one gateway, and keeps its hands off the blob store.
+pub fn Keeper.answer(k: Keeper, m: base.Mail, mut out: base.Out) {
+    match m.msg {
+        .MetaReq { r } => {
+            let rsp: base.MetaRsp = match r {
+                .GetDoc { space, name } => .Docs { docs: k.docs.filter({ d => d.space == space && d.name == name }), ver: 1 },
+                .ListDocs { space } => .Docs { docs: k.docs.filter({ d => d.space == space }), ver: 1 },
+                // It never names a blob, because `Keeper` lets none be written.
+                .OpenSession { .. } => .Session { n: 1 },
+                _ => .Failed { fault: .Busy },
+            }
+            out.reply(m.from, m.id, .MetaRsp { r: move rsp })
+        }
+        .BlobReq { .. } => out.reply(m.from, m.id, .BlobRsp { r: .Failed { fault: .Busy } }),
+        _ => {}
+    }
+}
