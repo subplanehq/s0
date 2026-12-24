@@ -1,5 +1,355 @@
-/// Runs lifecycle rules on the leader. An `Actor` for `Role.Lifecycle`.
+/// Runs lifecycle rules: old versions, expired objects, lonely delete marks and forgotten uploads go. An `Actor` for `Role.Lifecycle`.
+///
+/// Every machine has one, and only the leader's does anything: the others hear `NotLeader` from `Meta` and wait.
+///
+/// ```text
+/// pass:  buckets ─► for each bucket with rules: versions, then uploads
+/// page:  clock ─► rules as they are now ─► list ─► delete what is due ─► next page
+/// ```
+///
+/// ## What keeps it from deleting too much
+///
+/// 1. Ages are judged by the lowest clock of a majority, so one machine with a wrong clock changes nothing.
+/// 2. The rules are read again before every page, so a rule that was taken back stops within a page.
+/// 3. Between the listing and the delete a client may write. So every delete carries a condition: the newest version
+///    of the key is still the one that was listed. The leader judges it, and it judges locks as for any client.
+///    One gap is left, because a condition can't name a delete mark: if a client removes a mark and deletes the key
+///    again while the page is worked on, versions that were due under the old mark still go.
+/// 4. Nothing is remembered. What a pass misses, the next one finds.
 namespace lifecycle
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+const PAGE: u32 = 1000
+/// Deletes on their way at the same time.
+const WINDOW: u64 = 64
+/// Microseconds until it asks again after a refusal, and until it gives up on an answer.
+const PAUSE: u64 = 1_000_000
+const SILENT: u64 = 60_000_000
+
+/// Planted mistakes, for tests only.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Deletes without the condition.
+    Blind
+    /// Judges ages by this machine's clock.
+    OwnClock
+    /// Keeps the rules from the start of the pass.
+    OldRules
+    /// Forgets at the end of a page how many versions it has seen.
+    PageForgets
+}
+
+priv enum Stage {
+    /// Waits until `due`.
+    Rest
+    Clock
+    Buckets
+    Rules
+    List
+    Delete
+}
+
+/// What is known of the key that the listing is in the middle of.
+priv struct Key {
+    key: Vec<u8>
+    /// The newest version, without its body.
+    top: base.Object
+    /// The date of the version just before in the list. The next one was replaced then.
+    replaced_ms: u64
+    /// Replaced versions so far, without delete marks.
+    older: u64
+    /// Only the newest version was seen so far.
+    alone: bool
+    /// This pass expires the newest version, so conditions on it no longer hold.
+    changed: bool
+}
+
+pub struct Lifecycle {
+    pub me: base.Addr
+    /// Milliseconds in a day. Shorter only in tests.
+    pub day_ms: u64
+    /// Rows on a page.
+    pub page: u32
+    pub flaw: Flaw
+    stage: Stage
+    due: u64
+    began: u64
+    /// The number of the question that is open, and since when.
+    asked: u64
+    since: u64
+    last_id: u64
+    /// The lowest clock of a majority, when the page began.
+    clock: u64
+    /// Buckets with rules that are still to come, and the last name that was looked at.
+    names: Vec<str>
+    after: str
+    more: bool
+    in_pass: bool
+
+    // The bucket at hand
+    name: str
+    id: u64
+    rules: Vec<Rule>
+    /// Marks of a bucket that is being moved here must stay, or the old server's object would come back.
+    moving: bool
+    kind: base.ListKind
+    from: Vec<u8>
+    from_id: str
+    last_page: bool
+    at: Option<Key>
+    todo: Vec<base.Change>
+    open: Set<u64>
+    /// Totals since the start.
+    pub expired: u64
+    pub passes: u64
+}
+
+pub fn Lifecycle.new(me: base.Addr) -> Lifecycle {
+    Lifecycle { me, day_ms: DAY_MS, page: PAGE, flaw: .None, stage: .Rest, due: 0, began: 0, asked: 0, since: 0, last_id: 0, clock: 0, names: [], after: "", more: true, in_pass: false,
+        name: "", id: 0, rules: [], moving: false, kind: .Versions, from: [], from_id: "", last_page: false, at: .None, todo: [], open: Set.new(), expired: 0, passes: 0 }
+}
+
+priv fn ask(mut a: Lifecycle, now: base.Now, r: base.MetaReq, mut out: base.Out) {
+    a.last_id += 1
+    a.asked = a.last_id
+    a.since = now.mono
+    out.send(base.at(a.me.node, .Meta), a.asked, .Background, .MetaReq { r: r.clone() })
+}
+
+/// Every page begins here.
+priv fn ask_clock(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
+    a.last_id += 1
+    a.asked = a.last_id
+    a.since = now.mono
+    a.stage = .Clock
+    out.send(base.at(a.me.node, .Log), a.asked, .Background, .LogReq { r: .Confirm })
+}
+
+priv fn rest(mut a: Lifecycle, now: base.Now, pause: u64) {
+    a.stage = .Rest
+    a.asked = 0
+    a.open = Set.new()
+    a.due = now.mono + pause
+}
+
+/// Another machine leads. If this one does later, it starts anew.
+priv fn give_up(mut a: Lifecycle, now: base.Now) {
+    a.in_pass = false
+    rest(mut a, now, PAUSE)
+}
+
+priv fn start_pass(mut a: Lifecycle, now: base.Now) {
+    a.in_pass = true
+    a.began = now.mono
+    a.names = []
+    a.after = ""
+    a.more = true
+    a.name = ""
+}
+
+/// A pass may take a tenth of the time at most, and starts at least once a day.
+priv fn end_pass(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
+    a.in_pass = false
+    a.passes += 1
+    let day = a.day_ms * 1000
+    rest(mut a, now, std.num.clamp(9 * (now.mono - a.began), day / 24, day))
+    out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: [("lifecycle_expired", a.expired), ("lifecycle_passes", a.passes)] })
+}
+
+priv fn next_bucket(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
+    a.name = ""
+    a.rules = []
+    if !a.names.is_empty() {
+        a.name = a.names[0].clone()
+        a.names.drop_front(1)
+        a.id = 0
+        start_list(mut a, .Versions)
+        ask_clock(mut a, now, mut out)
+    } else if a.more {
+        a.stage = .Buckets
+        ask(mut a, now, .ListBuckets { after: a.after.clone(), max: a.page }, mut out)
+    } else { end_pass(mut a, now, mut out) }
+}
+
+priv fn start_list(mut a: Lifecycle, kind: base.ListKind) {
+    a.kind = kind
+    a.from = []
+    a.from_id = ""
+    a.last_page = false
+    a.at = .None
+}
+
+priv fn has_rules(b: base.Bucket) -> bool { bucket.setting(b, "lifecycle").is_some() }
+
+priv fn on_answer(mut a: Lifecycle, now: base.Now, r: base.MetaRsp, mut out: base.Out) {
+    match r {
+        .Buckets { buckets, more } if a.stage is .Buckets => {
+            for b in buckets {
+                a.after = b.name.clone()
+                if has_rules(b) { a.names.push(b.name.clone()) }
+            }
+            a.more = more && !buckets.is_empty()
+            next_bucket(mut a, now, mut out)
+        }
+        .Bucket { bucket: b } if a.stage is .Rules => {
+            // A new bucket with the old name. The next pass takes it from its beginning.
+            if a.id != 0 && a.id != b.id { next_bucket(mut a, now, mut out); return }
+            if a.id == 0 || a.flaw != .OldRules { a.rules = rules(b) }
+            a.id = b.id
+            a.moving = bucket.setting(b, "migrate").is_some()
+            let aborts = false
+            let deletes = false
+            for x in a.rules {
+                if x.abort_days.is_some() { aborts = true }
+                if x.days.is_some() || x.date_ms.is_some() || x.marks || x.old_days.is_some() { deletes = true }
+            }
+            if (a.kind is .Versions) && !deletes { start_list(mut a, .Uploads) }
+            if (a.kind is .Uploads) && !aborts { next_bucket(mut a, now, mut out); return }
+            a.stage = .List
+            ask(mut a, now, .List { q: base.ListReq { kind: a.kind, bucket: a.name.clone(), prefix: [], delimiter: [], after: a.from.clone(), after_id: a.from_id.clone(), max: a.page }, docs: 0 }, mut out)
+        }
+        .Page { page } if a.stage is .List => {
+            a.from = page.next.clone()
+            a.from_id = page.next_id.clone()
+            a.last_page = !page.more
+            if a.flaw == .PageForgets { a.at = .None }
+            for x in page.rows { if a.kind is .Uploads { judge_upload(mut a, x) } else { judge_row(mut a, x) } }
+            if a.last_page { close_key(mut a) }
+            a.stage = .Delete
+            a.asked = 0
+            deletes(mut a, now, mut out)
+        }
+        .Failed { fault } => match fault {
+            .NotLeader { .. } => give_up(mut a, now),
+            .S3 { code, .. } if code == "NoSuchBucket" => next_bucket(mut a, now, mut out),
+            // The same page again a little later.
+            _ => rest(mut a, now, PAUSE),
+        },
+        _ => {}
+    }
+}
+
+/// Sends what may be sent. With everything answered, goes on to the next page.
+priv fn deletes(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
+    let n: u64 = 0
+    while n < a.todo.len() && a.open.len() < WINDOW {
+        a.last_id += 1
+        let _ = a.open.insert(a.last_id)
+        a.since = now.mono
+        let req = base.ReqId { session: 0, seq: a.last_id, client: (0, 0) }
+        out.send(base.at(a.me.node, .Meta), a.last_id, .Background, .MetaReq { r: .Commit { req, docs: 0, change: a.todo[n].clone() } })
+        n += 1
+    }
+    a.todo.drop_front(n)
+    if !a.open.is_empty() { return }
+    if a.last_page {
+        if a.kind is .Uploads { next_bucket(mut a, now, mut out); return }
+        start_list(mut a, .Uploads)
+    }
+    ask_clock(mut a, now, mut out)
+}
+
+// ---- What is due
+
+/// Holds while the newest version of the key is `top`.
+priv fn still(a: Lifecycle, top: base.Object) -> base.Cond {
+    let c = base.Cond.none()
+    if a.flaw == .Blind { return c }
+    if top.deleted { c.if_none_match = "*" } else {
+        c.if_match = top.etag.clone()
+        c.if_size = .Some(top.size)
+        c.if_modified_ms = .Some(top.modified_ms)
+    }
+    c
+}
+
+priv fn drop(mut a: Lifecycle, key: Vec<u8>, vid: Option<str>, top: base.Object) {
+    a.todo.push(.Delete { bucket: a.name.clone(), key: key.clone(), vid: vid.clone(), cond: still(a, top), bypass: false })
+}
+
+priv fn is_due(a: Lifecycle, from: u64, days: Option<u64>) -> bool { if days is .Some(d) { after(from, d, a.day_ms) <= a.clock } else { false } }
+
+/// Rows come key by key, the newest version first. The versions of one key may be spread over pages.
+priv fn judge_row(mut a: Lifecycle, x: base.ListRow) {
+    let o = x.obj.clone()
+    let same = if a.at is .Some(k) { k.key == x.key } else { false }
+    if x.latest || !same {
+        close_key(mut a)
+        // Without its newest version, nothing can be said about a key. The next pass will see it.
+        if !x.latest && a.flaw != .PageForgets { return }
+        let gone = if expires(a.rules, x.key, o, a.day_ms) is .Some(e) { e.0 <= a.clock } else { false }
+        if gone { drop(mut a, x.key, .None, o) }
+        a.at = .Some(Key { key: x.key.clone(), replaced_ms: o.modified_ms, top: move o, older: 0, alone: true, changed: gone })
+        return
+    }
+    let .Some(k0) = std.mem.replace(mut a.at, .None) else { return }
+    let k = move k0
+    k.alone = false
+    // An imported version may carry a date of its own.
+    let since = std.num.max(k.replaced_ms, o.modified_ms)
+    let gone = false
+    for r in a.rules { if k.older >= r.keep && is_due(a, since, r.old_days) && r.covers(x.key, o) { gone = true } }
+    // The leader would refuse a locked one, but every refusal is an entry in the log.
+    let locked = o.lock.hold || (!(o.lock.mode is .None) && o.lock.until_ms > a.clock)
+    if gone && !locked && !k.changed { drop(mut a, x.key, .Some(o.vid.clone()), k.top) }
+    if !o.deleted { k.older += 1 }
+    k.replaced_ms = o.modified_ms
+    a.at = .Some(move k)
+}
+
+/// All versions of the key were seen. A delete mark that hides nothing can go.
+priv fn close_key(mut a: Lifecycle) {
+    let .Some(k0) = std.mem.replace(mut a.at, .None) else { return }
+    let k = move k0
+    if !k.top.deleted || !k.alone || a.moving { return }
+    for r in a.rules {
+        if !r.covers(k.key, k.top) { continue }
+        let old = is_due(a, k.top.modified_ms, r.days) || (if r.date_ms is .Some(t) { t <= a.clock } else { false })
+        if r.marks || old { drop(mut a, k.key, .Some(k.top.vid.clone()), k.top); return }
+    }
+}
+
+priv fn judge_upload(mut a: Lifecycle, x: base.ListRow) {
+    for r in a.rules {
+        if r.picky() || !std.bytes.starts_with(x.key, r.prefix) || !is_due(a, x.obj.modified_ms, r.abort_days) { continue }
+        a.todo.push(.Abort { bucket: a.name.clone(), key: x.key.clone(), upload: x.id.clone() })
+        return
+    }
+}
+
+impl base.Actor for Lifecycle {
+    fn on_mail(mut a: Lifecycle, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        match m.msg {
+            .LogEv { e } => {
+                if m.id != a.asked || !(a.stage is .Clock) { return }
+                match e {
+                    .ReadOk { clock } => {
+                        a.clock = if a.flaw == .OwnClock { now.wall } else { clock }
+                        a.stage = .Rules
+                        ask(mut a, now, .GetBucket { name: a.name.clone() }, mut out)
+                    }
+                    .ReadFailed { .. } => give_up(mut a, now),
+                    _ => {}
+                }
+            }
+            .MetaRsp { r } => {
+                if a.open.remove(m.id) {
+                    if r is .Done { .. } { a.expired += 1 }
+                    deletes(mut a, now, mut out)
+                } else if m.id == a.asked && a.asked != 0 { on_answer(mut a, now, r, mut out) }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_time(mut a: Lifecycle, now: base.Now, mut out: base.Out) {
+        if !(a.stage is .Rest) {
+            // Should not happen. The page is read again, so nothing is skipped.
+            if now.mono - a.since > SILENT { a.todo = []; give_up(mut a, now) }
+            return
+        }
+        if now.mono < a.due { return }
+        if !a.in_pass { start_pass(mut a, now) }
+        if a.name.is_empty() { next_bucket(mut a, now, mut out) } else { ask_clock(mut a, now, mut out) }
+    }
+}

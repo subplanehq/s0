@@ -119,7 +119,7 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
     if live.is_empty() && dead.is_empty() && i == x.entries.len() {
         // The list missed a shard that is still in use.
         if w.segs[g].live != 0 { w.segs[g].state = .Bad; return true }
-        put_at(log, g * w.site.segment, put_seg(SegHead { no, free: true, moved: false }, w.site.key))?
+        put_at(log, g * w.site.segment, put_seg(SegHead { no, free: true, moved: false }, w.site.mark(g)))?
         sync_log(mut w, log)?
         w.live -= w.segs[g].live
         w.segs[g] = Seg { no: 0, state: .Free, live: 0, all: 0, dead: 0 }
@@ -139,11 +139,15 @@ priv fn step(mut w: Writer, v: Shared<Mutex<View>>, log: std.os.Fd) -> bool need
         let b = read_some(log, (first + from) * UNIT, (last.at.to_u64() + last.units.to_u64() - from) * UNIT)
         for e in live {
             let r = b.view_of()[(e.at.to_u64() - from) * UNIT..(e.at.to_u64() - from + e.units.to_u64()) * UNIT]
-            if get_rec(r, no, e.at, w.site.key) is .Some(old) {
-                if rec_data(r, if old.kind is .Small { old } else { Rec { len: 0, ..old } }) is .Some(data) {
-                    spots.push(append(mut w, 1, v, log, e.id, old, rec_head(r, old), data)?)
-                    continue
-                }
+            if get_rec(r, no, e.at, w.site.mark(g)) is .Some(old) {
+                spots.push(append(mut w, 1, v, log, e.id, old, rec_head(r, old), rec_body(r, old))?)
+                continue
+            }
+            // One wrong read must not cost a shard that is still whole.
+            let again = read_some(log, (first + e.at.to_u64()) * UNIT, e.units.to_u64() * UNIT)
+            if get_rec(again.view_of(), no, e.at, w.site.mark(g)) is .Some(old) {
+                spots.push(append(mut w, 1, v, log, e.id, old, rec_head(again.view_of(), old), rec_body(again.view_of(), old))?)
+                continue
             }
             // Remember that something was here, and which blocks it had.
             lost.push(e.id)

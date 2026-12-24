@@ -165,6 +165,15 @@ priv fn known_header(op: base.S3Op, name: str) -> bool {
     listed(known_headers(op), n)
 }
 
+/// A read can't lose anything, so like S3 it goes on with a header that nobody knows. The exceptions are names that sound as if
+/// they decide what is read, by whom, or how it is checked.
+priv fn harmless(op: base.S3Op, name: str) -> bool {
+    if !(op is .ListBuckets | .HeadBucket | .GetBucketLocation | .GetBucketSetting | .ListObjects | .ListObjectsV2 | .ListObjectVersions | .ListMultipartUploads
+        | .ListParts | .GetObject | .HeadObject | .GetObjectAttributes | .GetObjectTagging | .GetObjectRetention | .GetObjectLegalHold) { return false }
+    for word in ["if-", "match", "checksum", "encryption", "expected", "source", "range", "version", "part", "owner", "acl", "grant"] { if name.contains(word) { return false } }
+    true
+}
+
 /// Headers outside `x-amz-` that would change what a write means, and that s0 doesn't do.
 priv fn unsafe_header(op: base.S3Op, name: str) -> bool {
     match name {
@@ -184,7 +193,7 @@ priv fn check_headers(op: base.S3Op, h: base.Head) -> Option<base.Fault> {
         // `Head.header` sees only the first, so a second condition would be ignored.
         if name.starts_with("if-") { for j in 0..i { if h.headers[j].0 == name { return .Some(refuse("InvalidRequest", "The header $name came twice.")) } } }
         if !name.starts_with("x-amz-") { continue }
-        if !known_header(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
+        if !known_header(op, name) && !harmless(op, name) { return .Some(refuse("NotImplemented", "The header $name isn't supported here.")) }
         for j in 0..i { if h.headers[j].0 == name { return .Some(refuse("InvalidRequest", "The header $name came twice.")) } }
         if name == "x-amz-storage-class" && h.headers[i].1 != "STANDARD" { return .Some(refuse("InvalidStorageClass", "The only storage class is STANDARD.")) }
     }

@@ -1,5 +1,184 @@
-/// Frees blobs nobody needs: fence, then check, then delete. An `Actor` for `Role.Gc`.
+/// Frees blobs that nothing needs. An `Actor` for `Role.Gc`. The rules, and why they are safe, are in README.md.
+///
+/// Every machine has one, and only the leader's does anything: the others hear `NotLeader` from `Meta` and wait.
+///
+/// This file: the actor, and garbage, which `Meta` knows of. `sweep.blood`: orphans, which only the disks know of.
 namespace gc
 
-/// Nothing here yet. Remove this once the part has its first real definition.
-pub const PENDING: bool = true
+/// Microseconds until it asks again after a refusal, and when there was nothing to do.
+const PAUSE: u64 = 1_000_000
+const QUIET: u64 = 10_000_000
+/// After this long an answer isn't waited for. Longer than `Blob` takes to give up on a disk.
+const SILENT: u64 = 30_000_000
+/// Blobs in one question for garbage, at first and at most, in one order to free, and such orders at the same time.
+const FEW: u32 = 1024
+const MANY: u32 = 65536
+const BATCH: u64 = 256
+const WINDOW: u64 = 4
+
+/// Planted mistakes, for tests only. Each switches one rule off.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    None
+    /// Looks for references without refusing the session first.
+    NoFence
+    /// Sweeps what was fenced in the same round.
+    SweepAtOnce
+    /// Treats unfinished work of the present leader as garbage.
+    AnyTerm
+    /// Calls a round complete although a disk said nothing.
+    SkipSilent
+    /// Tells `Meta` that blobs are gone although a disk still has them.
+    ForgetEarly
+}
+
+/// What an open question is for.
+priv enum Ask {
+    Garbage
+    /// An order to free garbage, and the confirmation that it is gone.
+    Free { ids: Vec<base.BlobId> }
+    Freed
+    Sweep
+}
+
+pub struct Gc {
+    pub me: base.Addr
+    pub flaw: Flaw
+    pub state: base.Cluster
+    last_id: u64
+    asks: Map<u64, (Ask, u64)>
+
+    // Garbage
+    due: u64
+    busy: bool
+    want: u32
+    /// The last list was as long as it could be.
+    full: bool
+    todo: Vec<(u32, Vec<base.BlobRef>)>
+    moved: bool
+
+    sweep: Sweep
+    stats_due: u64
+    pub freed: u64
+    pub orphans: u64
+}
+
+pub fn Gc.new(me: base.Addr) -> Gc {
+    Gc { me, flaw: .None, state: base.Cluster.empty(), last_id: 0, asks: Map.new(), due: 0, busy: false, want: FEW, full: false, todo: [], moved: false,
+        sweep: Sweep.new(), stats_due: 0, freed: 0, orphans: 0 }
+}
+
+/// Nothing is freed while metadata is being restored: the restore may still need it.
+priv fn held_back(a: Gc) -> bool {
+    for j in a.state.jobs { if j.kind == "restore" { return true } }
+    false
+}
+
+priv fn ask(mut a: Gc, now: base.Now, to: base.Addr, move what: Ask, move msg: base.Msg, mut out: base.Out) -> u64 {
+    a.last_id += 1
+    a.asks.insert(a.last_id, (move what, now.mono))
+    out.send(to, a.last_id, .Background, move msg)
+    a.last_id
+}
+priv fn meta_at(a: Gc) -> base.Addr { base.at(a.me.node, .Meta) }
+priv fn blob_at(a: Gc) -> base.Addr { base.at(a.me.node, .Blob) }
+
+// ---- Garbage: replaced and deleted, and no kept checkpoint names it
+
+priv fn ask_garbage(mut a: Gc, now: base.Now, mut out: base.Out) {
+    a.busy = true
+    a.moved = false
+    let max = a.want
+    let to = meta_at(a)
+    let _ = ask(mut a, now, to, .Garbage, .MetaReq { r: .Garbage { max } }, mut out)
+}
+
+priv fn on_garbage(mut a: Gc, now: base.Now, blobs: Vec<base.BlobRef>, mut out: base.Out) {
+    a.full = blobs.len() >= a.want.to_u64()
+    // By group, so that a group with a machine down doesn't hold up the others.
+    let by: Map<u32, Vec<base.BlobRef>> = Map.new()
+    for b in blobs { by.push_entry(b.group, b) }
+    a.todo = []
+    for g in by.keys() {
+        let all = by.lookup(g) ?? []
+        let i: u64 = 0
+        while i < all.len() {
+            a.todo.push((g, all.slice(i, std.num.min(i + BATCH, all.len()))))
+            i += BATCH
+        }
+    }
+    free_more(mut a, now, mut out)
+}
+
+priv fn free_more(mut a: Gc, now: base.Now, mut out: base.Out) {
+    let open: u64 = 0
+    a.asks.for_each { _, x => if x.0 is .Free { .. } | .Freed { open += 1 } }
+    let n: u64 = 0
+    while n < a.todo.len() && open < WINDOW {
+        let blobs = a.todo[n].1.clone()
+        let ids: Vec<base.BlobId> = []
+        for b in blobs { ids.push(b.id) }
+        let to = blob_at(a)
+        let _ = ask(mut a, now, to, .Free { ids: move ids }, .BlobReq { r: .Free { blobs: move blobs } }, mut out)
+        n += 1
+        open += 1
+    }
+    a.todo.drop_front(n)
+    if open > 0 { return }
+    a.busy = false
+    if a.moved { a.want = FEW; a.due = now.mono; return }
+    // All of it belongs to machines that are down. Look further next time.
+    if a.full { a.want = std.num.min(a.want * 2, MANY) }
+    a.due = now.mono + QUIET
+}
+
+priv fn rest(mut a: Gc, now: base.Now) {
+    a.busy = false
+    a.todo = []
+    a.due = now.mono + PAUSE
+}
+
+priv fn on_answer(mut a: Gc, now: base.Now, what: Ask, m: base.Mail, mut out: base.Out) {
+    match what {
+        .Sweep => on_sweep(mut a, now, m, mut out),
+        .Garbage => {
+            if m.msg is .MetaRsp { r } && r is .Garbage { blobs } && !held_back(a) { on_garbage(mut a, now, blobs, mut out) } else { rest(mut a, now) }
+        }
+        .Free { ids } => {
+            let gone = if m.msg is .BlobRsp { r } { r is .Freed } else { false }
+            // If a disk said nothing, a shard may still be there. `Meta` keeps the blob on its list, and it is tried again.
+            if gone || a.flaw == .ForgetEarly {
+                a.freed += ids.len()
+                a.moved = true
+                let to = meta_at(a)
+                let _ = ask(mut a, now, to, .Freed, .MetaReq { r: .Freed { blobs: ids.clone() } }, mut out)
+            }
+            free_more(mut a, now, mut out)
+        }
+        .Freed => free_more(mut a, now, mut out),
+    }
+}
+
+impl base.Actor for Gc {
+    fn on_mail(mut a: Gc, now: base.Now, move m: base.Mail, mut out: base.Out) {
+        if m.msg is .State { s } { if s.ver >= a.state.ver { a.state = s.clone() }; return }
+        let .Some(x) = a.asks.remove(m.id) else { return }
+        on_answer(mut a, now, x.0, m, mut out)
+    }
+
+    fn on_time(mut a: Gc, now: base.Now, mut out: base.Out) {
+        let late: Vec<u64> = []
+        a.asks.for_each { id, x => if now.mono - x.1 > (if (x.0 is .Sweep) && (a.sweep.stage is .Walk) { a.sweep.patience } else { SILENT }) { late.push(id) } }
+        for id in late {
+            let .Some(x) = a.asks.remove(id) else { continue }
+            if x.0 is .Sweep { on_silence(mut a, now, id, mut out) } else if x.0 is .Garbage { rest(mut a, now) } else { free_more(mut a, now, mut out) }
+        }
+        if !a.busy && now.mono >= a.due && !held_back(a) { ask_garbage(mut a, now, mut out) }
+        sweep_time(mut a, now, mut out)
+        if now.mono >= a.stats_due {
+            a.stats_due = now.mono + QUIET
+            let stats: Vec<(str, u64)> = [("gc_freed", a.freed), ("gc_orphans", a.orphans), ("gc_rounds", a.sweep.rounds)]
+            out.send(base.at(a.me.node, .Observe), 0, .Background, .Stats { stats: move stats })
+        }
+    }
+}

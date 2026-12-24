@@ -372,14 +372,16 @@ pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp 
     match r {
         .Commit { req, docs, change } => {
             if m.fenced.contains(req.session) { return .Failed { fault: .Fenced } }
+            // s0's own work, session 0, may ask again and again. It isn't remembered.
             for s in m.seen {
+                if req.session == 0 { break }
                 let same = if req.client == (0, 0) { s.0 == req } else { s.0.client == req.client }
                 if same { return s.1.clone() }
             }
             if docs != 0 && docs < m.docs_ver { return .Failed { fault: .StaleDocs { ver: m.docs_ver } } }
             m.pos += 1
             let a = commit(mut m, change, now.wall) ?? no("InternalError")
-            m.seen.push((req, a.clone()))
+            if req.session != 0 { m.seen.push((req, a.clone())) }
             a
         }
         .Lookup { bucket, key, vid, docs } => {
@@ -430,6 +432,8 @@ pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp 
         .Named { blobs } => {
             let have = needed(m)
             let keep: Vec<base.BlobId> = []
+            // Garbage goes by its own way.
+            for g in m.garbage { let _ = have.insert(g.id) }
             for b in blobs { if have.contains(b.0) { keep.push(b.0) } }
             .Named { keep: move keep }
         }

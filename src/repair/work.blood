@@ -14,7 +14,9 @@ priv const PACE: u64 = 780_000_000
 priv struct Order { who: base.Addr, id: u64, class: base.Class, blob: base.BlobRef, shard: u8, disk: u32, from: Option<u32> }
 
 @derive(Copy, Eq)
-priv enum What { Head { src: u64 }, Read { src: u64, off: u64 }, Check, Clear, Reset, Write { upto: u64 }, Seal }
+priv enum What { Head { src: u64 }, Read { src: u64, off: u64 }, Check, Clear, Reset, Write { upto: u64 }, Seal,
+    /// The leader's: a new map, a page of what the disk holds, and old copies to free.
+    Map, List, Toss { n: u64 } }
 
 /// A question to a disk. It is repeated under the same number.
 priv struct Ask { job: u64, disk: u32, what: What, class: base.Class, req: base.DiskReq, first: u64, sent: u64 }
@@ -152,7 +154,7 @@ priv fn start(mut a: Repair, move o: Order, now: base.Now, mut out: base.Out) {
 
 /// Adds a place, unless it is known, out of reach, or the place where the shard goes.
 priv fn add(a: Repair, mut srcs: Vec<Source>, shard: u8, disk: u32, target: u32) {
-    if disk == target || !usable(a, disk) { return }
+    if disk == target || !readable(a, disk) { return }
     for s in srcs { if s.shard == shard && s.disk == disk { return } }
     srcs.push(Source { shard, disk, health: .New, head: .None, mine: false })
 }
@@ -214,6 +216,8 @@ priv fn on_disk(mut a: Repair, id: u64, disk: u32, move r: base.DiskRsp, now: ba
 /// Gives a job an answer, or the news that none will come.
 priv fn tell(mut a: Repair, id: u64, move k: Ask, r: Option<base.DiskRsp>, now: base.Now, mut out: base.Out) {
     let t = k.job
+    if r is .None { a.suspect.insert(k.disk, now.mono + 30_000_000) } else { let _ = a.suspect.remove(k.disk) }
+    if t == 0 { lead_heard(mut a, k, r, now, mut out); return }
     let .Some(j) = a.jobs.remove(t) else { return }
     let why = heard(mut j, id, k, r)
     if why != "" { finish(mut a, t, move j, why, mut out); begin(mut a, now, mut out); return }
@@ -275,6 +279,7 @@ priv fn heard(mut j: Job, id: u64, k: Ask, r: Option<base.DiskRsp>) -> str {
             _ => refused(r),
         },
         .Seal => if r is .Some(.Stored) { j.phase = .Over; "" } else { refused(r) },
+        .Map | .List | .Toss { .. } => "",
     }
 }
 priv fn refused(r: Option<base.DiskRsp>) -> str {
@@ -323,7 +328,7 @@ priv fn wanted(a: Repair, j: Job) -> bool {
 priv fn step(mut a: Repair, mut j: Job, t: u64, now: base.Now, mut out: base.Out) -> str {
     if j.phase is .Heads {
         let (open, good): (u64, u64) = (0, 0)
-        for s in j.srcs { if s.health is .New { open += 1 }; if s.health is .Good { good += 1 } }
+        for s in j.srcs { if (s.health is .New) && !suspected(a, s.disk, now) { open += 1 }; if s.health is .Good { good += 1 } }
         if j.here is .Unknown { return "" }
         // A disk that says nothing holds up a scrub, but a build only for a moment.
         if open > 0 && (j.shard == SCRUB || good < j.blob.code.data() || now.mono - j.since < LATE) { return "" }
