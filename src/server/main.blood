@@ -1,6 +1,7 @@
 namespace server
 
-pub const RELEASE: str = "0.1.0"
+/// A release that raises `control.LEVEL` gets a new number too: all machines on one release turn the new formats on.
+pub const RELEASE: str = "0.2.0"
 
 priv const LOST: str = "s0: this machine's Raft log is gone. It doesn't vote and serves no clients, but its disks still do.\ns0: if most other voters still work, it gets a new vote by itself. If they have lost theirs too: s0 restore --dry-run looks at what is there, and s0 restore brings it back"
 
@@ -159,8 +160,9 @@ priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, 
     let gone: Vec<u32> = []
     for d in saved.state.disks { if d.node == node && s.lost.contains(d.path) && !(d.state is .Out) { gone.push(d.id) } }
     let lost: Option<base.Voter> = .None
+    let level = if saved.state.id.is_empty() { control.LEVEL } else { saved.state.level }
     if vote is .Some(v) {
-        if v.blank { become_voter(s.data, v)? } else if v.lost { lose_log(s.data, v)?; lost = .Some(v.voter) } else { own_log(s.data, v)? }
+        if v.blank { become_voter(s.data, v, level)? } else if v.lost { lose_log(s.data, v)?; lost = .Some(v.voter) } else { own_log(s.data, v)? }
     }
     let shut = lost.is_some() || saved.sealed()
     let root = root_docs(ring, s.lost_keys)?
@@ -189,7 +191,7 @@ priv fn one_life(s: Settings, ring: crypt.Ring, signals: std.sys.SignalWatcher, 
     let m = meta.Meta.new(base.at(node, .Meta), seed_of_life()?)
     let cluster: Option<(base.Cluster, Links)> = .Some((saved.state.clone(), Links { seed: seed.clone(), secret: if s.bootstrap.is_empty() { [] } else { list_secret(std.sys.Env.var("S0_BOOTSTRAP_SECRET"))? }, root: if shut { .Some(root.docs.clone()) } else { .None } }))
     // Both read all they have, so side by side.
-    let (drives, opened) = all { open_drives(s, disks)?, open_voter(s, vote)? }
+    let (drives, opened) = all { open_drives(s, disks)?, open_voter(s, vote, level)? }
     make_ready(s.data)?
     provide { disk.Drives.Live(move drives) } {
         if vote is .Some(v) && move opened is .Some((w, found)) {
@@ -280,12 +282,12 @@ priv fn room_for(s: Settings, dir: str) -> (u64, bool) needs { std.sys.Fs, disk.
     ((room + free) / 100 * 98 / sharing, sharing > 1)
 }
 
-priv fn open_log(log: str, note: str) -> (wal.Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
-    try { wal.open(std.path.join(log, "log"), std.path.join(note, "note"))? } catch { std.sys.IoError { kind: .Invalid, path } => fail BadSetting { why: path.clone() }, _ => ? }
+priv fn open_log(log: str, note: str, level: u32) -> (wal.Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    try { wal.open(std.path.join(log, "log"), std.path.join(note, "note"), level)? } catch { std.sys.IoError { kind: .Invalid, path } => fail BadSetting { why: path.clone() }, _ => ? }
 }
 
-priv fn open_voter(s: Settings, vote: Option<Vote>) -> Option<(wal.Wal, base.Found)> needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
-    if vote is .Some(v) { .Some(open_log(s.data[v.log], s.data[v.note])?) } else { .None }
+priv fn open_voter(s: Settings, vote: Option<Vote>, level: u32) -> Option<(wal.Wal, base.Found)> needs { std.sys.Fs } fails { std.sys.IoError, BadSetting } {
+    if vote is .Some(v) { .Some(open_log(s.data[v.log], s.data[v.note], level)?) } else { .None }
 }
 
 priv fn open_drives(s: Settings, disks: Vec<u32>) -> Vec<disk.Disk> needs { std.sys.Fs, std.sys.Random, disk.Volume } fails { BadSetting, std.sys.IoError } {
@@ -342,6 +344,7 @@ fn run_all(s: Settings, own: str, seats: Seats, move store: Store, cluster: Opti
             for i in 0..seats.disks.len() {
                 let _ = jobs.try_send(.Worker { seat: seats.writer(i), poll: open_poll(mut wakers)?, work: .Write { disk: seats.disks[i] } })
                 for j in 0..READERS { let _ = jobs.try_send(.Worker { seat: seats.reader(i, j), poll: open_poll(mut wakers)?, work: .Read { disk: seats.disks[i] } }) }
+                for j in 0..LOADERS { let _ = jobs.try_send(.Worker { seat: seats.loader(i, j), poll: open_poll(mut wakers)?, work: .Load { disk: seats.disks[i] } }) }
             }
         }
         if cluster is .Some(x) && seats.links() is .Some(seat) {
@@ -375,7 +378,6 @@ priv fn take_seat(jobs: std.sync.Channel<Seat>, p: Post, addr: std.sys.SocketAdd
     match move s {
         .Gate { seat, poll, w, c } => {
             try { run_gateway(p, seat, mut poll, mut w, mut c, addr)? } catch { e => { std.sys.Stdio.eprintln("s0: gateway thread $seat broke: $e"); p.fail_all() } }
-            p.gate_closed()
         }
         .Memory { seat, poll, c } => {
             try { run_store(p, seat, mut poll, mut c, [])? } catch { e => { std.sys.Stdio.eprintln("s0: the store thread broke: $e"); p.fail_all() } }

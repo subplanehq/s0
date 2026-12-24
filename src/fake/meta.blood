@@ -363,14 +363,17 @@ priv fn needed(m: Meta) -> Set<base.BlobId> {
 
 pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp {
     match r {
-        .Commit { req, docs, change, term } => {
+        .CommitIn { req, docs, change, term } => {
+            if term != m.term && !m.seen.any({ s => same_ask(s.0, req) }) { return .Failed { fault: .StaleTerm } }
+            m.answer(now, .Commit { req, docs, change: change.clone() })
+        }
+        .QuickBucket { name } => if bucket_at(m, name) is .Some(i) { .BucketIn { bucket: m.buckets[i].clone(), term: m.term } } else { no("NoSuchBucket") },
+        .Commit { req, docs, change } => {
             if m.fenced.contains(req.session) { return .Failed { fault: .Fenced } }
             for s in m.seen {
                 if req.session == 0 { break }
-                let same = if req.client == (0, 0) { s.0 == req } else { s.0.client == req.client }
-                if same { return s.1.clone() }
+                if same_ask(s.0, req) { return s.1.clone() }
             }
-            if term != 0 && term != m.term { return .Failed { fault: .StaleTerm } }
             if docs != 0 && docs < m.docs_ver { return .Failed { fault: .StaleDocs { ver: m.docs_ver } } }
             m.pos += 1
             let a = commit(mut m, change, now.wall) ?? no("InternalError")
@@ -389,7 +392,7 @@ pub fn Meta.answer(mut m: Meta, now: base.Now, r: base.MetaReq) -> base.MetaRsp 
             if docs != 0 && docs < m.docs_ver { return .Failed { fault: .StaleDocs { ver: m.docs_ver } } }
             list(m, q)
         }
-        .GetBucket { name, quick } => { if bucket_at(m, name) is .Some(i) { .Bucket { bucket: m.buckets[i].clone(), term: if quick { m.term } else { 0 } } } else { no("NoSuchBucket") } }
+        .GetBucket { name } => if bucket_at(m, name) is .Some(i) { .Bucket { bucket: m.buckets[i].clone() } } else { no("NoSuchBucket") },
         .ListBuckets { after, max } => {
             let out: Vec<base.Bucket> = []
             let more = false
@@ -454,3 +457,5 @@ impl base.Actor for Meta {
     }
     fn on_time(mut a: Meta, now: base.Now, mut out: base.Out) { let _ = (a.pos, now.mono, out.me.node) }
 }
+
+priv fn same_ask(old: base.ReqId, new: base.ReqId) -> bool { if new.client == (0, 0) { old == new } else { old.client == new.client } }

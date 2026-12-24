@@ -107,9 +107,9 @@ priv fn read_note(path: str) -> Option<Slip> needs { std.sys.Fs } fails { std.sy
     try { get_slip(bytes)? } catch { Newer {} => fail newer(path) }
 }
 
-priv fn read_log(log_dir: str, want: Place, piece: u64) -> (Replay, Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_log(log_dir: str, want: Place, ver: u8, piece: u64) -> (Replay, Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let nos = list(log_dir, "log-")?
-    let r = Replay.new(want)
+    let r = Replay.new(want, ver)
     // A last segment without a whole head was being made when the power went.
     let i: u64 = 0
     let top: Option<Top> = .None
@@ -133,14 +133,14 @@ priv fn read_log(log_dir: str, want: Place, piece: u64) -> (Replay, Vec<u64>) ne
 }
 
 /// `log_dir` and `note_dir` belong on different disks: on one disk, a lie can't be noticed. No other process may use them.
-/// The `path` of a failure is always in one of them, so the caller knows which disk failed.
-pub fn open(log_dir: str, note_dir: str) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
-    open_sized(log_dir, note_dir, SEGMENT)?
+/// `level` is that of the cluster. The `path` of a failure is always in one of them, so the caller knows which disk failed.
+pub fn open(log_dir: str, note_dir: str, level: u32) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+    open_sized(log_dir, note_dir, SEGMENT, level)?
 }
 
-pub fn open_sized(log_dir: str, note_dir: str, segment: u64) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn open_sized(log_dir: str, note_dir: str, segment: u64, level: u32) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
     let in_note = false
-    try { start(log_dir, note_dir, segment, mut in_note)? } catch {
+    try { start(log_dir, note_dir, segment, if level < 2 { 1 } else { 2 }, mut in_note)? } catch {
         std.sys.IoError { kind, path } => {
             let dir = if in_note { note_dir } else { log_dir }
             // An open file knows no path, and a new folder's name is synced in the folder above.
@@ -149,7 +149,7 @@ pub fn open_sized(log_dir: str, note_dir: str, segment: u64) -> (Wal, base.Found
     }
 }
 
-priv fn start(log_dir: str, note_dir: str, segment: u64, mut in_note: bool) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn start(log_dir: str, note_dir: str, segment: u64, ver: u8, mut in_note: bool) -> (Wal, base.Found) needs { std.sys.Fs } fails { std.sys.IoError } {
     make_dir(log_dir)?
     in_note = true
     make_dir(note_dir)?
@@ -157,7 +157,7 @@ priv fn start(log_dir: str, note_dir: str, segment: u64, mut in_note: bool) -> (
     let had_note = std.sys.Fs.exists(note_path)?
     let slip: Option<Slip> = if had_note { read_note(note_path)? } else { .None }
     in_note = false
-    let (r, nos) = read_log(log_dir, if slip is .Some(s) { s.synced } else { Place { seg: 0, bytes: 0, mark: 0 } }, segment / 64)?
+    let (r, nos) = read_log(log_dir, if slip is .Some(s) { s.synced } else { Place { seg: 0, bytes: 0, mark: 0 } }, ver, segment / 64)?
     let at = r.at
     let room: u64 = 0
     let segs = r.segs.clone()
@@ -180,8 +180,8 @@ priv fn start(log_dir: str, note_dir: str, segment: u64, mut in_note: bool) -> (
         for e in f.entries { if e.pos.index > from { tail.push(e.clone()) } }
         let out: buf<u8> = std.buf.new<u8>()
         let no = o.before.seg + 1
-        let mark = put_head(mut out, Head { before: o.before, no, hard: f.hard, start, prev: end })
-        mark = put_rec(mut out, mark, f.hard, if whole { .None } else { .Some(from) }, .Some(start), whole, tail)
+        let mark = put_head(mut out, Head { before: o.before, no, hard: f.hard, start, prev: end }, ver)
+        mark = put_rec(mut out, ver, mark, f.hard, if whole { .None } else { .Some(from) }, .Some(start), whole, tail)
         put(log_dir, seg_path(log_dir, no), true, 0, out.view_of())?
         segs = segs.filter { x => x.no < no }
         segs.push(Seg { no, prev: end.index })
@@ -197,16 +197,16 @@ priv fn start(log_dir: str, note_dir: str, segment: u64, mut in_note: bool) -> (
     }
     // Written again even if nothing changed: the last sync may have failed, and then it is in memory only.
     old = Slip { seq: old.seq + 1, note: base.Note { hard: f.hard, last: f.noted, doubt: f.doubt }, synced: at, start }
-    put_note(note_dir, old)?
+    put_note(note_dir, old, ver)?
     in_note = false
     let keep: Vec<u64> = []
     for s in segs { keep.push(s.no) }
     for no in nos { if !keep.contains(no) { std.sys.Fs.remove(seg_path(log_dir, no))? } }
-    (Wal { log_dir: log_dir.clone(), note_dir: note_dir.clone(), segment, broken: .None, in_note: false, blameless: false, room, spares: list(log_dir, "spare-")?, log: Log { hard: f.hard, start, end, terms: move terms, at, segs: move segs, slip: old, room: std.buf.new<u8>() } }, move f)
+    (Wal { log_dir: log_dir.clone(), note_dir: note_dir.clone(), segment, broken: .None, in_note: false, blameless: false, room, spares: list(log_dir, "spare-")?, log: Log { hard: f.hard, start, end, terms: move terms, at, segs: move segs, slip: old, ver, room: std.buf.new<u8>() } }, move f)
 }
 
-priv fn put_note(dir: str, s: Slip) needs { std.sys.Fs } fails { std.sys.IoError } {
-    put(dir, std.path.join(dir, "note"), false, (s.seq % 2) * SLOT, put_slip(s))?
+priv fn put_note(dir: str, s: Slip, ver: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(dir, std.path.join(dir, "note"), false, (s.seq % 2) * SLOT, put_slip(s, ver))?
 }
 
 priv fn faulty(kind: std.sys.IoKind) -> bool {
@@ -238,7 +238,7 @@ pub fn Wal.save(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs { 
 
 priv fn Wal.write(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs { std.sys.Fs } fails { std.sys.IoError, Misuse } {
     let p = w.log.plan(reqs, w.segment)?
-    if p.lower is .Some(s) { w.in_note = true; put_note(w.note_dir, s)?; w.in_note = false }
+    if p.lower is .Some(s) { w.in_note = true; put_note(w.note_dir, s, w.log.ver)?; w.in_note = false }
     if p.bytes.len() > 0 {
         let path = seg_path(w.log_dir, p.file)
         let fresh = p.fresh
@@ -262,7 +262,7 @@ priv fn Wal.write(mut w: Wal, reqs: Vec<base.WalReq>) -> Vec<base.WalRsp> needs 
         put(w.log_dir, path, fresh, p.from, bytes)?
         w.log.room = std.Vec.into_buf(move bytes)
     }
-    if p.slip is .Some(s) { w.in_note = true; put_note(w.note_dir, s)?; w.in_note = false }
+    if p.slip is .Some(s) { w.in_note = true; put_note(w.note_dir, s, w.log.ver)?; w.in_note = false }
     let most = std.num.clamp(p.drop.len(), SPARES_MIN, SPARES_MAX)
     for no in p.drop {
         let path = seg_path(w.log_dir, no)
