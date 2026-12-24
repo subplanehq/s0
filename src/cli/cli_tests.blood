@@ -49,7 +49,7 @@ priv fn try_out(line: str, status: u32, body: str) -> (u8, str, str) needs { bas
 
 test "every command reaches the server under its name, signed, with its arguments" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
-        let all: [(str, str, str); 42] = [
+        let all: [(str, str, str); 40] = [
             ("status", "status", "{}"),
             ("token create", "token.create", "{}"),
             ("token create --count 2", "token.create", "{\"count\":\"2\"}"),
@@ -87,10 +87,8 @@ test "every command reaches the server under its name, signed, with its argument
             ("migrate start --from http://old:9000 --bucket b", "migrate.start", "{\"from\":\"http://old:9000\",\"bucket\":\"b\",\"access-key\":\"old\",\"secret-key\":\"old-secret\"}"),
             ("migrate status", "migrate.status", "{}"),
             ("migrate cutover --yes", "migrate.cutover", "{}"),
-            ("migrate cutover", "migrate.status", "{}"),
-            ("migrate freeze --hidden none --accept yes", "migrate.freeze", "{\"hidden\":\"none\",\"accept\":\"yes\"}"),
-            ("migrate freeze --hidden none --dry-run", "migrate.status", "{}"),
-            ("migrate back --frozen yes", "migrate.back", "{\"frozen\":\"yes\"}"),
+            ("migrate freeze --hidden b/hidden.txt --accept", "migrate.freeze", "{\"hidden\":\"b/hidden.txt\",\"accept\":\"true\"}"),
+            ("migrate back --frozen", "migrate.back", "{\"frozen\":\"true\"}"),
             ("status --server https://S0.example.com:443/", "status", "{}"),
         ]
         let seen: Set<str> = Set.new()
@@ -109,18 +107,12 @@ test "every command reaches the server under its name, signed, with its argument
 
 test "what can't be undone is only tried out until --yes is there" {
     provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Env.Test, Outbound.Server() } {
-        for line in ["disk wipe 3", "machine remove m4 --dead", "target drop hook"] {
+        for line in ["disk wipe 3", "machine remove m4 --dead", "target drop hook", "migrate cutover"] {
             let (e, out, _) = try_out(line, 0, "")?
             assert e == DONE && out.contains("\"dry-run\":\"true\"") && out.contains("--yes")
         }
         let (_, out, _) = try_out("restore", 0, "")?
         assert out.contains("restore.check") && !out.contains("restore.start")
-        // `migrate` doesn't know `dry-run`, so nothing that changes something may reach it.
-        for (line, name) in [("migrate cutover", "migrate.status"), ("migrate back --dry-run", "migrate.status"), ("migrate start --from http://o --plain yes --region r --dry-run", "migrate.check")] {
-            let (_, t, _) = try_out(line, 0, "")?
-            assert t.contains("/$name {") && !t.contains("plain") && t.contains("Nothing has changed")
-        }
-        for s in specs() { assert !s.changes || !s.name.starts_with("migrate.") || !s.trial.is_empty() }
     }
 }
 

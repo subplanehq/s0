@@ -18,9 +18,6 @@ priv struct Spec {
     /// Takes `--dry-run`.
     changes: bool = true
     grave: Grave = .No
-    /// What is sent instead for a trial. If empty, the command itself with `dry-run`. A part that doesn't know
-    /// `dry-run` would carry the command out, so each of its commands needs one here.
-    trial: str = ""
     help: str
 }
 
@@ -44,7 +41,7 @@ priv fn specs() -> Vec<Spec> {
         Spec { words: "upgrade check", name: "upgrade.check", takes: ["release"], changes: false, help: "whether an upgrade to this release can start" },
         Spec { words: "upgrade status", name: "upgrade.status", changes: false, help: "releases, and until when you can go back" },
         Spec { words: "upgrade hold", name: "upgrade.hold", flags: ["off"], help: "keep new formats off. --off lets them go on" },
-        Spec { words: "restore", name: "restore.start", options: ["gone"], flags: ["accept-loss"], grave: .Always, trial: "restore.check", help: "bring the metadata back after its disks are lost. --gone names old machines that are lost for good. --accept-loss goes on if something may be missing" },
+        Spec { words: "restore", name: "restore.start", options: ["gone"], flags: ["accept-loss"], grave: .Always, help: "bring the metadata back after its disks are lost. --gone names old machines that are lost for good. --accept-loss goes on if something may be missing" },
         Spec { words: "job list", name: "job.list", changes: false, help: "what is going on" },
         Spec { words: "job cancel", name: "job.cancel", takes: ["job"], help: "stop a job" },
         Spec { words: "config get", name: "config.get", changes: false, help: "all settings of the cluster" },
@@ -53,11 +50,11 @@ priv fn specs() -> Vec<Spec> {
         Spec { words: "target list", name: "target.list", changes: false, help: "these addresses, what waits for them and what fails" },
         Spec { words: "target drop", name: "target.drop", takes: ["name"], grave: .Always, help: "forget an address. Events that still wait for it are lost" },
         Spec { words: "migrate check", name: "migrate.check", options: ["from", "bucket", "region"], needs: ["from"], changes: false, help: "what can move here from another S3 server" },
-        Spec { words: "migrate start", name: "migrate.start", options: ["from", "bucket", "region", "plain"], needs: ["from"], trial: "migrate.check", help: "copy while clients still use the old server. --plain yes for a server that lists only in the plain S3 way" },
-        Spec { words: "migrate status", name: "migrate.status", changes: false, help: "how far it is, and what to do next" },
-        Spec { words: "migrate freeze", name: "migrate.freeze", options: ["hidden", "accept"], needs: ["hidden"], trial: "migrate.status", help: "all writes to the old server have stopped, so copy the rest. --hidden names keys that MinIO hides, or none. --accept yes goes on without what can't move" },
-        Spec { words: "migrate cutover", name: "migrate.cutover", grave: .Always, trial: "migrate.status", help: "stop using the old server. There is no way back" },
-        Spec { words: "migrate back", name: "migrate.back", options: ["frozen"], trial: "migrate.status", help: "return to the old server. --frozen yes says that all clients of s0 have stopped" },
+        Spec { words: "migrate start", name: "migrate.start", options: ["from", "bucket", "region"], needs: ["from"], flags: ["s3-only"], help: "copy while clients still use the old server. --bucket a,b takes only these. --s3-only for a server that isn't MinIO" },
+        Spec { words: "migrate freeze", name: "migrate.freeze", options: ["hidden"], needs: ["hidden"], flags: ["accept"], help: "nobody writes to the old server any more, so compare until nothing differs. --hidden names the list that hidden.sh made, as BUCKET/KEY, or none. --accept goes on without what can't move" },
+        Spec { words: "migrate status", name: "migrate.status", changes: false, help: "how far it is" },
+        Spec { words: "migrate cutover", name: "migrate.cutover", grave: .Always, help: "stop using the old server. There is no way back" },
+        Spec { words: "migrate back", name: "migrate.back", flags: ["frozen", "accept"], help: "return to the old server. --frozen says that all clients of s0 have stopped. --accept goes back without what the old server refuses" },
     ]
 }
 
@@ -130,18 +127,12 @@ priv fn read_order(args: Vec<str>) -> Order fails { Misuse } {
     let grave = match s.grave { .No => false, .Always => true, .IfDead => o.args.any({ x => x.0 == "dead" }) }
     if grave && !yes && !o.dry { o.held = true; o.dry = true }
     if o.dry {
-        if s.trial.is_empty() { o.args.push(("dry-run", "true")) }
-        else {
-            // The trial takes only what it knows.
-            let known = specs().find({ x => x.name == s.trial })
-            o.name = s.trial.clone()
-            o.args.retain { x => known is .Some(k) && k.options.contains(x.0) }
-        }
+        if o.name == "restore.start" { o.name = "restore.check" } else { o.args.push(("dry-run", "true")) }
     }
     o
 }
 
-priv fn takes_value(name: str) -> bool { name is "server" | "count" | "with" | "limit" | "from" | "bucket" | "gone" | "url" | "kind" | "region" | "plain" | "hidden" | "accept" | "frozen" }
+priv fn takes_value(name: str) -> bool { name is "server" | "count" | "with" | "limit" | "from" | "bucket" | "gone" | "url" | "kind" | "region" | "hidden" }
 
 /// The longest command that `words` begin with, and how many words it has.
 priv fn find_spec(words: Vec<str>) -> (Spec, u64) fails { Misuse } {
@@ -165,7 +156,7 @@ priv fn usage(s: Spec) -> str {
     let u = "s0 ${s.words}"
     for t in s.takes { u.push(" ${std.text.ascii_upper_str(t)}") }
     for o in s.options {
-        let what = match o { "count" => "N", "with" => "NEW-MACHINE", "limit" => "SPEED", "from" => "URL", "gone" => "MACHINE,..", "kind" => "webhook|s3", "hidden" => "BUCKET/KEY,..|none", "plain" | "accept" | "frozen" => "yes", _ => std.text.ascii_upper_str(o).clone() }
+        let what = match o { "count" => "N", "with" => "NEW-MACHINE", "limit" => "SPEED", "from" => "URL", "gone" => "MACHINE,..", "kind" => "webhook|s3", "hidden" => "BUCKET/KEY,..|none", _ => std.text.ascii_upper_str(o).clone() }
         u.push(if s.needs.contains(o) { " --$o $what" } else { " [--$o $what]" })
     }
     for f in s.flags { u.push(" [--$f]") }
