@@ -55,7 +55,7 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
             s.docs.for_each { k, d => if k.0 == space { docs.push(d.clone()) } }
             .Docs { docs: move docs, ver: s.docs_ver }
         }
-        .Events { queue, after, max } => match queue { .Notify => events(s.notify, after, max), .Replicate => events(s.replicate, after, max) },
+        .Events { queue, after, max } => events(s, mut c, queue, after, max, work)?
         .Named { blobs } => {
             let keep: Vec<base.BlobId> = []
             let waits = false
@@ -70,7 +70,7 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
             if waits { fail Wait {} }
             .Named { keep: move keep }
         }
-        .Garbage { max } => .Garbage { blobs: s.garbage(max.to_u64()) },
+        .Garbage { max } => .Garbage { blobs: garbage(s, mut c, max.to_u64())? },
         .Usage { bucket } => {
             let .Some(b) = s.buckets.get_view(bucket) else { return sorry("NoSuchBucket") }
             let u = s.usage.get_cloned(b.id) ?? Usage { bucket: b.id, objects: 0, bytes: 0 }
@@ -81,21 +81,64 @@ pub fn query(s: State, mut c: Cache, q: base.MetaReq, work: u64) -> base.MetaRsp
     }
 }
 
-priv fn events(q: std.VecDeque<base.Event>, after: u64, max: u32) -> base.MetaRsp {
+priv fn events(s: State, mut c: Cache, q: base.Queue, after: u64, max: u32, work: u64) -> base.MetaRsp fails { Wait, Broken } {
+    let acked = match q { .Notify => s.acked.0, .Replicate => s.acked.1 }
+    let from = std.num.max(after, acked)
+    if from == std.u64.MAX { return .Events { events: [] } }
     let out: Vec<base.Event> = []
-    // Numbers only rise, so the place to start can be found by halving.
-    let lo: u64 = 0
-    let hi = q.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let early = if q.get(mid) is .Some(e) { e.seq <= after } else { false }
-        if early { lo = mid + 1 } else { hi = mid }
-    }
-    for i in lo..q.len() {
-        if out.len() >= max.to_u64() { break }
-        if q.get(i) is .Some(e) { out.push(e.to_owned()) }
+    let sc = Scan.new(s, event_at(q, from + 1), past(event_at(q, std.u64.MAX)), work)
+    while out.len() < max.to_u64() {
+        let .Some(r) = sc.next(s, mut c)? else { break }
+        out.push(base.decode<base.Event>(r.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
     }
     .Events { events: move out }
+}
+
+// ---- Blobs whose bytes may go
+
+/// Those that no kept checkpoint can name, oldest first.
+pub fn garbage(s: State, mut c: Cache, max: u64) -> Vec<base.BlobRef> fails { Wait, Broken } {
+    let out: Vec<base.BlobRef> = []
+    if s.kept.is_empty() { return out }
+    let first = s.kept[0]
+    for i in 0..s.spent.len() {
+        let .Some(x) = s.spent.value_view_at(i) else { break }
+        if out.len() >= max { return out }
+        if first.ver >= x.ver { out.push(x.blob) }
+    }
+    // Rows only appear at the end. So what was once found empty stays empty, however many marks are left there.
+    let from: Vec<u8> = if c.gone_from.is_empty() { [GONE] } else { c.gone_from.clone() }
+    let sc = Scan.new(s, from, gone(first.index + 1, base.BlobId { session: 0, seq: 0 }), std.u64.MAX)
+    while out.len() < max {
+        let r = sc.next(s, mut c) catch {
+            Wait { .. } => {
+                if out.is_empty() && !sc.at.is_empty() { c.gone_from = sc.at.clone() }
+                fail Wait {}
+            }
+            _ => ?
+        }
+        let .Some(x) = r else { break }
+        if out.is_empty() { c.gone_from = x.key.clone() }
+        out.push(base.decode<base.BlobRef>(x.val) catch { std.Malformed { .. } => fail Broken { blob: base.BlobId { session: 0, seq: 0 } } })
+    }
+    out
+}
+
+/// Crosses blobs off the lists once their bytes are gone. Those that were never on one are fine too.
+pub fn freed(s: State, mut c: Cache, blobs: Vec<base.BlobId>) -> Vec<Effect> fails { Wait, Broken } {
+    let out: Vec<Effect> = []
+    let listed: Vec<base.BlobId> = []
+    let waits = false
+    for b in blobs {
+        if s.spent.contains(b) { listed.push(b) }
+        let at = get(s, mut c, gone_at(b)) catch { Wait { .. } => { waits = true; continue }, _ => ? }
+        let .Some(x) = at else { continue }
+        if x.len() != 8 { continue }
+        for key in [gone(std.bytes.load_u64_be(x, 0), b), gone_at(b)] { out.push(.Row { key: key.clone(), val: [], dead: true, born: false, old: .Dies }) }
+    }
+    if waits { fail Wait {} }
+    if !listed.is_empty() { out.push(.Freed { blobs: move listed }) }
+    out
 }
 
 // ---- Which blobs are needed
@@ -110,13 +153,16 @@ priv fn names(val: Vec<u8>, kind: u8, blob: base.BlobId) -> bool {
 /// Errs on the side of yes. Rows that newer ones have replaced count too: the flush hasn't counted their
 /// bodies out yet, and then they go through `Garbage`.
 pub fn needed(s: State, mut c: Cache, blob: base.BlobId, owner: Vec<u8>) -> bool fails { Wait, Broken } {
-    if s.dead.contains(blob) || s.spent.contains(blob) { return true }
+    // Listed, so it goes that way.
+    if s.spent.contains(blob) || get(s, mut c, gone_at(blob))?.is_some() { return true }
     if blob.session >= base.LEADER_SESSION {
         if !std.bytes.eq(owner, std.bytes.of_str(OWN_BLOB)) {
             // A piece of the log. It is needed until every kept checkpoint reaches past it.
             let span = base.decode<raft.Span>(owner) catch { std.Malformed { .. } => return true }
             return s.kept.is_empty() || s.kept[0].index < span.last.index
         }
+        // This leader may still be writing it.
+        if blob.session >= base.leader_session(s.cluster.generation, s.at.term) { return true }
         if s.packs.contains(blob) { return true }
         for t in s.tables { if t.blob.id == blob { return true } }
         for k in s.kept { if k.blob.id == blob { return true } }

@@ -1,0 +1,98 @@
+/// Starting the next generation, with this machine as its only voter. `Control` adds the others afterwards.
+///
+/// The restored log is written into the blob store first, as the pieces of a leader with a term of its own.
+/// From then on any other restore finds it. Only then are the old voters asked again. If none of them has
+/// heard of another restore, every later one will read what this one wrote, and everything confirmed after it.
+namespace restore
+
+/// Encoded bytes in a piece, and in one write to the log disk. A blob holds 64 MiB.
+priv const PIECE: u64 = 8_388_608
+priv const PUTS: u64 = 4
+priv const PUT_WAIT: u64 = 5_000_000
+priv const PUT_AGAIN: u64 = 200_000
+/// Without any progress for this long, the restore gives up. Trying again later is safe.
+priv const STUCK: u64 = 30_000_000
+
+priv struct Put { owner: Vec<u8>, data: Vec<u8>, crc: u32, open: u64, due: u64, done: bool }
+
+priv fn open(mut r: Restore, mut out: base.Out) {
+    let last = r.end()
+    if last.term >= first_term(r.generation) { give_up(mut r, "the old log has terms from the future"); return }
+    let unread: Vec<u32> = []
+    for s in r.scans { if s.lost { unread.push(s.id) } }
+    let .Some(me) = seat(r.after, r.me.node, first_voter(r.generation, r.after.voters), unread) else { give_up(mut r, "this machine has no working disk for the log"); return }
+    r.voter = .Some(me)
+    let new = opening(last, r.generation, r.after.jobs, me)
+    replay(mut r.after, new)
+    r.entries.append_move(move new)
+    enter(mut r, .Write)
+    // The disks take nothing under an older map any more.
+    out.send(base.at(r.me.node, .Blob), 0, .Read, .State { s: r.after.clone() })
+    r.puts = []
+    for p in chain(r.at, first_term(r.generation), r.entries, PIECE) {
+        let data = base.encode(p)
+        r.puts.push(Put { owner: base.encode(raft.Span.of(p)), crc: coding.crc32(0, data), data: move data, open: 0, due: 0, done: false })
+    }
+    write_time(mut r, mut out)
+}
+
+priv fn write_time(mut r: Restore, mut out: base.Out) {
+    if r.now.mono - r.moved > STUCK { give_up(mut r, "the blob store doesn't take the restored log"); return }
+    let busy: u64 = 0
+    for i in 0..r.puts.len() {
+        if r.puts[i].done { continue }
+        busy += 1
+        if busy > PUTS { break }
+        if r.now.mono < r.puts[i].due { continue }
+        let blob = base.at(r.me.node, .Blob)
+        if r.puts[i].open != 0 { out.send(blob, r.puts[i].open, .Read, .BlobReq { r: .Cancel }) }
+        r.desk.last += 1
+        r.puts[i].open = r.desk.last
+        r.puts[i].due = r.now.mono + PUT_WAIT
+        let session = base.leader_session(r.generation, first_term(r.generation))
+        out.send(blob, r.desk.last, .Read, .BlobReq { r: .Put { session, kind: .Piece, owner: r.puts[i].owner.clone(), data: r.puts[i].data.clone() } })
+    }
+}
+
+priv fn on_stored(mut r: Restore, id: u64, m: base.BlobRsp, mut out: base.Out) {
+    if !(r.phase is .Write) { return }
+    let .Some(i) = r.puts.find_index({ p => p.open == id && !p.done }) else { return }
+    match m {
+        .Stored { crc, .. } if crc == r.puts[i].crc => { r.puts[i].done = true; r.puts[i].data = []; r.moved = r.now.mono }
+        .Stored { .. } | .Failed { .. } => { r.puts[i].open = 0; r.puts[i].due = r.now.mono + PUT_AGAIN; return }
+        _ => return,
+    }
+    if r.puts.any({ p => !p.done }) { write_time(mut r, mut out); return }
+    if r.flaw == .NoCheck || r.flaw == .NoSeal { save(mut r, mut out) } else { seal(mut r, .Check, mut out) }
+}
+
+/// The same log goes to this machine's log disk. A crash before the end is harmless: the last entry names the
+/// voter, and without it this machine leads nothing. The next restore then finds the pieces.
+priv fn save(mut r: Restore, mut out: base.Out) {
+    enter(mut r, .Save)
+    let hard = base.Hard { term: first_term(r.generation), vote: base.NO_NODE }
+    r.saves = []
+    if r.checkpoint is .Some(b) { r.saves.push(.Trim { at: r.at, checkpoint: b }) }
+    for p in chain(r.at, hard.term, r.entries, PIECE) { r.saves.push(.Save { hard, cut: .None, entries: p.entries.clone(), doubt: false }) }
+    r.saves.reverse()
+    save_next(mut r, mut out)
+}
+priv fn save_next(mut r: Restore, mut out: base.Out) {
+    let .Ok(q) = try r.saves.pop() else { enter(mut r, .Done); tell_all(mut r, mut out); return }
+    r.desk.last += 1
+    out.send(base.at(r.me.node, .Wal), r.desk.last, .Read, .WalReq { r: move q })
+}
+priv fn on_saved(mut r: Restore, id: u64, m: base.WalRsp, mut out: base.Out) {
+    if !(r.phase is .Save) || id != r.desk.last { return }
+    match m {
+        .Saved { .. } => save_next(mut r, mut out),
+        .Broken { why } => give_up(mut r, "the log disk failed: $why"),
+    }
+}
+
+/// Every machine learns that the cluster goes on. Later, `Control` on the leader does this.
+priv fn tell_all(mut r: Restore, mut out: base.Out) {
+    if r.dry || (r.told != 0 && r.now.mono - r.told < AGAIN) { return }
+    r.told = r.now.mono
+    for n in r.after.nodes { if !r.gone.contains(n.id) { out.send(base.at(n.id, .Control), 0, .Read, .Control { m: .Newer { s: r.after.clone() } }) } }
+}

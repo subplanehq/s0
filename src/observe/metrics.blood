@@ -1,0 +1,121 @@
+/// The page for Prometheus, in its text format 0.0.4.
+namespace observe
+
+@derive(Copy, Eq)
+priv enum Kind { Counter, Gauge }
+
+/// What a role calls it, what Prometheus calls it, and what it means. A name that isn't here still shows, as
+/// `s0_NAME` without a type, so that a new part needs no change here.
+priv struct Known { from: str, name: str, kind: Kind, help: str }
+
+priv fn known() -> Vec<Known> {
+    let c = Kind.Counter
+    let g = Kind.Gauge
+    [
+        Known { from: "s3_requests", name: "s0_s3_requests_total", kind: c, help: "S3 requests that arrived" },
+        Known { from: "s3_errors", name: "s0_s3_errors_total", kind: c, help: "S3 requests that ended with an error" },
+        Known { from: "s3_bytes_in", name: "s0_s3_received_bytes_total", kind: c, help: "Bytes of request bodies" },
+        Known { from: "s3_bytes_out", name: "s0_s3_sent_bytes_total", kind: c, help: "Bytes of answers" },
+        Known { from: "s3_open", name: "s0_s3_open_requests", kind: g, help: "Requests that aren't finished" },
+        Known { from: "blob_stored", name: "s0_blob_stored_total", kind: c, help: "Blobs stored safely" },
+        Known { from: "blob_failed", name: "s0_blob_failed_total", kind: c, help: "Blobs that could not be stored" },
+        Known { from: "blob_bytes_in", name: "s0_blob_written_bytes_total", kind: c, help: "Bytes of blobs written, before coding" },
+        Known { from: "blob_bytes_out", name: "s0_blob_read_bytes_total", kind: c, help: "Bytes of blobs read" },
+        Known { from: "blob_rebuilt", name: "s0_blob_rebuilt_total", kind: c, help: "Reads that had to rebuild a missing shard" },
+        Known { from: "blob_wrong", name: "s0_blob_wrong_shards_total", kind: c, help: "Shards that failed their checksum on a read" },
+        Known { from: "blob_held", name: "s0_blob_held_bytes", kind: g, help: "Memory that open blobs use" },
+        Known { from: "raft_term", name: "s0_raft_term", kind: g, help: "Term of the metadata log. It goes up with every election" },
+        Known { from: "raft_leads", name: "s0_raft_leader", kind: g, help: "1 on the machine that leads" },
+        Known { from: "raft_confirmed", name: "s0_raft_confirmed_index", kind: g, help: "Last confirmed entry of the metadata log" },
+        Known { from: "raft_doubt", name: "s0_raft_doubt", kind: g, help: "1 while this voter can't be sure of its own log" },
+        Known { from: "raft_broken", name: "s0_raft_broken", kind: g, help: "1 if the log disk failed" },
+        Known { from: "repair_built", name: "s0_repair_rebuilt_shards_total", kind: c, help: "Shards rebuilt" },
+        Known { from: "repair_moved", name: "s0_repair_moved_shards_total", kind: c, help: "Shards moved" },
+        Known { from: "repair_failed", name: "s0_repair_failed_total", kind: c, help: "Repairs that failed and are tried again" },
+        Known { from: "repair_bytes", name: "s0_repair_bytes_total", kind: c, help: "Bytes written by repair" },
+        Known { from: "repair_scrubbed", name: "s0_repair_scrubbed_blobs_total", kind: c, help: "Blobs read and compared by scrubbing" },
+        Known { from: "repair_bad_shards", name: "s0_repair_bad_shards_total", kind: c, help: "Damaged shards that scrubbing found" },
+        Known { from: "repair_short", name: "s0_repair_unreadable_blobs_total", kind: c, help: "Times that repair found a blob with too few shards left to rebuild it" },
+        Known { from: "repair_freed", name: "s0_repair_freed_shards_total", kind: c, help: "Shards removed because they are elsewhere now" },
+        Known { from: "repair_waiting", name: "s0_repair_waiting", kind: g, help: "Repairs that run or wait" },
+        Known { from: "gc_freed", name: "s0_cleanup_freed_blobs_total", kind: c, help: "Blobs freed that no object needs" },
+        Known { from: "gc_orphans", name: "s0_cleanup_orphans_total", kind: c, help: "Blobs found on disks that nothing names, such as from uploads that broke off" },
+        Known { from: "gc_rounds", name: "s0_cleanup_rounds_total", kind: c, help: "Times that all disks were searched for orphans" },
+        Known { from: "lifecycle_expired", name: "s0_lifecycle_expired_total", kind: c, help: "Objects removed by lifecycle rules" },
+        Known { from: "lifecycle_passes", name: "s0_lifecycle_passes_total", kind: c, help: "Times that all buckets were looked through" },
+    ]
+}
+
+priv fn role_name(r: base.Role) -> str {
+    let s = "$r"
+    let from = if s.starts_with("Role.") { "Role.".len() } else { 0 }
+    let name = s[from..].clone()
+    std.text.ascii_lower_str(name)
+}
+
+/// Only what a metric name may hold.
+priv fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { b } else { '_' })
+    }
+    out.to_str() ?? "_"
+}
+/// Quotes the value of a label.
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+/// One metric with all its samples, because the format wants them together.
+priv struct Family { name: str, kind: Option<Kind>, help: str, samples: Vec<(str, u64)> }
+
+priv fn add(mut all: Vec<Family>, name: str, kind: Option<Kind>, help: str, labels: str, value: u64) {
+    for i in 0..all.len() { if all[i].name == name { all[i].samples.push((labels.clone(), value)); return } }
+    all.push(Family { name: name.clone(), kind, help: help.clone(), samples: [(labels.clone(), value)] })
+}
+
+priv fn metrics(a: Observe, now: base.Now) -> str {
+    let all: Vec<Family> = []
+    let gauge: Option<Kind> = .Some(.Gauge)
+    add(mut all, "s0_build_info", gauge, "The release that runs", "release=${quoted(a.cfg.release)}", 1)
+    add(mut all, "s0_uptime_seconds", gauge, "Since this process started", "", (now.mono - std.num.min(a.began, now.mono)) / 1_000_000)
+    add(mut all, "s0_ready", gauge, "1 if this machine can serve clients", "", if a.ready(now) { 1 } else { 0 })
+    let table = known()
+    for s in a.sources {
+        let labels = "role=\"${role_name(s.from.role)}\",lane=\"${s.from.lane}\""
+        add(mut all, "s0_report_age_seconds", gauge, "Since a part of s0 last reported. More than half a minute means that it hangs", labels, (now.mono - std.num.min(s.at, now.mono)) / 1_000_000)
+        for x in s.stats {
+            let found = false
+            for k in table { if k.from == x.0 { add(mut all, k.name, .Some(k.kind), k.help, labels, x.1); found = true } }
+            if !found { add(mut all, "s0_${plain(x.0)}", .None, "", labels, x.1) }
+        }
+    }
+    if a.state is .Some(c) { cluster_metrics(mut all, c) }
+    add(mut all, "s0_audit_lines_total", .Some(.Counter), "Lines of the audit log", "", a.written)
+    add(mut all, "s0_audit_skipped_total", .Some(.Counter), "Requests that got no line, because there were too many", "", a.lost)
+    let out = ""
+    for f in all {
+        if f.kind is .Some(k) { out.push("# HELP ${f.name} ${f.help}\n# TYPE ${f.name} ${if k == Kind.Counter { "counter" } else { "gauge" }}\n") }
+        for x in f.samples { out.push(if x.0.is_empty() { "${f.name} ${x.1}\n" } else { "${f.name}{${x.0}} ${x.1}\n" }) }
+    }
+    out
+}
+
+priv fn cluster_metrics(mut all: Vec<Family>, c: base.Cluster) {
+    let gauge: Option<Kind> = .Some(.Gauge)
+    let nodes: [u64; 4] = [0; 4]
+    for n in c.nodes { nodes[match n.state { .Waiting => 0, .Up => 1, .Down => 2, .Leaving => 3 }] += 1 }
+    let names = ["waiting", "up", "down", "leaving"]
+    for i in 0..4 { add(mut all, "s0_cluster_machines", gauge, "Machines by state", "state=\"${names[i]}\"", nodes[i]) }
+    let disks: [u64; 4] = [0; 4]
+    for d in c.disks { disks[match d.state { .Empty => 0, .Up => 1, .Leaving => 2, .Out => 3 }] += 1 }
+    let kinds = ["blank", "up", "leaving", "out"]
+    for i in 0..4 { add(mut all, "s0_cluster_disks", gauge, "Disks by state", "state=\"${kinds[i]}\"", disks[i]) }
+    let moving: u64 = 0
+    for g in c.groups { if g.disks != g.from { moving += 1 } }
+    add(mut all, "s0_cluster_groups", gauge, "Placement groups", "", c.groups.len())
+    add(mut all, "s0_cluster_groups_moving", gauge, "Placement groups with shards that are moving or being rebuilt", "", moving)
+    add(mut all, "s0_cluster_promise", gauge, "Lost machines that never cost a confirmed object", "", c.promise.to_u64())
+    add(mut all, "s0_cluster_voters", gauge, "Machines that hold the metadata log", "", c.voters.len())
+    add(mut all, "s0_cluster_jobs", gauge, "Jobs that run or wait", "", c.jobs.len())
+    add(mut all, "s0_cluster_generation", gauge, "Goes up with every restore of the metadata", "", c.generation)
+}
