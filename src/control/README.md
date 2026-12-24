@@ -17,7 +17,7 @@
 4. **The promise rises last and never falls by itself.** Commands that would break it are refused, and the answer names the setting that lowers it.
 5. **A machine or disk goes only when nothing names it any more:** no group, also not as an old place, and no voter.
 6. **Voters change through a job** that holds the new set. A new log disk gets a new voter number, and on the same machine the old voter leaves first.
-7. **Silence:** after 10 s a machine is down. After 15 minutes its data is rebuilt elsewhere. A disk that hasn't answered for 60 s on a machine that does is out, but only if everything can be read without it. No second machine may stop while another one is silent for 2 s, or is stopping and not yet marked down.
+7. **Silence:** after 10 s a machine is down. After 15 minutes its data is rebuilt elsewhere. A disk that hasn't answered for 60 s on a machine that does is out, but only if everything can be read without it. No second machine may stop while another one is silent for 2 s, or is stopping and not yet marked down. If the leader itself stood still, like a paused virtual machine, that time counts as nobody's silence.
 8. **Joining:** a machine is known by its key. If it asks again, it hears its number again. Tokens are stored as hashes, and used ones are dropped.
 9. **New formats** go on a day after the last machine was upgraded, unless held back.
 10. **Every shard is read again** 30 days after the last scrub ended (`scrub-days`, 0 is never).
