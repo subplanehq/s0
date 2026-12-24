@@ -134,7 +134,12 @@ priv fn scan(site: Site, log: std.os.Fd, g: u64, h: SegHead, holes: u64) -> Load
     out
 }
 
-priv fn blank(b: [u8]) -> bool { for x in b { if x != 0 { return false } }; true }
+/// All zeros. `b` is a whole number of units.
+priv fn blank(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() { if std.bytes.load_u64_le(b, i) != 0 { return false }; i += 8 }
+    true
+}
 
 /// Opens the disk in `dir`, or makes a new one if the directory is empty. `id` must be the disk's own number.
 pub fn open_with(dir: str, id: u32, cfg: Config) -> Disk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, NotOurs } {
@@ -156,7 +161,7 @@ pub fn open_with(dir: str, id: u32, cfg: Config) -> Disk needs { std.sys.Fs, std
     let life = sup.life.to_u64()
     let w = Writer {
         site: site.clone(), cfg: Config { segment: sup.segment, capacity: std.num.max(cfg.capacity, sup.segment * LOG_MIN * 2), ..cfg }, sup, segs: [], free: [], streams: [Stream.new(), Stream.new()],
-        next_no: life << 32 | 1, order: life << 40, space: Space.new(), coming: [], victim: .None, broken: .None, live: 0, counts: Counts {},
+        next_no: life << 32 | 1, order: life << 40, space: Space.new(), coming: [], victim: .None, old: Map.new(), broken: .None, live: 0, counts: Counts {},
     }
     // Block 0 is never given out, so that 0 can mean "none".
     w.space.take(0, 1)
@@ -238,11 +243,12 @@ priv fn recover(mut w: Writer, mut v: View) needs { std.sys.Fs } fails { std.sys
         }
         if !l.listed { open.push((g.to_u32(), move l)) }
     }
-    if !twins.is_empty() { settle(mut w, mut v, log, twins) }
+    let losers: Vec<(u64, Entry)> = if twins.is_empty() { [] } else { settle(mut w, mut v, log, twins) }
     for d in dead {
         let g = d.place / units
         if g < n && w.segs[g].no == d.no { drop_at(mut w, mut v, d.id, d.place) }
     }
+    if !losers.is_empty() { keep_old(mut w, mut v, log, losers, dead) }
     find_blocks(mut w, mut v, log)
     write_again(mut w, mut v, log, open)?
     for g in 0..n { if w.segs[g].state == .Free { w.free.push(g.to_u32()) } }
@@ -266,8 +272,9 @@ priv fn drop_at(mut w: Writer, mut v: View, id: base.BlobId, place: u64) {
 }
 
 /// Twins come from one segment that was being emptied, from shards that were written again, and from equal hashes.
-priv fn settle(mut w: Writer, mut v: View, log: std.os.Fd, twins: Vec<(u64, Entry)>) needs { std.sys.Fs } {
+priv fn settle(mut w: Writer, mut v: View, log: std.os.Fd, twins: Vec<(u64, Entry)>) -> Vec<(u64, Entry)> needs { std.sys.Fs } {
     let units = w.site.units()
+    let out: Vec<(u64, Entry)> = []
     let lists: Map<u64, Vec<Entry>> = Map.new()
     for (g, e) in twins {
         let wins = true
@@ -279,9 +286,26 @@ priv fn settle(mut w: Writer, mut v: View, log: std.os.Fd, twins: Vec<(u64, Entr
             if i >= es.len() { continue }
             let o = es[i]
             if o.id != e.id || o.shard != e.shard { continue }
-            if beats(e, w.segs[g].no, o, w.segs[at].no) { drop_at(mut w, mut v, o.id, s.place) } else { wins = false }
+            if beats(e, w.segs[g].no, o, w.segs[at].no) { drop_at(mut w, mut v, o.id, s.place); out.push((at, o)) } else { wins = false }
         }
-        if wins { add(mut w, mut v, g, e) }
+        if wins { add(mut w, mut v, g, e) } else { out.push((g, e)) }
+    }
+    out
+}
+/// Remembers the copies that lost, so that a later free names them too. If the power went while a shard was
+/// being freed, the note for its newest copy may be there and the others not. Nobody was told that it was freed,
+/// so it is still there, in the newest copy without a note.
+priv fn keep_old(mut w: Writer, mut v: View, log: std.os.Fd, losers: Vec<(u64, Entry)>, dead: Vec<Dead>) needs { std.sys.Fs } {
+    let units = w.site.units()
+    let noted: Set<(u64, u64)> = Set.new()
+    for d in dead { let _ = noted.insert((d.place, d.no)) }
+    let left = losers.filter { l => !noted.contains((l.0 * units + l.1.at.to_u64(), w.segs[l.0].no)) }
+    left.sort_by { a, b => if a.1.order != b.1.order { b.1.order.cmp(a.1.order) } else { w.segs[b.0].no.cmp(w.segs[a.0].no) } }
+    for (g, e) in left {
+        let place = g * units + e.at.to_u64()
+        let there = false
+        for s in spots_of(v, e.id) { if entry_at(w.site, log, s.place / units, w.segs[s.place / units].no, s.place % units) is .Some(o) && o.id == e.id && o.shard == e.shard { there = true } }
+        if there { w.old.push_entry(e.id, Dead { id: e.id, place, no: w.segs[g].no }) } else { add(mut w, mut v, g, e) }
     }
 }
 /// The entry at a unit. Entries are in the order of their places.

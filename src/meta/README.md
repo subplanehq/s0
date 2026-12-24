@@ -41,6 +41,12 @@ Everything on 2026-12-24, with stand-ins for the log and the blob store.
 
 These runs are samples, not proofs.
 
+**In the real server** on one machine, with the real log and disks:
+
+- **Kills:** 55,896 confirmed writes and deletes from 8 clients, three `kill -9` under load and one after the last flush. All 3,200 keys were right afterwards, and so was the listing.
+- **Memory** levels off: 1.1 GB at most after 602,000 PUTs of 4 KiB. The first read after `kill -9` came after 1.4 s.
+- **Not tried there:** more than one voter, power cuts, checkpoints that expire.
+
 **Speed** on one core of a cloud machine (Xeon, 2.1 GHz), without a real log, disk or network:
 
 | What | Result |
