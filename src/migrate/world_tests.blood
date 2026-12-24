@@ -1,0 +1,307 @@
+/// A pretend old server with MinIO's habits, and the actor between it and a pretend s0.
+namespace migrate
+
+pub struct OldObject { key: Vec<u8>, vid: str, mark: bool, data: Vec<u8>, etag: str, sizes: Vec<u64>, at: u64, headers: Vec<(str, str)>, tags: Vec<(str, str)> }
+pub struct OldBucket { name: str, status: str, locks: bool, settings: Vec<(str, str)>, objects: Vec<OldObject> }
+pub struct Minio { buckets: Vec<OldBucket>, uploads: Vec<(str, Vec<(str, str)>, Vec<Vec<u8>>)>, n: u64, calls: u64, now: u64 }
+priv fn minio() -> Minio { Minio { buckets: [], uploads: [], n: 0, calls: 0, now: 1_797_000_000_000 } }
+
+priv fn some_md5(d: [u8]) -> str { std.enc.hex_str(std.crypto.md5(d)) }
+
+pub fn Minio.bucket(mut m: Minio, name: str, status: str) {
+    m.buckets.push(OldBucket { name: name.clone(), status: status.clone(), locks: false, settings: [], objects: [] })
+}
+pub fn Minio.at(m: Minio, name: str) -> Option<u64> { for i in 0..m.buckets.len() { if m.buckets[i].name == name { return .Some(i) } }; .None }
+
+/// Adds a version, the newest first within a key, keys sorted.
+pub fn Minio.add(mut m: Minio, b: u64, move o: OldObject) {
+    let vid = if m.buckets[b].status == "Enabled" { m.n += 1; "old-${m.n}" } else { "null" }
+    m.now += 1000
+    o.vid = vid.clone()
+    o.at = m.now
+    let key = o.key.clone()
+    let kept: Vec<OldObject> = []
+    for x in m.buckets[b].objects { if x.key != key || x.vid != vid { kept.push(x.clone()) } }
+    m.buckets[b].objects = move kept
+    let i: u64 = 0
+    while i < m.buckets[b].objects.len() && (std.bytes.cmp(m.buckets[b].objects[i].key, key) is .Less) { i += 1 }
+    try { m.buckets[b].objects.insert(i, move o)? } catch { NotFound => assert false }
+}
+pub fn Minio.put(mut m: Minio, name: str, key: str, data: Vec<u8>, sizes: Vec<u64>) {
+    let b = m.at(name) ?? 0
+    let etag = some_md5(data)
+    if !sizes.is_empty() {
+        let tags: Vec<str> = []
+        let at: u64 = 0
+        for s in sizes { tags.push(some_md5(data[at..(at + s)])); at += s }
+        etag = listing.etag_of(tags)
+    }
+    m.add(b, OldObject { key: std.bytes.of_str(key), vid: "", mark: false, data: data.clone(), etag, sizes: sizes.clone(), at: 0, headers: [("content-type", "text/plain")], tags: [] })
+}
+pub fn Minio.delete(mut m: Minio, name: str, key: str) {
+    let b = m.at(name) ?? 0
+    let k = std.bytes.of_str(key)
+    if m.buckets[b].status.is_empty() {
+        let kept: Vec<OldObject> = []
+        for x in m.buckets[b].objects { if x.key != k { kept.push(x.clone()) } }
+        m.buckets[b].objects = move kept
+        return
+    }
+    m.add(b, OldObject { key: move k, vid: "", mark: true, data: [], etag: "", sizes: [], at: 0, headers: [], tags: [] })
+}
+pub fn Minio.newest(m: Minio, name: str, key: Vec<u8>) -> Option<OldObject> {
+    for o in m.buckets[m.at(name) ?? 0].objects { if o.key == key { return if o.mark { .None } else { .Some(o.clone()) } } }
+    .None
+}
+/// MinIO doesn't list `a/b` while there is an object `a`.
+priv fn hides(b: OldBucket, key: Vec<u8>) -> bool {
+    for o in b.objects { if !o.mark && key.len() > o.key.len() + 1 && key[o.key.len()] == '/' && std.bytes.starts_with(key, o.key) { return true } }
+    false
+}
+
+priv fn sorry(status: u32, code: str) -> base.HttpReply { base.HttpReply { status, headers: [("x-minio-error-code", code.clone())], body: [] } }
+priv fn fine(status: u32, body: str) -> base.HttpReply { base.HttpReply { status, headers: [], body: std.bytes.of_str(body) } }
+
+priv fn listing_of(m: Minio, b: OldBucket, args: Vec<(str, str)>) -> str {
+    let get = args.clone()
+    let prefix: Vec<u8> = []
+    let after: Vec<u8> = []
+    let after_vid = ""
+    let max: u64 = 1000
+    for a in get {
+        match a.0 { "prefix" => prefix = std.bytes.of_str(a.1), "key-marker" => after = std.bytes.of_str(a.1), "version-id-marker" => after_vid = a.1.clone(), "max-keys" => max = std.num.parse_u64(a.1) ?? 1000, _ => {} }
+    }
+    let x = base.Xml.new()
+    x.open("ListVersionsResult")
+    let n: u64 = 0
+    let passed = after.is_empty()
+    let last = ("", "")
+    let more = false
+    for o in b.objects {
+        if !passed {
+            match std.bytes.cmp(o.key, after) { .Less => continue, .Greater => passed = true, .Equal => { if o.vid == after_vid { passed = true }; continue } }
+        }
+        if !std.bytes.starts_with(o.key, prefix) || hides(b, o.key) { continue }
+        if n == max { more = true; break }
+        n += 1
+        let tag = if o.mark { "DeleteMarker" } else { "Version" }
+        let key = std.text.from_utf8_lossy(o.key)
+        last = (key.clone(), o.vid.clone())
+        x.open(tag)
+        x.leaf("Key", key)
+        x.leaf("VersionId", o.vid)
+        x.leaf("LastModified", bucket.iso(o.at))
+        if !o.mark {
+            x.leaf("ETag", "\"${o.etag}\"")
+            x.leaf("Size", "${o.data.len()}")
+            x.open("UserMetadata")
+            for h in o.headers { x.leaf(h.0, h.1) }
+            x.close("UserMetadata")
+            let t = ""
+            for g in o.tags { if !t.is_empty() { t.push("&") }; t.push("${g.0}=${g.1}") }
+            x.leaf("UserTags", t)
+        }
+        x.close(tag)
+    }
+    x.leaf("IsTruncated", if more { "true" } else { "false" })
+    if more { x.leaf("NextKeyMarker", last.0); x.leaf("NextVersionIdMarker", last.1) }
+    x.close("ListVersionsResult")
+    let _ = m.n
+    std.text.from_utf8_lossy(x.finish())
+}
+
+pub fn Minio.answer(mut m: Minio, c: base.HttpCall) -> base.HttpReply {
+    m.calls += 1
+    let args: Vec<(str, str)> = []
+    for p in c.head.query.split("&") {
+        if p.is_empty() { continue }
+        let at = p.find("=") ?? p.len()
+        args.push((p[..at].clone(), std.text.from_utf8_lossy(std.enc.percent_decode_bytes(std.bytes.of_str(p[std.num.min(at + 1, p.len())..])) ?? [])))
+    }
+    let path = c.head.path[1..].clone()
+    if path.is_empty() {
+        let x = base.Xml.new()
+        x.open("ListAllMyBucketsResult")
+        x.open("Buckets")
+        for b in m.buckets { x.open("Bucket"); x.leaf("Name", b.name); x.close("Bucket") }
+        x.close("Buckets")
+        x.close("ListAllMyBucketsResult")
+        return base.HttpReply { status: 200, headers: [], body: x.finish() }
+    }
+    let cut = path.find("/") ?? path.len()
+    let name = path[..cut].clone()
+    let key: Vec<u8> = if cut < path.len() { std.enc.percent_decode_bytes(std.bytes.of_str(path[(cut + 1)..])) ?? [] } else { [] }
+    let .Some(bi) = m.at(name) else { return sorry(404, "NoSuchBucket") }
+    let vid = ""
+    let part: u64 = 0
+    let upload = ""
+    let what = ""
+    for a in args {
+        match a.0 { "versionId" => vid = a.1.clone(), "partNumber" => part = std.num.parse_u64(a.1) ?? 0, "uploadId" => upload = a.1.clone(), _ => { if a.1.is_empty() { what = a.0.clone() } } }
+    }
+    if key.is_empty() {
+        let b = m.buckets[bi].clone()
+        match what {
+            "versions" => return fine(200, listing_of(m, b, args)),
+            "object-lock" => return if b.locks { fine(200, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>") } else { sorry(404, "ObjectLockConfigurationNotFoundError") },
+            "versioning" => return fine(200, if b.status.is_empty() { "<VersioningConfiguration/>" } else { "<VersioningConfiguration><Status>${b.status}</Status><ExcludeFolders>false</ExcludeFolders></VersioningConfiguration>" }),
+            _ => {}
+        }
+        for s in b.settings { if s.0 == what { return fine(200, s.1) } }
+        return sorry(404, "NoSuchConfiguration")
+    }
+    let text = std.text.from_utf8_lossy(key)
+    let keep: Vec<(str, str)> = []
+    let tags: Vec<(str, str)> = []
+    for h in c.head.headers {
+        if h.0 == "content-type" || h.0.starts_with("x-amz-meta-") || h.0.starts_with("x-amz-object-lock") { keep.push(h.clone()) }
+        if h.0 == "x-amz-tagging" { tags = tags_of(h.1) ?? [] }
+    }
+    match c.head.method {
+        "DELETE" => { m.delete(name, text); return fine(204, "") }
+        "PUT" => {
+            if !upload.is_empty() {
+                for u in mut m.uploads { if u.0 == upload { if part <= u.2.len() { u.2[part - 1] = c.body.clone() } else { u.2.push(c.body.clone()) } } }
+                return base.HttpReply { status: 200, headers: [("etag", "\"${some_md5(c.body)}\"")], body: [] }
+            }
+            m.add(bi, OldObject { key: move key, vid: "", mark: false, data: c.body.clone(), etag: some_md5(c.body), sizes: [], at: 0, headers: move keep, tags: move tags })
+            return fine(200, "")
+        }
+        "POST" => {
+            if what == "uploads" {
+                m.n += 1
+                m.uploads.push(("up${m.n}", move keep, []))
+                return fine(200, "<InitiateMultipartUploadResult><UploadId>up${m.n}</UploadId></InitiateMultipartUploadResult>")
+            }
+            for u in m.uploads.clone() {
+                if u.0 != upload { continue }
+                let data: Vec<u8> = []
+                let sizes: Vec<u64> = []
+                let etags: Vec<str> = []
+                for p in u.2 { data.push_bytes(p); sizes.push(p.len()); etags.push(some_md5(p)) }
+                m.add(bi, OldObject { key: key.clone(), vid: "", mark: false, data: move data, etag: listing.etag_of(etags), sizes: move sizes, at: 0, headers: u.1.clone(), tags: [] })
+                return fine(200, "<CompleteMultipartUploadResult/>")
+            }
+            return sorry(404, "NoSuchUpload")
+        }
+        _ => {}
+    }
+    for o in m.buckets[bi].objects {
+        if o.key != key || (!vid.is_empty() && o.vid != vid) { continue }
+        if o.mark { return sorry(if vid.is_empty() { 404 } else { 405 }, "NoSuchKey") }
+        if what == "tagging" {
+            let x = base.Xml.new()
+            x.open("Tagging"); x.open("TagSet")
+            for t in o.tags { x.open("Tag"); x.leaf("Key", t.0); x.leaf("Value", t.1); x.close("Tag") }
+            x.close("TagSet"); x.close("Tagging")
+            return base.HttpReply { status: 200, headers: [], body: x.finish() }
+        }
+        let from: u64 = 0
+        let len = o.data.len()
+        let h: Vec<(str, str)> = [("etag", "\"${o.etag}\""), ("last-modified", bucket.http_date(o.at)), ("x-amz-tagging-count", "${o.tags.len()}")]
+        if o.vid != "null" { h.push(("x-amz-version-id", o.vid.clone())) }
+        for x in o.headers { h.push(x.clone()) }
+        if part > 0 && !o.sizes.is_empty() { for i in 0..(part - 1) { from += o.sizes[i] }; len = o.sizes[part - 1] }
+        for x in c.head.headers {
+            if x.0 == "if-match" && x.1 != "\"${o.etag}\"" { return sorry(412, "PreconditionFailed") }
+            if x.0 == "range" {
+                let dash = x.1.find("-") ?? 0
+                from = std.num.parse_u64(x.1[6..dash]) ?? 0
+                len = (std.num.parse_u64(x.1[(dash + 1)..]) ?? 0) + 1 - from
+            }
+        }
+        h.push(("content-length", "$len"))
+        if len != o.data.len() || from > 0 { h.push(("content-range", "bytes $from-${from + len - 1}/${o.data.len()}")) }
+        return base.HttpReply { status: if len == o.data.len() { 200 } else { 206 }, headers: move h, body: if c.head.method == "HEAD" { [] } else { o.data.slice(from, from + len) } }
+    }
+    sorry(404, "NoSuchKey")
+}
+
+// ---- The actor with its calls
+
+/// Plays the threads that call the old server: a call is answered at the next tick, or not at all.
+pub struct Pair { a: Migrate, m: Minio, seed: u64, trouble: u64 }
+priv fn roll(mut p: Pair, n: u64) -> u64 {
+    p.seed = std.u64.wrapping_add(std.u64.wrapping_mul(p.seed, 6364136223846793005), 1442695040888963407)
+    (p.seed >> 33) % n
+}
+impl base.Actor for Pair {
+    fn on_mail(mut p: Pair, now: base.Now, move m: base.Mail, mut out: base.Out) { p.a.on_mail(now, move m, mut out) }
+    fn on_time(mut p: Pair, now: base.Now, mut out: base.Out) {
+        p.a.on_time(now, mut out)
+        for j in jobs(mut p.a) {
+            // The old server may have done it, and only its answer is lost.
+            let r = p.m.answer(j.call)
+            let bad = p.trouble > 0 && roll(mut p, p.trouble) == 0
+            finished(mut p.a, now, Done { id: j.id, reply: if bad { .Err(base.Unreachable { why: "cut off" }) } else { .Ok(move r) } }, mut out)
+        }
+    }
+}
+
+const ME: base.Addr = base.Addr { node: 0, role: base.Role.Migrate, lane: 0 }
+pub struct World { b: fake.Bench, p: Pair }
+priv fn world(seed: u64, flaw: Flaw) -> World {
+    let a = Migrate.new(ME, crypt.Ring.none(), [7; 32])
+    a.flaw = flaw
+    a.chunk = 1000
+    World { b: fake.Bench.new(), p: Pair { a: move a, m: minio(), seed, trouble: 0 } }
+}
+pub fn World.crash(mut w: World) {
+    let flaw = w.p.a.flaw
+    w.p.a = Migrate.new(ME, crypt.Ring.none(), [roll(mut w.p, 255).to_u8(); 32])
+    w.p.a.flaw = flaw
+    w.p.a.chunk = 1000
+}
+pub fn World.wait(mut w: World, ms: u64) { w.b.wait(mut w.p, ME, ms) }
+/// Gives an order and waits for the answer.
+pub fn World.order(mut w: World, name: str, args: Vec<(str, str)>) -> base.AdminRsp {
+    // A machine that has just started doesn't know yet who leads.
+    w.wait(30)
+    w.b.send(mut w.p, ME, base.at(0, .Control), 9, .AdminReq { r: base.AdminReq { name: name.clone(), args: args.clone(), who: "ann" } })
+    for _ in 0..500 {
+        for m in w.b.taken(.Control) { if m is .AdminRsp { r } { return r.clone() } }
+        w.wait(20)
+    }
+    base.AdminRsp { status: 0, json: "no answer" }
+}
+pub fn World.at(w: World) -> str { if phase(w.p.a) is .Some(p) { phase_name(p) } else { "none" } }
+pub fn World.until(mut w: World, name: str, seconds: u64) -> bool {
+    for _ in 0..(seconds * 10) { if w.at() == name { return true }; w.wait(100) }
+    false
+}
+/// Empty, or what is wrong.
+pub fn World.reach(mut w: World, name: str) -> str { if w.until(name, 60) { "" } else { status(w.p.a) } }
+priv fn good(r: base.AdminRsp) -> str { if r.status == 200 { "" } else { "${r.status} ${r.json}" } }
+priv const FROM: [(str, str); 3] = [("from", "http://old:9000"), ("access-key", "k"), ("secret-key", "s")]
+priv fn from_old() -> Vec<(str, str)> { let v: Vec<(str, str)> = []; for x in FROM { v.push(x.clone()) }; v }
+
+/// The bytes of a version on s0.
+pub fn World.bytes(w: World, o: base.Object) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for e in o.body { match e { .Inline { data } => d.push_bytes(data), .Whole { blob } => { if w.b.blob.blobs.get_view(blob.id) is .Some(x) { d.push_bytes(x.slice(0, x.len())) } }, _ => {} } }
+    d
+}
+pub fn World.look(mut w: World, name: str, key: str, vid: Option<str>) -> Option<base.Object> {
+    if w.b.ask(.Lookup { bucket: name.clone(), key: std.bytes.of_str(key), vid: vid.clone(), docs: 0 }) is .Found { obj, .. } { .Some(obj.clone()) } else { .None }
+}
+pub fn World.shown(mut w: World, name: str, key: str) -> str { if w.look(name, key, .None) is .Some(o) { "${o.size} bytes, deleted ${o.deleted}, by ${o.owner}" } else { "nothing" } }
+/// What is different on s0. Empty if every version of the old server is there, in order, and nothing else.
+pub fn World.differs(mut w: World) -> str {
+    for b in w.p.m.buckets.clone() {
+        let .Page { page } = w.b.ask(.List { q: base.ListReq { kind: .Versions, bucket: b.name.clone(), prefix: [], delimiter: [], after: [], after_id: "", max: 100000 }, docs: 0 }) else { return "no bucket ${b.name}" }
+        if page.rows.len() != b.objects.len() { return "${b.name}: ${page.rows.len()} versions instead of ${b.objects.len()}" }
+        for i in 0..page.rows.len() {
+            let o = b.objects[i].clone()
+            let key = std.text.from_utf8_lossy(o.key)
+            let r = page.rows[i].clone()
+            if r.key != o.key || r.id != o.vid || r.obj.deleted != o.mark { return "${b.name}/$key ${o.vid}: s0 has ${std.text.from_utf8_lossy(r.key)} ${r.id}" }
+            if o.mark { continue }
+            let .Some(x) = w.look(b.name, key, .Some(o.vid.clone())) else { return "$key is gone" }
+            if w.bytes(x) != o.data || x.etag != o.etag || x.size != o.data.len() { return "$key has other data" }
+            if x.tags != o.tags || x.modified_ms != o.at || x.headers != o.headers { return "$key: other tags, date or headers" }
+            if x.parts.len() != o.sizes.len() { return "$key: other parts" }
+        }
+    }
+    ""
+}
+priv fn assert_same(got: str, want: str) needs { std.test.Asserts } { if got != want { std.test.fail_msg(got) } }

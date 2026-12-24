@@ -1,0 +1,80 @@
+# s0 on one machine: kubectl apply -f s0.yaml, after making the secret `s0-root` (README.md).
+# Don't raise `replicas`: that would make separate stores, not a cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: s0
+  labels: { app: s0 }
+spec:
+  selector: { app: s0 }
+  ports:
+    - { name: https, port: 443, targetPort: https }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: s0
+  labels: { app: s0 }
+spec:
+  serviceName: s0
+  replicas: 1
+  selector:
+    matchLabels: { app: s0 }
+  template:
+    metadata:
+      labels: { app: s0 }
+    spec:
+      # s0 finishes open requests for up to 10 seconds.
+      terminationGracePeriodSeconds: 60
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: s0
+          image: s0:0.1.0
+          env:
+            # The name in the certificate. Clients have to use it.
+            - { name: S0_NAME, value: s0.default.svc.cluster.local }
+            - { name: MINIO_ROOT_USER_FILE, value: /run/secrets/s0/user }
+            - { name: MINIO_ROOT_PASSWORD_FILE, value: /run/secrets/s0/password }
+          ports:
+            - { name: https, containerPort: 9443 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          # Starting reads the whole log, so it may take long. After that, both programs have to answer.
+          startupProbe:
+            exec: { command: [s0-entrypoint, check] }
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 900
+          readinessProbe:
+            exec: { command: [s0-entrypoint, check] }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: proxy, mountPath: /var/lib/s0 }
+            - { name: root, mountPath: /run/secrets/s0, readOnly: true }
+      volumes:
+        - name: root
+          secret: { secretName: s0-root, defaultMode: 0440 }
+  # The volumes stay when the StatefulSet is deleted.
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 100Gi } }
+    - metadata: { name: proxy }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 1Gi } }

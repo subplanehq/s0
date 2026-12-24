@@ -1,7 +1,7 @@
 # Installing s0 on one machine
 
 **Date:** 2026-12-24
-**Status:** one machine works, as a container and with systemd. Clusters and Kubernetes aren't here yet. Nothing is published, so build the packages first. s0 is a preview: no outside security audit has happened.
+**Status:** one machine works, as a container, with systemd and on Kubernetes. Clusters aren't here yet. Nothing is published, so build the packages first. s0 is a preview: no outside security audit has happened.
 
 ```sh
 deploy/build.sh     # needs Blood 0.0.19 and Docker
@@ -51,6 +51,20 @@ sudo ./install.sh --data /mnt/disk1 --data /mnt/disk2 --address s3.example.lan
 - **Remove:** `install.sh --remove`. Data, keys and settings stay.
 - **If a disk isn't mounted, s0 doesn't start.** Otherwise it would begin an empty store on the system disk. Mount it, then `systemctl start s0`.
 
+## Kubernetes
+
+One pod with its own volumes. The nodes need the image: put it in your own registry and change `image:`, or load it into each node.
+
+```sh
+kubectl create secret generic s0-root --from-literal=user=NAME --from-literal=password=SECRET
+kubectl apply -f deploy/kubernetes/s0.yaml
+kubectl exec s0-0 -- cat /var/lib/s0/caddy/pki/authorities/local/root.crt > ca.crt
+```
+
+- Programs in the cluster use `https://s0.default.svc.cluster.local`. For another namespace or name, change `S0_NAME`.
+- **Don't raise `replicas`.** That makes separate stores, not a cluster.
+- The volumes stay when you delete the StatefulSet. An upgrade is a new `image:`, with a pause.
+
 ## Limits
 
 - **s0 sees every client as 127.0.0.1 over plain HTTP,** because it has no setting yet for a proxy that it may believe. So don't rely on policies about source addresses or TLS. Keys that clients send themselves (SSE-C) are refused.
@@ -63,15 +77,17 @@ sudo ./install.sh --data /mnt/disk1 --data /mnt/disk2 --address s3.example.lan
 ```sh
 deploy/test/container.sh     # about 40 seconds
 deploy/test/systemd.sh       # about 40 seconds
+deploy/test/kubernetes.sh    # about a minute, on k3s in a container
 ```
 
-Both use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and stops and kills under load. All confirmed writes have to be there afterwards. Each result below is one run on one cloud machine, on 2026-12-24.
+They use boto3 over HTTPS, with 20 awkward object names, a multipart upload, and stops and kills under load. All confirmed writes have to be there afterwards. Each result below is one run on one cloud machine, on 2026-12-24.
 
 | Tested | Result |
 |---|---|
 | Container: first start until healthy | 1.5 s |
 | Container: stop, kill, new container, either program dying | All 2,051 confirmed writes there |
 | systemd on Ubuntu 24.04 and 22.04: kill, upgrade, missing disks, remove and install again | All 1,227 and 1,413 confirmed writes there |
+| Kubernetes, on k3s 1.33 with one node: pod deleted, pod killed, deleted and applied again | All 1,082 confirmed writes there |
 | The binary starts on Debian 12 and Rocky Linux 9 | Yes. The installer wasn't run there |
 
 **Not tested:** power cuts, a real reboot (the machines were containers), Let's Encrypt, your own certificates, SELinux, IPv6, speed through the proxy, and an upgrade between two different versions.
