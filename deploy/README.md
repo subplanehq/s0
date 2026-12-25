@@ -1,6 +1,6 @@
 # Installing s0
 
-s0 is a preview, and nothing is published yet, so build the packages first. This needs Blood 0.0.19 and Docker:
+s0 is a preview, and nothing is published yet, so build the packages first. This needs Blood 0.0.22 and Docker:
 
 ```sh
 deploy/build.sh     # the image s0:0.1.0 and .blood/deploy/s0-0.1.0-linux-x86_64.tar.gz

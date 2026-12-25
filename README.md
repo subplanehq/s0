@@ -25,7 +25,7 @@ The code is the source of truth. Each folder in `src/` is one part, and its test
 
 ## Try it
 
-Needs Linux and Blood 0.0.19.
+Needs Linux and Blood 0.0.22.
 
 ```sh
 blood pkg fetch && blood build server.main -o s0
