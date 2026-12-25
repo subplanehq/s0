@@ -1,10 +1,10 @@
 <h1><img src="logo/logo.svg" alt="s0" height="120"></h1>
 
-Fast S3-compatible object store in one binary, written in [Blood](https://github.com/anomalyco/blood). It runs on one machine, or on three or more as a cluster, and needs no other services.
+Fast and very lightweight S3-compatible object store in one binary, written in [Blood](https://github.com/anomalyco/blood). It runs on one machine, more as a cluster.
 
 ![s0, RustFS and SeaweedFS compared on speed, waiting time, memory and size. s0 is best in all of them](bench/chart.svg)
 
-**s0 is a preview.** It hasn't been tested on separate machines: every cluster test ran as several processes on one computer. Encryption at rest is a preview too, because nobody outside has audited Blood's cryptography or s0.
+**s0 is a preview.** It hasn't been tested on separate machines: every cluster test ran as several processes on one computer. Encryption at rest is a preview too.
 
 ## How it works
 
